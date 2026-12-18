@@ -450,6 +450,180 @@
 ;;; 5. lilac-logd Structured Log Viewer Mode Tests
 ;;; ---------------------------------------------------------------------------
 
+(defun add-reader-fixture (sock)
+  (flet ((emit (level subsystem text &optional data)
+           (wb::logd-append level subsystem text :socket-path sock :data data)))
+    (emit :info :display "Scanning outputs after hotplug")
+    (emit :debug :display "Read EDID for DP-1 and HDMI-A-1")
+    (emit :info :display "Selected 2560 x 1440 at 60 Hz on DP-1")
+    (emit :debug :renderer "Building the output color transform")
+    (emit :info :renderer "Loading the cached display profile")
+    (emit :warn :renderer
+          "The cached color profile for DP-1 was created for a different display. Using the standard sRGB transform for this frame while the renderer rebuilds the profile. The output will stay connected and the new profile will take effect at the next frame boundary."
+          '(:output "DP-1" :mode "2560x1440" :fallback :srgb :frame 4231))
+    (emit :debug :renderer "Rebuilt color transform in 11 ms")
+    (emit :info :display "Applied the new profile to DP-1")))
+
+(defun logs-render-gate (label)
+  (let* ((root (ui-app-root *app*))
+         (deck (find-id :logs-deck))
+         (canvas (make-rgba-canvas 1280 800))
+         (theme (generix.theme:active-theme)))
+    (unwind-protect
+         (progn
+           (dotimes (i 8) (ui-render deck canvas theme root))
+           (sb-ext:gc :full t)
+           (let ((before (sb-ext:get-bytes-consed)))
+             (dotimes (i 256) (ui-render deck canvas theme root))
+             (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+               (check (format nil "~A, 256 steady renders: ~D B" label bytes) (zerop bytes)))))
+      (destroy-rgba-canvas canvas))))
+
+(defun logs-large-window-tests (st)
+  (let* ((table (find-id :logs-table))
+         (context (find-id :logs-context))
+         (scroll (find-id :logs-reader-scroll))
+         (long (format nil "Trace~%~A~%End of trace" (make-string 5000 :initial-element #\x)))
+         (records (loop for seq from 1 to 200 collect
+                    (wb::plist->logd-record
+                     (list :seq seq :level :info :message (if (= seq 1) long "Ready"))))))
+    (wb::%apply-logs-result st (list :ok records nil nil))
+    (pump 2)
+    (ui-focus (ui-app-root *app*) (find-id :logs-contains))
+    (key #xff54)
+    (check "Down from Search selects the newest record without opening the reader"
+      (and (eq (ui-value table) (car (last records))) (zerop (ui-selected-index (find-id :logs-deck)))))
+    (key #xff57)
+    (key #xff0d)
+    (check "End and Enter open the oldest record in a virtualized table, with bounded context"
+      (and (< (length (ui-children table)) 200)
+           (plusp (ui-scroll-y (ui-parent table)))
+           (eq (ui-value context) (first records))
+           (equal (mapcar #'second (ui-rows context)) '("3" "2" "1"))
+           (not (ui-enabled-p (find-id :logs-next)))))
+    (key #xff56)
+    (check "Large messages scroll vertically and retain every character"
+      (let ((lines (wb::log-paragraph-lines (find-id :logs-message))))
+        (and (plusp (ui-scroll-y scroll)) (zerop (ui-scroll-x scroll))
+             (equal long (ui-label-text (find-id :logs-message)))
+             (equal "End of trace" (aref lines (1- (length lines))))
+             (= 5000 (loop for line across lines sum (count #\x line))))))
+    (click (find-id :logs-copy))
+    (check "Copy uses the full original message, including hard line breaks"
+      (equal long (backend-clipboard-get (session-backend *session*))))
+    (key #xff51)
+    (check "Stepping resets the reader scroll and selects the adjacent record"
+      (and (eq (ui-value context) (second records)) (zerop (ui-scroll-y scroll))))
+    (key #xff1b)
+    (check "Escape returns to the scrolled viewport with the stepped record selected"
+      (and (plusp (ui-scroll-y (ui-parent table))) (eq (ui-value table) (second records))))))
+
+(defun logs-reader-tests (st sock)
+  (let* ((table (find-id :logs-table))
+         (deck (find-id :logs-deck))
+         (context (find-id :logs-context))
+         (root (ui-app-root *app*)))
+    (when (wb:drawer-open-p *app*) (wb:toggle-drawer *app*))
+    (pump 3)
+    (let ((ids '(:logs-col-seq :logs-col-time :logs-col-level :logs-col-source :logs-col-subsystem)))
+      (dolist (id ids) (click (find-id id)))
+      (check "Hiding every optional field leaves Message at full width"
+        (and (equal (table-headers table) '("Message"))
+             (equal (cdar (ui-rows table)) '("dogfood live tail event"))
+             (= 1 (length (table-column-weights table)))))
+      (dolist (id ids) (click (find-id id))))
+    (click (find-id :logs-col-source))
+    (click (find-id :logs-col-data))
+    (check "Field toggles project matching headers and cells, including optional Data"
+      (and (equal (table-headers table) '("#" "Time" "Level" "Subsystem" "Data" "Message"))
+           (search ":OK" (sixth (first (ui-rows table))))
+           (equal "dogfood live tail event" (car (last (first (ui-rows table)))))))
+    (click (find-id :logs-col-source))
+    (check "Source can be restored in its original position"
+      (and (equal "Source" (fourth (table-headers table)))
+           (equal "app" (fifth (first (ui-rows table))))))
+    (click (find-id :logs-col-source))
+    (let ((old (table-column-weights table)))
+      (click (find-id :logs-width))
+      (check "Wide message increases the message share and retains viewport fit"
+        (and (> (car (last (table-column-weights table))) (car (last old)))
+             (<= (ui-w table) (ui-w (ui-parent table))))))
+    (let ((headers (table-headers table)) (weights (table-column-weights table)))
+      (add-reader-fixture sock)
+      (wb::refresh-logs-sync *app*)
+      (pump 3)
+      (check "Full refresh retains column choices"
+        (and (equal headers (table-headers table)) (equal weights (table-column-weights table))
+             (= 13 (length (ui-rows table)))))
+      (allocation-gate "Logs table")
+      (logs-render-gate "Logs table")
+      (let ((rec (first (third (ui-rows table)))))
+        (click (third (ui-children table)))
+        (pump 3)
+        (check "Click opens a full-area reader with the complete wrapped message and structured data"
+          (and (eq (find-id :logs-reader) (first (ui-active-children deck)))
+               (= (ui-w deck) (ui-w (find-id :logs-reader)))
+               (= (ui-h deck) (ui-h (find-id :logs-reader)))
+               (equal (wb::logd-record-message rec) (ui-label-text (find-id :logs-message)))
+               (> (length (wb::log-paragraph-lines (find-id :logs-message))) 1)
+               (search "renderer" (ui-label-text (find-id :logs-meta)))
+               (search ":FRAME" (ui-label-text (find-id :logs-data)))
+               (search "4231" (ui-label-text (find-id :logs-data)))))
+        (check "Context highlights the selected record between its newer and older neighbors"
+          (and (eq rec (ui-value context))
+               (equal (mapcar #'second (ui-rows context)) '("13" "12" "11" "10" "9"))))
+        (allocation-gate "Logs reader")
+        (logs-render-gate "Logs reader")
+        (click (find-id :logs-prev))
+        (check "Prev goes to the row above" (= 12 (wb::logd-record-seq (ui-value context))))
+        (click (find-id :logs-next))
+        (check "Next returns to the focal row" (eq rec (ui-value context)))
+        (click (fourth (ui-children context)))
+        (check "Selecting a neighbor moves the highlight and updates the message"
+          (and (= 10 (wb::logd-record-seq (ui-value context)))
+               (equal "Loading the cached display profile" (ui-label-text (find-id :logs-message)))))
+        (wb::logd-append :info :display "Another frame" :socket-path sock)
+        (wb::refresh-logs-sync *app* :kind :tail)
+        (pump 2)
+        (check "Live inserts update the table without shifting the reader snapshot"
+          (and (= 14 (length (ui-rows table))) (equal headers (table-headers table))
+               (equal weights (table-column-weights table))
+               (equal "12" (second (first (ui-rows context))))))
+        (key #xff1b)
+        (check "Escape returns to the table with focus and selection on the viewed record"
+          (and (zerop (ui-selected-index deck)) (eq table (ui-focused-node root))
+               (= 10 (wb::logd-record-seq (ui-value table)))))
+        (key #xff52)
+        (check "Up selects a record without opening it"
+          (and (zerop (ui-selected-index deck)) (eq rec (ui-value table))))
+        (key #xff0d)
+        (check "Enter opens the selected record" (and (= 1 (ui-selected-index deck)) (eq rec (ui-value context))))
+        (click (find-id :logs-back))
+        (check "Back dismisses the reader" (zerop (ui-selected-index deck)))))
+    (logs-large-window-tests st)))
+
+(defun capture-logs (sock)
+  (add-reader-fixture sock)
+  (wb:select-mode *app* :logs)
+  (when (wb:drawer-open-p *app*) (wb:toggle-drawer *app*))
+  (check "Loaded the capture fixture"
+    (await-pred (lambda () (= 12 (length (ui-rows (find-id :logs-table)))))))
+  (dolist (id '(:logs-col-source :logs-width))
+    (ui-handle-key (find-id id) 0 #xff0d 0 1))
+  (pump 6)
+  (capture-session-png *session* "build/workbench-dogfood-logs.png")
+  (check "Captured Logs with hidden Source and a wider Message"
+    (and (not (ui-value (find-id :logs-col-source)))
+         (eq :message (ui-value (find-id :logs-width)))
+         (probe-file "build/workbench-dogfood-logs.png")))
+  (ui-handle-key (third (ui-children (find-id :logs-table))) 0 #xff0d 0 1)
+  (pump 6)
+  (capture-session-png *session* "build/workbench-logs-reader.png")
+  (check "Captured Logs reader with context"
+    (and (= 1 (ui-selected-index (find-id :logs-deck)))
+         (= 5 (length (ui-rows (find-id :logs-context))))
+         (probe-file "build/workbench-logs-reader.png"))))
+
 (defun logd-viewer-tests ()
   (with-temp-dir (dir "logd-test-" :in "build/")
     (let* ((sock-path (namestring (merge-pathnames "logd.sock" dir)))
@@ -473,6 +647,13 @@
                (check "Min-level :error filter narrows lilac-logd query to 1 error record"
                  (and (= 1 (length (wb::logs-state-records st)))
                       (eq :error (wb::logd-record-level (first (wb::logs-state-records st))))))
+               (pump 2)
+               (click (first (ui-children (find-id :logs-table))))
+               (check "Context respects a one-row filter and disables both directions"
+                 (and (equal (mapcar #'second (ui-rows (find-id :logs-context))) '("3"))
+                      (not (ui-enabled-p (find-id :logs-prev)))
+                      (not (ui-enabled-p (find-id :logs-next)))))
+               (key #xff1b)
                ;; Clear filters
                (wb::clear-logs-filters *app*)
                (check "Clear filters restores all 4 lilac-logd entries"
@@ -486,13 +667,16 @@
                  (and (= 5 (length (wb::logs-state-records st)))
                       (equal "dogfood live tail event"
                              (wb::logd-record-message (car (last (wb::logs-state-records st)))))))
-               ;; Clicking a log row opens structured record in Inspector drawer
-               (let ((rec (first (wb::logs-state-records st))))
-                 (wb::inspect-value *app* rec)
+               (logs-reader-tests st sock-path)
+               ;; The structured Inspector remains available alongside the reader.
+               (let ((rec (ui-value (find-id :logs-table))))
+                 (key #xff0d)
+                 (click (find-id :logs-inspect))
                  (pump 3)
-                 (check "Inspecting a logd-record opens Inspector drawer with structured slots"
+                 (check "Inspect opens the selected logd-record in the Inspector drawer"
                    (and (wb:drawer-open-p *app*)
-                        (eq rec (generix.workbench-tour:inspector-object (wb::inspector *app*)))))))
+                        (eq rec (generix.workbench-tour:inspector-object (wb::inspector *app*)))))
+                 (click (find-id :logs-back))))
              ;; Offline fallback check
              (let ((wb:*logd-socket-path* (namestring (merge-pathnames "missing.sock" dir))))
                (wb::refresh-logs-sync *app*)
@@ -559,15 +743,7 @@
                             (srv (start-mock-logd sock))
                             (wb:*logd-socket-path* sock))
                        (unwind-protect
-                            (progn
-                              (wb:select-mode *app* :logs)
-                              (wb::refresh-logs-sync *app*)
-                              (let ((st (wb::%get-logs-state *app*)))
-                                (when (and st (wb::logs-state-records st))
-                                  (wb::inspect-value *app* (first (wb::logs-state-records st)))))
-                              (pump 6)
-                              (capture-session-png *session* "build/workbench-dogfood-logs.png")
-                              (check "Captured lilac-logd Logs PNG" (probe-file "build/workbench-dogfood-logs.png")))
+                            (capture-logs sock)
                          (stop-mock-logd srv))))
                    (progn
                      (font-zoom-tests)
