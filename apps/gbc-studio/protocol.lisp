@@ -178,10 +178,14 @@
    (source-file :initarg :source-file :initform nil :reader sym-source-file)
    (source-line :initarg :source-line :initform nil :reader sym-source-line)))
 
+(defun %specified-bank (bank)
+  "Return NIL for the unbanked/any sentinel and preserve bank zero."
+  (unless (minusp bank) bank))
+
 (defmethod print-object ((sym gbc-symbol) stream)
   (print-unreadable-object (sym stream :type t)
-    (format stream "~A ~:[~;~2,'0X:~]$~4,'0X"
-            (sym-name sym) (>= (sym-bank sym) 0) (sym-bank sym) (sym-address sym))))
+    (format stream "~A ~@[~2,'0X:~]$~4,'0X"
+            (sym-name sym) (%specified-bank (sym-bank sym)) (sym-address sym))))
 
 (defclass gbc-instruction ()
   ((address        :initarg :address        :initform 0   :reader insn-address)
