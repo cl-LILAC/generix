@@ -345,7 +345,35 @@ ENDFONT" out)
         (key 28 #xff0d 0 1)
         (check "action keys never arm repeat" (not (generix.session::%session-repeat-active-p s)))
         (key 28 #xff0d 0 0)
-        (ui-focus root field) (key 30 #x61 0 1)
+        (ui-focus root field)
+        ;; Choose visibly different timings. Bound each deadline by the two
+        ;; clock reads around the input, without sleeping through either.
+        (let* ((delay (find-setting :keyboard-repeat-delay))
+               (rate (find-setting :keyboard-repeat-rate))
+               (old-delay (setting-value :keyboard-repeat-delay))
+               (old-rate (setting-value :keyboard-repeat-rate))
+               (delay-owner (setting-modified-by delay))
+               (rate-owner (setting-modified-by rate))
+               (generix.protocol::*setting-change-hook* nil))
+          (unwind-protect
+               (progn
+                 (setf (setting-value :keyboard-repeat-delay) 1000)
+                 (let ((start (get-internal-real-time)))
+                   (key 30 #x61 0 1)
+                   (check "native repeat honors the initial delay in milliseconds"
+                     (<= start (- (generix.session::%session-repeat-next-ts s)
+                                  internal-time-units-per-second)
+                         (get-internal-real-time))))
+                 (setf (setting-value :keyboard-repeat-rate) 10
+                       (generix.session::%session-repeat-next-ts s) 0)
+                 (let ((start (get-internal-real-time)))
+                   (generix.session::%tick-key-repeat s)
+                   (check "the next native repeat uses the live rate in Hz"
+                     (<= start (- (generix.session::%session-repeat-next-ts s)
+                                  (truncate internal-time-units-per-second 10))
+                         (get-internal-real-time)))))
+            (funcall #'(setf setting-value) old-delay :keyboard-repeat-delay :by delay-owner)
+            (funcall #'(setf setting-value) old-rate :keyboard-repeat-rate :by rate-owner)))
         (check "text repeat belongs to exact node and physical key" (and (eq field (generix.session::repeat-target s))
                                                                         (eq win (generix.session::repeat-window s))))
         (key 31 #x61 0 0)

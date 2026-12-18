@@ -300,7 +300,9 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
         (setf (%session-repeat-active-p session) t (repeat-window session) win (repeat-target session) target
               (%session-repeat-kc session) kc (%session-repeat-ks session) ks (%session-repeat-mods session) mods
               (%session-repeat-next-ts session)
-              (+ (get-internal-real-time) (truncate (* 450 internal-time-units-per-second) 1000))))
+              (+ (get-internal-real-time)
+                 (truncate (* (setting-value :keyboard-repeat-delay) internal-time-units-per-second)
+                           1000))))
       t)))
 
 (defun %tick-key-repeat (session)
@@ -308,8 +310,11 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
     (validate-input-owners session)
     (let ((now (get-internal-real-time)))
       (when (and (%session-repeat-active-p session) (>= now (%session-repeat-next-ts session)))
+        ;; Native windows synthesize their own repeats. Use the same settings
+        ;; as wl_keyboard.repeat_info and never replay missed ticks in a burst.
         (setf (%session-repeat-next-ts session)
-              (+ now (max 1 (truncate (* 33 internal-time-units-per-second) 1000))))
+              (+ now (max 1 (truncate internal-time-units-per-second
+                                     (setting-value :keyboard-repeat-rate)))))
         (let ((*active-session* session) (generix.ui::*input-host* session))
           (window-handle-key (repeat-window session) (session-engine session)
                              (%session-repeat-kc session) (%session-repeat-ks session)
