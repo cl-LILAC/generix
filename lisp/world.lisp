@@ -5,6 +5,7 @@
 
 (defvar *build-root* nil)
 (defvar *source-order* nil)
+(defvar *system-files* nil)
 (defvar *loaded-sources* (make-hash-table :test #'equal))
 
 (defun prepare-image ()
@@ -13,13 +14,23 @@
          (root (truename (asdf:system-source-directory system)))
          (files (asdf:required-components system :other-systems t
                           :keep-operation 'asdf:load-op :keep-component 'asdf:cl-source-file))
+         (systems nil)
          (order (loop for file in files
                       for path = (truename (asdf:component-pathname file))
-                      when (uiop:subpathp path root) collect (enough-namestring path root))))
+                      when (uiop:subpathp path root)
+                        do (pushnew (asdf:component-system file) systems)
+                        and collect (enough-namestring path root))))
     (unless (member "lisp/protocol.lisp" order :test #'equal)
       (error "Cannot capture Generix source order. Prepare the image before freezing ASDF."))
     (clrhash *loaded-sources*)
-    (setf *build-root* root *source-order* order)))
+    (setf *build-root* root
+          *system-files* (remove-duplicates
+                          (loop for system in systems
+                                for asd = (asdf:system-source-file system)
+                                when (and asd (uiop:subpathp asd root))
+                                  collect (enough-namestring asd root))
+                          :test #'equal)
+          *source-order* order)))
 
 (defun packaged-p ()
   "True in a desktop prepared by LILAC, independent of the calling shell's environment."
@@ -74,8 +85,8 @@
       (let ((*read-eval* nil) (*readtable* (copy-readtable nil)))
         (set-macro-character #\# (lambda (&rest args) (declare (ignore args))
                                    (error "Reader dispatch in ~A" relative)))
-        (let ((data (read in)))
-          (unless (and (listp data) (evenp (length data)) (eq :eof (read in nil :eof)))
+        (let ((data (read in)) (eof (gensym)))
+          (unless (and (listp data) (evenp (length data)) (eq eof (read in nil eof)))
             (error "Malformed ~A" relative))
           data)))))
 
@@ -97,7 +108,7 @@
                        (= (sb-posix:stat-uid (sb-posix:stat root)) (sb-posix:geteuid))
                        (eql 1 (getf marker :format))
                        (equal id (getf marker :base)) (equal id (getf generation :id))
-                       (stringp (getf marker :digest))
+                       (stringp (getf marker :digest)) (plusp (length (getf marker :digest)))
                        ;; On a legacy generation only hostd can recompute the tree hash.
                        (or (null digest) (equal digest (getf marker :digest))))
             (error "The working tree at ~A does not match running generation ~A." dir id))
@@ -114,12 +125,12 @@ sources such as SBCL and personal plugins in their original locations."
   (if (or (not path) (not (packaged-p)) (typep path 'logical-pathname))
       path
       (handler-case
-          (let* ((base (generation-root))
-                 (from (find-if (lambda (dir) (uiop:subpathp path dir))
-                                (list *build-root* base))))
-            (if from
-                (regular-source (or (working-root) base) (enough-namestring path from))
-                path))
+          (let ((base (generation-root)))
+            (cond ((uiop:subpathp path base)
+                   (regular-source (or (working-root) base) (enough-namestring path base)))
+                  ((uiop:subpathp path *build-root*)
+                   (regular-source (or (working-root) base) (enough-namestring path *build-root*)))
+                  (t path)))
         (error (e) (values nil (princ-to-string e))))))
 
 ;; Resolve at query time. A user can fork after a descriptor has been interned,
@@ -146,8 +157,9 @@ sources such as SBCL and personal plugins in their original locations."
 (defun plan-reload ()
   (let ((base (generation-root)) (work (working-root)))
     (unless work (return-from plan-reload nil))
-    (unless (equalp (source-bytes work "generix.asd") (source-bytes base "generix.asd"))
-      (error "generix.asd changed. Save World and start a trial to rebuild dependencies."))
+    (dolist (name *system-files*)
+      (unless (equalp (source-bytes work name) (source-bytes base name))
+        (error "~A changed. Save World and start a trial to rebuild dependencies." name)))
     (list work
           (loop for name in *source-order*
                 for bytes = (source-bytes work name)
@@ -176,7 +188,9 @@ sources such as SBCL and personal plugins in their original locations."
                   (error "File changed during LOAD. Retry."))
                 (setf (gethash name *loaded-sources*) bytes)
                 (incf count))
-            (error (e)
+            ;; A compiler error may otherwise install a function that signals
+            ;; COMPILED-PROGRAM-ERROR only when called, while LOAD returns T.
+            ((or sb-c:compiler-error error) (e)
               (error "Partial reload. ~D file~:P loaded. Check ~A, then retry. ~A" count name e)))))
       (if (zerop count)
           "No changes in the loaded Lisp files."
@@ -226,7 +240,7 @@ loads a definition journal over potentially newer LIVE definitions."
              (<= (length source) 65536)
              (not (some (lambda (token) (search token source :test #'char-equal))
                         '("PASSWORD" "PASSPHRASE" "PRIVATE KEY" "SECRET" "API-KEY" "API_KEY"
-                          "TOKEN" "BEARER " "SK-" "RESULT-OBJECT" "%OBJ"))))
+                          "TOKEN" "BEARER " "\"SK-" "RESULT-OBJECT" "%OBJ"))))
     (ignore-errors
       (let* ((pkg (find-package package))
              (text (string-trim '(#\Space #\Newline #\Tab #\Return) source))
@@ -265,9 +279,18 @@ loads a definition journal over potentially newer LIVE definitions."
 
 (defun check-current (entry)
   (unless (and entry
+               (find-package (definition-package entry))
+               (eq (definition-name entry)
+                   (second (definition-form (definition-text entry) (find-package (definition-package entry)))))
                (fboundp (definition-name entry))
                (eq (definition-binding entry) (fdefinition (definition-name entry))))
     (error "Definition replaced. Evaluate it LIVE again before recording.")))
+
+(defun same-definition-p (old new)
+  ;; EQUAL compares array identity, while EQUALP also folds case in strings.
+  ;; Compare the reader's normalization, preserving escapes and literal case.
+  (with-standard-io-syntax
+    (string= (prin1-to-string old) (prin1-to-string new))))
 
 (defun review-definition (entry)
   (unless entry (error "Evaluate one non-sensitive DEFUN or DEFMACRO in LIVE first."))
@@ -275,8 +298,8 @@ loads a definition journal over potentially newer LIVE definitions."
   (let* ((root (require-working-root))
          (previous (journal-text root))
          (old (latest-definition previous (definition-name entry))))
-    (when (and old (equal old (definition-form (definition-text entry)
-                                                 (find-package (definition-package entry)))))
+    (when (and old (same-definition-p old (definition-form (definition-text entry)
+                                                          (find-package (definition-package entry)))))
       (error "This definition is already in the journal."))
     (make-review :entry entry :root root :previous previous :replacement-p (not (null old)))))
 

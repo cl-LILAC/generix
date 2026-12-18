@@ -25,12 +25,12 @@
 (defmacro rejects (&body body)
   `(handler-case (progn ,@body nil) (error () t)))
 
-(defun evaluated (owner package text)
+(defun evaluated (owner package text &optional (expected :ok))
   (let ((job (ev:submit-evaluation owner text :target :live :package package :timeout nil)))
     (when (eq :timeout (sb-thread:join-thread (ev::job-thread job) :timeout 3 :default :timeout))
       (ev:cancel-job job)
       (error "Evaluation timed out."))
-    (unless (eq :ok (getf (ev:job-snapshot job) :state)) (error "Evaluation failed."))
+    (unless (eq expected (getf (ev:job-snapshot job) :state)) (error "Unexpected evaluation state."))
     (gethash job ev::*live-definitions*)))
 
 (defun journal-tests (work)
@@ -42,6 +42,8 @@
                 (entry (evaluated owner "GENERIX.SESSION" first))
                 (review (world::review-definition entry)))
            (run-check "Successful LIVE and review do not touch disk" (and entry (not (probe-file journal))))
+           (run-check "A compiler failure cannot qualify as a LIVE definition"
+             (not (evaluated owner "CL-USER" "(defun invalid-result () (if))" :err)))
            (run-check "No arbitrary forms, multiple forms, reader eval, secrets or stale result references"
              (every (lambda (s) (not (world::definition-candidate s "GENERIX.SESSION"
                                                                   'generix.session::journal-answer)))
@@ -51,6 +53,8 @@
                       "(defun journal-answer () \"secret\")"
                       "(defun journal-answer () (generix.workbench:result-object 1))")))
            (world::record-definition review)
+           (run-check "A saved journal location resolves to its fork"
+             (equal journal (world:resolve-source (merge-pathnames ".lilac/changes.lisp" world::*build-root*))))
            (run-check "Only approved source, with an explicit readable package and private permissions"
              (and (equal (world::journal-text work)
                          (format nil "(cl:in-package \"GENERIX.SESSION\")~%~A~%" first))
@@ -77,6 +81,11 @@
                (and (rejects (world::record-definition edit))
                     (equal external (world::journal-text work))))
              (world::record-definition (world::review-definition next)))
+           (let* ((source "(defmacro task-id () #(1 2 3))")
+                  (macro (evaluated owner "CL-USER" source)))
+             (world::record-definition (world::review-definition macro))
+             (run-check "Re-reading an array literal does not defeat macro duplicate detection"
+               (rejects (world::review-definition (evaluated owner "CL-USER" source)))))
            (fmakunbound 'generix.session::journal-answer)
            (fmakunbound 'cl-user::journal-answer)
            (load journal :external-format :utf-8)
@@ -126,6 +135,8 @@
     (run-check "Reject another generation's fork" (rejects (world:working-root)))
     (put marker "(:format 1 :base \"gen-001\" :digest \"wrong\")")
     (run-check "Reject a mismatched bundle digest" (rejects (world:working-root)))
+    (put marker "(:format 1 :base \"gen-001\" :digest \"digest\") :eof")
+    (run-check "A marker must contain exactly one form" (rejects (world:working-root)))
     (put marker "(:format 1 :base \"gen-001\" :digest \"digest\")")
     (run-check "Descriptors, M-. and xrefs translate the exact stage prefix into the fork"
       (and (equal work (world:working-root))
@@ -161,6 +172,15 @@
     (run-check "Reverting both successful and failed files restores the on-disk basis"
       (and (search "Loaded 2" (world:reload-sources))
            (equal "0xFFBE" (protocol:format-key-chord 0 #xffbe))))
+    (put later "(defun invalid-source () (if))")
+    (run-check "A compiler error stops reload before installing a broken function"
+      (let ((*error-output* (make-broadcast-stream)))
+        (and (rejects (world:reload-sources)) (not (fboundp 'invalid-source)))))
+    (let ((world::*system-files* (list "sources/lib/lib.asd")))
+      (put (merge-pathnames "sources/lib/lib.asd" base) ";; library definition")
+      (put (merge-pathnames "sources/lib/lib.asd" work) ";; library changed")
+      (run-check "Changes to nested ASDF systems require a rebuild"
+        (rejects (world::plan-reload))))
     (put (merge-pathnames "generix.asd" work) ";; new graph")
     (run-check "A changed ASDF graph needs a clean rebuild" (rejects (world:reload-sources)))
     (journal-tests work)))

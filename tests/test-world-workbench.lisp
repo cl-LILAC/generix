@@ -47,7 +47,30 @@
   (pump 2)
   (ed:buffer-pathname (buffer)))
 
+(defun trial-readiness ()
+  (let* ((rpc 'generix.hostd:hostd-rpc)
+         (original (symbol-function rpc))
+         (call nil))
+    (run-check "Normal sessions never report a trial" (null (world:report-trial-ready)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function rpc)
+                 (lambda (op &key args)
+                   (setf call (list (sb-posix:getpid) op args))
+                   (values nil t nil)))
+           (sb-posix:setenv "LILAC_WORLD_TRIAL" "1" 1)
+           (sb-posix:setenv "XDG_SESSION_ID" "session-a" 1)
+           (sb-thread:join-thread (world:report-trial-ready) :timeout 3 :default :timeout)
+           (pump 2)
+           (run-check "Trial readiness calls hostd from the compositor PID with the login session ID"
+             (and (equal call (list (sb-posix:getpid) :world-ready
+                                    '(:id "gen-001" :session-id "session-a")))
+                  (search "Trial gen-001 is ready" world::*world-message*))))
+      (sb-posix:unsetenv "LILAC_WORLD_TRIAL")
+      (setf (symbol-function rpc) original))))
+
 (defun exercise (dir base work)
+  (trial-readiness)
   (run-check "M-. lands in the original installed generation before a fork"
     (equal (merge-pathnames "lisp/protocol.lisp" base) (jump)))
   (run-check "The editor refuses to write an original, even if writable in this fixture"
@@ -100,7 +123,13 @@
     (invoke-command 'reload-generix nil)
     (wait-for-job)
     (run-check "An unchanged reload reports no code changes, still reapplying config and plugins"
-      (and (= 2 *startup-count* *plugin-count*) (search "No changes" world::*world-message*))))
+      (and (= 2 *startup-count* *plugin-count*) (search "No changes" world::*world-message*)))
+    (put startup "(error \"startup failed\")")
+    (invoke-command 'reload-generix nil)
+    (wait-for-job)
+    (run-check "Faulty startup code is reported and does not suppress trusted plugin reload"
+      (and (= 3 *plugin-count*) (search "startup failed" world::*world-message*)))
+    (put startup text))
   (let ((journal (merge-pathnames ".lilac/changes.lisp" work)))
     (wb:open-workbench-shell *app*)
     (setf (ui-value (generix.shell::shell-field (wb::shell-model *app*)))
@@ -129,13 +158,28 @@
       (wb:workbench-evaluate *app* :form)
       (wait-for-job)
       (world:review-world-definition *app*)
+      (setf (ed:buffer-modified-p old) t)
+      (run-check "Record never silently diverges from an unsaved journal"
+        (and (not (world:record-world-definition *app*))
+             (not (search "world-editor-result" (uiop:read-file-string journal)))))
+      (setf (ed:buffer-modified-p old) nil)
       (world:record-world-definition *app*)
       (run-check "A LIVE Editor definition is separate from the REPL entry"
         (let ((text (uiop:read-file-string journal)))
           (and (search "COMMON-LISP-USER" text) (search "world-editor-result" text)
                (search "world-workbench-result" text))))
       (run-check "A prior journal buffer cannot overwrite a later append"
-        (handler-case (progn (ed:buffer-save old) nil) (error () t)))))
+        (handler-case (progn (ed:buffer-save old) nil) (error () t)))
+      (run-check "Save As cannot bypass a journal's stale write protection"
+        (handler-case (progn (ed:buffer-save (ed:make-editor-buffer :text "overwrite") journal) nil)
+          (error () t)))
+      (let ((buffer (ed:make-editor-buffer :text "new"))
+            (file (merge-pathnames "new-source.lisp" work)))
+        (ed:buffer-save buffer file)
+        (ed:buffer-replace-text buffer "updated")
+        (ed:buffer-save buffer)
+        (run-check "Save As can create and revisit a new file in the working tree"
+          (equal "updated" (uiop:read-file-string file))))))
   (world:open-workbench-world *app*)
   (activate :world-save)
   (run-check "Save completes asynchronously and supplies an explicit trial ID"
@@ -182,6 +226,7 @@
       (sb-posix:setenv "LILAC_DESKTOP_GENERATION" "gen-001" 1)
       (sb-posix:setenv "LILAC_GENERATION_DIR" (namestring base) 1)
       (sb-posix:unsetenv "LILAC_WORLD_TRIAL")
+      (sb-posix:setenv "LILAC_HOSTD_SOCKET" (namestring (merge-pathnames "offline.sock" dir)) 1)
       (sb-posix:setenv "XDG_CONFIG_HOME" (namestring dir) 1)
       (sb-posix:setenv "XDG_DATA_HOME" (namestring dir) 1)
       (setf world::*ctl-program* (namestring (merge-pathnames "test-ctl" dir)))

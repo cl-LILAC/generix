@@ -245,17 +245,20 @@ open(sys.argv[2], 'wb').write(png)"
 (defun test-families-in-private-home (session)
   ;; Config save/load and reload-generix must exercise the default config path.
   (let ((previous (uiop:getenv "HOME"))
+        (config (uiop:getenv "XDG_CONFIG_HOME"))
         (generix.switchyard-app::*next-poll* most-positive-fixnum)
         (prev-widget-poll (generix.session::next-widget-poll session))
         (directory (uiop:ensure-directory-pathname
                     (sb-posix:mkdtemp (namestring (merge-pathnames "build/theme-home-XXXXXX" (uiop:getcwd)))))))
     (unwind-protect
          (progn
+           (sb-posix:unsetenv "XDG_CONFIG_HOME")
            (setf (generix.session::next-widget-poll session) most-positive-fixnum
                  (uiop:getenv "HOME") (namestring directory))
            (family-workspace-tests session))
       (setf (generix.session::next-widget-poll session) prev-widget-poll
             (uiop:getenv "HOME") previous)
+      (when config (setf (uiop:getenv "XDG_CONFIG_HOME") config))
       (uiop:delete-directory-tree directory :validate t))))
 
 (defun run-motif-theme-tests ()

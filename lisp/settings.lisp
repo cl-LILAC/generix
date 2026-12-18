@@ -160,7 +160,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
           (when (probe-file file)
             (load file :verbose nil :print nil :external-format :utf-8)
             (setf loaded t))
-        (error (e) (push (format nil "~A: ~A" file e) failure))))
+        ((or error sb-c:compiler-error) (e) (push (format nil "~A: ~A" file e) failure))))
     (when failure (error "~{~A~^ / ~}" (nreverse failure)))
     loaded))
 

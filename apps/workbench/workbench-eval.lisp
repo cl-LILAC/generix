@@ -92,7 +92,8 @@ SINK records the snapshot. Ordinary error propagation continues immediately."
                       (let ((entry (generix.world::definition-candidate source package value)))
                         (when entry (setf (gethash job *live-definitions*) entry))))
                     (%receive job (list status (job-id job) value)))))
-             (error (c) (%receive job (list :err (job-id job) (worker::bounded-print c :escape nil)))))))
+             ((or error sb-c:compiler-error) (c)
+               (%receive job (list :err (job-id job) (worker::bounded-print c :escape nil)))))))
     (%receive job (list :disconnected (job-id job) "Live evaluator exited")))
   (values))
 
