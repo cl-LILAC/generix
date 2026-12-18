@@ -622,6 +622,46 @@
     (with-open-file (s path :direction :output :if-exists :supersede)
       (write-string text s))))
 
+(defun file-write-tests ()
+  (let ((old (buffer))
+        (a (merge-pathnames "original.txt" wb:*notes-dir*))
+        (b (merge-pathnames "second draft.txt" wb:*notes-dir*))
+        (c (merge-pathnames "scratch.txt" wb:*notes-dir*)))
+    (flet ((ex (raw) (ed::%execute-ex-command (view) nil nil raw) (pump)))
+      (write-fixture "original.txt" "first")
+      (wb::open-document *app* a)
+      (replace-code "second")
+      (ex (format nil "w ~A" b))
+      (check ":w <new path> creates and visits the new file, preserving the old one"
+        (and (equal "first" (uiop:read-file-string a)) (equal "second" (uiop:read-file-string b))
+             (equal (ed:buffer-pathname (buffer)) (truename b))
+             (not (ed:buffer-modified-p (buffer)))
+             (search "second draft.txt" (ui-label-text (find-id :document-name)))))
+      (replace-code "third")
+      (ex (format nil "write ~A" a))
+      (check "An existing Save As target leaves both files and the dirty buffer intact"
+        (and (equal "first" (uiop:read-file-string a)) (equal "second" (uiop:read-file-string b))
+             (equal (ed:buffer-pathname (buffer)) (truename b))
+             (ed:buffer-modified-p (buffer))))
+      (ex "w")
+      (check "Plain :w continues at the new destination"
+        (and (equal "third" (uiop:read-file-string b)) (not (ed:buffer-modified-p (buffer)))))
+      (write-fixture "second draft.txt" "other")
+      (replace-code "edits")
+      (ex "w")
+      (check "An ordinary write catches a same-size edit on disk"
+        (and (equal "other" (uiop:read-file-string b)) (ed:buffer-modified-p (buffer))))
+      (ui-handle-key (view) 0 #x53 5 1)
+      (check "Explicit Ctrl+Shift+S advances the saved version"
+        (and (equal "edits" (uiop:read-file-string b))
+             (not (ed:buffer-modified-p (buffer))) (wb::save-document *app* (buffer))))
+      (wb::select-buffer *app* (ed:make-editor-buffer :text "scratch"))
+      (ex (format nil "write ~A" c))
+      (check "An unnamed buffer can acquire a file with :write"
+        (and (equal "scratch" (uiop:read-file-string c))
+             (equal (truename c) (ed:buffer-pathname (buffer)))))
+      (wb::select-buffer *app* old))))
+
 (defun wait-for-notes ()
   "Let the background worker finish and the UI thread read its replies."
   (loop repeat 4000 do (pump)
@@ -672,6 +712,11 @@
     (let* ((path (ed:buffer-pathname (note-buffer))) (inode (sb-posix:stat-ino (sb-posix:stat path))))
       (ed:buffer-replace-text (note-buffer) "# A changed guide")
       (wb::edited (note-view)) (pump)
+      (let ((other (merge-pathnames "not-a-note.txt" wb:*notes-dir*)))
+        (ed::%execute-ex-command (note-view) nil nil (format nil "w ~A" other))
+        (check "A file argument in Notes cannot retarget the page or save through its identity"
+          (and (not (probe-file other)) (ed:buffer-modified-p (note-buffer))
+               (equal path (ed:buffer-pathname (note-buffer))) (equal "# Guide" (uiop:read-file-string path)))))
       (key #x73 #x04)
       (check "Ctrl+S atomically replaces the fixture page with the edited text"
         (and (equal "# A changed guide" (uiop:read-file-string path))
@@ -820,10 +865,26 @@
                (uiop:string-prefix-p "Conflict" (sync-label))))
         (setf *now* (+ start 2000000)) (pump 4)
         (check "A conflict is never retried on a timer" (and (= 8 (publishes)) (not (wb::notes-busy-p *app*))))
+        (wb::save-document *app* (note-buffer))
+        (wb::save-document *app* (note-buffer) :force t)
+        (ed::%execute-ex-command (note-view) nil nil "w")
         (click (find-id :sync-now)) (wait-for-notes)
-        (check "[SYNC NOW] settles the conflict in favour of this copy"
+        (check "Save, :w and SYNC NOW never settle a conflict"
+          (and (= 8 (publishes)) (equal "# Plan C" (sw-content "plan")) (dirty)
+               (showing-p :resolve-note) (equal "REVIEW REMOTE" (ui-label-text (find-id :resolve-note)))))
+        (click (find-id :resolve-note)) (wait-for-notes)
+        (check "Review opens a detached remote snapshot and preserves our draft"
+          (and (eq (mode) :code) (null (ed:buffer-pathname (buffer))) (= 8 (publishes))
+               (equal "# Plan C" (ed:buffer-text (buffer)))
+               (equal "g# Plan B" (ed:buffer-text (note-buffer))) (dirty)))
+        (rail :notes)
+        (check "Keep Mine is an explicit choice on the reviewed note"
+          (and (showing-p :resolve-note) (equal "KEEP MINE" (ui-label-text (find-id :resolve-note)))))
+        (click (find-id :resolve-note)) (wait-for-notes)
+        (check "Keep Mine publishes the current note against the reviewed revision"
           (and (= 9 (publishes)) (equal "g# Plan B" (sw-content "plan")) (equal "Synced" (sync-label))
-               (not (dirty))))
+               (equal '(:publish "plan" "8") (find :publish *sw-calls* :key #'first))
+               (not (showing-p :resolve-note)) (not (dirty))))
         ;; New Note.
         (let ((notes (length *sw-notes*)) (rows (length (ui-rows (find-id :note-pages)))))
           (click (find-id :new-note)) (pump)
@@ -1056,7 +1117,7 @@ Edited here, in the Workbench. Nothing was sent while I typed.
                  (progn (allocation-test) (studio-tests) (navigation-tests) (code-tests)
                         (debugger-timeout-test) (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
                         (docs-tests) (new-tour-tests) (lifecycle-tests) (repl-tests)
-                        (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
+                        (file-write-tests) (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
              (let ((job (wb::active-job *app*)))
                (if capture
                    (window-close-request *win* (session-engine *session*))

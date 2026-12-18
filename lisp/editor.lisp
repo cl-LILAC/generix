@@ -26,7 +26,7 @@
             editor-trigger-eval-spark editor-trigger-save-flash editor-spark-active-p editor-spark-alpha
             editor-spark-line-p editor-spark-rgba editor-spark-tint editor-spark-tick editor-eval-feedback
             buffer-toggle-markdown-checkbox buffer-word-count
-            buffer-language buffer-syntax-engine
+            buffer-language buffer-syntax-engine buffer-save-as
             *editor-spark-now-fn* *editor-spark-rgba* *editor-save-flash-rgba* *editor-spark-peak*)))
 
 ;;; ---------------------------------------------------------------------------
@@ -517,8 +517,7 @@ Returns a simple-vector of the displaced elements."
         (when (> i 0) (write-char #\Newline out))
         (write-string (aref lines i) out)))))
 
-(defun buffer-save (buf &optional new-path)
-  "Write BUF to NEW-PATH or its visited file as UTF-8. Clear the dirty flag after success."
+(defun %write-buffer (buf new-path if-exists)
   (let* ((path (or new-path (buffer-pathname buf)))
          (state (%world-source buf))
          (target (when (and path (generix.world:packaged-p))
@@ -545,7 +544,7 @@ Returns a simple-vector of the displaced elements."
          (generix.world::replace-source work (enough-namestring target work) nil text)
          (setf path target (%world-source buf) (cons work text)))
         (t
-         (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
+         (with-open-file (out path :direction :output :if-exists if-exists :if-does-not-exist :create
                                    :external-format :utf-8)
            (write-string text out))
          (setf (%world-source buf) nil)))
@@ -554,6 +553,24 @@ Returns a simple-vector of the displaced elements."
           (buffer-name buf) (file-namestring (pathname path))
           (buffer-modified-p buf) nil)
     path))
+
+(defun buffer-save (buf &optional new-path)
+  "Write BUF to NEW-PATH or its visited file as UTF-8. Clear the dirty flag after success."
+  (%write-buffer buf new-path :supersede))
+
+(defun buffer-save-as (buf path)
+  "Create a new UTF-8 file and have BUF visit it. Refuse existing destinations.
+Resolve a relative name against the Lisp working directory, as for :e."
+  (let* ((absolute (merge-pathnames (if (stringp path) (sb-ext:parse-native-namestring path) path)
+                                    (truename ".")))
+         (dir (uiop:pathname-directory-pathname absolute)))
+    (unless (and (pathname-name absolute) (not (wild-pathname-p absolute)))
+      (error "Supply a new file name."))
+    (when (probe-file absolute)
+      (error "Destination exists. Use :w to save the visited file or supply a new name."))
+    ;; Resolve the directory, leaving the final component for exclusive
+    ;; creation. A failed open must not retarget BUF or clear its edits.
+    (%write-buffer buf (merge-pathnames (uiop:enough-pathname absolute dir) (truename dir)) :error)))
 
 (defun %clamp-cursor (buf &optional (insert-p nil))
   (let* ((lines (buffer-lines buf))
@@ -2646,8 +2663,8 @@ mode a trailing newline uses linewise paste semantics."
   (declare (ignore eng))
   (cond
     ((or (string= cmd "w") (string= cmd "write"))
-     (let ((p (buffer-save (editor-current-buffer app)
-                           (when (and arg (> (length arg) 0)) arg))))
+     (let* ((buf (editor-current-buffer app))
+            (p (if (plusp (length arg)) (buffer-save-as buf arg) (buffer-save buf))))
        (setf (editor-status-message app) (format nil "Wrote ~A" p))))
     ((or (string= cmd "e") (string= cmd "edit"))
      (if (and arg (> (length arg) 0))

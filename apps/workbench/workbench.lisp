@@ -47,7 +47,7 @@
 (defgeneric sync-notes-now (app))
 (defgeneric record-note-edit (app buffer))
 (defgeneric save-document (app buffer &key force)
-  (:documentation "Save BUFFER. FORCE explicitly permits replacing an externally changed local page."))
+  (:documentation "Save BUFFER. FORCE explicitly permits replacing an externally changed local file."))
 (defgeneric buffer-evictable-p (app buffer)
   (:documentation "True when BUFFER may be evicted from APP's bounded LRU document list."))
 (defgeneric note-buffer-evicted (app buffer)
@@ -1589,11 +1589,17 @@ One column stays free for the cursor after the last character of a row."
              (t (workbench-evaluate app (if (eq action :sandbox-eval-buffer) :buffer :form))))
        t))))
 
+(declaim (ftype function save-document-as))
+
 (defmethod ed:editor-ex-command ((view ui-code-view) command argument window engine)
   (declare (ignore window engine))
   (let ((app (code-app view)))
     (cond ((member command '("w" "write") :test #'string=)
-           (ed:editor-host-action view :save-buffer nil nil))
+           (if (plusp (length argument))
+               (let ((path (save-document-as app (code-buffer view) argument)))
+                 (status app (format nil "Now editing ~A" path))
+                 t)
+               (ed:editor-host-action view :save-buffer nil nil)))
           ((and (member command '("e" "edit") :test #'string=) argument (plusp (length argument)))
            (open-document app argument) t)
           ((string= command "wrap") (setf (setting-value :editor-line-wrap) t)
@@ -1649,7 +1655,7 @@ One column stays free for the cursor after the last character of a row."
             ((and ctrl (member ks '(#x7a #x5a)))
              (if (logbitp 0 mods) (ed:buffer-redo b) (ed:buffer-undo b))
              (edited view) t)
-            ((and ctrl (= ks #x73))
+            ((and ctrl (member ks '(#x73 #x53)))
              (handler-case (let ((saved (save-document app b :force (logbitp 0 mods))))
                              (when saved (status app (format nil "Saved ~A" saved))))
                (error (c) (status app (princ-to-string c))))
@@ -2417,18 +2423,46 @@ One column stays free for the cursor after the last character of a row."
       (sb-alien:free-alien (generix.shell::%shell-read-buf model))
       (setf (shell-model app) nil))))
 
-(defmethod save-document ((app workbench-app) buffer &key force)
-  (declare (ignore force))
-  (let ((path (ed:buffer-save buffer)))
-    (setf (gethash buffer (file-versions app)) (file-version (sb-posix:stat path) (ed:buffer-text buffer)))
-    path))
-(defmethod save-document :after ((app workbench-app) buffer &key force)
-  (declare (ignore force))
+(defun document-written (app buffer path)
+  (setf (gethash buffer (file-versions app)) (file-version (sb-posix:stat path) (ed:buffer-text buffer)))
   (when (and buffer *workbench-sparks-enabled-p*)
     (ed:editor-trigger-save-flash buffer))
   (when (and buffer (fboundp 'ide-sync-lsp-buffer))
     (ide-sync-lsp-buffer app buffer :save-p t))
-  (refresh-file-indicator app))
+  (refresh-file-indicator app)
+  path)
+
+(defun save-document-as (app buffer path)
+  ;; Notes have a separate page identity, outbox and conflict protocol.
+  (when (and (notes-model app) (note-buffer-p app buffer))
+    (error "Save As is unavailable in Notes. Copy the text to a new Editor buffer."))
+  (let ((saved (ed:buffer-save-as buffer path)))
+    (document-written app buffer saved)
+    (record-recent-file app saved)
+    ;; A clean buffer can acquire a new name without a change of badge.
+    (when (widget app :document-name)
+      (setf (ui-label-text (widget app :document-name)) (buffer-display-name buffer))
+      (refresh-buffer-list app)
+      (refresh-pin-buttons app))
+    saved))
+
+(defun check-document-version (app buffer force)
+  ;; Compare with the version at open or the last successful save. This
+  ;; catches a replacement or a same-size edit within one mtime tick.
+  (let ((base (gethash buffer (file-versions app)))
+        (path (ed:buffer-pathname buffer)))
+    (when (and base path)
+      (let ((stat (ignore-errors (sb-posix:lstat path))))
+        (unless (and stat (sb-posix:s-isreg (sb-posix:stat-mode stat)))
+          (error "File missing or no longer a regular file. Save to a new path with :w <path>."))
+        (unless (or force
+                    (and (= (fourth base) (sb-posix:stat-size stat))
+                         (equal base (file-version stat (uiop:read-file-string path :external-format :utf-8)))))
+          (error "File changed on disk. Review it before Ctrl+Shift+S or use :w <new path>."))))))
+
+(defmethod save-document ((app workbench-app) buffer &key force)
+  (check-document-version app buffer force)
+  (document-written app buffer (ed:buffer-save buffer)))
 (defgeneric sync-notes (app))
 (defgeneric close-notes (app))
 
@@ -2969,7 +3003,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
-                                  :hint "Send unsynced notes now and read the Switchyard list again"))
+                                  :hint "Send edits without conflicts and read the Switchyard list again"))
                      (bar :docs (control app 'ui-button :tour :label "Guided Tour" :hint "Guided Tour lessons"
                                    :active-fn (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
                                    :on-click (lambda () (toggle-tour app)))

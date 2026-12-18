@@ -560,9 +560,28 @@ main()
       (setf mark (call-count))
       (click (find-id :sync-now))
       (wait-for-notes)
-      (check "[SYNC NOW] sends this copy without a base revision and settles the conflict"
-        (and (= 1 (count-calls '("notes" "set" "remote" "-") mark))
-             (zerop (count-calls '("notes" "set" "remote" "-" "--expected-revision") mark))
+      (check "[SYNC NOW] leaves the conflict alone"
+        (and (zerop (count-calls '("notes" "set" "remote" "-") mark))
+             (equal theirs (server-text "remote")) (wb::entry-conflict-p entry)))
+      (click (find-id :resolve-note)) (wait-for-notes)
+      (let ((revision (wb::entry-reviewed-revision entry))
+            (newer (format nil "# Remote page~%~%Yet another edit.~%")))
+        (check "Review shows an unattached copy of the remote revision"
+          (and revision (eq :code (wb:workbench-mode *app*))
+               (equal theirs (ed:buffer-text (wb:code-buffer (wb:workbench-code *app*))))))
+        (other-client-writes "remote" newer)
+        (click (find-id :rail-notes)) (pump)
+        (click (find-id :resolve-note)) (wait-for-notes)
+        (check "Another writer after review requires a second review"
+          (and (= 1 (count-calls (list "notes" "set" "remote" "-" "--expected-revision" revision) mark))
+               (equal newer (server-text "remote")) (wb::entry-conflict-p entry)
+               (null (wb::entry-reviewed-revision entry)))))
+      (setf mark (call-count))
+      (click (find-id :resolve-note)) (wait-for-notes)
+      (click (find-id :rail-notes)) (pump)
+      (click (find-id :resolve-note)) (wait-for-notes)
+      (check "[KEEP MINE] sends this copy with the reviewed revision"
+        (and (= 1 (count-calls '("notes" "set" "remote" "-" "--expected-revision") mark))
              (equal ours (server-text "remote")) (not (wb::entry-conflict-p entry))
              (not (wb::entry-dirty-p entry)) (equal "Synced" (sync-label)) (null (outbox-files)))))
     ;; The same refusal when the note cannot be read back: only the wording is left.
@@ -589,7 +608,12 @@ main()
         (check "That conflict is not retried on a timer either" (= after (call-count))))
       (click (find-id :sync-now))
       (wait-for-notes)
-      (check "[SYNC NOW] settles it in favour of this copy"
+      (check "A failed read never permits an unchecked replacement"
+        (and (equal theirs (server-text "plan")) (wb::entry-dirty-p entry)))
+      (click (find-id :resolve-note)) (wait-for-notes)
+      (click (find-id :rail-notes)) (pump)
+      (click (find-id :resolve-note)) (wait-for-notes)
+      (check "Review works again after the read failure clears"
         (and (equal ours (server-text "plan")) (not (wb::entry-dirty-p entry)) (null (outbox-files)))))))
 
 (defun outbox-tests ()
