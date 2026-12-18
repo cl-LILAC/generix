@@ -43,4 +43,5 @@ Canonical vocabulary for Generix desktop surfaces, chrome, widgets, and interact
 - **Display Arranger** (`apps/displays/`) — Multi-monitor visual layout, snapping, and 10s rollback safety.
 - **Browser Desk** (`apps/nyxt-bridge/`) — Live Nyxt Common Lisp bridge.
 - **Agent Desk** (`apps/agentic/`) — Desktop agentic integration & unified Attention Queue.
-- **Settings Studio** (`lisp/settings.lisp`) — Live keybind explorer/rebinder, theme & layout settings, `config.lisp` persistence.
+- **Settings Studio** (`lisp/settings.lisp`) — Live keybind explorer/rebinder, theme and layout settings. Studio saves `settings.lisp` beside handwritten `config.lisp`.
+- **[World](SAVE_WORLD.md)** — Workbench controls for editing, saving and trying LILAC desktop generations and reviewing LIVE definitions.
