@@ -182,6 +182,9 @@
     (cond
       (shelf
        (push (ui-lbl "VOLUMES" :font :ui-bold :color-role :accent) items)
+       (when (plusp (length (edition-routes book)))
+         (push (ui-btn "Read by question" (lambda () (visit reader :routes nil))
+                       :id :reader-routes) items))
        (loop for vol across volumes do
          (let* ((id (item-id vol))
                 (count (count id (edition-pages book) :test #'equal
@@ -430,7 +433,8 @@
 (defparameter *catalog-headings*
   '(("app" . "Applications") ("mode" . "Workbench modes") ("cmd" . "Commands")
     ("setting" . "Settings") ("tour" . "Tour cards") ("mcp" . "MCP tools")
-    ("protocol" . "Protocols") ("presentation" . "Presentation types")))
+    ("protocol" . "Protocols") ("presentation" . "Presentation types")
+    ("cli" . "Command lines")))
 
 (defun catalog-heading (kind)
   (or (cdr (assoc kind *catalog-headings* :test #'equal)) kind))
@@ -504,6 +508,20 @@
             keys
             (when (find #\+ query) (append matches chapters)))))
 
+(defun route-link (reader index number id)
+  (let* ((book (book reader)) (page (find-page book id)))
+    (ui-btn (format nil "~D   ~A   /   ~A" number (volume-label book page) (item-label page))
+            (lambda () (visit-page reader id))
+            :id (list :route index id) :tooltip (json-field page "title"))))
+
+(defun route-widgets (reader)
+  (list* (paragraph "Read by question" :style :title)
+         (paragraph "Choose a chapter. Back returns to this list. Your reading depth follows you across volumes.")
+         (loop for route across (edition-routes (book reader)) for index from 0 append
+           (cons (paragraph (json-field route "question") :style :heading)
+                 (loop for id across (json-field route "chapters") for n from 1
+                       collect (route-link reader index n id))))))
+
 (defun reader-help (reader)
   (append
    (list (paragraph "Generix Handbook" :style :title)
@@ -520,6 +538,7 @@
                 (cons (paragraph (second guide) :style :title) (mapcar #'paragraph (cddr guide)))))
       (:reference (reference-widgets reader value))
       (:catalog (catalog-widgets reader value))
+      (:routes (route-widgets reader))
       (:declarations (cons (paragraph (format nil "Results for “~A”" value) :style :title)
                            (or (declaration-results reader value)
                                (list (paragraph "No matching declarations in this edition.")))))
@@ -540,6 +559,7 @@
          (title (if chapter (item-label chapter)
                     (case (place-kind place)
                       ((:catalog :declarations) "Reference index")
+                      (:routes "Reading guide")
                       (:reference "Reference") (:search "Search") (:keys "Global shortcuts")
                       (:guide "Quick guides") (:example "Companion file") (t "Handbook")))))
     (when (narrow-p reader)
@@ -588,6 +608,7 @@
     (let ((value (place-value old)) (book (book reader)))
       (case (place-kind old)
         ((:keys :search :guide :declarations) old)
+        (:routes (when (plusp (length (edition-routes book))) old))
         (:catalog (let ((entries (edition-catalog book)))
                     (when (and (plusp (length entries))
                                (or (null value) (find value entries :test #'equal :key #'item-kind))) old)))

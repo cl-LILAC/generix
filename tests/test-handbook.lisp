@@ -320,6 +320,26 @@
       (click :reader-back)
       (run-check "Following history switches volumes as well as chapters"
         (and (equal "front" (here)) (ui-button-latched-p (node '(:page "front")))))
+      (click :reader-volumes)
+      (click :reader-routes)
+      (click '(:route 0 "keys"))
+      (run-check "A reading question leads into another volume"
+        (and (eq :chapter (kind)) (equal "keys" (here))
+             (equal "build" (hb::contents-volume panel))))
+      (click :reader-back)
+      (run-check "Back and Reload preserve the reading guide"
+        (and (eq :routes (kind)) (hb:reload-handbook panel path)
+             (eq :routes (kind)) (node '(:route 0 "front"))))
+      (let ((old (hb::book panel)))
+        (with-open-file (out invalid :direction :output :if-exists :supersede)
+          (dolist (line (uiop:read-file-lines path))
+            (write-line (if (search "\"routes\":" line)
+                            "  \"routes\":[{\"question\":\"Which?\",\"chapters\":[\"gone\"]}],"
+                            line) out)))
+        (run-check "An unknown chapter in a reading route leaves the previous book intact"
+          (and (null (hb:reload-handbook panel invalid)) (eq old (hb::book panel))
+               (eq :routes (kind)) (node '(:route 0 "front")))))
+      (click '(:route 0 "front"))
       (click :reader-index)
       (click '(:category "setting"))
       (click '(:entry "setting" "window-gap" nil))
@@ -399,6 +419,10 @@
     (when (> (length (hb::edition-volumes book)) 1)
       (generix.ui::activate (ui-find-node panel :reader-volumes))
       (capture s "volumes")
+      (when (plusp (length (hb::edition-routes book)))
+        (generix.ui::activate (ui-find-node panel :reader-routes))
+        (capture s "questions")
+        (idle-check s win))
       (let ((id (hb::item-id (aref (hb::edition-volumes book) 0))))
         (generix.ui::activate (ui-find-node panel (list :volume id)))))
     (when (hb::catalog-lookup book "setting:ui-font-mode")

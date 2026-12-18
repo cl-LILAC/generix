@@ -4,6 +4,7 @@
   "volumes":[{"id":"home","label":"Desktop","start":"front"},{"id":"build","label":"Building Generix","start":"keys"}],
   "shortcuts":[{"kind":"key","target":"open-meta-run","label":"open-meta-run","chords":["Super+Space"],"doc":"Open Meta-Run."}],
   "files":[],
+  "routes":[{"question":"Where did this key go?","chapters":["front","keys"]}],
   "catalog":[
     {"kind":"cmd","owner":"generix.palette","target":"open-meta-run","label":"open-meta-run","doc":"Open Meta-Run.",
      "detail":"Accepts presentation-object","chords":["Super+Space"],"chapters":["front"],"guide":"keys"},

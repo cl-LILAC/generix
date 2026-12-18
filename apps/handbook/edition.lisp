@@ -11,9 +11,13 @@
 ;; Keep open readers valid across a Lisp source reload. A v2 book from
 ;; before the reference index still works and still has live shortcuts.
 (defstruct (indexed-edition (:include edition)) (catalog #()))
+(defstruct (guided-edition (:include indexed-edition)) (routes #()))
 
 (defun edition-catalog (book)
   (if (indexed-edition-p book) (indexed-edition-catalog book) #()))
+
+(defun edition-routes (book)
+  (if (guided-edition-p book) (guided-edition-routes book) #()))
 
 (defun desktop-root ()
   (or (generix.world:generation-root)
@@ -116,6 +120,7 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
          (volumes (json-records data "volumes"))
          (files (json-records data "files"))
          (catalog (if (nth-value 1 (json-field data "catalog")) (json-records data "catalog") #()))
+         (routes (if (nth-value 1 (json-field data "routes")) (json-records data "routes") #()))
          (keys (json-records data "shortcuts")))
     (unless (and (equal "generix-handbook-preview/2" (json-field data "schema"))
                  (plusp (length pages)) (plusp (length volumes)))
@@ -132,9 +137,15 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
     (loop for file across files do (string-field file "name") (string-field file "text"))
     (map nil #'validate-reference keys)
     (validate-catalog catalog pages)
-    (make-indexed-edition :pages pages :volumes volumes :shortcuts keys :files files
-                          :path (truename path) :catalog catalog
-                          :revision (string-field (json-field data "repos") "generix"))))
+    (loop for route across routes
+          for ids = (strings-field route "chapters") do
+      (unless (and (plusp (length (string-field route "question"))) (plusp (length ids)))
+        (error "Empty reading route"))
+      (loop for id across ids unless (find id pages :key #'item-id :test #'equal)
+            do (error "Unknown chapter ~A in reading guide" id)))
+    (make-guided-edition :pages pages :volumes volumes :shortcuts keys :files files
+                         :path (truename path) :catalog catalog :routes routes
+                         :revision (string-field (json-field data "repos") "generix"))))
 
 (defun review-warning (page)
   ;; Verification compares the author's evidence to the exported snapshot.
