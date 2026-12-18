@@ -186,6 +186,21 @@
           :workflow (diff-app-workflow app)
           :batch (diff-app-batch-count app))))
 
+(defun %sync-cancel-buttons (app)
+  "Show the scope of the backend operation used by both cancellation controls."
+  (multiple-value-bind (label hint)
+      (typecase (diff-app-backend app)
+        (sd-a1111-backend
+         (values "Interrupt server" "Request interruption of the server's current render"))
+        (mock-diffusion-backend
+         (values "Clear queue" "Cancel all waiting mock jobs. Keep the running job."))
+        (t
+         (values "Clear server queue" "Cancel all waiting jobs on this server, including other users' jobs")))
+    (dolist (id '(:diff-btn-cancel :diff-strip-cancel))
+      (let ((button (ui-find-node (ui-app-root app) id)))
+        (setf (ui-label-text button) label
+              (ui-button-hint button) hint)))))
+
 (defun %diff-sync-form-widgets (app)
   "Push APP's current parameter slots into all left-column UI controls."
   (setf (ui-value (%diff-mode-bar app)) (diff-app-mode app)
@@ -651,7 +666,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
           t))))
 
 (defun diff-app-cancel-queued (app &optional job-id)
-  "Cancel queued jobs on the active backend."
+  "Request cancellation on the active backend. With no ID this can affect other users."
   (let ((backend (diff-app-backend app))
         (seq (incf (%diff-poll-seq app))))
     (if (%sync-backend-p backend)
@@ -720,6 +735,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
       (setf (ui-value (%diff-endpoint-bar app)) (endpoint-id chosen-ep))
       (clrhash (%diff-gallery-by-id app))
       (clrhash (%diff-seen-statuses app))
+      (%sync-cancel-buttons app)
       (%diff-sync-form-widgets app)
       (when (diff-app-state app)
         (setf (diff-state-endpoint-id (diff-app-state app)) (endpoint-id chosen-ep)))
@@ -1049,10 +1065,8 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                              (lambda () (diff-app-queue-render app))
                              :id :diff-btn-queue :primary t
                              :hint "Submit render job(s) to active backend [Ctrl+Enter]")
-                       (%btn "Cancel Queued"
-                             (lambda () (diff-app-cancel-queued app))
-                             :id :diff-btn-cancel
-                             :hint "Cancel queued jobs on active backend"))))
+                       (%btn "" (lambda () (diff-app-cancel-queued app))
+                             :id :diff-btn-cancel))))
              (controls-vstack
                (make-instance 'ui-vstack :gap 4 :padding 5 :min-w 340
                  :children
@@ -1085,8 +1099,8 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                                        :color-role :well :text "QUEUE IDLE" :weight 1))
              (queue-strip (make-instance 'ui-readout-strip :gap 6 :padding 4
                             :children (list queue-led queue-lbl
-                                            (%btn "Cancel" (lambda () (diff-app-cancel-queued app))
-                                                  :hint "Cancel queued render jobs"))))
+                                            (%btn "" (lambda () (diff-app-cancel-queued app))
+                                                  :id :diff-strip-cancel))))
              (hero-vp (make-instance 'ui-image-viewport :id :diff-hero-viewport
                         :fit-p t :grid-p nil :loupe-p nil :min-w 320 :min-h 220 :weight 2))
              (action-bar
@@ -1176,6 +1190,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
               (%diff-gallery-grid app) gallery-grid
               (%diff-footer-status app) footer-lbl)
         (ui-attach (ui-app-root app) root-stack)
+        (%sync-cancel-buttons app)
         (%diff-sync-form-widgets app)
         (pushnew app *active-diffusion-apps*)
         (session:register-session-poller :diffusion-studio 'poll-diffusion-studio)
@@ -1228,6 +1243,26 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
   (make-instance 'diffusion-studio-app
     :backend (or *initial-diffusion-backend* *diffusion-backend*)
     :endpoint *initial-diffusion-endpoint*))
+
+(defun diffusion-set-prompt (prompt)
+  "Replace the prompt in the session's sole open Diffusion Studio.
+Return true on delivery. Do not create a window, probe an endpoint or queue work."
+  (let* ((session session:*active-session*)
+         (windows (and session
+                       (loop for win in (session:session-native-windows session)
+                             when (and (win:native-window-live-p win)
+                                       (typep (win:native-window-app win) 'diffusion-studio-app))
+                               collect win))))
+    (when (and windows (null (rest windows)) (stringp prompt) (plusp (length prompt)))
+      (let* ((win (first windows))
+             (app (win:native-window-app win))
+             (input (%diff-prompt-input app)))
+        ;; Use the input's change callback, which keeps the application slot in sync.
+        (setf (ui-value input) prompt)
+        (ui-text-set-caret input (length prompt))
+        (%diff-set-footer app "Prompt received. Review settings before rendering.")
+        (setf (win:native-window-dirty-p win) t)
+        (and (equal prompt (ui-value input)) (equal prompt (diff-app-prompt app)))))))
 
 (defun open-diffusion-studio (&key backend endpoint)
   "Open or focus the native Generix Diffusion Studio window."

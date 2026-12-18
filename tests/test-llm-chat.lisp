@@ -182,15 +182,23 @@ Final answer is 42.")
              (not (search "secret-api.key" ep-str))
              (search "redacted" ep-md)))))
 
-  ;; 9. Sandbox eval, Workbench hook, Illustrate hook, and Kokoro TTS hook
+  ;; 9. Live Lisp, Workbench hook, Illustrate hook, and Kokoro TTS hook
   (multiple-value-bind (ok res)
       (lc:llm-eval-code-block-in-sandbox (lc:make-llm-code-block :lang "lisp" :code "(+ 20 22)"))
-    (check "llm-eval-code-block-in-sandbox evaluates Lisp safely and returns formatted result"
+    (check "llm-eval-code-block-in-sandbox evaluates trusted Lisp and returns formatted result"
       (and ok (search "42" res))))
   (multiple-value-bind (ok res)
       (lc:llm-eval-code-block-in-sandbox "(error \"boom\")")
     (check "llm-eval-code-block-in-sandbox catches errors without unwinding caller"
       (and (not ok) (search "boom" res))))
+
+  (let ((generix.session:*active-session* nil))
+    (check "Illustrate cannot report delivery without an active desktop"
+      (not (lc:llm-illustrate-turn "bridge")))
+    (dolist (receiver (list (constantly nil) (lambda (text) (declare (ignore text)) (error "closed"))))
+      (let ((lc:*llm-illustrate-fn* receiver))
+        (check "Illustrate reports rejected and failed deliveries"
+          (not (lc:llm-illustrate-turn "bridge"))))))
 
   ;; 10. Icon resolution & Desktop Menu registration
   (let ((ic1 (icons:find-icon :llm-chat))
@@ -276,12 +284,32 @@ Final answer is 42.")
         ;; Expand the assistant thinking card & evaluate the code block so the demo screenshot is rich!
         (setf (gethash (lc:message-id asst) (lc::tv-expanded-think-ids (lc::%llm-transcript app))) t)
         (lc::%llm-refresh-transcript app)
-        (multiple-value-bind (ok res) (lc:llm-app-eval-code-block app (first blocks))
-          (check "Evaluating extracted assistant Lisp code block produces exact sandbox result"
-            (and ok (search ":MEAN 171" res) (search ":PEAK 174" res))))
+        (let ((banner (lc::%llm-confirmation app)))
+          (flet ((request () (lc::%llm-handle-transcript-action app :code-eval 1 (first blocks))))
+            (request)
+            (check "Eval must disclose the live process before any code runs"
+              (and (ui-visible-p banner)
+                   (search "desktop process" (ui-label-text (generix.ui::banner-prompt-label banner)))
+                   (equal "" (lc:llm-app-last-eval-result app))))
+            (app-handle-key app win (session-engine s) 0 #xff1b 0 1)
+            (generix.ui::banner-trigger-confirm banner)
+            (check "Escape drops the evaluation callback"
+              (and (not (ui-visible-p banner)) (equal "" (lc:llm-app-last-eval-result app))))
+            (request)
+            (lc::%llm-refresh-transcript app)
+            (generix.ui::banner-trigger-confirm banner)
+            (check "Changing the displayed transcript cancels the pending evaluation"
+              (equal "" (lc:llm-app-last-eval-result app)))
+            (request)
+            (generix.ui::banner-trigger-confirm banner)
+            (let ((res (lc:llm-app-last-eval-result app)))
+              (check "Explicit confirmation runs the trusted mock Lisp block"
+                (and (search ":MEAN 171" res) (search ":PEAK 174" res))))))
         (lc:llm-app-open-code-block app (first blocks))
         (lc:llm-app-speak-message app asst)
-        (lc:llm-app-illustrate-message app asst)
+        (lc::%llm-handle-transcript-action app :turn-illustrate 1 asst)
+        (check "Illustrate waits for replacement consent" (null illustrated))
+        (generix.ui::banner-trigger-confirm (lc::%llm-confirmation app))
         (pump s 4)
         (check "Code-block Workbench handoff, Kokoro TTS hook, and Illustrate hook work cleanly"
           (and (= 1 (length opened-wb))
@@ -297,7 +325,7 @@ Final answer is 42.")
                  (equal (lc:conversation-id orig-conv) (lc:conversation-parent-id branch))
                  (= 2 (length (lc:llm-app-conversations app)))))
 
-          ;; Capture demo screenshot while thinking card, code block, sandbox eval, and branched sidebar are visible!
+          ;; Capture demo screenshot while thinking card, code block, live Lisp, and branched sidebar are visible!
           (when (uiop:getenvp "GENERIX_LLM_CHAT_CAPTURE")
             (capture s "build/llm-chat-demo.png"))))
 
