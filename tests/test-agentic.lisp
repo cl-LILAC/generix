@@ -775,9 +775,68 @@
     (check "Unmounting Side2 releases the embedded controller"
            (not (member side mc::*mounted-controls*)))))
 
+(defun jump-tests (s)
+  "Exercise stored entries and live text queries without contacting an agent."
+  (let* ((engine (session-engine s))
+         (home (engine-active-activity engine))
+         (away (if (eq home :web) :dev :web))
+         (entry (engine-register-native-window engine "Lamp-review" :activity away))
+         (old-id (surface-entry-id entry))
+         (target (register-agent-target :lamp :harness :local :window entry))
+         (by-text (make-instance 'agent-target :id :text :name "Text" :harness :local :window "MP-REV"))
+         (mc:*side2-auto-connect* nil))
+    (unwind-protect
+         (progn
+           (check "A stored agent window follows its Activity and takes focus"
+                  (and (eq target (jump-to-agent target))
+                       (eq away (engine-active-activity engine))
+                       (= old-id (engine-focused-surface-id engine))))
+           (invoke-command 'switch-activity home)
+           (check "Agent text can match a title fragment across Activities"
+                  (and (jump-to-agent by-text) (eq away (engine-active-activity engine))
+                       (= old-id (engine-focused-surface-id engine))))
+           (invoke-command 'switch-activity home)
+           (engine-unregister-window engine old-id)
+           (let* ((new (engine-register-native-window engine "Replacement" :activity away
+                                                      :app-id "example.lamp-rev"))
+                  (new-id (surface-entry-id new))
+                  (count (length (session-native-windows s))))
+             (register-agent-target :lamp :state :working)
+             (check "A state update cannot rebind a recycled window or open Mission Control"
+                    (and (eq new entry) (/= old-id new-id)
+                         (null (agent-target-window target))
+                         (eq target (jump-to-agent target))
+                         (eq home (engine-active-activity engine))
+                         (= count (length (session-native-windows s)))))
+             (let ((called nil))
+               (setf (agent-target-jump-fn target) (lambda (arg) (setf called arg)))
+               (jump-to-agent target)
+               (check "A custom jump still runs for a stale window" (eq called target)))
+             (check "A new app ID match can satisfy a live text query"
+                    (and (jump-to-agent by-text) (eq away (engine-active-activity engine))
+                         (= new-id (engine-focused-surface-id engine))))
+             ;; A target retained from an older image has no saved ID.
+             (setf (ag::target-window-id target) nil)
+             (check "An unpinned entry cannot adopt a live occupant"
+                    (null (ag::agent-window target)))
+             (register-agent-target :lamp :jump-fn nil :window new)
+             (check "Explicit registration can adopt the new window"
+                    (eq new (ag::agent-window target)))
+             (setf (agent-target-window by-text) new)
+             (check "An entry assigned through the public writer also records its ID"
+                    (eq new (ag::agent-window by-text)))
+             (engine-unregister-window engine new-id)
+             (check "Both assignments expire on close"
+                    (and (null (agent-target-window target)) (null (agent-target-window by-text))))))
+      (when (surface-entry-active-p entry)
+        (engine-unregister-window engine (surface-entry-id entry)))
+      (invoke-command 'switch-activity home)
+      (unregister-agent-target target))))
+
 (defun desktop-tests (s dir)
   (declare (ignore dir))
   (reset-agentic-state)
+  (jump-tests s)
   (side2-badge-tests)
   (check "The compatibility command reports an unavailable Side2 application"
          (let ((generix.protocol::*applications* (make-hash-table)))

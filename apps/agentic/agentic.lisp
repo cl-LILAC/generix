@@ -1081,6 +1081,7 @@ again after loading the Process Inspector or File Browser later."
    (format :initarg :format :initform :markdown :accessor agent-target-format)
    (detail :initarg :detail :initform "" :accessor agent-target-detail)
    (window :initarg :window :initform nil :accessor agent-target-window)
+   (window-id :initform nil :accessor target-window-id)
    (jump-fn :initarg :jump-fn :initform nil :accessor agent-target-jump-fn)
    (source :initarg :source :initform nil :accessor agent-target-source)
    (last-used-ms :initform 0 :accessor agent-target-last-used-ms))
@@ -1088,7 +1089,8 @@ again after loading the Process Inspector or File Browser later."
 TRANSPORT-FN receives the target and an AGENT-DISPATCH-RECORD and returns true
 when the message was delivered, :PENDING when it will call COMPLETE-DISPATCH
 later, or NIL and a reason. FORMAT is :MARKDOWN or :SEXP. WINDOW is a
-SURFACE-ENTRY, or text found in the title or app id of the agent's window.
+SURFACE-ENTRY pinned to its ID at assignment, or text matched against live
+titles and app IDs at each jump. A stale entry requires explicit reassignment.
 JUMP-FN, if set, receives the target and takes the user to it."))
 
 (define-presentation-type agent-target (presentation-object)
@@ -1097,6 +1099,24 @@ JUMP-FN, if set, receives the target and takes the user to it."))
   (values 'agent-target
           (format nil "~A (~(~A~), ~(~A~))" (agent-target-name target) (agent-target-harness target)
                   (agent-target-state target))))
+
+(defmethod (setf agent-target-window) :after (window (target agent-target))
+  (setf (target-window-id target)
+        (and (typep window 't1:surface-entry) (t1:surface-entry-id window))))
+
+(defmethod shared-initialize :after ((target agent-target) slots &key (window nil supplied-p))
+  ;; Initialization writes slots directly. Only an explicit :WINDOW may pin
+  ;; a new occupant, even on re-registration or live class redefinition.
+  (declare (ignore slots))
+  (when supplied-p (setf (agent-target-window target) window)))
+
+(defmethod agent-target-window :around ((target agent-target))
+  "Return the assigned window or text, or NIL if its surface slot was recycled."
+  (let ((key (call-next-method)))
+    (unless (and (typep key 't1:surface-entry)
+                 (or (not (t1:surface-entry-active-p key))
+                     (not (eql (target-window-id target) (t1:surface-entry-id key)))))
+      key)))
 
 (defmethod (setf agent-target-state) :around (value (target agent-target))
   (check-type value agent-state)
@@ -1190,27 +1210,31 @@ recently, else the first registered."
 
 (defun agent-window (target)
   (let ((engine (desktop-engine)) (key (agent-target-window target)))
-    (when (and engine key)
-      (if (typep key 't1:surface-entry)
-          (and (t1:surface-entry-active-p key) key)
-          (find-if (lambda (entry)
-                     (or (search key (t1:surface-entry-title entry) :test #'char-equal)
-                         (search key (t1:surface-entry-app-id entry) :test #'char-equal)))
-                   (t1:engine-list-all-active-surfaces engine))))))
+    (when engine
+      (typecase key
+        (t1:surface-entry
+         ;; Another desktop session can assign the same numeric ID.
+         (and (eq key (t1::%find-surface-entry engine (target-window-id target))) key))
+        (string
+         (find-if (lambda (entry)
+                    (or (search key (t1:surface-entry-title entry) :test #'char-equal)
+                        (search key (t1:surface-entry-app-id entry) :test #'char-equal)))
+                  (t1:engine-list-all-active-surfaces engine)))))))
 
 (declaim (ftype function show-agentic-desk))
 
 (define-command jump-to-agent ((target agent-target)) ()
-  "Go to the agent: its own jump action, else its window, else Side2 Mission Control."
+  "Run the custom jump or follow the agent window across Activities.
+Fall back to Mission Control unless a concrete window was lost."
   (let ((target (find-agent-target target)))
     (when target
-      (let ((entry (agent-window target)) (engine (desktop-engine)))
-        (cond ((agent-target-jump-fn target) (funcall (agent-target-jump-fn target) target))
-              (entry
-               (unless (eq (t1:surface-entry-activity entry) (t1:engine-active-activity engine))
-                 (t1:engine-set-activity engine (t1:surface-entry-activity entry)))
-               (invoke-command 'session:focus-window entry))
-              (t (show-agentic-desk :agents)))))
+      (let* ((jump (agent-target-jump-fn target))
+             (entry (unless jump (agent-window target))))
+        (cond (jump (funcall jump target))
+              (entry (session:reveal-window (or (target-window-id target)
+                                                (t1:surface-entry-id entry))))
+              ((not (typep (slot-value target 'window) 't1:surface-entry))
+               (show-agentic-desk :agents)))))
     target))
 
 ;;; ---------------------------------------------------------------------------
