@@ -430,9 +430,11 @@ canvas of their own: the rest of the desktop may call these functions directly."
   (check "The stock items carry their icons: Workbench, Files, Side2, Displays and Settings"
          (equal '(:workbench :files :side2 :displays :settings)
                 (mapcar #'icon-of '(:workbench :file-browser :side2 :display-arranger :settings))))
-  (check "Items the brief gives no icon have none"
-         (notany #'icon-of '(:meta-run :terminal :applications :layout :theme :reload :quit
-                             :browser-desk :process-inspector)))
+  (check "The Applications group is unadorned and stock commands use their assigned icons"
+         (equal '(nil :meta-run :terminal :layout :workspaces :theme :reload :quit
+                  :nyxt-bridge :process-inspector)
+                (mapcar #'icon-of '(:applications :meta-run :terminal :layout :workspaces :theme
+                                    :reload :quit :browser-desk :process-inspector))))
   (unwind-protect
        (progn
          (define-desktop-menu-item :lock :label "Lock Screen" :action #'identity :before :reload)
@@ -501,6 +503,10 @@ canvas of their own: the rest of the desktop may call these functions directly."
                           (= (argb (bevel-ramp-hi (theme-active-ramp theme)))
                              (pixel canvas (- (+ ax 1) x) (- (+ ay 1) y)))
                           (= (argb +hairline+) (pixel canvas (- ax x) (- (+ ay ah) y 1)))))
+              ;; Applications now extends below the root. Layout is short enough
+              ;; to put its lower shadow on the root bevel in this viewport.
+              (hover state :layout)
+              (desktop-menu-render state canvas theme)
               (check "The submenu's shadow falls on the root panel and leaves it opaque"
                      (multiple-value-bind (sx sy sw sh) (desktop-menu-panel-rect state 1)
                        (declare (ignore sw))
@@ -510,7 +516,8 @@ canvas of their own: the rest of the desktop may call these functions directly."
                              (plain (pixel canvas (- (+ sx 1) x) (- sy y 5))))
                          (and (< (+ sy sh -7) (+ ry rh -8 -3))
                               (= #xFF000000 (logand #xFF000000 shaded) (logand #xFF000000 plain))
-                              (darker-p shaded plain))))))
+                              (darker-p shaded plain)))))
+              (hover state :applications))
             (let ((bevels nil) (shadows nil) (icons nil))
               (with-services (("GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL"
                                (lambda (canvas &rest arguments) (declare (ignore canvas)) (push arguments bevels)))
@@ -539,7 +546,10 @@ canvas of their own: the rest of the desktop may call these functions directly."
                                   :key (lambda (call) (subseq call 0 4)) :test #'equal))))
               (check "With the icon service loaded, the stock icons are drawn at 16 px before their labels"
                      (multiple-value-bind (wx wy) (desktop-menu-item-rect state :workbench)
-                       (and (equal '(:displays :files :settings :side2 :workbench)
+                       (and (equal '(:calendar :diffusion-studio :displays :files :hacker-news
+                                     :hardware-rack :layout :lispamp :lispcalc :llm-chat :meta-run
+                                     :nyxt-bridge :process-inspector :quit :reload :service-manager
+                                     :settings :side2 :terminal :theme :workbench :workspaces)
                                    (sort (mapcar #'first icons) #'string<))
                             (every (lambda (call) (= 16 (keyword-argument :size (nthcdr 3 call)))) icons)
                             (equal (list :workbench (- (+ wx 3) x) (- (+ wy 4) y))
@@ -901,7 +911,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
     (pump s)
     (check "The built-in modes have their icons: Code the workbench, Notes the notebook"
            (and (eq :workbench (wb:workbench-mode-icon :code)) (eq :notes (wb:workbench-mode-icon :notes))
-                (null (wb:workbench-mode-icon :repl)) (null (wb:workbench-mode-icon :docs))
+                (eq :repl (wb:workbench-mode-icon :repl)) (eq :docs (wb:workbench-mode-icon :docs))
                 (null (wb:workbench-mode-icon :no-such-mode-j3))))
     (unwind-protect
          (progn
@@ -923,18 +933,22 @@ canvas of their own: the rest of the desktop may call these functions directly."
                                     :rail-j3-plain :rail-j3-auto))))
              (check "Every mode has a rail button that carries its icon"
                     (and (every (lambda (button) (typep button 'wb::rail-button)) buttons)
-                         (equal '(:workbench nil :notes nil :sun nil :j3-auto)
+                         (equal '(:workbench :repl :notes :docs :sun nil :j3-auto)
                                 (mapcar #'wb::rail-button-icon buttons))))
              (let ((plain-width (ui-w (first buttons))) (icons (list nil)) (bevels (list nil))
                    (bare (with-services (("GENERIX.ICONS" "CANVAS-DRAW-ICON" nil))
                            (list (ui-measure (first buttons) 200 34)
-                                 (ui-measure (second buttons) 200 34)))))
+                                 (ui-measure (sixth buttons) 200 34)))))
                (with-services (("GENERIX.ICONS" "CANVAS-DRAW-ICON" (list :tap (tap icons)))
                                ("GENERIX.CANVAS" "CANVAS-FILL-MACHINED-BEVEL" (list :tap (tap bevels))))
                  (repaint s win)
-                 (check "With the icon service loaded a button with an icon asks for 20 px more, one without for none"
-                        (and (= 20 (- (ui-measure (first buttons) 200 34) (first bare)))
-                             (= (ui-measure (second buttons) 200 34) (second bare)))))
+                 (check "Only a known icon reserves 20 px, even before the icon service loads"
+                        (flet ((text-width (button)
+                                 (+ 16 (measure-text (ui-label-text button) :font :ui))))
+                          (and (= (+ 20 (text-width (first buttons))) (first bare)
+                                  (ui-measure (first buttons) 200 34))
+                               (= (text-width (sixth buttons)) (second bare)
+                                  (ui-measure (sixth buttons) 200 34))))))
                (let ((icons (car icons)) (bevels (car bevels))
                      (header (ui-parent (wb::widget app :actions))))
                  (check "The rail draws each mode's icon at 16 px inside its button"
@@ -947,7 +961,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
                  (check "The current mode's tab is a machined bevel under an accent line; the others are not"
                         (let ((call (call-at (node-rect (first buttons) root) bevels)))
                           (and call (= 2 (keyword-argument :bevel (nthcdr 7 call)))
-                               (eql (theme-warn-fg theme) (keyword-argument :accent-top-rgba (nthcdr 7 call)))
+                               (eql (wb::mode-accent-rgba :code theme) (keyword-argument :accent-top-rgba (nthcdr 7 call)))
                                (= (bevel-ramp-base (theme-active-ramp theme)) (fifth call))
                                (null (call-at (node-rect (second buttons) root) bevels)))))
                  (check "The Super-Workbench header is one machined bar across the window"
