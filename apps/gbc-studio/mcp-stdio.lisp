@@ -1,6 +1,6 @@
-;;;; Standalone Stdio Transport & Executable Core Builder for Generix GBC Studio MCP.
+;;;; Standalone Stdio Transport & Executable Core Builder for CHROMA Studio MCP.
 ;;;;
-;;;; Runs the full Generix GBC Studio + CHROMA JSON-RPC 2.0 MCP server directly
+;;;; Runs the full CHROMA Studio JSON-RPC 2.0 MCP server directly
 ;;;; over newline-delimited stdin/stdout with zero Wayland/GUI dependencies,
 ;;;; while keeping stdout strictly reserved for valid JSON-RPC frames.
 
@@ -43,7 +43,7 @@
 
 (defun run-gbc-mcp-stdio (&key rom-path sym-path (model :cgb-e) (backend :auto)
                                in-stream out-stream)
-  "Run a dedicated headless GBC Studio + CHROMA MCP JSON-RPC 2.0 server over stdio.
+  "Run a dedicated headless CHROMA Studio MCP JSON-RPC 2.0 server over stdio.
 All non-protocol output (*STANDARD-OUTPUT*, *TRACE-OUTPUT*, *DEBUG-IO*) is redirected
 to *ERROR-OUTPUT* so OUT-STREAM carries only clean newline-delimited JSON-RPC frames."
   (let* ((in (or in-stream *standard-input*))

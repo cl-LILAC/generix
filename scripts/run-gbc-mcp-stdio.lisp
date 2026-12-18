@@ -1,4 +1,4 @@
-;;;; Clean SBCL Stdio Launcher for Generix GBC Studio + CHROMA MCP Server.
+;;;; Clean SBCL Stdio Launcher for CHROMA Studio MCP Server.
 ;;;; Redirects all load/compile output to *ERROR-OUTPUT* so *STANDARD-OUTPUT*
 ;;;; emits exclusively valid newline-delimited JSON-RPC 2.0 frames.
 

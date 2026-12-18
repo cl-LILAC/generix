@@ -1,4 +1,4 @@
-;;;; Standalone test suite for Generix GBC Studio Agentic Serialization & MCP Server.
+;;;; Standalone test suite for CHROMA Studio Agentic Serialization & MCP Server.
 ;;;;
 ;;;;   HOME=/tmp/generix-test-gbc-agent sbcl --noinform --non-interactive --load tests/test-gbc-agent.lisp
 ;;;;
@@ -157,6 +157,7 @@
                   (= (jget init "id") 1)
                   (string= (jget init "result" "protocolVersion") "2025-06-18")
                   (string= (jget init "result" "serverInfo" "name") "generix-gbc-studio")
+                  (string= (jget init "result" "serverInfo" "title") "CHROMA Studio")
                   (plusp (length (or (jget init "result" "serverInfo" "version") "")))
                   (hash-table-p (jget init "result" "capabilities" "tools"))
                   (hash-table-p (jget init "result" "capabilities" "resources")))))

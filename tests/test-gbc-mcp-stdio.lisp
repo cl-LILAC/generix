@@ -1,4 +1,4 @@
-;;;; End-to-End Subprocess Test Suite for the Dedicated Dual-Mode GBC/CHROMA MCP Server.
+;;;; End-to-End Subprocess Test Suite for the Dedicated Dual-Mode CHROMA Studio MCP Server.
 ;;;;
 ;;;; Spawns the real `scripts/generix-gbc-mcp` executable over OS stdin/stdout pipes
 ;;;; and verifies BOTH modes end-to-end:

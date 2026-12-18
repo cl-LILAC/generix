@@ -308,7 +308,7 @@ or return NIL if running without SameBoy."
 
              ;; Click EXPORT S1 (index 2) -> writes Stage-1 CHROMA file
              (%click-cdl-button view 2)
-             (check "Clicking EXPORT S1 exports Stage-1 CHROMA Lisp file"
+             (check "Clicking EXPORT S1 exports Stage-1 CHROMA file"
                     (and (eql (gbc::cdl-view-last-export-stage view) 1)
                          (gbc::cdl-view-last-export-path view)
                          (probe-file (gbc::cdl-view-last-export-path view))
@@ -317,7 +317,7 @@ or return NIL if running without SameBoy."
 
              ;; Click EXPORT S2 (index 3) -> writes Stage-2 symbolic CHROMA file
              (%click-cdl-button view 3)
-             (check "Clicking EXPORT S2 exports Stage-2 symbolic CHROMA Lisp file"
+             (check "Clicking EXPORT S2 exports Stage-2 symbolic CHROMA file"
                     (and (eql (gbc::cdl-view-last-export-stage view) 2)
                          (gbc::cdl-view-last-export-path view)
                          (probe-file (gbc::cdl-view-last-export-path view))

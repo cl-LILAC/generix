@@ -1,5 +1,5 @@
 ;;;; Agentic Context Serialization, Presentation Dispatch, and Pure-Lisp PNG Writer
-;;;; for Generix GBC Studio.
+;;;; for CHROMA Studio.
 ;;;;
 ;;;; Keeps generix/agentic optional at load time: serializers are installed when
 ;;;; the GENERIX.AGENTIC package is present and can be installed later via
@@ -636,7 +636,7 @@ when Track 2 is loaded, or a raw-byte fallback otherwise."
          (selected (and (fboundp 'studio-selected-object) (funcall 'studio-selected-object app)))
          (machine-spec (and machine (%build-gbc-machine-packet-spec machine level))))
     (list :kind :gbc-studio
-          :title (format nil "Generix GBC Studio~@[: ~A~]"
+          :title (format nil "CHROMA Studio~@[ — ~A~]"
                          (and machine
                               (let ((rt (gbc-rom-title machine)))
                                 (and (stringp rt) (plusp (length rt)) rt))))
@@ -687,7 +687,7 @@ else return SPEC with :MARKDOWN attached."
   "List of class names for which GENERIX.AGENTIC:SERIALIZE-FOR-AGENT has been installed.")
 
 (defun %install-gbc-agentic-serializers ()
-  "Install GENERIX.AGENTIC:SERIALIZE-FOR-AGENT methods for GBC Studio classes
+  "Install GENERIX.AGENTIC:SERIALIZE-FOR-AGENT methods for CHROMA Studio classes
 whenever the GENERIX.AGENTIC package is loaded. Safe to call repeatedly."
   (let* ((ag (find-package :generix.agentic))
          (sfa (and ag (find-symbol "SERIALIZE-FOR-AGENT" ag))))

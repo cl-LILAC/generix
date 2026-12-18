@@ -1,4 +1,4 @@
-; Generix GBC Studio Phase 1 — Minimal RGBDS CGB Test ROM
+; CHROMA Studio Phase 1 — Minimal RGBDS CGB Test ROM
 ;
 ; Assemble with RGBDS v1.x:
 ;   rgbasm -o test_rom.o tests/gbc-fixtures/test_rom.asm

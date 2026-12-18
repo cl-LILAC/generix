@@ -56,7 +56,7 @@
       (and entry (chroma:csym-address entry)))))
 
 (defun %eval-lifted-chroma-file (path builder-symbol-name)
-  "Load a lifted CHROMA Lisp source file PATH and invoke BUILDER-SYMBOL-NAME in #:generix.chroma."
+  "Load a lifted CHROMA source file PATH and invoke BUILDER-SYMBOL-NAME in #:generix.chroma."
   (let ((*package* (find-package :generix.chroma)))
     (load path :verbose nil :print nil)
     (let ((sym (find-symbol (string-upcase builder-symbol-name) :generix.chroma)))
@@ -328,7 +328,7 @@ and Start ($0150..$0170) when SameBoy CDL shared library is not available."
                                                    "frames" 95))
                             (res-mut (gethash "result" r-mut))
                             (sc-mut (and res-mut (gethash "structuredContent" res-mut))))
-                       (check "MCP gbc_cdl_export_chroma writes valid lifted CHROMA Lisp source"
+                       (check "MCP gbc_cdl_export_chroma writes valid lifted CHROMA source"
                               (and res-exp
                                    (eq (gethash "isError" res-exp) :false)
                                    sc-exp

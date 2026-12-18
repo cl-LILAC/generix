@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Dedicated Dual-Mode Generix GBC Studio + CHROMA MCP Server Launcher.
+"""Dedicated Dual-Mode CHROMA Studio MCP Server Launcher.
 
 Modes:
   --mode auto (default):
-      Attaches to a live Generix GBC Studio Unix socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock)
+      Attaches to a live CHROMA Studio Unix socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock)
       when available and no explicit --rom/--backend/--model override is requested.
       Otherwise seamlessly launches the standalone headless SBCL MCP server over stdio
       (using build/generix-gbc-mcp.core for fast startup when built, else sbcl --load).
   --mode attach:
-      Requires a running live Generix GBC Studio MCP Unix socket.
+      Requires a running live CHROMA Studio MCP Unix socket.
   --mode headless:
       Always launches a standalone headless libsameboy + CHROMA MCP server over stdio
       (zero Wayland/GUI dependencies; ideal for Claude Code, Codex, Antigravity, CI).
@@ -39,7 +39,7 @@ def default_socket_path() -> str:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generix GBC Studio + CHROMA Dedicated Dual-Mode MCP Server (stdio)."
+        description="CHROMA Studio Dedicated Dual-Mode MCP Server (stdio)."
     )
     parser.add_argument(
         "--mode",
@@ -126,7 +126,7 @@ def _send_all_blocking(sock: socket.socket, data: bytes) -> None:
 
 def bridge_socket_stdio(sock: socket.socket) -> int:
     """Bidirectional newline-delimited JSON-RPC bridge between stdin/stdout and a live
-    Generix GBC Studio Unix socket.
+    CHROMA Studio Unix socket.
 
     Uses a single non-blocking selector loop so unexpected socket closure immediately
     emits JSON-RPC -32000 error responses for all in-flight request IDs and exits 1
@@ -269,7 +269,7 @@ def bridge_socket_stdio(sock: socket.socket) -> int:
     if sock_error or (sock_eof and not stdin_eof) or (sock_eof and in_flight):
         if in_flight:
             flush_in_flight_errors(
-                "Live Generix GBC Studio MCP socket closed before replying (request may have timed out or Studio closed)."
+                "Live CHROMA Studio MCP socket closed before replying (request may have timed out or Studio closed)."
             )
         return 1
     return 0
@@ -336,8 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         sock = try_connect_unix_socket(args.socket)
         if sock is None:
             sys.stderr.write(
-                f"generix-gbc-mcp: cannot connect to live GBC Studio socket at {args.socket!r}.\n"
-                "Click MCP in GBC Studio's toolbar, run (generix.gbc-studio:start-gbc-mcp-server), "
+                f"generix-gbc-mcp: cannot connect to live CHROMA Studio socket at {args.socket!r}.\n"
+                "Click MCP in CHROMA Studio's toolbar, run (generix.gbc-studio:start-gbc-mcp-server), "
                 "or omit --mode attach to fall back to headless mode.\n"
             )
             sys.stderr.flush()

@@ -1,4 +1,4 @@
-;;;; Standalone test suite for Generix GBC Studio Track 2:
+;;;; Standalone test suite for CHROMA Studio Track 2:
 ;;;; Symbol Table Loaders (.sym / .noi / .map) & Sharp SM83 Disassembler.
 ;;;;
 ;;;; Run with:

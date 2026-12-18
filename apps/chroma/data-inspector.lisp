@@ -239,7 +239,7 @@ Example:
            (when addr
              (return-from %di-resolve-table-base
                (values addr (or bank (table-bank schema)))))))
-       ;; 2. Fallback to machine's loaded GBC Studio symbol table
+       ;; 2. Fallback to machine's loaded CHROMA Studio symbol table
        (let ((mtab (and machine (gbc:gbc-symbol-table machine))))
          (when (and mtab (fboundp 'gbc:resolve-symbol-by-name))
            (let ((sym (funcall 'gbc:resolve-symbol-by-name mtab lbl)))

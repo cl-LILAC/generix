@@ -329,7 +329,7 @@
   "Registry of named CHROMA program builders (name -> builder thunk or chroma-program).")
 
 (defvar *active-chroma-program* nil
-  "Most recently compiled/loaded CHROMA-PROGRAM in Generix GBC Studio.")
+  "Most recently compiled/loaded CHROMA-PROGRAM in CHROMA Studio.")
 
 (defun make-chroma-program (name &key title (cgb-mode :cgb-only) (mbc :mbc5) (ram-size 0))
   (let ((n (normalize-symbol-name name)))

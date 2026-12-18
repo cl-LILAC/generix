@@ -67,7 +67,7 @@
            (gbc:studio-machine gbc:*active-gbc-studio*))))
 
 (defun %notify-studio-after-hot-patch (machine status-msg)
-  "Bump revision and sync active GBC Studio UI if it owns MACHINE."
+  "Bump revision and sync active CHROMA Studio UI if it owns MACHINE."
   (let ((st (and (boundp 'gbc:*active-gbc-studio*) gbc:*active-gbc-studio*)))
     (when (and st (fboundp 'gbc:studio-machine) (eq machine (gbc:studio-machine st)))
       (%refresh-studio-ui st status-msg))))
@@ -347,7 +347,7 @@ Returns the total number of bytes written (360 or 720)."
              :value (getf res :value))))))
 
 (defun chroma-workbench-eval-and-patch (source-string &key machine)
-  "Read and evaluate a CHROMA Lisp form (or multi-form source string) in package
+  "Read and evaluate a CHROMA form (or multi-form source string) in package
 #:GENERIX.CHROMA and apply the most targeted zero-reset live patch possible onto
 MACHINE (or GBC:*ACTIVE-GBC-STUDIO*'s machine):
   - DEFPALETTE        -> CHROMA-HOT-PATCH-PALETTE   (:mode :palette)
@@ -400,7 +400,7 @@ Returns a plist (:MODE ... :OK T ...)."
   (%editor-resolve-machine (palette-editor-machine ed)))
 
 (defun %palette-editor-apply-live (ed)
-  "Push current 4 RGB555 colors live into the attached or active GBC Studio machine."
+  "Push current 4 RGB555 colors live into the attached or active CHROMA Studio machine."
   (when (palette-editor-live-patch-p ed)
     (let ((m (%palette-editor-target-machine ed)))
       (when (and m (gbc:gbc-open-p m))
@@ -544,7 +544,7 @@ Returns a plist (:MODE ... :OK T ...)."
 
 (defun export-palette-lisp (source)
   "Export a UI-CHROMA-PALETTE-EDITOR or CHROMA-PALETTE-ASSET as copy-pasteable
-CHROMA (DEFPALETTE ...) Lisp source."
+CHROMA source using (DEFPALETTE ...)."
   (multiple-value-bind (name kind index rgb-vec)
       (etypecase source
         (ui-chroma-palette-editor
@@ -733,7 +733,7 @@ CHROMA (DEFPALETTE ...) Lisp source."
 
 (defun export-tile-lisp (source)
   "Export a UI-CHROMA-TILE-EDITOR or CHROMA-TILE-ASSET as copy-pasteable
-ASCII (DEFTILE ...) Lisp source."
+CHROMA source using (DEFTILE ...) and ASCII art."
   (multiple-value-bind (name rows)
       (etypecase source
         (ui-chroma-tile-editor
@@ -908,7 +908,7 @@ ASCII (DEFTILE ...) Lisp source."
 
 (defun export-scene-lisp (source)
   "Export a UI-CHROMA-ROOM-EDITOR or CHROMA-SCENE-ASSET as copy-pasteable
-CHROMA (DEFSCENE ...) Lisp source."
+CHROMA source using (DEFSCENE ...)."
   (multiple-value-bind (name w h tiles coll actors triggers bg-pal)
       (etypecase source
         (ui-chroma-room-editor
@@ -977,7 +977,7 @@ CHROMA (DEFSCENE ...) Lisp source."
    (tab-view       :initform nil :accessor visual-studio-tab-view)
    (status-label   :initform nil :accessor visual-studio-status-label)
    (last-export    :initform ""  :accessor visual-studio-last-export))
-  (:default-initargs :title "CHROMA Visual Studio")
+  (:default-initargs :title "CHROMA Asset Editors")
   (:documentation "Native 3-tab Motif visual asset editor (Palette, Tile, Room) with 0 B idle allocation."))
 
 (defun %vstudio-set-status (app text)
@@ -989,7 +989,7 @@ CHROMA (DEFSCENE ...) Lisp source."
 (defmethod initialize-instance :after ((app chroma-visual-studio-app) &key machine)
   (let* ((status-lbl (make-instance 'generix.ui:ui-label
                                     :id :chroma-vstudio-status
-                                    :text "CHROMA Visual Studio — Palette / Tile / Room"
+                                    :text "CHROMA Asset Editors — Palette / Tile / Room"
                                     :font :mono-small))
          (pal-ed (make-instance 'ui-chroma-palette-editor
                                 :id :chroma-palette-editor
@@ -1052,7 +1052,7 @@ CHROMA (DEFSCENE ...) Lisp source."
                       (btn "B+" (lambda () (%palette-editor-adjust-channel pal-ed :b 2)))
                       (btn "EXPORT" (lambda ()
                                       (setf (visual-studio-last-export app) (export-palette-lisp pal-ed))
-                                      (%vstudio-set-status app "Exported (defpalette ...) Lisp"))))))
+                                      (%vstudio-set-status app "Exported CHROMA (defpalette ...)"))))))
              (pal-tab
                (make-instance 'generix.ui:ui-vstack :padding 6 :gap 6
                               :children (list pal-bar pal-ed)))
@@ -1086,7 +1086,7 @@ CHROMA (DEFSCENE ...) Lisp source."
                                      (generix.ui:ui-invalidate tile-ed)))
                       (btn "EXPORT" (lambda ()
                                       (setf (visual-studio-last-export app) (export-tile-lisp tile-ed))
-                                      (%vstudio-set-status app "Exported (deftile ...) Lisp"))))))
+                                      (%vstudio-set-status app "Exported CHROMA (deftile ...)"))))))
              (tile-tab
                (make-instance 'generix.ui:ui-vstack :padding 6 :gap 6
                               :children (list tile-bar tile-ed)))
@@ -1117,7 +1117,7 @@ CHROMA (DEFSCENE ...) Lisp source."
                                     (generix.ui:ui-invalidate room-ed)))
                       (btn "EXPORT" (lambda ()
                                       (setf (visual-studio-last-export app) (export-scene-lisp room-ed))
-                                      (%vstudio-set-status app "Exported (defscene ...) Lisp"))))))
+                                      (%vstudio-set-status app "Exported CHROMA (defscene ...)"))))))
              (room-tab
                (make-instance 'generix.ui:ui-vstack :padding 6 :gap 6
                               :children (list room-bar room-ed)))
@@ -1135,12 +1135,12 @@ CHROMA (DEFSCENE ...) Lisp source."
                         :padding 6 :gap 5
                         :children (list tabs (make-instance 'generix.ui:ui-divider) status-lbl)))))))
 
-(proto:define-application chroma-visual-studio (:title "CHROMA Visual Studio" :default-activity :dev)
-  "Native Motif visual editors for CHROMA CGB palettes, 8x8 2bpp tiles, and 20x18 rooms."
+(proto:define-application chroma-visual-studio (:title "CHROMA Asset Editors" :default-activity :dev)
+  "Use CHROMA Asset Editors for Game Boy Color palettes, 8x8 tiles and 20x18 rooms."
   (make-instance 'chroma-visual-studio-app))
 
 (proto:define-command open-chroma-visual-studio ((object proto:presentation-object)) ()
-  "Open CHROMA Visual Studio (Palette, Tile, and Room Motif editors)."
+  "Open CHROMA Asset Editors to edit palettes, tiles and rooms."
   (declare (ignore object))
   (let* ((spkg (find-package :generix.session))
          (asym (and spkg (find-symbol "*ACTIVE-SESSION*" spkg)))

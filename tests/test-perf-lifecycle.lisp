@@ -234,7 +234,7 @@
              (null (assoc :activity-monitor *session-step-pollers*)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. GBC Studio Machine Close & MCP Retention Guard
+;;; 4. CHROMA Studio Machine Close & MCP Retention Guard
 ;;; ---------------------------------------------------------------------------
 
 (defun gbc-studio-lifecycle-tests (s)
@@ -242,17 +242,17 @@
     (multiple-value-bind (win app) (gbc:launch-gbc-studio-with-rom nil :backend :mock)
       (let ((m (gbc:studio-machine app)))
         (pump s 2)
-        (check "GBC Studio launches with an open machine tracked in *gbc-studios*"
+        (check "CHROMA Studio launches with an open machine tracked in *gbc-studios*"
           (and (gbc:gbc-open-p m)
                (member app gbc:*gbc-studios*)
                (member win (session-native-windows s))))
         (window-close-request win eng)
         (pump s 2)
-        (check "Closing GBC Studio closes its machine and detaches window and studio"
+        (check "Closing CHROMA Studio closes its machine and detaches window and studio"
           (and (not (gbc:gbc-open-p m))
                (not (member app gbc:*gbc-studios*))
                (not (member win (session-native-windows s)))))
-        (check "Double-closing GBC Studio window/app is safe and idempotent"
+        (check "Double-closing CHROMA Studio window/app is safe and idempotent"
           (progn
             (app-window-closing app win)
             (destroy-native-lisp-window win eng)
@@ -263,13 +263,13 @@
     (let* ((shared-m (gbc:make-mock-gbc-machine :title "MCP-SHARED"))
            (srv (make-instance 'gbc:gbc-mcp-server :machine shared-m))
            (app (make-instance 'gbc:gbc-studio-app :machine shared-m))
-           (win (make-native-lisp-window eng app :title "GBC Studio" :app-id "gbc-studio")))
+           (win (make-native-lisp-window eng app :title "CHROMA Studio" :app-id "gbc-studio")))
       (push win (session-native-windows s))
       (setf (gbc:mcp-server-running-p srv) t)
       (let ((gbc:*gbc-mcp-server* srv))
         (window-close-request win eng)
         (pump s 2)
-        (check "Closing GBC Studio preserves machine while running *gbc-mcp-server* holds it"
+        (check "Closing CHROMA Studio preserves machine while running *gbc-mcp-server* holds it"
           (and (gbc:gbc-open-p shared-m)
                (not (member app gbc:*gbc-studios*))
                (not (member win (session-native-windows s))))))

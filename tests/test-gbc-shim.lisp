@@ -1,4 +1,4 @@
-;;;; Standalone test suite for Generix GBC Studio Track 1:
+;;;; Standalone test suite for CHROMA Studio Track 1:
 ;;;; SameBoy C11 shim (build/libgenerix_gbc.so) + SAMEBOY-MACHINE Lisp backend.
 ;;;;
 ;;;; Run standalone via:

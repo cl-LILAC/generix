@@ -330,7 +330,7 @@
       (generix.windows:app-window-closing app nil))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 6. GBC Studio: save-slots Cap, Idempotent MCP Restart, Step Clamp, Cached Picker
+;;; 6. CHROMA Studio: save-slots Cap, Idempotent MCP Restart, Step Clamp, Cached Picker
 ;;; ---------------------------------------------------------------------------
 
 (defun test-gbc-studio (dir)

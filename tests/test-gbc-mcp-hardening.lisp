@@ -1,4 +1,4 @@
-;;;; Wave 8.5 CHROMA / GBC MCP Hardening Verification Suite
+;;;; Wave 8.5 CHROMA Studio MCP Hardening Verification Suite
 ;;;;
 ;;;;   HOME=/tmp/generix-test-gbc-mcp-hardening sbcl --noinform --non-interactive --load tests/test-gbc-mcp-hardening.lisp
 ;;;;
@@ -7,7 +7,7 @@
 ;;;;      cooperative slicing across gbc_step / gbc_run_until / chroma_run_scenario / chroma_profile_procs,
 ;;;;      and scripts/generix-gbc-mcp --mode attach exits 1 with JSON-RPC error on abrupt socket close.
 ;;;;   2. serverInfo & gbc_status report transport, studio_attached, socket_path, tool_count, build_commit.
-;;;;   3. Attached live GBC Studio UI auto-syncs CPU, revision, and :selection-chip after MCP calls.
+;;;;   3. Attached live CHROMA Studio UI auto-syncs CPU, revision, and :selection-chip after MCP calls.
 ;;;;   4. chroma_* tools refuse to silently substitute CHROMA-DEMO when another ROM is loaded.
 ;;;;   5. chroma_profile_procs buckets HALT into <HALT/IDLE>, skips halted steps in max_steps,
 ;;;;      and reports frames_requested / frames_profiled / truncated / halt_cycles / active_cycles.

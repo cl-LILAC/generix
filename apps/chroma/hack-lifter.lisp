@@ -3,7 +3,7 @@
 ;;;;
 ;;;; Provides:
 ;;;;   - CHROMA-DISCOVER-ROUTINES: discovers vectors, entries, symbols & CDL targets
-;;;;     with side-by-side SM83 disassembly and CHROMA Layer 1 Lisp previews
+;;;;     with side-by-side SM83 disassembly and CHROMA Layer 1 previews
 ;;;;   - CHROMA-ANNOTATE-SYMBOL: adds/updates a GBC-SYMBOL directly in the machine's
 ;;;;     live GBC-SYMBOL-TABLE so subsequent disassemblies and Stage-2 lifts use it
 ;;;;   - CHROMA-VERIFY-LIFT-ROUNDTRIP: lifts ROM (Stage 1 or 2), re-assembles in memory
@@ -96,7 +96,7 @@
     ht))
 
 (defun %hl-format-chroma-insn (rom file-off cpu-addr bank limit label-coords)
-  "Format one SM83 instruction at ROM[FILE-OFF] into CHROMA Layer 1 Lisp.
+  "Format one SM83 instruction at ROM[FILE-OFF] into CHROMA Layer 1.
 Safely falls back to (db ...) for illegal or truncated opcodes."
   (let ((valid-len (if (fboundp 'gbc::%sm83-insn-length-at)
                        (funcall 'gbc::%sm83-insn-length-at rom file-off limit)

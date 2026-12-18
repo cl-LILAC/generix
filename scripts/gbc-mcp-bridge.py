@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-dependency stdio <-> Unix domain socket bridge for Generix GBC Studio MCP.
+"""Zero-dependency stdio <-> Unix domain socket bridge for CHROMA Studio MCP.
 
 Bridges newline-delimited JSON-RPC 2.0 frames between stdin/stdout and the
-Generix GBC Studio MCP server socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock,
+CHROMA Studio MCP server socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock,
 fallback /tmp/generix-gbc-mcp.sock).
 """
 
@@ -26,7 +26,7 @@ def default_socket_path() -> str:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Bridge MCP JSON-RPC over stdio to Generix GBC Studio's Unix socket."
+        description="Bridge MCP JSON-RPC over stdio to CHROMA Studio's Unix socket."
     )
     parser.add_argument(
         "--socket",
@@ -46,7 +46,7 @@ def connect_unix_socket(path: str) -> socket.socket:
         sock.close()
         sys.stderr.write(
             f"generix-gbc-mcp-bridge: cannot connect to Generix GBC MCP server at {path!r}: {exc}\n"
-            "Make sure Generix GBC Studio is running with (generix.gbc-studio:start-gbc-mcp-server), "
+            "Make sure CHROMA Studio is running with (generix.gbc-studio:start-gbc-mcp-server), "
             "or pass --socket / set GENERIX_GBC_MCP_SOCKET.\n"
         )
         sys.stderr.flush()

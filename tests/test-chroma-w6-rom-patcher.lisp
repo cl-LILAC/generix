@@ -1,6 +1,6 @@
 ;;;; Standalone test suite for Wave 6 Track 3:
 ;;;; Live SM83/Hex ROM Patcher, Revertible Patch Ledger, Standard IPS Codec,
-;;;; CHROMA Lisp Patch Exporter, and Motif `ui-chroma-rom-patcher` (0-B idle).
+;;;; CHROMA Patch Exporter, and Motif `ui-chroma-rom-patcher` (0-B idle).
 ;;;;
 ;;;; Works both standalone and after integration wires generix.asd.
 ;;;; Run with:
@@ -221,7 +221,7 @@
                    (= (length (decode-ips-patch disk-bytes)) 2)))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. CHROMA Lisp Exporter (`export-patch-ledger-chroma`)
+;;; 4. CHROMA Exporter (`export-patch-ledger-chroma`)
 ;;; ---------------------------------------------------------------------------
 
 (defun test-export-patch-ledger-chroma ()
@@ -231,7 +231,7 @@
     (chroma-apply-rom-patch ledger m1 #x0160 "FF" :label "DisabledOne")
     (chroma-toggle-rom-patch ledger m1 2)
     (let ((src (export-patch-ledger-chroma ledger)))
-      (run-check "export-patch-ledger-chroma emits clean CHROMA Lisp for enabled patches only"
+      (run-check "export-patch-ledger-chroma emits clean CHROMA for enabled patches only"
         (and (stringp src)
              (not (null (search "chroma-apply-rom-patch" src)))
              (not (null (search "#x0150" src)))

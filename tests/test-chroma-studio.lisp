@@ -1,4 +1,4 @@
-;;;; End-to-end test suite for CHROMA Live GBC Studio Bridge, Hot-Patching & MCP Tools.
+;;;; End-to-end test suite for CHROMA Studio Bridge, Hot-Patching & MCP Tools.
 ;;;;
 ;;;;   HOME=/tmp/generix-test-chroma-studio sbcl --noinform --non-interactive --load tests/test-chroma-studio.lisp
 ;;;;
@@ -8,7 +8,7 @@
 ;;;;   2. chroma-compile-and-load & zero-reset chroma-hot-patch-palette on mock-gbc-machine
 ;;;;   3. chroma-hot-patch-section (in-place patch <= slot capacity & :reload-required when larger),
 ;;;;      chroma-eval-form, and chroma-disassemble-section
-;;;;   4. All 4 CHROMA MCP tools registered onto GBC Studio (20 total tools) and working via
+;;;;   4. All 4 CHROMA MCP tools registered onto CHROMA Studio (20 total tools) and working via
 ;;;;      gbc:handle-mcp-json-line
 ;;;;   5. Live SameBoy end-to-end boot, WRAM frame counter, D-pad OAM movement, non-blank pixels,
 ;;;;      and zero-reset live CGB palette hot-patching (when gbc:sameboy-available-p is true)
@@ -315,7 +315,7 @@
                             (emit-asm :jp 'Entry)))")
            (r (tool-call srv 7 "chroma_compile" (gbc::%jobj "source" inline-src)))
            (p (tool-payload r)))
-      (check "chroma_compile compiles and loads inline CHROMA Lisp source"
+      (check "chroma_compile compiles and loads inline CHROMA source"
              (and (eq (jget r "result" "isError") :false)
                   (eq (jget p "loaded") t)
                   (string-equal (jget p "name") "MCP-INLINE-ROM")

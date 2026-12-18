@@ -227,6 +227,23 @@
          (tile-ed (generix.chroma::visual-studio-tile-editor app))
          (room-ed (generix.chroma::visual-studio-room-editor app)))
 
+    (let* ((studio (proto:find-application 'gbc:gbc-studio))
+           (editors (proto:find-application 'generix.chroma::chroma-visual-studio))
+           (items (mapcar (lambda (app) (generix.palette::native-launch-item app nil))
+                          (list studio editors))))
+      (flet ((top-app (query)
+               (generix.palette:palette-item-object
+                (first (generix.palette::%rank-candidates items query :bonus :blend :strict-detail t)))))
+        (check "Meta-Run resolves each public CHROMA name to its own application"
+               (and (eq studio (top-app "chroma studio"))
+                    (eq editors (top-app "chroma asset editors")))))
+      (check "CHROMA Asset Editors has matching launcher, command, window and status text"
+             (and (equal "CHROMA Asset Editors" (proto:application-title editors))
+                  (equal (proto:application-title editors) (generix.windows:app-title app))
+                  (search "CHROMA Asset Editors"
+                          (proto:command-documentation (proto:find-command 'open-chroma-visual-studio)))
+                  (equal "CHROMA Asset Editors — Palette / Tile / Room"
+                         (ui:ui-label-text (generix.chroma::visual-studio-status-label app))))))
     (check "chroma-visual-studio-app creates 3 Motif tabs and registers app/command"
            (and (typep app 'ui:ui-window-app)
                 (typep pal-ed 'ui-chroma-palette-editor)

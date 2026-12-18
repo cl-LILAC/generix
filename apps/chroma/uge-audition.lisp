@@ -1,5 +1,5 @@
 ;;;; CHROMA Wave 4 Track 1: Thor Tracker / hUGE .uge Audition ROM Builder
-;;;; and GBC Studio Audition Loader.
+;;;; and CHROMA Studio Audition Loader.
 ;;;;
 ;;;; Compiles any Thor Tracker / hUGETracker .uge (v5/v6) song file or raw
 ;;;; binary octet vector into a standalone playable Game Boy Color ROM that:
@@ -259,7 +259,7 @@ Returns (values rom-octets program song-asset)."
 (defun audition-uge-in-studio (path &key machine)
   "Build a playable GBC audition ROM from the Thor Tracker / hUGE .uge file at
 PATH (or raw octet vector) and load it directly into MACHINE (or the active
-GBC Studio machine). Returns (values program song-asset)."
+CHROMA Studio machine). Returns (values program song-asset)."
   (multiple-value-bind (rom-octets prog song)
       (build-uge-audition-rom path)
     (let* ((st (%resolve-target-studio))

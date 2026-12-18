@@ -1,8 +1,8 @@
-;;;; Live Generix GBC Studio Bridge, Hot-Patching, Live Eval, MCP Extension Tools,
+;;;; Live CHROMA Studio Bridge, Hot-Patching, Live Eval, MCP Extension Tools,
 ;;;; and Desktop Commands for CHROMA (Phase 2A Track 4).
 ;;;;
 ;;;; Connects pure-Lisp CHROMA compilation directly to live SameBoy / mock GBC
-;;;; machines in Generix GBC Studio with zero external tools and zero temp files.
+;;;; machines in CHROMA Studio with zero external tools and zero temp files.
 
 (in-package #:generix.chroma)
 
@@ -65,10 +65,10 @@
         (and st (fboundp 'gbc:studio-machine) (gbc:studio-machine st))
         (when error-p
           (error 'chroma-error
-                 :format-control "No target GBC machine or active GBC Studio available.")))))
+                 :format-control "No target GBC machine or active CHROMA Studio available.")))))
 
 (defun %refresh-studio-ui (studio status-message)
-  "Refresh GBC Studio UI status, revision, and widgets when STUDIO is live."
+  "Refresh CHROMA Studio UI status, revision, and widgets when STUDIO is live."
   (when (and studio (fboundp 'gbc:studio-status-message))
     (ignore-errors
       (setf (gbc:studio-status-message studio) status-message)
@@ -494,7 +494,7 @@ DEFPROC, or DEFDATA form. Returns a descriptive result plist."
       (:romx (+ (* (max 1 bank) #x4000) (- addr #x4000))))))
 
 (defun chroma-disassemble-section (program section-name)
-  "Disassemble ROM section SECTION-NAME from PROGRAM using GBC Studio's SM83
+  "Disassemble ROM section SECTION-NAME from PROGRAM using CHROMA Studio's SM83
 disassembler. Returns (VALUES ENTRIES TOTAL-CYCLES BYTE-LENGTH) where each entry
 is a plist (:ADDRESS :BANK :BYTES :LENGTH :MNEMONIC :CYCLES :FORMATTED :SYMBOL-NOTE)."
   (let* ((prog (%resolve-chroma-program program :rebuild-if-builder nil))
@@ -620,7 +620,7 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
               'vector))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 6. MCP Extension Tools (Registered onto Generix GBC Studio MCP Server)
+;;; 6. MCP Extension Tools (Registered onto CHROMA Studio MCP Server)
 ;;; ---------------------------------------------------------------------------
 
 (defun %eval-result->json (res)
@@ -782,16 +782,16 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
     "chroma_disassemble_proc"))
 
 (defun register-chroma-mcp-tools ()
-  "Register the 4 CHROMA MCP extension tools on the Generix GBC Studio MCP server."
+  "Register the 4 CHROMA MCP extension tools on the CHROMA Studio MCP server."
   (gbc:register-gbc-mcp-tool
    "chroma_compile"
-   "Compile a registered CHROMA program (default \"chroma-demo\") or inline CHROMA Lisp source into a pure-Lisp CGB ROM and load it directly into the live emulator."
+   "Compile a registered CHROMA program (default \"chroma-demo\") or inline CHROMA source into a pure-Lisp CGB ROM and load it directly into the live emulator."
    (%schema-obj
     (%jobj "program" (%jobj "type" "string"
                             "default" "chroma-demo"
                             "description" "Registered CHROMA program name (ignored when 'source' is provided).")
            "source" (%jobj "type" "string"
-                           "description" "Optional CHROMA Lisp source string (e.g. a defchroma-program form) to compile and load.")
+                           "description" "Optional CHROMA source string (e.g. a defchroma-program form) to compile and load.")
            "restore_slot" (%jobj "type" "string"
                                  "description" "Optional save slot name to restore immediately after loading.")
            "save_before_reload" (%jobj "type" "string"
@@ -800,10 +800,10 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
 
   (gbc:register-gbc-mcp-tool
    "chroma_eval"
-   "Live-evaluate a CHROMA Lisp form (defpalette zero-reset hot-patch, defproc/defdata ROM hot-patch, defchroma-program rebuild, or general expression) against the live emulator."
+   "Live-evaluate a CHROMA form (defpalette zero-reset hot-patch, defproc/defdata ROM hot-patch, defchroma-program rebuild, or general expression) against the live emulator."
    (%schema-obj
     (%jobj "source" (%jobj "type" "string"
-                           "description" "CHROMA Lisp form string to evaluate live."))
+                           "description" "CHROMA form string to evaluate live."))
     :required '("source"))
    #'%mcp-chroma-eval)
 
@@ -829,7 +829,7 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
   *%chroma-mcp-tool-names*)
 
 (defun unregister-chroma-mcp-tools ()
-  "Unregister all 4 CHROMA MCP extension tools from the Generix GBC Studio MCP server."
+  "Unregister all 4 CHROMA MCP extension tools from the CHROMA Studio MCP server."
   (dolist (name *%chroma-mcp-tool-names*)
     (gbc:unregister-gbc-mcp-tool name))
   t)
@@ -849,7 +849,7 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
             (when (typep opened 'gbc:gbc-studio-app) opened)))))
 
 (proto:define-command chroma-build-and-run ((object proto:presentation-object)) ()
-  "Build CHROMA-DEMO (or OBJECT if it names a CHROMA program) and run it in Generix GBC Studio."
+  "Build CHROMA-DEMO (or OBJECT if it names a CHROMA program) and run it in CHROMA Studio."
   (let* ((target (cond
                    ((typep object 'chroma-program) object)
                    ((functionp object) object)
@@ -861,7 +861,7 @@ ROM size, compile timing, symbol count, bank usage, sections, and assets."
     (chroma-compile-and-load target :studio studio)))
 
 (proto:define-command chroma-reload-demo ((object proto:presentation-object)) ()
-  "Rebuild and hot-reload CHROMA-DEMO into Generix GBC Studio."
+  "Rebuild and hot-reload CHROMA-DEMO into CHROMA Studio."
   (declare (ignore object))
   (let ((studio (%ensure-gbc-studio-app)))
     (chroma-compile-and-load 'chroma-demo :studio studio)))

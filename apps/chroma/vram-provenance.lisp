@@ -202,7 +202,7 @@ Returns a structured provenance plist with :STATUS in (:EXACT-ROM :MULTI-ROM :CO
           :summary summary)))
 
 (defun chroma-resolve-selection-provenance (machine object)
-  "Resolve provenance for a selected GBC Studio presentation object:
+  "Resolve provenance for a selected CHROMA Studio presentation object:
   - GBC:GBC-OAM-SPRITE -> resolves 1 tile (8x8) or 2 tiles (8x16, tile & #xFE)
   - GBC:GBC-VRAM-TILE  -> resolves 1 tile at (tile-bank, tile-index)
   - GBC:GBC-PALETTE    -> returns :STATUS :PALETTE descriptor

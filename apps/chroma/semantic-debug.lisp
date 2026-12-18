@@ -4,7 +4,7 @@
 ;;;; Reads and mutates typed WRAM structs (DEFWRAM) and SoA entity pools
 ;;;; (DEFENTITY) directly on live SameBoy / mock GBC machines using the schema
 ;;;; registry in ir.lisp, profiles per-proc SM83 execution cycles, and registers
-;;;; 4 Phase 2B MCP tools onto Generix GBC Studio (24 total MCP tools).
+;;;; 4 Phase 2B MCP tools onto CHROMA Studio (24 total MCP tools).
 
 (in-package #:generix.chroma)
 

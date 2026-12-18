@@ -71,7 +71,7 @@
 
 (with-checks ("chroma-asm")
   ;; -------------------------------------------------------------------------
-  ;; 1. Full SM83 Opcode Round-Trip against GBC Studio Disassembler Oracle
+  ;; 1. Full SM83 Opcode Round-Trip against CHROMA Studio Disassembler Oracle
   ;; -------------------------------------------------------------------------
 
   (run-check "all 63 valid 8-bit LD r,r' combinations round-trip identically"

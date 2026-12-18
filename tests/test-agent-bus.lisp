@@ -338,20 +338,20 @@
              ;; Regression: Bug #3 (dynamic app-title matching) & Bug #1 (cross-workspace commit barrier)
              (let* ((eng (session:session-engine s))
                     (backend (session:session-backend s))
-                    (dyn-app (make-instance 'generix.ui:ui-window-app :title "CHROMA"))
+                    (dyn-app (make-instance 'generix.ui:ui-window-app :title "CHROMA Studio"))
                     (dyn-win (generix.windows:make-native-lisp-window eng dyn-app
-                                                                      :title "CHROMA"
+                                                                      :title "CHROMA Studio"
                                                                       :app-id "chroma-studio"
                                                                       :activity :web))
                     (dyn-entry (generix.windows:window-entry dyn-win)))
                ;; Register native window with session and mutate live app-title dynamically
                (push dyn-win (generix.session:session-native-windows s))
-               (setf (slot-value dyn-app 'generix.ui::title) "CHROMA — DEADWEIGHT")
+               (setf (slot-value dyn-app 'generix.ui::title) "CHROMA Studio — DEADWEIGHT")
                (generix.tier1:engine-set-activity eng :dev)
                (let* ((dyn-id (generix.agent-bus::mcp-window-id (generix.tier1:surface-entry-id dyn-entry)))
                       (listed (find dyn-id (field (tool "sys_list_windows") "windows")
                                     :key (lambda (w) (field w "id"))))
-                      (off-ws-err (field (call-result "sys_screenshot" "window_title" "CHROMA — DEADWEIGHT"
+                      (off-ws-err (field (call-result "sys_screenshot" "window_title" "CHROMA Studio — DEADWEIGHT"
                                                       "include_image" :false)
                                          "result" "isError"))
                       (commits-before (generix.hal:hal-mock-get-scanout-count backend))
@@ -361,17 +361,17 @@
                       (commits-after (generix.hal:hal-mock-get-scanout-count backend)))
                  (run-check "sys_list_windows, sys_focus_window, and sys_screenshot match live dynamic app-title, base title, and substring"
                    (and listed
-                        (equal "CHROMA — DEADWEIGHT" (field listed "title"))
-                        (equal "CHROMA" (field listed "base_title"))
-                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA — DEADWEIGHT") "id"))
-                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA") "id"))
+                        (equal "CHROMA Studio — DEADWEIGHT" (field listed "title"))
+                        (equal "CHROMA Studio" (field listed "base_title"))
+                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA Studio — DEADWEIGHT") "id"))
+                        (= dyn-id (field (tool "sys_focus_window" "title" "CHROMA Studio") "id"))
                         (= dyn-id (field (tool "sys_focus_window" "title" "deadweight") "id"))))
                  (run-check "sys_screenshot across workspaces enforces focus=true and flushes a compositor commit before capture"
                    (and (eq t off-ws-err)
                         (> commits-after commits-before)
                         (equal "web" (field cross-shot "workspace"))
                         (= dyn-id (field cross-shot "window_id"))
-                        (equal "CHROMA — DEADWEIGHT" (field cross-shot "window_title"))
+                        (equal "CHROMA Studio — DEADWEIGHT" (field cross-shot "window_title"))
                         (probe-file (field cross-shot "path")))))))
            ;; Regression: %session-enqueue-eval must survive multiple 50ms condition-wait timeouts
            ;; without throwing "The current thread is not holding #<SB-THREAD:MUTEX generix-eval-lock>".

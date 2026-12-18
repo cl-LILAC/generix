@@ -1,4 +1,4 @@
-;;;; Pure-SBCL JSON-RPC 2.0 Model Context Protocol (MCP) Server for Generix GBC Studio.
+;;;; Pure-SBCL JSON-RPC 2.0 Model Context Protocol (MCP) Server for CHROMA Studio.
 ;;;;
 ;;;; Protocol version: 2025-06-18
 ;;;; Transport: newline-delimited JSON-RPC over a local Unix domain socket
@@ -200,7 +200,7 @@
                       "unknown"))))))
 
 (defvar *gbc-mcp-socket-path* nil
-  "Optional override Unix socket path for Generix GBC Studio MCP server.")
+  "Optional override Unix socket path for CHROMA Studio MCP server.")
 
 (defvar *gbc-mcp-server* nil
   "The active GBC-MCP-SERVER instance, if running.")
@@ -208,7 +208,7 @@
 (defvar *%screenshot-seq* (list 0))
 
 (defun default-gbc-mcp-socket-path ()
-  "Return the default Unix domain socket path for the GBC Studio MCP server."
+  "Return the default Unix domain socket path for the CHROMA Studio MCP server."
   (cond
     ((and (stringp *gbc-mcp-socket-path*) (plusp (length *gbc-mcp-socket-path*)))
      *gbc-mcp-socket-path*)
@@ -324,7 +324,7 @@
   "Long-running MCP tools that execute cooperatively across bounded main-loop slices when live.")
 
 (defun %mcp-sync-attached-studio (server machine &optional tool-name)
-  "Refresh an attached live GBC Studio window after an MCP state change."
+  "Refresh an attached live CHROMA Studio window after an MCP state change."
   (let ((st (%mcp-resolve-attached-studio server machine)))
     (when st
       (ignore-errors
@@ -818,7 +818,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                 "w" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 20 "description" "Width in tiles.")
                                 "h" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 18 "description" "Height in tiles."))))
     (%jobj "name" "gbc_studio_ui"
-           "description" "Inspect or control the live attached CHROMA (GBC Studio) window UI: switch deck (lab|make|hack), tab, view mode (debug|play|blinkenlights), or running state (pause/resume)."
+           "description" "Inspect or control the live attached CHROMA Studio window UI: switch deck (lab|make|hack), tab, view mode (debug|play|blinkenlights), or running state (pause/resume)."
            "inputSchema" (%schema-obj
                           (%jobj "action" (%jobj "type" "string"
                                                  "enum" (%jarr "status" "select_deck" "select_tab" "view_mode" "set_running")
@@ -1796,7 +1796,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
       (return-from %tool-gbc-studio-ui
         (%jobj "studio_attached" :false
                "action" action
-               "message" "No live CHROMA (GBC Studio) window is attached (running in headless mode).")))
+               "message" "No live CHROMA Studio window is attached (running in headless mode).")))
     (cond
       ((string= action "select_deck")
        (let ((deck-str (%arg args "deck")))
@@ -1914,7 +1914,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
   t)
 
 (defun gbc-mcp-resource-definitions ()
-  "Return the vector of MCP resource descriptors exposed by Generix GBC Studio."
+  "Return the vector of MCP resource descriptors exposed by CHROMA Studio."
   (let ((base
           (list
            (%jobj "uri" "gbc://state/summary"
@@ -2036,7 +2036,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                             uge))))))))
    (list* "lift_rom_to_chroma"
           (%jobj "name" "lift_rom_to_chroma"
-                 "description" "Record live CDL execution coverage on a ROM, lift it to bit-exact CHROMA Layer 1 Lisp, and verify via lockstep diff."
+                 "description" "Record live CDL execution coverage on a ROM, lift it to bit-exact CHROMA Layer 1, and verify via lockstep diff."
                  "arguments" (%jarr (%jobj "name" "rom_path" "description" "Path to .gb/.gbc ROM." "required" :true)
                                     (%jobj "name" "output_path" "description" "Optional destination .lisp file." "required" :false)))
           (lambda (args)
@@ -2047,11 +2047,11 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                      (%jarr (%jobj "role" "user"
                                    "content" (%jobj "type" "text"
                                                     "text"
-                                                    (format nil "Lift ROM ~A to bit-exact CHROMA Layer 1 Lisp~@[ at ~A~].~%1. Load the ROM with gbc_load_rom and enable CDL via gbc_cdl_control (action='start').~%2. Exercise gameplay frames and inputs with gbc_step / gbc_set_input, then inspect coverage with gbc_cdl_control (action='stats').~%3. Export via gbc_cdl_export_chroma, re-assemble the lifted source, and verify 0 diffs with gbc_lockstep_diff."
+                                                    (format nil "Lift ROM ~A to bit-exact CHROMA Layer 1~@[ at ~A~].~%1. Load the ROM with gbc_load_rom and enable CDL via gbc_cdl_control (action='start').~%2. Exercise gameplay frames and inputs with gbc_step / gbc_set_input, then inspect coverage with gbc_cdl_control (action='stats').~%3. Export via gbc_cdl_export_chroma, re-assemble the lifted source, and verify 0 diffs with gbc_lockstep_diff."
                                                             (or rom "<rom_path>") out))))))))
    (list* "build_chroma_feature"
           (%jobj "name" "build_chroma_feature"
-                 "description" "Iterate on a CHROMA Common Lisp GBC game with live hot-patching, semantic struct/entity inspection, and visual verification."
+                 "description" "Iterate on a Game Boy Color game written in CHROMA with live hot-patching, semantic struct/entity inspection, and visual verification."
                  "arguments" (%jarr (%jobj "name" "program" "description" "CHROMA program name (e.g. chroma-slime-arena, chroma-quest)." "required" :false)))
           (lambda (args)
             (let ((prog (%arg args "program")))
@@ -2064,7 +2064,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                             (or prog "active program")))))))))))
 
 (defun gbc-mcp-prompt-definitions ()
-  "Return the vector of MCP prompt descriptors exposed by Generix GBC Studio."
+  "Return the vector of MCP prompt descriptors exposed by CHROMA Studio."
   (coerce (append (mapcar #'cadr (%builtin-mcp-prompts))
                   (mapcar #'cadr *%extra-mcp-prompts*))
           'vector))
@@ -2123,6 +2123,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                                      "listChanged" :false)
                                                   "prompts" (%jobj "listChanged" :false))
                             "serverInfo" (%jobj "name" *%mcp-server-name*
+                                                "title" "CHROMA Studio"
                                                 "version" *%mcp-server-version*
                                                 "transport" (%mcp-transport-label server)
                                                 "socket_path" (mcp-server-socket-path server)
@@ -2389,7 +2390,7 @@ Returns the encoded JSON response line, or NIL for notifications/blank lines."
           (sleep 0.02))))))
 
 (defun start-gbc-mcp-server (&key machine socket-path)
-  "Start the Generix GBC Studio JSON-RPC 2.0 MCP server on a Unix domain socket.
+  "Start the CHROMA Studio JSON-RPC 2.0 MCP server on a Unix domain socket.
 Stops any existing running *GBC-MCP-SERVER* first to prevent leaked listener threads/sockets.
 Returns the GBC-MCP-SERVER instance and stores it in *GBC-MCP-SERVER*."
   (when *gbc-mcp-server*

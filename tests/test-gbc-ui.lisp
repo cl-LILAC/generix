@@ -1,4 +1,4 @@
-;;;; Standalone Generix GBC Studio UI tests (mock backend, zero-alloc idle gate,
+;;;; Standalone CHROMA Studio UI tests (mock backend, zero-alloc idle gate,
 ;;;; interactive pointer/keyboard checks, and optional 1280x800 demo PNG capture).
 ;;;;
 ;;;;   HOME=/tmp/generix-test-gbc-ui sbcl --noinform --non-interactive \
@@ -74,7 +74,7 @@
 
 (defun click-id (s win app id)
   (let ((node (gbc::%studio-widget app id)))
-    (assert node () "GBC Studio widget ~S not found" id)
+    (assert node () "CHROMA Studio widget ~S not found" id)
     (click-node s win node 8 8)))
 
 (defun call-with-gbc-session (capture fn)
@@ -147,10 +147,19 @@
           (inspect-object obj body)
           (check (format nil "inspect-object populates rows for ~A" expected-type)
                  (plusp (length (ui-children body)))))))
-    (check "gbc-studio application, open-gbc-studio, and open-chroma commands are registered"
-           (and (find-application 'gbc:gbc-studio)
-                (find-command 'gbc:open-gbc-studio)
-                (find-command 'gbc:open-chroma)))))
+    (let* ((descriptor (find-application 'gbc:gbc-studio))
+           (item (generix.palette::native-launch-item descriptor nil))
+           (launch (generix.palette::native-launch-item descriptor nil :command-palette-p t)))
+      (check "Both Studio commands describe the same registered app"
+             (and (equal "CHROMA Studio" (application-title descriptor))
+                  (every (lambda (id)
+                           (search "CHROMA Studio" (command-documentation (find-command id))))
+                         '(gbc:open-gbc-studio gbc:open-chroma))))
+      (check "Meta-Run and the command palette display CHROMA Studio and retain its application ID"
+             (and (equal "CHROMA Studio" (generix.palette:palette-item-label item))
+                  (equal "launch CHROMA Studio" (generix.palette:palette-item-label launch))
+                  (eq descriptor (generix.palette:palette-item-object item))
+                  (eq descriptor (generix.palette:palette-item-object launch)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Full Headless Desktop UI, Hit-Test, Joypad, Slots & 0-B Idle Tests
@@ -163,7 +172,7 @@
            (screen (gbc::%studio-widget app :screen))
            (tabs (gbc::%studio-widget app :inspector-tabs)))
       (pump s 6)
-      (check "GBC Studio window opens with mock machine and laid-out widgets"
+      (check "CHROMA Studio window opens with mock machine and laid-out widgets"
              (and (typep app 'gbc:gbc-studio-app)
                   (typep m 'gbc:mock-gbc-machine)
                   (eq app gbc:*active-gbc-studio*)
@@ -172,10 +181,19 @@
                   (plusp (ui-w screen)) (plusp (ui-h screen))
                   (plusp (ui-w tabs)) (plusp (ui-h tabs))))
 
+      (let ((title (gbc:gbc-rom-title m)))
+        (unwind-protect
+             (progn
+               (setf (gbc:gbc-rom-title m) "")
+               (check "An untitled cartridge leaves the Studio header at its launcher title"
+                      (equal (application-title (find-application 'gbc:gbc-studio)) (app-title app))))
+          (setf (gbc:gbc-rom-title m) title)))
+
       ;; Always-Split IDE Deck: switch between :lab (7 tabs), :make (6 tabs), and :hack (4 tabs) cleanly
-      (check "CHROMA Always-Split IDE Deck starts on :lab and switches cleanly across :make, :hack, and back"
+      (check "CHROMA Studio Always-Split IDE Deck starts on :lab and switches cleanly across :make, :hack, and back"
              (and (eq :lab (gbc:studio-deck app))
-                  (search "CHROMA" (app-title app))
+                  (equal (format nil "CHROMA Studio — ~A" (gbc:gbc-rom-title m)) (app-title app))
+                  (equal "CHROMA" (ui-label-text (gbc::%studio-widget app :btn-picker-chroma)))
                   (eq :make (gbc:gbc-studio-select-deck app :make))
                   (ui-visible-p (gbc::%studio-widget app :maker-tabs))
                   (not (ui-visible-p (gbc::%studio-widget app :inspector-tabs)))
@@ -430,14 +448,14 @@
           (check "Escape closes ROM picker cleanly"
                  (not (gbc:gbc-studio-picker-open-p app)))
 
-          ;; File Browser v2 open-in-gbc-studio handoff loads subgame.gb into active GBC Studio
+          ;; File Browser v2 open-in-gbc-studio handoff loads subgame.gb into active CHROMA Studio
           (let ((fb-pkg (find-package :generix.file-browser)))
             (when fb-pkg
               (let* ((intern-fn (find-symbol "INTERN-FS-ENTRY" fb-pkg))
                      (rom-p-fn (find-symbol "ROM-FILE-ENTRY-P" fb-pkg))
                      (open-fn (find-symbol "OPEN-ROM-ENTRY" fb-pkg))
                      (entry (and intern-fn (funcall intern-fn rom-b))))
-                (check "File Browser v2 recognizes .gb ROM and loads it into active GBC Studio"
+                (check "File Browser v2 recognizes .gb ROM and loads it into active CHROMA Studio"
                        (and entry
                             (funcall rom-p-fn entry)
                             (progn (funcall open-fn entry) t)
@@ -573,16 +591,16 @@
                 (format *error-output* "~&[diag] 1 step=~D B, pollers=~S~%"
                         (- (sb-ext:get-bytes-consed) c0)
                         (mapcar #'car generix.session::*session-step-pollers*))))
-            (check (format nil "4096 idle session-step frames with GBC Studio open allocated ~D B" sess-bytes)
+            (check (format nil "4096 idle session-step frames with CHROMA Studio open allocated ~D B" sess-bytes)
                    (zerop sess-bytes))))
-        (check "Idle frames neither repaint nor re-lay out GBC Studio"
+        (check "Idle frames neither repaint nor re-lay out CHROMA Studio"
                (and (= paints (ui-paint-count root))
                     (= layouts (ui-layout-count root)))))
 
       ;; Window close detaches studio cleanly
       (invoke-command 'close-window (window-entry win))
       (pump s 3)
-      (check "Closing GBC Studio window removes it from *gbc-studios*"
+      (check "Closing CHROMA Studio window removes it from *gbc-studios*"
              (not (member app gbc:*gbc-studios*))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -590,10 +608,10 @@
 ;;; ---------------------------------------------------------------------------
 
 (ensure-directories-exist "build/")
-(with-checks ("Generix GBC Studio UI")
+(with-checks ("CHROMA Studio UI")
   (presentation-tests)
   (let ((capture (let ((v (uiop:getenv "GENERIX_GBC_CAPTURE")))
                    (and v (plusp (length v)) (not (string= v "0"))))))
     (call-with-gbc-session capture
       (lambda (s) (studio-desktop-tests s capture)))))
-(format t "~&Generix GBC Studio UI checks passed.~%")
+(format t "~&CHROMA Studio UI checks passed.~%")

@@ -6,9 +6,9 @@
 ;;;;
 ;;;; Verifies:
 ;;;;   1. CHROMA-DISCOVER-ROUTINES across vectors, entry, symbols & CDL targets
-;;;;      with side-by-side SM83 disassembly and CHROMA Layer 1 Lisp previews
+;;;;      with side-by-side SM83 disassembly and CHROMA Layer 1 previews
 ;;;;   2. CHROMA-ANNOTATE-SYMBOL creating/updating live GBC-SYMBOL-TABLE and feeding
-;;;;      custom routine names straight into Stage-2 lifted CHROMA Lisp source
+;;;;      custom routine names straight into Stage-2 lifted CHROMA source
 ;;;;   3. CHROMA-VERIFY-LIFT-ROUNDTRIP proving bit-for-bit EQUALP on CHROMA-DEMO &
 ;;;;      CHROMA-QUEST (mock & live SameBoy) while preserving *ACTIVE-CHROMA-PROGRAM*
 ;;;;      and *CURRENT-PROGRAM*

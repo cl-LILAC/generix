@@ -1,4 +1,4 @@
-;;;; Package definition for Generix GBC Studio (Game Boy Color Emulator & Dev IDE).
+;;;; Package definition for CHROMA Studio (Game Boy Color Emulator & Dev IDE).
 ;;;; Owned by the shared contract commit so all parallel tracks share stable exports.
 
 (defpackage #:generix.gbc-studio
@@ -152,7 +152,7 @@
    #:ui-gbc-ram-search-view
    #:register-gbc-power-debug-mcp-tools #:unregister-gbc-power-debug-mcp-tools
 
-   ;; Wave 5 Unified CHROMA Branding & Always-Split IDE Deck aliases (studio-ui.lisp)
+   ;; Wave 5 Unified CHROMA Studio Branding & Always-Split IDE Deck aliases (studio-ui.lisp)
    #:open-chroma #:studio-deck #:gbc-studio-select-deck
 
    ;; Wave 6 HACK Deck & Embedded Workbench Editor helpers (studio-ui.lisp)

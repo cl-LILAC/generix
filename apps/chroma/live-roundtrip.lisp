@@ -8,7 +8,7 @@
 ;;;;   - CHROMA-EDITOR-PROVENANCE        (cached ROM provenance plist)
 ;;;;   - CHROMA-REVERT-EDITOR-VRAM       (restores snapshot into editor + live VRAM/PAL, 0 reset)
 ;;;;   - CHROMA-COMMIT-EDITOR-TO-PATCH   (commits edited SPR/PAL to ROM patch ledger if matched)
-;;;;   - CHROMA-EMIT-EDITOR-TO-CODE      (exports CHROMA Lisp & sends to HACK -> CODE)
+;;;;   - CHROMA-EMIT-EDITOR-TO-CODE      (exports CHROMA & sends to HACK -> CODE)
 ;;;;   - CHROMA-HANDOFF-EDITOR-TO-AGENT  (builds edit-intent packet -> HACK -> CODE + clipboard)
 ;;;;   - UI-CHROMA-COMMIT-BAR            (single-row Motif bar with 4 actions, 0 B idle render)
 
@@ -555,8 +555,8 @@ ZERO emulator reset. Returns T if reverted, NIL if no snapshot."
              (list :ok nil :reason :not-found-in-rom)))))))
 
 (defun chroma-emit-editor-to-code (editor &key app machine)
-  "Export CHROMA Lisp source for EDITOR and pipe it into HACK -> CODE via
-GBC:GBC-STUDIO-SEND-TO-CODE when APP is provided. Returns the CHROMA Lisp string."
+  "Export CHROMA source for EDITOR and pipe it into HACK -> CODE via
+GBC:GBC-STUDIO-SEND-TO-CODE when APP is provided. Returns the CHROMA string."
   (declare (ignore machine))
   (let ((code (etypecase editor
                 (ui-chroma-metasprite-editor (export-metasprite-lisp editor))

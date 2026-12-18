@@ -82,7 +82,7 @@ into a (simple-array (unsigned-byte 8) (*)) ROM vector WITHOUT clobbering
        (if (member ext '("gb" "gbc") :test #'string=)
            (%ls-read-file-octets chroma-source)
            (%ls-compile-chroma-source-isolated (%ls-read-file-string chroma-source)))))
-    ;; String (either CHROMA Lisp source text or an existing file path)
+    ;; String (either CHROMA source text or an existing file path)
     ((stringp chroma-source)
      (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) chroma-source)))
        (when (and (plusp (length trimmed))
@@ -851,14 +851,14 @@ is not loaded in the image."
 
     (gbc:register-gbc-mcp-tool
      "chroma_verify_lift"
-     "Lift the active ROM to CHROMA Layer 1 Lisp (Stage 1 or Stage 2), re-assemble in isolation, verify bit-for-bit byte equality, and optionally run a lockstep emulation diff."
+     "Lift the active ROM to CHROMA Layer 1 (Stage 1 or Stage 2), re-assemble in isolation, verify bit-for-bit byte equality, and optionally run a lockstep emulation diff."
      (%ls-schema-obj
       (%ls-jobj "stage" (%ls-jobj "type" "integer" "enum" (%ls-jarr 1 2) "default" 2
                                   "description" "CDL lifter stage: 1 (deterministic raw) or 2 (symbolic hardware I/O & routines).")
                 "lockstep_frames" (%ls-jobj "type" "integer" "minimum" 0 "maximum" 600 "default" 0
                                             "description" "Optional frame count (>0) to also run a lockstep execution diff against the live ROM.")
                 "include_source" (%ls-jobj "type" "boolean" "default" :false
-                                           "description" "When true, include the lifted CHROMA Lisp source text in the response.")))
+                                           "description" "When true, include the lifted CHROMA source text in the response.")))
      #'%mcp-chroma-verify-lift))
   *%chroma-hack-mcp-tool-names*)
 

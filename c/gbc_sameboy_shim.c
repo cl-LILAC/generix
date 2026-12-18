@@ -2000,7 +2000,7 @@ int32_t gx_gbc_audio_start(gx_gbc_t *ctx)
     attr.fragsize  = (uint32_t)-1;
 
     int pa_err = 0;
-    void *stream = g_pa_simple_new(NULL, "Generix GBC Studio", 1 /* PA_STREAM_PLAYBACK */,
+    void *stream = g_pa_simple_new(NULL, "CHROMA Studio", 1 /* PA_STREAM_PLAYBACK */,
                                    NULL, "GBC Audio", &ss, NULL, &attr, &pa_err);
     if (!stream) {
         return -EIO;

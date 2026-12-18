@@ -1,4 +1,4 @@
-;;;; Linux evdev Gamepad FFI & 60 Hz Rewind Ring Buffer for Generix GBC Studio.
+;;;; Linux evdev Gamepad FFI & 60 Hz Rewind Ring Buffer for CHROMA Studio.
 ;;;;
 ;;;; 1. Lazily loads build/libgenerix_gamepad.so (ABI v1) via SB-ALIEN. Never
 ;;;;    signals at load time when the shared library or controller hardware is

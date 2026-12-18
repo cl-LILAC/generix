@@ -1,4 +1,4 @@
-;;;; Emulator Power Debugger for Generix GBC Studio (Wave 4 Track 4).
+;;;; Emulator Power Debugger for CHROMA Studio (Wave 4 Track 4).
 ;;;;
 ;;;; Provides:
 ;;;;   1. PPU Layer Visibility Toggles (BG / OBJ / Window) over SameBoy's
@@ -357,7 +357,7 @@ Returns a list of plists `(:address A :label L :width W :value V)`."
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *gbc-fast-forward-rates* #(1 2 4)
-  "Supported GBC Studio fast-forward step multipliers.")
+  "Supported CHROMA Studio fast-forward step multipliers.")
 
 (defvar *%machine-ff-rates*
   (make-hash-table :test #'eq :weakness :key)

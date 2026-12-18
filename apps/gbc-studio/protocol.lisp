@@ -203,7 +203,7 @@
 
 (define-protocol gbc-machine-protocol
   "Hardware-abstraction seam between a Game Boy Color emulator backend
-(libsameboy shim, pure-CL backend, or headless mock) and Generix GBC Studio."
+(libsameboy shim, pure-CL backend, or headless mock) and CHROMA Studio."
   (:generic gbc-close (machine) "Release native resources held by MACHINE.")
   (:generic gbc-open-p (machine) "Return true when MACHINE is active and usable.")
   (:generic gbc-load-rom (machine path) "Load a .gb/.gbc cartridge file from PATH.")

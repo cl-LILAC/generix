@@ -121,7 +121,7 @@ or GBC:*ACTIVE-GBC-STUDIO*."
    (last-result  :initform nil       :accessor %code-editor-last-result)
    (last-status  :initform ""        :accessor %code-editor-last-status))
   (:default-initargs :gap 4 :padding 4 :weight 1 :min-w 360 :min-h 240)
-  (:documentation "Embedded Workbench CHROMA Lisp editor (UI-VSTACK) with live
+  (:documentation "Embedded Workbench CHROMA editor (UI-VSTACK) with live
 EVAL FORM hot-patching, full BUILD & RUN compilation, Stage-2 ROM lifting, and 0 B idle cost."))
 
 (defun code-editor-buffer (ed)
@@ -296,7 +296,7 @@ and invalidate the editor view. Returns the new EDITOR-BUFFER."
 
 (defun code-editor-lift-active-rom (ed &key (stage 2))
   "Lift the attached/active machine's ROM via GBC:LIFT-ROM-TO-CHROMA (STAGE 1 or 2)
-directly into ED's embedded editor buffer. Returns the lifted CHROMA Lisp string."
+directly into ED's embedded editor buffer. Returns the lifted CHROMA string."
   (check-type ed ui-chroma-code-editor)
   (let ((m (%code-editor-resolve-machine ed)))
     (unless m
@@ -482,7 +482,7 @@ attached/active machine. Updates the status strip and returns the result plist (
         res))))
 
 (defun code-editor-build-and-run (ed)
-  "Evaluate the full CHROMA Lisp buffer in ED in package #:GENERIX.CHROMA:
+  "Evaluate the full CHROMA buffer in ED in package #:GENERIX.CHROMA:
 compiles any (DEFCHROMA-PROGRAM ...) and loads it into the attached/active
 GBC machine via CHROMA-COMPILE-AND-LOAD (or falls back to
 CHROMA-WORKBENCH-EVAL-AND-PATCH for standalone patch buffers).

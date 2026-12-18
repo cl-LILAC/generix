@@ -1,5 +1,5 @@
 /*
- * Generix GBC Studio Linux evdev Gamepad Library (ABI v1)
+ * CHROMA Studio Linux evdev Gamepad Library (ABI v1)
  *
  * Pure C11, zero external dependencies (Linux <linux/input.h> evdev only).
  * Scans /dev/input/event* non-blockingly for connected gamepads and produces

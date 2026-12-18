@@ -1,4 +1,4 @@
-;;;; Native Generix GBC Studio UI, Custom Motif Widgets & Genera Presentations.
+;;;; Native CHROMA Studio UI, Custom Motif Widgets & Genera Presentations.
 ;;;;
 ;;;; Loads cleanly on top of generix/core + apps/gbc-studio/package.lisp +
 ;;;; apps/gbc-studio/protocol.lisp. Optional Track 2 (symbols/disasm) and
@@ -26,10 +26,10 @@
     ("GB"       . "~/syncthing/roms/gb/")
     ("BUILD"    . "build/")
     ("HOME"     . "~/"))
-  "Quick-place (LABEL . DIRECTORY) pairs offered in the GBC Studio ROM picker.")
+  "Quick-place (LABEL . DIRECTORY) pairs offered in the CHROMA Studio ROM picker.")
 
 (defparameter *studio-view-modes* #(:debug :play :blinkenlights)
-  "Ordered GBC Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
+  "Ordered CHROMA Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
 (defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl :diff)
   "Ordered LAB inspector tab keywords matching the 8-tab UI-TAB-VIEW.")
@@ -38,13 +38,13 @@
   "Display titles for the 8 LAB inspector tabs.")
 
 (defparameter *studio-make-tabs* #(:cart :spr :pal :map :sfx :uge :data)
-  "Ordered MAKE toolkit tab keywords matching the 7-tab CHROMA maker deck.")
+  "Ordered MAKE toolkit tab keywords matching the 7-tab CHROMA Studio maker deck.")
 
 (defparameter *studio-make-tab-titles* '("CART" "SPR" "PAL" "MAP/UI" "SFX" ".UGE" "DATA")
   "Display titles for the 7 MAKE toolkit tabs.")
 
 (defparameter *studio-hack-tabs* #(:code :lift :patch :diff)
-  "Ordered HACK ROM-hacking & disassembly tab keywords matching the 4-tab CHROMA hack deck.")
+  "Ordered HACK ROM-hacking & disassembly tab keywords matching the 4-tab CHROMA Studio hack deck.")
 
 (defparameter *studio-hack-tab-titles* '("CODE" "LIFT" "PATCH" "DIFF")
   "Display titles for the 4 HACK ROM-hacking & disassembly tabs.")
@@ -476,7 +476,7 @@
    ;; Wave 7 Connected Studio shared patch ledger & per-ROM bookmarks
    (patch-ledger        :initform nil :accessor studio-patch-ledger)
    (bookmarks           :initform nil :accessor studio-bookmarks))
-  (:default-initargs :title "CHROMA"))
+  (:default-initargs :title "CHROMA Studio"))
 
 (declaim (ftype function %studio-sync %studio-select-object %studio-toggle-bp-at-pc
                          %studio-toggle-bp-at-addr %studio-jump-memory
@@ -527,8 +527,8 @@
   (let* ((m (studio-machine app))
          (rom (and m (gbc-rom-title m))))
     (if (and rom (plusp (length rom)))
-        (format nil "CHROMA — ~A" rom)
-        "CHROMA")))
+        (format nil "CHROMA Studio — ~A" rom)
+        "CHROMA Studio")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Custom Widget 1: UI-GBC-SCREEN (160x144 LCD + Reticle + Joypad + Click)
@@ -789,7 +789,7 @@
     (otherwise nil)))
 
 (defun %studio-handle-shortcut (app ks mods)
-  "Handle global GBC Studio debugger/transport shortcuts (key press only). Return T if consumed."
+  "Handle global CHROMA Studio debugger/transport shortcuts (key press only). Return T if consumed."
   (cond
     ((and (gbc-studio-picker-open-p app) (= ks #xFF1B)) ; Escape closes ROM picker
      (gbc-studio-close-rom-picker app) t)
@@ -2182,7 +2182,7 @@ When SELECT is true (default), selects the hit live object on APP."
   "Switch the Always-Split IDE Deck right pane between :LAB (7 hardware debugger tabs),
 :MAKE (6 CHROMA creation tabs), and :HACK (4 ROM-hacking, disassembly & embedded CHROMA editor tabs)."
   (unless (member deck '(:lab :make :hack))
-    (error "Unknown CHROMA IDE deck: ~S (expected :LAB, :MAKE, or :HACK)" deck))
+    (error "Unknown CHROMA Studio deck: ~S (expected :LAB, :MAKE, or :HACK)" deck))
   (setf (studio-deck app) deck)
   (let ((tabs (%studio-widget app :inspector-tabs))
         (mtabs (%studio-widget app :maker-tabs))
@@ -2205,10 +2205,10 @@ When SELECT is true (default), selects the hit live object on APP."
   "Select a MAKE deck tab (:SPR :PAL :MAP :SFX :UGE :DATA or index 0..5) and reveal the MAKE deck."
   (let* ((idx (etypecase tab
                 (keyword (or (position tab *studio-make-tabs*)
-                             (error "Unknown CHROMA MAKE tab: ~S" tab)))
+                             (error "Unknown CHROMA Studio MAKE tab: ~S" tab)))
                 (integer (if (<= 0 tab (1- (length *studio-make-tabs*)))
                              tab
-                             (error "CHROMA MAKE tab index out of range: ~D" tab)))))
+                             (error "CHROMA Studio MAKE tab index out of range: ~D" tab)))))
          (kw (aref *studio-make-tabs* idx))
          (mtabs (%studio-widget app :maker-tabs)))
     (setf (%studio-active-make-tab app) kw)
@@ -2383,10 +2383,10 @@ When SELECT is true (default), selects the hit live object on APP."
   "Select a HACK deck tab (:CODE :LIFT :PATCH :DIFF or index 0..3) and reveal the HACK deck."
   (let* ((idx (etypecase tab
                 (keyword (or (position tab *studio-hack-tabs*)
-                             (error "Unknown CHROMA HACK tab: ~S" tab)))
+                             (error "Unknown CHROMA Studio HACK tab: ~S" tab)))
                 (integer (if (<= 0 tab (1- (length *studio-hack-tabs*)))
                              tab
-                             (error "CHROMA HACK tab index out of range: ~D" tab)))))
+                             (error "CHROMA Studio HACK tab index out of range: ~D" tab)))))
          (kw (aref *studio-hack-tabs* idx))
          (htabs (%studio-widget app :hack-tabs)))
     (setf (%studio-active-hack-tab app) kw)
@@ -2412,10 +2412,10 @@ When SELECT is true (default), selects the hit live object on APP."
   t)
 
 (defun gbc-studio-set-view-mode (app mode)
-  "Switch CHROMA view mode between :DEBUG (Always-Split LAB/MAKE/HACK deck), :PLAY (expanded full-window LCD),
+  "Switch CHROMA Studio view mode between :DEBUG (Always-Split LAB/MAKE/HACK deck), :PLAY (expanded full-window LCD),
 and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
   (unless (find mode *studio-view-modes*)
-    (error "Unknown CHROMA view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
+    (error "Unknown CHROMA Studio view mode: ~S (expected :DEBUG, :PLAY, or :BLINKENLIGHTS)" mode))
   (let* ((old (studio-view-mode app))
          (split (%studio-widget app :main-split))
          (deck-bar (%studio-widget app :deck-bar))
@@ -2495,7 +2495,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
     mode))
 
 (defun gbc-studio-cycle-view-mode (app)
-  "Cycle GBC Studio view mode: :DEBUG -> :PLAY -> :BLINKENLIGHTS -> :DEBUG."
+  "Cycle CHROMA Studio view mode: :DEBUG -> :PLAY -> :BLINKENLIGHTS -> :DEBUG."
   (let* ((idx (or (position (studio-view-mode app) *studio-view-modes*) 0))
          (next (aref *studio-view-modes* (mod (1+ idx) (length *studio-view-modes*)))))
     (gbc-studio-set-view-mode app next)))
@@ -2615,7 +2615,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
     next))
 
 (defun %studio-open-visual-editors ()
-  "Open CHROMA Visual Studio if GENERIX.CHROMA is loaded."
+  "Open CHROMA Asset Editors if GENERIX.CHROMA is loaded."
   (let* ((pkg (find-package :generix.chroma))
          (fn (and pkg (find-symbol "OPEN-CHROMA-VISUAL-STUDIO" pkg))))
     (when (and fn (fboundp fn))
@@ -2692,10 +2692,10 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
   "Select inspector TAB (:CPU :VRAM :OAM :MEMORY :BREAKS or index 0..4) on APP."
   (let* ((idx (etypecase tab
                 (keyword (or (position tab *studio-tabs*)
-                             (error "Unknown GBC Studio tab: ~S" tab)))
+                             (error "Unknown CHROMA Studio tab: ~S" tab)))
                 (integer (if (<= 0 tab (1- (length *studio-tabs*)))
                              tab
-                             (error "GBC Studio tab index out of range: ~D" tab)))))
+                             (error "CHROMA Studio tab index out of range: ~D" tab)))))
          (kw (aref *studio-tabs* idx))
          (tabs (%studio-widget app :inspector-tabs)))
     (setf (studio-active-tab app) kw)
@@ -2928,9 +2928,9 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
   (let ((pkg (find-package :generix.chroma)))
     (when pkg
       (let ((compile-fn (find-symbol "CHROMA-COMPILE-AND-LOAD" pkg))
-            (candidates '(("CHROMA-QUEST"       "CHROMA Quest (Layer 3 Pure-Lisp 2-Room Adventure)")
+            (candidates '(("CHROMA-QUEST"       "CHROMA Quest (Layer 3 Two-Room Adventure)")
                           ("CHROMA-SLIME-ARENA" "Slime Arena (CHROMA Layer 2 GOAL Mini-Game)")
-                          ("CHROMA-DEMO"        "CHROMA Demo (Layer 1 Pure-Lisp CGB Demo)"))))
+                          ("CHROMA-DEMO"        "CHROMA Demo (Layer 1 CGB Demo)"))))
         (when (and compile-fn (fboundp compile-fn))
           (loop for (sym-name desc) in candidates
                 for sym = (find-symbol sym-name pkg)
@@ -2940,7 +2940,7 @@ Returns a plist (:TITLE :CGB-MODE :MBC :ROM-KIB :RAM-KIB :HEADER-OK-P :FILE-BYTE
                                 :name desc
                                 :type "CHROMA"
                                 :size "LIVE"
-                                :sym-note "LISP")))))))
+                                :sym-note "AUTO")))))))
 
 (defun %picker-file-size (path)
   "Return file size in bytes using stat(2) without opening the file."
@@ -3345,7 +3345,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
         (%studio-sync app :force stopped)))))
 
 (defun gbc-studio-tick (&optional ticks)
-  "Advance any running CHROMA / GBC Studio instances. Allocates 0 bytes when all studios are paused/idle."
+  "Advance any running CHROMA Studio instances. Allocates 0 bytes when all studios are paused/idle."
   (declare (optimize (speed 3) (safety 1)))
   (let ((studios *gbc-studios*))
     (when studios
@@ -3924,7 +3924,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
             (ui-handle-key screen kc ks mods state))))))
 
 (defun %machine-retained-externally-p (m)
-  "True when M is still referenced by another open GBC Studio or a running MCP server."
+  "True when M is still referenced by another open CHROMA Studio or a running MCP server."
   (or (some (lambda (other) (eq m (studio-machine other))) *gbc-studios*)
       (let ((srv (and (boundp '*gbc-mcp-server*) (symbol-value '*gbc-mcp-server*))))
         (and srv
@@ -3965,12 +3965,12 @@ already-selected ROM row, or clicking any directory), loads or enters it."
 ;;; 13. Application Registration, Command & Launch Helper
 ;;; ---------------------------------------------------------------------------
 
-(define-application gbc-studio (:title "CHROMA" :default-activity :dev)
-  "CHROMA: Unified Game Boy Color creation toolkit, hardware emulator, debugger, and live presentation IDE."
+(define-application gbc-studio (:title "CHROMA Studio" :default-activity :dev)
+  "Create, play and debug Game Boy Color games in CHROMA Studio."
   (make-instance 'gbc-studio-app))
 
 (define-command open-gbc-studio ((object presentation-object)) ()
-  "Open CHROMA (Game Boy Color Toolkit & Hardware Lab) in the current Activity."
+  "Open CHROMA Studio to play and debug Game Boy Color games in the current Activity."
   (declare (ignore object))
   (let ((session generix.session:*active-session*))
     (if session
@@ -3982,11 +3982,11 @@ already-selected ROM row, or clicking any directory), loads or enters it."
         (make-instance 'gbc-studio-app))))
 
 (define-command open-chroma ((object presentation-object)) ()
-  "Open CHROMA (Game Boy Color Toolkit & Hardware Lab) in the current Activity."
+  "Open CHROMA Studio to play and debug Game Boy Color games in the current Activity."
   (invoke-command 'open-gbc-studio object))
 
 (defun launch-gbc-studio-with-rom (rom-path &key sym-path (backend :auto) (model :cgb-e))
-  "Open a GBC Studio window (or standalone app if headless) with ROM-PATH loaded.
+  "Open a CHROMA Studio window (or standalone app if headless) with ROM-PATH loaded.
 Returns (VALUES WINDOW APP)."
   (let* ((machine (make-gbc-machine :model model :backend backend))
          (app (make-instance 'gbc-studio-app :machine machine :owns-machine-p t))

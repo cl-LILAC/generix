@@ -1,5 +1,5 @@
 /*
- * Generix GBC Studio Linux evdev Gamepad Implementation (ABI v1)
+ * CHROMA Studio Linux evdev Gamepad Implementation (ABI v1)
  *
  * Compiles cleanly with:
  *   cc -std=c11 -O2 -fPIC -Wall -Wextra -Werror -shared c/gbc_gamepad.c -o build/libgenerix_gamepad.so

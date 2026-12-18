@@ -225,7 +225,7 @@
 
       ;; 4. Routine -> HACK -> CODE promotion
       (let ((code (chroma-promote-routine-to-code app #x0150 :bank 0 :max-insns 12 :label "InitScore")))
-        (run-check "chroma-promote-routine-to-code lifts routine to CHROMA Lisp & switches to HACK -> :code"
+        (run-check "chroma-promote-routine-to-code lifts routine to CHROMA & switches to HACK -> :code"
           (and (stringp code)
                (not (null (search "(defproc InitScore" code)))
                (not (null (search "#x0150" code)))

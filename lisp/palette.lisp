@@ -427,6 +427,9 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
   ;; Prefer the app's opening command: it knows about singleton windows,
   ;; workspace membership, and app-specific initialization.
   (let* ((name (application-name descriptor))
+         ;; The two CHROMA apps keep historical registry keys for callers.
+         ;; Show their public names in both launchers, including multiword queries.
+         (use-title (member (symbol-name name) '("GBC-STUDIO" "CHROMA-VISUAL-STUDIO") :test #'string=))
          (opener (or (cdr (assoc (symbol-name name)
                                  '(("LISP-WORKBENCH" . "OPEN-WORKBENCH") ("WM-SETTINGS" . "OPEN-SETTINGS")
                                    ("DOCUMENT-EXAMINER" . "LAUNCH-DOCS-WINDOW") ("LISP-EDITOR" . "OPEN-EDITOR")
@@ -438,8 +441,13 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                      (format nil "OPEN-~A" name)))
          (cmd (find opener (list-commands) :key (lambda (c) (symbol-name (command-name c))) :test #'string=)))
     (make-palette-item
-     :kind :app :label (if command-palette-p (format nil "launch ~(~A~)" name) (application-title descriptor))
-     :detail (if command-palette-p (application-title descriptor) (format nil "Generix  ~A  ~A" name opener))
+     :kind :app
+     :label (cond ((not command-palette-p) (application-title descriptor))
+                  (use-title (format nil "launch ~A" (application-title descriptor)))
+                  (t (format nil "launch ~(~A~)" name)))
+     :detail (cond (use-title (application-documentation descriptor))
+                   (command-palette-p (application-title descriptor))
+                   (t (format nil "Generix  ~A  ~A" name opener)))
      :object descriptor
      :action-fn (lambda ()
                   (if cmd (invoke-command (command-name cmd) nil)

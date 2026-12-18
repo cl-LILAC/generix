@@ -1,4 +1,4 @@
-;;;; Symbol Table Loaders & Address Resolution for Generix GBC Studio.
+;;;; Symbol Table Loaders & Address Resolution for CHROMA Studio.
 ;;;;
 ;;;; Supports all three major Game Boy / Game Boy Color homebrew toolchains:
 ;;;;   - RGBDS / No$gmb `.sym`

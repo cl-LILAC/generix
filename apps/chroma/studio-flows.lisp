@@ -91,7 +91,7 @@
   tab)
 
 (defun %sf-send-to-code (app text &key (name "*chroma*"))
-  "Send CHROMA Lisp TEXT into APP's HACK -> CODE embedded editor when available."
+  "Send CHROMA TEXT into APP's HACK -> CODE embedded editor when available."
   (when (and app (not (typep app 'gbc:gbc-machine))
              (fboundp 'gbc:gbc-studio-send-to-code))
     (ignore-errors (funcall 'gbc:gbc-studio-send-to-code app text :name name)))
@@ -304,7 +304,7 @@ Returns (VALUES byte-size sm83-lines chroma-lines)."
 
 (defun chroma-promote-routine-to-code (app address &key (bank -1) (max-insns 24) label)
   "Disassemble/lift up to MAX-INSNS instructions at (ADDRESS, BANK) into clean
-CHROMA Layer 1 Lisp text, send it to HACK -> CODE via GBC:GBC-STUDIO-SEND-TO-CODE,
+CHROMA Layer 1 text, send it to HACK -> CODE via GBC:GBC-STUDIO-SEND-TO-CODE,
 and return the generated string."
   (let* ((addr (logand address #xFFFF))
          (m (%sf-app-machine app))

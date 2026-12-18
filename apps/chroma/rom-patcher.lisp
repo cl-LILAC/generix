@@ -12,7 +12,7 @@
 ;;;;   3. Standard IPS codec: `encode-ips-patch` (with RLE compression for long runs
 ;;;;      and `#x454F46` "EOF" offset guard), `decode-ips-patch` (normal + RLE),
 ;;;;      and `write-ips-patch-file`.
-;;;;   4. `export-patch-ledger-chroma` — generates clean, readable CHROMA Lisp code
+;;;;   4. `export-patch-ledger-chroma` — generates clean, readable CHROMA code
 ;;;;      replaying every enabled patch in a ledger.
 ;;;;   5. `ui-chroma-rom-patcher` — Motif quick-hack workbench (NOP 1B, NOP 3B, RET,
 ;;;;      LD A,$63, REVERT ALL, EXPORT IPS, SEND->CODE, clickable live patch ledger
@@ -236,7 +236,7 @@ SPEC may be:
    (next-id  :initform 1                      :accessor %ledger-next-id)
    (entries  :initform nil                    :accessor %ledger-entries)
    (revision :initform 0                      :accessor %ledger-revision))
-  (:documentation "Tracks revertible live ROM and bus patches for Generix GBC Studio."))
+  (:documentation "Tracks revertible live ROM and bus patches for CHROMA Studio."))
 
 (defmethod print-object ((ledger chroma-patch-ledger) stream)
   (print-unreadable-object (ledger stream :type t)
@@ -554,11 +554,11 @@ and return (VALUES pathname byte-count)."
     (values p (length octets))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. CHROMA Lisp Exporter (`export-patch-ledger-chroma`)
+;;; 4. CHROMA Exporter (`export-patch-ledger-chroma`)
 ;;; ---------------------------------------------------------------------------
 
 (defun export-patch-ledger-chroma (ledger)
-  "Generate clean, readable CHROMA Lisp code replaying every enabled patch in LEDGER."
+  "Generate clean, readable CHROMA code replaying every enabled patch in LEDGER."
   (let* ((entries (if (typep ledger 'chroma-patch-ledger)
                       (patch-ledger-entries ledger)
                       ledger))

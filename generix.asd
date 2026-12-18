@@ -218,7 +218,7 @@
                  (:file "hardware-rack")))))
 
 (asdf:defsystem "generix/gbc-studio"
-  :description "Native Game Boy Color emulator, debugger, VRAM/OAM inspector, and agent MCP studio over libsameboy"
+  :description "CHROMA Studio for Game Boy Color emulation, debugging, VRAM/OAM inspection and MCP control with libsameboy"
   :version "0.1.0"
   :depends-on ("generix/base" "generix/agentic")
   :components

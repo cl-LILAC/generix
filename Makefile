@@ -32,7 +32,7 @@ CL_SIDE2_DETECTED_DIR := $(patsubst %/cl-side2.asd,%,$(firstword $(wildcard $(CU
 CL_SIDE2_DIR ?= $(CL_SIDE2_DETECTED_DIR)
 
 # Optional Game Boy Color emulator shim (libsameboy).
-# Hosts without a built SameBoy checkout skip it cleanly; Generix GBC Studio
+# Hosts without a built SameBoy checkout skip it cleanly; CHROMA Studio
 # still loads with its headless mock backend.
 SAMEBOY_DIR ?= $(HOME)/Repos/SameBoy
 GBC_SO      := $(BUILD_DIR)/libgenerix_gbc.so

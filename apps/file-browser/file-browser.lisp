@@ -74,7 +74,7 @@
               t))))
 
 (defun open-rom-entry (entry)
-  "Open or load a .gb/.gbc ROM entry in GBC Studio (reusing an open Studio when live)."
+  "Open or load a .gb/.gbc ROM entry in CHROMA Studio (reusing an open Studio when live)."
   (let* ((pkg (find-package :generix.gbc-studio))
          (launch-fn (and pkg (find-symbol "LAUNCH-GBC-STUDIO-WITH-ROM" pkg)))
          (load-fn (and pkg (find-symbol "GBC-STUDIO-LOAD-ROM" pkg)))
@@ -98,7 +98,7 @@
       (t nil))))
 
 (define-command open-in-gbc-studio ((entry fs-entry)) ()
-  "Open this Game Boy / Game Boy Color ROM in GBC Studio."
+  "Open in CHROMA Studio to play this Game Boy or Game Boy Color ROM."
   (check-type entry fs-entry)
   (open-rom-entry entry))
 
@@ -122,13 +122,13 @@
                                 :surface :pill
                                 :color-role (if (getf hdr :header-ok-p) :ok :err)
                                 :hint "Game Boy cartridge header checksum")
-                              (ui-lbl "Press Enter to open in GBC Studio"
+                              (ui-lbl "Press Enter to open in CHROMA Studio"
                                       :font :mono-small :color-role :muted :shrink-p t :weight 1)))))
         (list (make-instance 'ui-section-card
                 :title "Game Boy / GBC ROM"
                 :well-body-p t
                 :children
-                (list (ui-lbl "Press Enter to open in GBC Studio"
+                (list (ui-lbl "Press Enter to open in CHROMA Studio"
                               :font :mono-small :color-role :muted :shrink-p t)))))))
 
 (defun copy-path-to-clipboard (path)
@@ -647,8 +647,8 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                       (loop for (lbl command) in (entry-commands entry)
                             collect (preview-action app entry lbl command))
                       (when (rom-file-entry-p entry)
-                        (list (entry-btn "GBC Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry))
-                                         entry :primary t :hint "Load ROM in GBC Studio")))
+                        (list (entry-btn "CHROMA Studio" (lambda (n) (declare (ignore n)) (open-rom-entry entry))
+                                         entry :primary t :hint "Load ROM in CHROMA Studio")))
                       (list (entry-btn "Inspect"
                                        (lambda (n)
                                          (invoke-command 'open-inspector nil)

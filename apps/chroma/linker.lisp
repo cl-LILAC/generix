@@ -698,7 +698,7 @@ Returns (VALUES byte-vector encoded-length)."
           +header-meta-end+))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. Symbol Text, GBC Studio Symbol Table & Bank Usage Report
+;;; 5. Symbol Text, CHROMA Studio Symbol Table & Bank Usage Report
 ;;; ---------------------------------------------------------------------------
 
 (defun %build-sym-text (program)
@@ -786,7 +786,7 @@ Returns (VALUES byte-vector encoded-length)."
 
 (defun assemble-program (program)
   "Run the complete two-pass CHROMA linker & MBC5 bank packer on PROGRAM.
-Populates ROM octets, cartridge header & checksums, `.sym` text, live GBC Studio
+Populates ROM octets, cartridge header & checksums, `.sym` text, live CHROMA Studio
 symbol table, bank usage report, placements, and compile time. Returns PROGRAM."
   (let ((t0 (get-internal-real-time)))
     (multiple-value-bind (banks user-entry-p max-romx-bank)

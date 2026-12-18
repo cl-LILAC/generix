@@ -3,7 +3,7 @@
 ;;;; Provides:
 ;;;;   - CHROMA-SFX-PATCH + MAKE-CHROMA-SFX-PATCH: 4-channel GBC APU patch model
 ;;;;   - SFX-PATCH->NR-REGS: exact 5-byte hardware register encoder (CH1..CH4)
-;;;;   - EXPORT-SFX-LISP: valid parseable (DEF-SFX ...) CHROMA Lisp generator
+;;;;   - EXPORT-SFX-LISP: valid parseable (DEF-SFX ...) CHROMA generator
 ;;;;   - AUDITION-SFX-PATCH: direct real-hardware APU audition on SameBoy or mock
 ;;;;     (auto-booting a cached minimal SFX host ROM when no ROM is loaded)
 ;;;;   - UI-CHROMA-SFX-LAB: native Motif 4-ch SFX Lab widget (presets, sliders,
@@ -197,7 +197,7 @@ bytes (R0 R1 R2 R3 R4) corresponding to:
 
 (defun export-sfx-lisp (patch-or-lab)
   "Export a CHROMA-SFX-PATCH (or UI-CHROMA-SFX-LAB) as a valid, parseable
-CHROMA (DEF-SFX ...) Lisp source string whose compiled bytes match SFX-PATCH->NR-REGS."
+CHROMA (DEF-SFX ...) source string whose compiled bytes match SFX-PATCH->NR-REGS."
   (let* ((patch (etypecase patch-or-lab
                   (chroma-sfx-patch patch-or-lab)
                   (ui-chroma-sfx-lab (sfx-lab-patch patch-or-lab))))
@@ -761,7 +761,7 @@ Bit i = CH(i+1) Right, Bit (i+4) = CH(i+1) Left."
       (t nil))))
 
 (defun uge-deck-audition-slot (deck index-or-name &key machine)
-  "Compile and audition slot INDEX-OR-NAME in GBC Studio via AUDITION-UGE-IN-STUDIO,
+  "Compile and audition slot INDEX-OR-NAME in CHROMA Studio via AUDITION-UGE-IN-STUDIO,
 preserving DECK's live CH1..CH4 NR51 mute/solo mask. Returns (values program song-asset)."
   (check-type deck ui-chroma-uge-deck)
   (let ((slot (%uge-deck-find-slot deck index-or-name)))

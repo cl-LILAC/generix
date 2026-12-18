@@ -1,4 +1,4 @@
-;;;; SameBoy Foreign Backend (SB-ALIEN) for Generix GBC Studio.
+;;;; SameBoy Foreign Backend (SB-ALIEN) for CHROMA Studio.
 ;;;;
 ;;;; Lazily loads build/libgenerix_gbc.so (ABI v1) and implements every generic
 ;;;; of GBC-MACHINE-PROTOCOL on SAMEBOY-MACHINE. Never errors at load time if

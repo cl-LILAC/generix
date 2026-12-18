@@ -1,11 +1,11 @@
 ;;;; Stage-1 Deterministic CDL-Guided ROM -> CHROMA Layer 1 Disassembler,
-;;;; Lockstep Differential Verifier, and CDL MCP Tools for Generix GBC Studio.
+;;;; Lockstep Differential Verifier, and CDL MCP Tools for CHROMA Studio.
 ;;;;
 ;;;; Wave 3 Track 3:
 ;;;;   - FFI wrappers for SameBoy's per-ROM-byte Code/Data Logger (CDL) +
 ;;;;     lightweight fallback for MOCK-GBC-MACHINE.
 ;;;;   - Deterministic Stage-1 lifter (LIFT-ROM-TO-CHROMA / WRITE-LIFTED-CHROMA-FILE)
-;;;;     that emits a valid, self-contained CHROMA Layer 1 Lisp `defchroma-program`
+;;;;     that emits a valid, self-contained CHROMA Layer 1 `defchroma-program`
 ;;;;     whose fixed-address sections re-assemble BIT-FOR-BIT identically to the
 ;;;;     original ROM bytes.
 ;;;;   - GBC-LOCKSTEP-DIFF for differential verification of original vs lifted/
@@ -314,7 +314,7 @@ Returns a plist:
     (values title cgb-mode mbc ram-size)))
 
 (defun %sanitize-chroma-ident (raw &key (default "lifted-rom") (for-label nil))
-  "Sanitize RAW into a safe CHROMA Lisp symbol name that never collides with CL/CHROMA bindings."
+  "Sanitize RAW into a safe CHROMA symbol name that never collides with CL/CHROMA bindings."
   (let* ((s (string-trim '(#\Space #\Tab #\Return #\Newline)
                          (if (symbolp raw) (symbol-name raw) (or raw ""))))
          (out (with-output-to-string (buf)
@@ -1091,7 +1091,7 @@ static CALL/JP/JR targets that land on lifted instruction starts."
 
 (defun lift-rom-to-chroma-stage2 (rom-octets cdl-flags &key program-name symbol-table)
   "Stage-2 Symbolic CDL Lifter: lifts ROM-OCTETS using CDL-FLAGS into a valid,
-self-contained CHROMA Layer 1 Lisp `defchroma-program` with:
+self-contained CHROMA Layer 1 `defchroma-program` with:
   - Hardware I/O register constants (+rLCDC+, +rLY+, +rJOYP+/rP1, +rIF+, +rIE+,
     +rNR10+..+rNR52+, +rBCPS+/+rBCPD+, +rOCPS+/+rOCPD+, +rVBK+, +rSVBK+, ...)
   - Semantic interrupt/vector/entry/routine/local labels (`rst_00..38`,
@@ -1121,7 +1121,7 @@ ROM-OCTETS bit-for-bit identically (`equalp`)."
         (multiple-value-bind (chunks label-coords)
             (%plan-lifted-chunks-stage2 rom flags symbol-table)
           (with-output-to-string (out)
-            (format out ";;;; Lifted by Generix GBC Studio Stage-2 Symbolic CDL Lifter~%")
+            (format out ";;;; Lifted by CHROMA Studio Stage-2 Symbolic CDL Lifter~%")
             (format out ";;;; ROM: ~S (~D bytes, ~D banks) | CDL: ~D code, ~D data, ~D unknown (~,1F% covered)~%~%"
                     title rom-len (max 1 (ceiling rom-len #x4000))
                     (getf stats :code-bytes)
@@ -1216,7 +1216,7 @@ ROM-OCTETS bit-for-bit identically (`equalp`)."
 
 (defun lift-rom-to-chroma (rom-octets cdl-flags &key program-name symbol-table (stage 1))
   "Deterministically lift ROM-OCTETS using CDL-FLAGS into a valid, self-contained
-CHROMA Layer 1 Lisp `defchroma-program` source string.
+CHROMA Layer 1 `defchroma-program` source string.
 Pass `:stage 2` (or call LIFT-ROM-TO-CHROMA-STAGE2) for Stage-2 symbolic lifting
 with hardware I/O register constants, semantic labels, and palette/tile annotations.
 
@@ -1250,7 +1250,7 @@ original ROM bytes bit-for-bit identically."
         (multiple-value-bind (chunks label-coords)
             (%plan-lifted-chunks rom flags symbol-table)
           (with-output-to-string (out)
-            (format out ";;;; Lifted by Generix GBC Studio Stage-1 Deterministic CDL Lifter~%")
+            (format out ";;;; Lifted by CHROMA Studio Stage-1 Deterministic CDL Lifter~%")
             (format out ";;;; ROM: ~S (~D bytes, ~D banks) | CDL: ~D code, ~D data, ~D unknown (~,1F% covered)~%~%"
                     title rom-len (max 1 (ceiling rom-len #x4000))
                     (getf stats :code-bytes)
@@ -1939,7 +1939,7 @@ Returns a plist:
   (when (fboundp 'register-gbc-mcp-tool)
     (funcall 'register-gbc-mcp-tool
              "gbc_cdl_export_chroma"
-             "Lift the active ROM using collected Code/Data Logger (CDL) flags into a deterministic, bit-for-bit re-assemblable CHROMA Layer 1 Lisp program."
+             "Lift the active ROM using collected Code/Data Logger (CDL) flags into a deterministic, bit-for-bit re-assemblable CHROMA Layer 1 program."
              (%cdl-schema-obj
               (%cdl-jobj "output_path" (%cdl-jobj "type" "string"
                                                   "description" "Optional output path to write the lifted CHROMA .lisp file.")
@@ -1948,7 +1948,7 @@ Returns a plist:
                          "stage" (%cdl-jobj "type" "integer" "enum" (%cdl-jarr 1 2) "default" 1
                                             "description" "Lifter stage: 1 (deterministic raw) or 2 (symbolic hardware I/O & routines).")
                          "include_source" (%cdl-jobj "type" "boolean" "default" t
-                                                     "description" "Whether to include the lifted Lisp source text in the response.")))
+                                                     "description" "Whether to include the lifted CHROMA source text in the response.")))
              #'%tool-gbc-cdl-export-chroma)
     (funcall 'register-gbc-mcp-tool
              "gbc_lockstep_diff"

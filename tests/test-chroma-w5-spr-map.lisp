@@ -56,7 +56,7 @@
     m))
 
 (defun eval-exported-chroma-in-prog (code-str)
-  "Read and evaluate exported CHROMA Lisp CODE-STR inside a fresh CHROMA-PROGRAM."
+  "Read and evaluate exported CHROMA CODE-STR inside a fresh CHROMA-PROGRAM."
   (let* ((*package* (find-package :generix.chroma))
          (*read-eval* nil)
          (form (read-from-string code-str))

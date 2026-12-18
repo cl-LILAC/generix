@@ -563,7 +563,7 @@ and hitbox editor with 8x8/8x16/16x16 modes, live VRAM hot-patch, and 0-B idle a
                             (char ".123" (logand (aref frame-buf (+ row-off ox x)) 3))))))))
 
 (defun export-metasprite-lisp (editor &key (name 'hero-ship name-supplied-p))
-  "Export a UI-CHROMA-METASPRITE-EDITOR as valid, parseable CHROMA Lisp
+  "Export a UI-CHROMA-METASPRITE-EDITOR as valid, parseable CHROMA
 containing (DEFTILE ...) definitions for every sub-tile across all animation
 frames plus (DEFMETASPRITE ...) definitions with OAM offsets, palette, and bank."
   (check-type editor ui-chroma-metasprite-editor)
@@ -1114,7 +1114,7 @@ semantics, live-patching VRAM, and invalidating."
             (return-from generix.ui:ui-handle-pointer t)))))))
 
 (defun export-layout-lisp (editor &key (name 'sector-map name-supplied-p))
-  "Export a UI-CHROMA-LAYOUT-EDITOR as valid, parseable CHROMA Lisp:
+  "Export a UI-CHROMA-LAYOUT-EDITOR as valid, parseable CHROMA:
   - :ROOM     -> (DEFSCENE <name> (:width 20 :height 18 ...) (:tiles ...) (:collision ...) ...)
   - :STRIP    -> (DEFMAP '<NAME> 32 18 '(...) :attrs '(...) :bank :rom0)
   - :TERMINAL -> (DEFMAP '<NAME> 20 18 '(...) :attrs '(...) :bank :rom0)"

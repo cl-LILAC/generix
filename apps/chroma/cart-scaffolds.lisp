@@ -84,7 +84,7 @@
 (defun %scaffold-space-traders (prog-name rom-title)
   (format nil ";;;; CHROMA Starter Cart — Space Traders (~A)
 ;;;; Hybrid Space-Traders / Drug-Wars economy + starship HUD starter.
-;;;; Live-editable in Generix GBC Studio:
+;;;; Live-editable in CHROMA Studio:
 ;;;;   - MAKE -> DATA: inspect & nudge live WRAM `commodities` at $C200
 ;;;;   - MAKE -> PAL/SPR: live-edit terminal palettes, starship & crate tiles
 
