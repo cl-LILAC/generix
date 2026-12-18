@@ -430,8 +430,21 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
 (defun calendar-app-selected-event (app)
   (ui-value (%cal-agenda-table app)))
 
+(defun %same-occurrence-p (a b)
+  (and (typep a 'calendar-event) (typep b 'calendar-event)
+       (equal (event-source-file a) (event-source-file b))
+       (string= (event-uid a) (event-uid b))
+       (calendar-date-equal (event-occurrence-start a) (event-occurrence-start b))))
+
 (defun %update-event-detail (app)
-  (let ((ev (calendar-app-selected-event app)))
+  (let* ((ev (calendar-app-selected-event app))
+         (recurring (and (typep ev 'calendar-event) (event-rrule ev)))
+         (root (ui-app-root app))
+         (series (ui-find-node root :btn-delete-series)))
+    (when series
+      (setf (ui-visible-p series) (not (null recurring))
+            (ui-label-text (ui-find-node root :btn-delete-event))
+            (if recurring "Skip once [d]" "Delete [d]")))
     (if (typep ev 'calendar-event)
         (setf (ui-label-text (%cal-detail-summary app)) (event-summary ev)
               (ui-label-text (%cal-detail-time app))
@@ -477,7 +490,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
          (note-path (daily-note-path date))
          (note-exists (not (null (probe-file note-path))))
          (tbl (%cal-agenda-table app))
-         (prev-uid (and (typep (ui-value tbl) 'calendar-event) (event-uid (ui-value tbl)))))
+         (previous (ui-value tbl)))
     (setf (calendar-app-events app) evs
           (ui-label-text (%cal-day-title-label app)) (%format-long-date date)
           (ui-label-text (%cal-day-meta-label app))
@@ -495,7 +508,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
                           (event-calendar-name ev)))
                   evs))
     (setf (ui-value tbl)
-          (or (and prev-uid (find prev-uid evs :key #'event-uid :test #'string=))
+          (or (find previous evs :test #'%same-occurrence-p)
               (first evs)))
     (%update-event-detail app)))
 
@@ -574,11 +587,14 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
                                       :description notes
                                       :rrule rrule
                                       :calendar-name "personal")))
-        (backend-save-event (calendar-app-backend app) ev)
+        (handler-case (backend-save-event (calendar-app-backend app) ev)
+          (error (e)
+            (setf (ui-label-text (%cal-composer-status app)) (format nil "Save failed. ~A" e))
+            (return-from calendar-app-save-composer-event nil)))
         (calendar-app-open-composer app :open nil)
         (calendar-app-refresh app :reload nil)
         (setf (ui-value (%cal-agenda-table app))
-              (or (find (event-uid ev) (calendar-app-events app) :key #'event-uid :test #'string=)
+              (or (find ev (calendar-app-events app) :test #'%same-occurrence-p)
                   (first (calendar-app-events app))))
         (%update-event-detail app)
         (setf (ui-label-text (%cal-status-label app))
@@ -586,36 +602,49 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
         (ui-play-sound :click)
         ev))))
 
-(defun calendar-app-delete-selected-event (app &key confirm)
-  "Delete the currently selected event. When CONFIRM is true (the default UI path),
-opens UI-CONFIRM-BANNER first; when CONFIRM is NIL, deletes immediately."
-  (let ((ev (calendar-app-selected-event app)))
-    (unless (typep ev 'calendar-event)
-      (setf (ui-label-text (%cal-status-label app)) "No event selected to delete.")
+(defun calendar-app-delete-selected-event (app &key confirm (scope :occurrence))
+  "Delete only the selected occurrence unless SCOPE is explicitly :SERIES.
+With CONFIRM, ask first and reject a selection change while the banner is open."
+  (check-type scope (member :occurrence :series))
+  (let* ((ev (calendar-app-selected-event app))
+         (backend (calendar-app-backend app))
+         (status (%cal-status-label app))
+         (series-p (eq scope :series)))
+    (unless (and (typep ev 'calendar-event) (or (not series-p) (event-rrule ev)))
+      (setf (ui-label-text status) (if series-p "Select a recurring event." "No event selected."))
       (return-from calendar-app-delete-selected-event nil))
-    (flet ((do-delete ()
-             (let ((uid (event-uid ev))
-                   (sum (event-summary ev)))
-               (backend-delete-event (calendar-app-backend app) uid)
+    (let* ((what (cond (series-p "entire series")
+                       ((event-rrule ev) (format nil "occurrence on ~A"
+                                                (calendar-date-iso (event-occurrence-start ev))))
+                       (t "event")))
+           (source (if (event-source-file ev) (file-namestring (event-source-file ev))
+                       (event-calendar-name ev))))
+      (flet ((do-delete ()
+               (unless (and (eq backend (calendar-app-backend app))
+                            (eq ev (calendar-app-selected-event app)))
+                 (setf (ui-label-text status) "Selection changed. Nothing deleted.")
+                 (return-from do-delete nil))
+               (multiple-value-bind (deleted why)
+                   (handler-case
+                       (if series-p (backend-delete-series backend ev)
+                           (backend-delete-event backend ev))
+                     (error (e) (values nil e)))
+                 (unless deleted
+                   (setf (ui-label-text status) (format nil "Not deleted. ~A" (or why "Reload the calendar.")))
+                   (return-from do-delete nil)))
                (calendar-app-refresh app :reload nil)
-               (setf (ui-label-text (%cal-status-label app))
-                     (format nil "Deleted \"~A\"" sum))
+               (setf (ui-label-text status) (format nil "Deleted ~A from ~A." what source))
                (ui-play-sound :click)
-               t)))
-      (if confirm
-          (progn
-            (banner-open (%cal-confirm-banner app)
-                         (format nil "Delete event \"~A\"?" (event-summary ev))
-                         :input-p nil
-                         :confirm-label "Delete"
-                         :on-confirm (lambda (txt) (declare (ignore txt)) (do-delete)))
-            (let ((root (ui-app-root app))
-                  (confirm-btn (find-if (lambda (c) (typep c 'ui-button))
-                                        (ui-children (%cal-confirm-banner app)))))
-              (when (and root confirm-btn)
-                (ui-focus root confirm-btn)))
-            t)
-          (do-delete)))))
+               t))
+        (if confirm
+            (let ((banner (%cal-confirm-banner app)))
+              (setf (ui-label-text status) (format nil "Calendar ~A" source))
+              (banner-open banner (format nil "Delete ~A in ~A?  ~A" what source (event-summary ev))
+                           :confirm-label (if series-p "Delete series" "Delete")
+                           :on-confirm (lambda (txt) (declare (ignore txt)) (do-delete)))
+              (ui-focus (ui-app-root app) (generix.ui::banner-confirm-btn banner))
+              t)
+            (do-delete))))))
 
 (defun calendar-app-open-daily-note (app)
   "Create/open the SilverBullet Daily Note for APP's selected date and update note status."
@@ -769,14 +798,19 @@ Allocates 0 B in headless tests and on non-tick frames."
                           :children (list day-title day-meta))
                         (make-instance 'ui-hstack :gap 6 :padding 0
                           :children
-                          (list (make-instance 'ui-button :id :btn-open-note-pane :text "Open Daily Note [n]" :primary t
+                          (list (make-instance 'ui-button :id :btn-open-note-pane :text "Note [n]" :primary t
                                                :hint "Open Daily Note for selected date"
                                                :on-click (lambda ()
                                                            (calendar-app-open-daily-note app)))
-                                (make-instance 'ui-button :id :btn-delete-event :text "Delete Event"
-                                               :hint "Delete selected event [d]"
+                                (make-instance 'ui-button :id :btn-delete-event :text "Delete [d]"
+                                               :hint "Delete only the selected occurrence [d]"
                                                :on-click (lambda ()
                                                            (calendar-app-delete-selected-event app :confirm t)))
+                                (make-instance 'ui-button :id :btn-delete-series :text "Delete series"
+                                               :visible-p nil :hint "Delete all occurrences in this calendar"
+                                               :on-click (lambda ()
+                                                           (calendar-app-delete-selected-event
+                                                            app :scope :series :confirm t)))
                                 (make-instance 'ui-button :id :btn-inspect :text "Inspect"
                                                :hint "Inspect selected event or date [i]"
                                                :on-click (lambda ()

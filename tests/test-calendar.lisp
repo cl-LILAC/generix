@@ -26,7 +26,138 @@
 ;;; 1. Unit Tests: Date Math, ui-calendar-grid, RFC 5545 .ics, RRULE, Daily Notes
 ;;; ---------------------------------------------------------------------------
 
+(defun deletion-tests (dir)
+  (let* ((folder (merge-pathnames "delete/" dir))
+         (personal (ensure-directories-exist (merge-pathnames "personal.ics" folder)))
+         (shared (merge-pathnames "shared.ics" folder))
+         (store (cal:make-local-ics-backend :directory folder))
+         (start (make-calendar-date 2028 2 29))
+         (next (calendar-date-shift start 1))
+         (later (calendar-date-shift start 5))
+         (head "BEGIN:VCALENDAR
+VERSION:2.0
+X-VENDOR-OPTION:keep this
+ folded line
+BEGIN:VTIMEZONE
+TZID:Europe/Berlin
+END:VTIMEZONE
+")
+         (body "BEGIN:VEVENT
+UID:m
+ eeting
+SUMMARY:Repeated
+DTSTART;TZID=Europe/Berlin:20280229T094500
+RRULE:FREQ=DAILY;COUNT=2
+X-OPAQUE:☃
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT5M
+DESCRIPTION:Ring
+END:VALARM
+END:VEVENT
+")
+         (tail "BEGIN:VEVENT
+UID:other
+DTSTART;VALUE=DATE:20280303
+X-PRIVATE:leave intact
+END:VEVENT
+END:VCALENDAR
+")
+         (original (concatenate 'string head body tail)))
+    (labels ((put (text)
+               (with-open-file (out personal :direction :output :if-exists :supersede :external-format :utf-8)
+                 (write-string text out)))
+             (disk (&optional (path personal)) (uiop:read-file-string path :external-format :utf-8))
+             (rows (date &optional (end date))
+               (remove-if-not (lambda (ev) (equal personal (cal:event-source-file ev)))
+                              (cal:backend-events-in-range store date end))))
+      (put original)
+      (check "A UID alone never authorizes an entire series"
+        (and (not (cal:backend-delete-event store "meeting")) (string= original (disk))))
+      (cal:write-ics-file-atomic shared (list (cal:make-calendar-event
+                                              :uid "meeting" :summary "Copy"
+                                              :dtstart (cal:make-ics-datetime 2028 2 29 :hour 9))))
+      (cal:backend-sync store)
+      (let ((other-copy (disk shared)) (ev (first (rows start))))
+        (check "A repeated UID across calendars is ambiguous, the selected event has a source"
+          (and (not (cal:backend-delete-event store "meeting"))
+               (equal personal (cal:event-source-file ev))
+               (string= other-copy (disk shared)) (string= original (disk))))
+        (check "Read-only and out-of-store deletes are refused"
+          (and (not (cal:backend-delete-event
+                     (make-instance 'cal:local-ics-backend :directory folder :read-only-p t) ev))
+               (not (cal:backend-delete-event (cal:make-local-ics-backend :directory dir) ev))
+               (string= original (disk))))
+        (put (concatenate 'string original " "))
+        (check "Concurrent edits keep the original selection from authorizing a write"
+          (and (not (cal:backend-delete-series store ev))
+               (string= (concatenate 'string original " ") (disk))))
+        (put original)
+        (let* ((line "EXDATE;TZID=Europe/Berlin:20280229T094500
+")
+               (pos (search "UID:m" original)))
+          (check "Skip adds just EXDATE, with the master's time and zone, keeping folded lines and alarms"
+            (and (cal:backend-delete-event store ev)
+                 (string= (concatenate 'string (subseq original 0 pos) line (subseq original pos)) (disk))
+                 (string= (disk shared) other-copy))))
+        (check "COUNT still limits the result, even when the first occurrence was skipped"
+          (and (null (rows start))
+               (equal '("2028-03-01" "2028-03-03")
+                      (mapcar (lambda (e) (calendar-date-iso (cal:event-occurrence-date e)))
+                              (rows start later)))
+               (not (cal:backend-delete-event store ev))))
+        (check "Explicit series removal leaves the second calendar and unrelated event intact"
+          (and (cal:backend-delete-series store (first (rows next)))
+               (string= (concatenate 'string head tail) (disk))
+               (string= other-copy (disk shared))))
+        (put (concatenate 'string head body body tail))
+        (cal:backend-sync store)
+        (check "Two VEVENTs for the same UID in one file cannot be safely deleted"
+          (and (not (cal:backend-delete-event store (first (rows start))))
+               (string= (concatenate 'string head body body tail) (disk))))
+        (put (concatenate 'string head "BEGIN:VEVENT
+UID:extra
+DTSTART;VALUE=DATE:20280229
+RDATE;VALUE=DATE:20280304
+END:VEVENT
+" tail))
+        (cal:backend-sync store)
+        (check "An unsupported recurrence is never mistaken for a single event"
+          (and (not (cal:backend-delete-event store (first (rows start)))) (search "RDATE" (disk))))
+        (put original)
+        (cal:backend-save-event store
+          (cal:make-calendar-event :uid "added" :dtstart (cal:make-ics-datetime 2028 2 29 :hour 19)))
+        (check "Adding a new event preserves the same imported components"
+          (and (search head (disk)) (search body (disk)) (search "X-PRIVATE:leave intact" (disk)))))
+      (let* ((span (cal:make-calendar-event
+                    :uid "trip" :dtstart (cal:make-ics-datetime 2028 2 29 :all-day-p t)
+                    :dtend (cal:make-ics-datetime 2028 3 2 :all-day-p t)
+                    :rrule "FREQ=DAILY;INTERVAL=3;COUNT=2")))
+        (cal:write-ics-file-atomic personal (list span))
+        (cal:backend-sync store)
+        (check "Selecting day two of an all-day span skips that start and keeps the next span"
+          (and (cal:backend-delete-event store (first (rows next)))
+               (search "EXDATE;VALUE=DATE:20280229" (disk))
+               (null (rows start next))
+               (= 2 (length (rows start later))))))
+      (let* ((ev (first (cal:parse-ics-string "BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:utc
+DTSTART:20280229T150000Z
+RRULE:FREQ=DAILY;COUNT=4
+EXDATE:20280229T150000Z,20280301T150000Z
+EXDATE:20280302T150000Z,20280303T160000Z
+END:VEVENT
+END:VCALENDAR")))
+             (again (first (cal:parse-ics-string (cal:format-ics-calendar (list ev))))))
+        (check "Repeated and comma-separated EXDATEs round-trip, preserving UTC time-of-day"
+          (and (= 4 (length (cal:event-exdates again)))
+               (equal '("2028-03-03")
+                      (mapcar (lambda (e) (calendar-date-iso (cal:event-occurrence-date e)))
+                              (cal:expand-event-occurrences again start later)))))))))
+
 (defun calendar-unit-tests (dir)
+  (deletion-tests dir)
   ;; Date math & leap years
   (check "Gregorian leap year and month-length math handles century rules"
     (and (calendar-leap-year-p 2024)
@@ -446,6 +577,43 @@
              (not (find "Evening Synth Jam"
                         (cal:parse-ics-file (merge-pathnames "personal.ics" cal:*calendar-directory*))
                         :key #'cal:event-summary :test #'string=))))
+
+      (let* ((banner (cal::%cal-confirm-banner app))
+             (path (merge-pathnames "personal.ics" cal:*calendar-directory*))
+             (before (uiop:read-file-string path))
+             (tbl (cal::%cal-agenda-table app)))
+        (flet ((select-standup ()
+                 (setf (ui-value tbl) (find "seed-standup@local" (cal:calendar-app-events app)
+                                            :key #'cal:event-uid :test #'string=))
+                 (cal::%update-event-detail app)))
+          (select-standup)
+          (app-handle-key app win eng 0 #x64 0 1)
+          (check "The d prompt names one occurrence, its start date and its calendar"
+            (let ((prompt (ui-label-text (generix.ui::banner-prompt-label banner))))
+              (and (ui-visible-p banner) (search "occurrence" prompt)
+                   (search (calendar-date-iso today) prompt) (search "personal.ics" prompt))))
+          (setf (ui-value tbl) nil)
+          (generix.ui::banner-trigger-confirm banner)
+          (check "Changing selection under a prompt leaves the file alone"
+            (and (search "Nothing deleted" (ui-label-text (cal::%cal-status-label app)))
+                 (equal before (uiop:read-file-string path))))
+          (select-standup)
+          (generix.ui::activate (ui-find-node (ui-app-root app) :btn-delete-series))
+          (pump s 3)
+          (capture s "build/calendar-delete-series.png")
+          (check "The separate Delete series button confirms the entire series"
+            (and (ui-visible-p banner)
+                 (search "entire series" (ui-label-text (generix.ui::banner-prompt-label banner)))))
+          (app-handle-key app win eng 0 #xff1b 0 1)
+          (app-handle-key app win eng 0 #xffff 0 1)
+          (generix.ui::banner-trigger-confirm banner)
+          (check "Delete skips only today on disk and immediately refreshes the visible agenda"
+            (and (search "EXDATE" (uiop:read-file-string path))
+                 (not (find "seed-standup@local" (cal:calendar-app-events app)
+                            :key #'cal:event-uid :test #'string=))
+                 (find "seed-standup@local" (cal:backend-events-in-range
+                                             (cal:calendar-app-backend app) plus2 plus2)
+                       :key #'cal:event-uid :test #'string=)))))
 
       ;; 5. SilverBullet Daily Note creation & opening via keyboard 'n' (in temp dir!)
       (app-handle-key app win eng 0 #x6e 0 1) ; 'n' -> Open Daily Note

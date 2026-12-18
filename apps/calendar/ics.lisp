@@ -17,6 +17,7 @@
    #:backend-events-in-range
    #:backend-save-event
    #:backend-delete-event
+   #:backend-delete-series
    #:backend-sync
    #:*calendar-directory*
    #:resolve-calendar-directory
@@ -60,6 +61,8 @@
    #:event-calendar-name
    #:event-color-role
    #:event-occurrence-date
+   #:event-occurrence-start
+   #:event-exdates
    #:event-all-day-p
    #:event-time-range-label
    #:generate-event-uid
@@ -307,9 +310,15 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
    (location :initarg :location :initform "" :accessor event-location)
    (categories :initarg :categories :initform nil :accessor event-categories)
    (rrule :initarg :rrule :initform nil :accessor event-rrule)
+   (exdates :initarg :exdates :initform nil :accessor event-exdates
+            :documentation "Excluded start dates/times, after applying RRULE limits.")
+   ;; A single immutable string shared by every row expanded from the same file.
+   (source-text :initarg :source-text :initform nil :accessor %event-source-text)
    (source-file :initarg :source-file :initform nil :accessor event-source-file)
    (calendar-name :initarg :calendar-name :initform "personal" :accessor event-calendar-name)
    (color-role :initarg :color-role :initform nil :accessor event-color-role)
+   (occurrence-start :initarg :occurrence-start :initform nil :reader event-occurrence-start
+                     :documentation "First day of this occurrence, including for a row on a later day.")
    (occurrence-date :initarg :occurrence-date :initform nil :accessor event-occurrence-date)))
 
 (defun %derive-event-color-role (calendar-name categories)
@@ -323,8 +332,8 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
       (t :num))))
 
 (defun make-calendar-event (&key uid (summary "Untitled Event") dtstart dtend
-                                 (description "") (location "") categories rrule
-                                 source-file (calendar-name "personal") color-role occurrence-date)
+                                 (description "") (location "") categories rrule exdates
+                                 source-text source-file (calendar-name "personal") color-role occurrence-date)
   (let* ((start (or dtstart
                     (let ((td (calendar-date-today)))
                       (make-ics-datetime (calendar-date-year td) (calendar-date-month td)
@@ -346,6 +355,9 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
       :location (or location "")
       :categories cats
       :rrule rule
+      :exdates exdates
+      :occurrence-start (ics-datetime-date start)
+      :source-text source-text
       :source-file source-file
       :calendar-name (or calendar-name "personal")
       :color-role role
@@ -376,26 +388,27 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
 ;;; 4. RFC 5545 Line Unfolding, Folding, Escaping, Parsing & Atomic Writing
 ;;; ---------------------------------------------------------------------------
 
+(defun %map-ics-lines (fn text)
+  "Pass each logical line and its original half-open range to FN."
+  (let ((start 0) (line nil))
+    (loop for i = 0 then next while (< i (length text))
+          for nl = (position #\Newline text :start i)
+          for end = (or nl (length text))
+          for next = (if nl (1+ nl) end)
+          for part = (subseq text i (if (and (> end i) (char= (char text (1- end)) #\Return))
+                                        (1- end) end))
+          do (if (and line (plusp (length part)) (member (char part 0) '(#\Space #\Tab)))
+                 (setf line (concatenate 'string line (subseq part 1)))
+                 (progn
+                   (when line (funcall fn line start i))
+                   (setf start i line part))))
+    (when line (funcall fn line start (length text)))))
+
 (defun ics-unfold-lines (text)
   "Split TEXT into physical lines and unfold RFC 5545 continuation lines (leading space/tab)."
-  (let ((raw-lines nil)
-        (len (length text))
-        (i 0))
-    (loop while (< i len) do
-      (let* ((nl (position #\Newline text :start i))
-             (end (or nl len))
-             (trim-end (if (and (> end i) (char= (char text (1- end)) #\Return))
-                           (1- end)
-                           end)))
-        (push (subseq text i trim-end) raw-lines)
-        (setf i (if nl (1+ nl) len))))
-    (let ((unfolded nil))
-      (dolist (line (nreverse raw-lines))
-        (if (and unfolded (plusp (length line))
-                 (or (char= (char line 0) #\Space) (char= (char line 0) #\Tab)))
-            (setf (car unfolded) (concatenate 'string (car unfolded) (subseq line 1)))
-            (push line unfolded)))
-      (nreverse unfolded))))
+  (let ((lines nil))
+    (%map-ics-lines (lambda (line start end) (declare (ignore start end)) (push line lines)) text)
+    (nreverse lines)))
 
 (defun ics-fold-line (line &optional (limit 75))
   "Fold an RFC 5545 content line so no segment exceeds LIMIT characters."
@@ -520,6 +533,8 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                             :location (getf cur :location)
                             :categories (getf cur :categories)
                             :rrule (getf cur :rrule)
+                            :exdates (nreverse (getf cur :exdates))
+                            :source-text (and source-file text)
                             :source-file source-file
                             :calendar-name calendar-name)
                            events))
@@ -536,6 +551,10 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                  ((string= name "LOCATION") (setf (getf cur :location) (ics-unescape-text val)))
                  ((string= name "CATEGORIES")
                   (setf (getf cur :categories) (append (getf cur :categories) (%split-unescaped-commas val))))
+                 ((string= name "EXDATE")
+                  (dolist (value (%split-char val #\,))
+                    (let ((dt (parse-ics-datetime value params)))
+                      (when dt (push dt (getf cur :exdates))))))
                  ((string= name "RRULE") (setf (getf cur :rrule) (parse-ics-rrule val))))))))))
     (nreverse events)))
 
@@ -551,6 +570,10 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
   (write-string (ics-fold-line line) out)
   (write-char #\Return out)
   (write-char #\Newline out))
+
+(defun %exdate-line (dt)
+  (multiple-value-bind (params val) (format-ics-datetime dt)
+    (format nil "EXDATE~A:~A" params val)))
 
 (defun format-ics-calendar (events &key (prodid "-//Generix//Calendar//EN") (calname "Generix Personal"))
   "Serialize EVENTS into a valid RFC 5545 VCALENDAR string with CRLF line endings."
@@ -580,6 +603,8 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                                       (mapcar #'ics-escape-text (event-categories ev)))))
       (when (event-rrule ev)
         (%write-crlf-line out (format nil "RRULE:~A" (format-ics-rrule (event-rrule ev)))))
+      (dolist (dt (event-exdates ev))
+        (%write-crlf-line out (%exdate-line dt)))
       (%write-crlf-line out "END:VEVENT"))
     (%write-crlf-line out "END:VCALENDAR")))
 
@@ -587,12 +612,18 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
 
 (defun write-ics-file-atomic (pathname events &key (prodid "-//Generix//Calendar//EN") calname)
   "Atomically write EVENTS to PATHNAME via same-directory temp file + rename (no temp leftovers)."
+  (%write-ics-content-atomic
+   pathname (format-ics-calendar events :prodid prodid
+                                 :calname (or calname (pathname-name pathname) "Generix"))))
+
+(defun %read-calendar-text (path)
+  (when (probe-file path) (uiop:read-file-string path :external-format :utf-8)))
+
+(defun %write-ics-content-atomic (pathname content &key (expected nil check-p))
   (let* ((target (pathname pathname))
          (dir (uiop:pathname-directory-pathname target))
          (seq (incf *atomic-write-seq*))
          (tmp (merge-pathnames (format nil ".ics-tmp-~D-~D.tmp" (get-internal-real-time) seq) dir))
-         (content (format-ics-calendar events :prodid prodid
-                                       :calname (or calname (pathname-name target) "Generix")))
          (renamed nil))
     (ensure-directories-exist target)
     (unwind-protect
@@ -601,6 +632,8 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                                     :external-format :utf-8)
              (write-string content out)
              (finish-output out))
+           (when (and check-p (not (equal expected (%read-calendar-text target))))
+             (error "Calendar changed on disk. Reload and select the event again."))
            (uiop:rename-file-overwriting-target tmp target)
            (setf renamed t)
            target)
@@ -627,7 +660,15 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
              diff)
             (t (max 1 (1+ diff))))))))
 
-(defun %clone-occurrence (ev occ-date)
+(defun %occurrence-datetime (ev date)
+  ;; Keep the master's local time, TZID, UTC or DATE semantics.
+  (let ((dt (copy-ics-datetime (event-dtstart ev))))
+    (setf (ics-datetime-year dt) (calendar-date-year date)
+          (ics-datetime-month dt) (calendar-date-month date)
+          (ics-datetime-day dt) (calendar-date-day date))
+    dt))
+
+(defun %clone-occurrence (ev occ-date occ-start)
   (make-instance 'calendar-event
     :uid (event-uid ev)
     :summary (event-summary ev)
@@ -637,19 +678,27 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
     :location (event-location ev)
     :categories (event-categories ev)
     :rrule (event-rrule ev)
+    :exdates (event-exdates ev)
+    :occurrence-start occ-start
+    :source-text (%event-source-text ev)
     :source-file (event-source-file ev)
     :calendar-name (event-calendar-name ev)
     :color-role (event-color-role ev)
     :occurrence-date occ-date))
 
 (defun %collect-span-occurrences (ev occ-start span-days range-start range-end acc)
+  ;; RRULE has already consumed this candidate (including COUNT). Excluding
+  ;; its start suppresses all days of the occurrence without extending the rule.
+  (when (and (event-exdates ev)
+             (member (%occurrence-datetime ev occ-start) (event-exdates ev) :test #'equalp))
+    (return-from %collect-span-occurrences acc))
   (let* ((occ-end (calendar-date-shift occ-start (1- span-days)))
          (lo (if (>= (calendar-date-diff occ-start range-start) 0) occ-start range-start))
          (hi (if (<= (calendar-date-diff occ-end range-end) 0) occ-end range-end)))
     (when (<= (calendar-date-diff lo hi) 0)
       (loop for offset from 0 to (calendar-date-diff hi lo)
             for d = (calendar-date-shift lo offset) do
-              (push (%clone-occurrence ev d) acc))))
+              (push (%clone-occurrence ev d occ-start) acc))))
   acc)
 
 (defun expand-event-occurrences (ev range-start range-end)
@@ -754,8 +803,10 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
    "Return expanded CALENDAR-EVENT occurrences overlapping [START-DATE, END-DATE].")
   (:generic backend-save-event (backend event)
    "Persist EVENT (insert or update by UID) atomically and return EVENT.")
-  (:generic backend-delete-event (backend uid)
-   "Delete the event with UID atomically and return T if deleted.")
+  (:generic backend-delete-event (backend target)
+   "Delete one selected occurrence or a unique nonrecurring UID. Return T on success, NIL and a reason on refusal.")
+  (:generic backend-delete-series (backend event)
+   "Delete the entire recurring series in EVENT's own calendar only. Return T on success.")
   (:generic backend-sync (backend)
    "Synchronize with external or disk state and return reloaded events."))
 
@@ -824,28 +875,121 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
                             (< ta tb)
                             (string-lessp (event-summary a) (event-summary b))))))))))
 
+;;; The parser intentionally presents a subset of iCalendar. Never serialize
+;;; that projection over a user's other events, time zones or alarm components.
+;;; Find an unambiguous VEVENT by UID, preserving the original physical lines.
+(defun %event-region (text uid)
+  "Return BEGIN start, BEGIN end, END end, recurring-p and VCALENDAR insertion point."
+  (let (stack start body ids rule unsupported region insert)
+    (%map-ics-lines
+     (lambda (line from to)
+       (multiple-value-bind (name params value) (%parse-content-line line)
+         (declare (ignore params))
+         (cond
+           ((equal name "BEGIN")
+            (let ((component (string-upcase (string-trim '(#\Space #\Tab) value))))
+              (when (and (null stack) (or insert (not (equal component "VCALENDAR"))))
+                (error "Expected one VCALENDAR."))
+              (when (equal component "VEVENT")
+                (unless (equal stack '("VCALENDAR")) (error "Unexpected nested event."))
+                (setf start from body to ids nil rule nil unsupported nil))
+              (push component stack)))
+           ((equal name "END")
+            (unless (and stack (string-equal (first stack) (string-trim '(#\Space #\Tab) value)))
+              (error "Mismatched calendar component."))
+            (when (and (equal (first stack) "VEVENT") (member uid ids :test #'string=))
+              (when (or region (rest ids) unsupported)
+                (error "Ambiguous UID or unsupported recurrence. Original calendar kept."))
+              (setf region (list start body to rule)))
+            (when (equal stack '("VCALENDAR")) (setf insert from))
+            (pop stack))
+           ((equal (first stack) "VEVENT")
+            (cond ((equal name "UID") (push (string-trim '(#\Space #\Tab) value) ids))
+                  ((equal name "RRULE")
+                   (when (or rule (not (parse-ics-rrule value))) (setf unsupported t))
+                   (setf rule t))
+                  ((member name '("RDATE" "EXRULE" "RECURRENCE-ID") :test #'equal)
+                   (setf unsupported t)))))))
+     text)
+    (unless (and insert (null stack)) (error "Incomplete calendar. Original file kept."))
+    (values (first region) (second region) (third region) (fourth region) insert)))
+
+(defun %splice-ics (text from to replacement)
+  (with-output-to-string (stream)
+    (write-string text stream :end from)
+    (write-string replacement stream)
+    (write-string text stream :start to)))
+
+(defun %insert-or-replace (text event calendar)
+  (let* ((uid (event-uid event))
+         (new (format-ics-calendar (list event) :calname calendar)))
+    (if (null text) new
+        (multiple-value-bind (start body end rule insert) (%event-region text uid)
+          (declare (ignore body rule))
+          (multiple-value-bind (a b c) (%event-region new uid)
+            (declare (ignore b))
+            (%splice-ics text (or start insert) (or end insert) (subseq new a c)))))))
+
 (defmethod backend-save-event ((backend local-ics-backend) (ev calendar-event))
+  (when (backend-read-only-p backend) (error "Calendar is read-only."))
   (let* ((target (or (event-source-file ev) (%default-ics-path backend)))
          (cname (or (pathname-name target) "personal"))
-         (existing (if (probe-file target) (parse-ics-file target) nil))
-         (kept (remove (event-uid ev) existing :key #'event-uid :test #'string=)))
-    (setf (event-source-file ev) target
-          (event-calendar-name ev) cname)
-    (write-ics-file-atomic target (append kept (list ev)) :calname cname)
+         (original (%read-calendar-text target)))
+    (when (and (%event-source-text ev) (not (equal original (%event-source-text ev))))
+      (error "Calendar changed on disk. Reload before saving."))
+    (let ((new (%insert-or-replace original ev cname)))
+      (%write-ics-content-atomic target new :expected original)
+      (setf (event-source-file ev) target
+            (%event-source-text ev) new
+            (event-calendar-name ev) cname))
     (backend-load-events backend)
     ev))
 
-(defmethod backend-delete-event ((backend local-ics-backend) uid)
-  (let* ((dir (%effective-backend-dir backend))
-         (deleted nil))
-    (dolist (file (%list-ics-files dir))
-      (let* ((evs (parse-ics-file file))
-             (filtered (remove uid evs :key #'event-uid :test #'string=)))
-        (when (< (length filtered) (length evs))
-          (write-ics-file-atomic file filtered :calname (pathname-name file))
-          (setf deleted t))))
-    (when deleted (backend-load-events backend))
-    deleted))
+(defun %unique-single-event (files uid)
+  ;; Compatibility for callers which supplied only a UID. Never guess which
+  ;; calendar, or whether the caller meant a whole series.
+  (let (match)
+    (dolist (file files match)
+      (let ((text (%read-calendar-text file)))
+        (multiple-value-bind (start body end recurring) (%event-region text uid)
+          (declare (ignore body end))
+          (when start
+            (when (or recurring match) (error "Select a specific event in its calendar."))
+            (setf match (or (find uid (parse-ics-string text :source-file file)
+                                  :test #'string= :key #'event-uid)
+                            (error "Incomplete event.")))))))))
+
+(defun %delete-local-event (backend target series-p)
+  (handler-case
+      (let* ((files (%list-ics-files (%effective-backend-dir backend)))
+             (event (if (stringp target) (%unique-single-event files target) target))
+             (path (and event (event-source-file event)))
+             (text (and event (%event-source-text event))))
+        (when (backend-read-only-p backend) (error "Calendar is read-only."))
+        (unless (and text (member path files :test #'equal))
+          (error "Event unavailable. Reload and select it again."))
+        (multiple-value-bind (start body end recurring) (%event-region text (event-uid event))
+          (unless (and start (eq recurring (not (null (event-rrule event)))))
+            (error "Cannot identify the selected event."))
+          (when (and series-p (not recurring)) (error "Select a recurring event."))
+          (let ((new
+                  (if (and recurring (not series-p))
+                      (let* ((dt (%occurrence-datetime event (event-occurrence-start event)))
+                             (crlf (char= #\Return (char text (- body 2))))
+                             (eol (subseq text (- body (if crlf 2 1)) body))
+                             (line (ics-fold-line (%exdate-line dt))))
+                        (%splice-ics text body body (concatenate 'string line eol)))
+                      (%splice-ics text start end ""))))
+            (%write-ics-content-atomic path new :expected text)))
+        (backend-load-events backend)
+        t)
+    (error (e) (values nil (princ-to-string e)))))
+
+(defmethod backend-delete-event ((backend local-ics-backend) target)
+  (%delete-local-event backend target nil))
+
+(defmethod backend-delete-series ((backend local-ics-backend) (event calendar-event))
+  (%delete-local-event backend event t))
 
 (defmethod backend-sync ((backend local-ics-backend))
   (backend-load-events backend))
