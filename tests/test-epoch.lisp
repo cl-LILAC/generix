@@ -11,25 +11,31 @@
           :status '(:running "gen-007" :active "gen-007" :known-good "gen-007" :os-snapshot "os-world-007")
           :desktops
           (list
-           (list :id "gen-007" :running-p t :scope :personal :known-good-p t :active-p t
+           (list :id "gen-007" :publish-archive-p t :replica-archive-p t :running-p t :scope :user :known-good-p t :active-p t
                  :description "Generix desktop with Save World"
                  :metadata (list :storage :btrfs :origin :user-verified :bundle-sha256 sha :tree-sha256 sha
                                  :sbcl-version "2.6.11" :registry "herbarium" :channel "desktop/x86_64"))
-           (list :id "local-008" :scope :personal :description "Workbench command palette"
+           (list :id "local-008" :publish-archive-p t :replica-archive-p t :scope :user :description "Workbench command palette"
                  :metadata (list :storage :btrfs :origin :local :bundle-sha256 sha :tree-sha256 sha
                                  :parent "gen-007" :parent-sha256 sha :sbcl-version "2.6.11"
                                  :os-snapshot "os-world-007" :os-restore-id "0154209d41b3431c")))
-          :forks '((:id "gen-007" :path "/home/simon/.local/state/lilac/worlds/gen-007"))
+          :forks '((:id "gen-007" :path "/var/lib/lilac/worlds/1000/gen-007"))
           :snapshots '((:id "os-world-007" :subvol "@snapshots/os-world-007" :active-p t
-                        :known-good-p t :boot-mode :writable :restore-mode :read-only :created-at 4006475400
-                        :metadata (:restore-id "0154209d41b3431c" :restore-subvol "@restore/os-world-007"))
+                        :known-good-p t :protection "Running" :boot-mode :writable :restore-mode :read-only :created-at 4006475400
+                        :metadata (:restore-id "0154209d41b3431c" :restore-subvol "@restore-points/os-world-007"))
                        (:id "os-001" :subvol "@root" :boot-mode :writable :restore-mode :read-only
-                        :metadata (:restore-id "c415896acde8449b" :restore-subvol "@restore/os-001")))
+                        :metadata (:restore-id "c415896acde8449b" :restore-subvol "@restore-points/os-001")))
           :volumes '((:mount "/home" :subvol "@home" :type "btrfs")
                      (:mount "/var/lib/lilac" :subvol "@lilac-generations" :type "btrfs")
                      (:mount "/boot" :type "vfat"))
-          :approval '(:available t)
-          :replication '(:available t :peers ("z13") :home t))))
+           :approval '(:available t :operations (:os-create :os-activate :os-confirm :os-delete :replica-export))
+          :replication
+          (list :available t :peers '("z13") :home t
+                :directory "/var/lib/lilac/replicas/exchange/1000"
+                :stored (list (list :id "rep-example" :desktop "local-008" :peer "z13"
+                                    :digest sha :kernel "6.18" :arch :x86_64
+                                    :source "@restore-points/os-world-007" :restore-id "0154209d41b3431c"
+                                    :base-created 4006475400 :captured 4006476200 :home nil))))))
 
 (defun epoch-capture (app name &optional (w 1152) (h 716))
   (let* ((root (ui-app-root app)) (canvas (make-rgba-canvas w h)))
@@ -77,21 +83,93 @@
                   (click (key) (funcall (generix.ui::button-on-click (node key)))
                          (when (problem-p app) (error "~A" (message app)))))
            (epoch-capture app "map")
+           (assert (eq :none (restore-link app (desktop app))))
+           (let ((child (desktop app "local-008")))
+             (assert (eq :matched (restore-link app child)))
+             (dolist (test '((:untracked "os-001" nil) (:different "os-001" "other")
+                             (:missing "os-absent" "other")))
+               (assert (eq (car test) (restore-link app (list :metadata
+                         (list :os-snapshot (second test) :os-restore-id (third test))))))))
+           (let ((original (selection app)))
+             (win:app-handle-key app nil nil 0 #x3f 0 1)
+             (assert (node :close-help))
+             (win:app-handle-key app nil nil 0 #xff1b 0 1)
+             (assert (equal original (selection app))))
            (epoch-capture app "compact" 612 604)
+           (show-page app :map :desktop "local-008")
+           (epoch-capture app "child" 1320 740)
+           (show-page app :map :desktop "gen-007")
+           (dolist (theme '(:motif-parchment :litho-stone :motif-obsidian))
+             (set-active-theme theme)
+             (rebuild app)
+             (epoch-capture app (string-downcase theme) 1240 712))
+           (set-active-theme :motif-crimson)
+           (rebuild app)
            (dolist (page (rest +pages+))
+             (when (eq (car page) :activity) (feedback app "Verified gen-007. Installed files are intact."))
              (click (car page))
              (assert (eq (epoch-view app) (car page)))
              (epoch-capture app (string-downcase (car page))))
+           (show-page app :os :boot "os-world-007")
+           (assert (not (ui-find-node root :os-delete)))
            (show-page app :transfer)
+           (assert (node :copy-reference))
+           (let ((initial (channel app)))
+             (setf (field app :channel) "other/channel")
+             (assert (handler-case (progn (require-current-channel app) nil) (error () t)))
+             (setf (field app :channel) initial))
+           (start-transfer app "local-008")
+           (let ((row (desktop app "local-008")))
+             (setf (getf row :publish-archive-p) nil)
+             (rebuild app)
+             (assert (not (ui-enabled-p (node :publish))))
+             (setf (getf row :publish-archive-p) t))
+           (setf (field app :generix) "/home/lilac/src/generix"
+                 (field app :lilac-os) "/home/lilac/src/lilac-os"
+                 (field app :build-id) "dev-apricot")
+           (start-transfer app :checkout)
+           (assert (and (node :build-id) (node :publish)))
+           (epoch-capture app "checkout")
+           (start-transfer app "gen-007")
            (setf (transfer-kind app) :replica)
-           (rebuild app)
+           (select-object app :transfer-kind :replica)
            (epoch-capture app "replica")
+           (assert (not (include-home-p app)))
+           (click :home-choice)
+           (assert (include-home-p app))
+           (let ((peers (data app :replication)) (row (desktop app "gen-007")))
+             (setf (getf row :replica-archive-p) nil
+                   (getf peers :peers) '("z13" "test"))
+             (rebuild app)
+             (assert (not (ui-enabled-p (node :export))))
+             (click :recipient)
+             (assert (not (include-home-p app)))
+             (setf (getf row :replica-archive-p) t (getf peers :peers) '("z13"))
+             (rebuild app)
+             (assert (ui-enabled-p (node :export))))
+           (click :capture)
+           (assert (equal "os-world-007" (capture app)))
+           (let ((*active-approval* '(:request "fixture" :state :pending :code "45D6D2E0")))
+             (rebuild app)
+             (assert (node :cancel-approval))
+             (epoch-capture app "approval"))
+           (rebuild app)
+           (click :home-choice)
+           (assert (include-home-p app))
+           (select-object app :stored "rep-example")
+           (assert (not (include-home-p app)))
+           (assert (and (node :prepare) (not (ui-find-node root :export))))
+           (epoch-capture app "stored" 1240 828)
            (show-page app :local :desktop "local-008")
            (click :world-trial)
            (epoch-capture app "trial")
            (click :cancel)
            (assert (null (pending-plan app)))
            (poll-epoch nil)
+           (let ((before (message app)))
+             (async:channel-post (inbox app) (list :progress (list "cancelled") "Old progress"))
+             (poll-epoch nil)
+             (assert (equal before (message app))))
            (let ((before (sb-ext:get-bytes-consed)))
              (dotimes (i 100000) (poll-epoch nil))
              (let ((n (- (sb-ext:get-bytes-consed) before)))
@@ -99,4 +177,41 @@
                (assert (zerop n)))))
       (win:app-window-closing app nil))))
 
+(defun epoch-session-test ()
+  ;; Use a mock provider so a developer's actual installation is never read.
+  (let ((s (session:make-workspace-session :library "build/libhal_mock.so" :nested-p nil
+                                            :headless-p t :width 1280 :height 800
+                                            :launch-listener-p nil :launch-inspector-p nil)))
+    (unwind-protect
+         (let* ((win (open-epoch :backend (make-instance 'sm:mock-service-backend)))
+                (app (win:native-window-app win))
+                (root (ui-app-root app)))
+           (assert (generix.desktop-menu:find-desktop-menu-item :epoch))
+           (assert (find "Generix Epoch" (generix.front-panel::%subpanel-items :tools nil)
+                         :key #'first :test #'equal))
+           (loop repeat 100 while (loading app)
+                 do (session:session-step s :timeout-ms 0) (sleep 0.01))
+           (assert (not (loading app)))
+           (install-inventory app (fixture-inventory))
+           (show-page app :map :desktop "gen-007")
+           (copy-reference app (desktop app))
+           (let* ((backend (generix.tier1:engine-backend (session:session-engine s)))
+                  (cmd (generix.hal:backend-clipboard-get backend)))
+             (assert (equal cmd (pull-command "herbarium" "desktop/x86_64" "gen-007"
+                                               (metadata (desktop app) :bundle-sha256))))
+             (dolist (evil '("--flag" "x;touch" "../../bad" "/dev/null"))
+               (assert (handler-case (progn (pull-command "r" evil "gen-007"
+                                                 (metadata (desktop app) :bundle-sha256)) nil)
+                         (error () t)))))
+           (generix.notifications:dismiss-notification :all)
+           (sb-ext:gc :full t)
+           (dotimes (i 80) (session:session-step s :timeout-ms 0))
+           (let ((paints (ui-paint-count root)) (before (sb-ext:get-bytes-consed)))
+             (dotimes (i 4096) (session:session-step s :timeout-ms 0))
+             (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+               (format t "~&4,096 idle session steps, ~D bytes, ~D paints~%" bytes (- (ui-paint-count root) paints))
+               (assert (and (= paints (ui-paint-count root)) (zerop bytes))))))
+      (session:destroy-desktop-session s))))
+
 (exercise-epoch)
+(epoch-session-test)

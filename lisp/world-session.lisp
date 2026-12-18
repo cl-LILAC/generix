@@ -31,8 +31,8 @@
      :urgency (if error-p :critical :normal) :timeout-ms (if error-p 9000 6000)))
   message)
 
-(defun problem (condition)
-  (announce "World" (princ-to-string condition) :error-p t)
+(defun problem (condition &optional (title "World"))
+  (announce title (princ-to-string condition) :error-p t)
   nil)
 
 (defmacro with-world (&body body)
@@ -66,8 +66,8 @@
              (handler-case
                  (if (eq :ok (first reply))
                      (announce (car job) (funcall (cdr job) (second reply)))
-                     (problem (second reply)))
-               (error (e) (problem e)))
+                     (problem (second reply) (car job)))
+               (error (e) (problem e (car job))))
           (setf *pending-job* nil))))))
 
 (defun report-trial-ready ()

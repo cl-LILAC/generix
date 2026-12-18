@@ -74,6 +74,12 @@
 (defun checked-digest-p (string)
   (and (stringp string) (= 64 (length string))
        (every (lambda (c) (find c "0123456789abcdef")) string)))
+(defun publishable-p (row)
+  ;; Older host tools check the retained archive when publishing. An
+  ;; explicit negative answer on newer hosts disables the review entirely.
+  (and (checked-digest-p (metadata row :bundle-sha256))
+       (getf row :publish-archive-p t)))
+
 (defun shortened (s) (if (and (stringp s) (> (length s) 14)) (subseq s 0 12) (or s "Unknown")))
 (defun stamp (time)
   (if (typep time '(integer 1 *))
@@ -170,10 +176,16 @@
 (defun (setf field) (value app name) (setf (gethash name (fields app)) value))
 
 (defun install-inventory (app result)
-  (setf (snapshot app) result)
+  (let ((new (getf result :replication)) (old (data app :replication)))
+    (unless (and (getf new :home) (equal (getf old :peers) (getf new :peers)))
+      (setf (include-home-p app) nil))
+    (setf (snapshot app) result))
   (unless (desktop app)
     (setf (shown app) (or (running app) (ledger app :active)
                           (getf (first (data app :desktops)) :id))))
+  (when (and (not (eq :checkout (transfer-source app)))
+             (not (desktop app (transfer-source app))))
+    (setf (transfer-source app) (shown app)))
   (when (and (service-context app) (null (selection app)))
     (let ((match (find (service-context app) (data app :slots) :test #'string-equal
                        :key (lambda (row) (getf row :slot)))))

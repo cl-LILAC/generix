@@ -1,6 +1,6 @@
 ;;;; Generix Service & System Manager — Native Motif/CDE × Chroma Lithograph
-;;;; pluggable service supervisor, log tailer, fault restart resolver, generation
-;;;; manager, and safe 2-step system power console.
+;;;; pluggable service supervisor, log tailer, fault restart resolver
+;;;; and safe 2-step system power console. Epoch owns generation workflows.
 
 (in-package #:generix.service-manager)
 

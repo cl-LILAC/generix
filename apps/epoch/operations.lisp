@@ -1,6 +1,6 @@
 (in-package #:generix.epoch)
 
-(declaim (ftype function rebuild))
+(declaim (ftype function rebuild system-plan))
 
 (defun feedback (app text &optional problem)
   (setf (message app) text (problem-p app) problem))
@@ -51,16 +51,20 @@
            (fetch-index app)))))
 
 (defun show-page (app page &optional kind id)
+  (unless (eq page :transfer) (setf (include-home-p app) nil))
   (setf (epoch-view app) page (pending-plan app) nil
         (selection app) (when kind (list kind id)))
   (when (and (eq kind :desktop) (desktop app id)) (setf (shown app) id))
   (when (eq page :transfer)
+    (unless kind (setf (selection app) (list :transfer-kind (transfer-kind app))))
     (unless (transfer-source app)
       (setf (transfer-source app) (or (shown app) :checkout))))
   (refresh-if-needed app)
   (rebuild app))
 
 (defun select-object (app kind &optional id)
+  (unless (and (eq kind :transfer-kind) (eq id :replica))
+    (setf (include-home-p app) nil))
   (setf (selection app) (list kind id) (pending-plan app) nil)
   (when (and (eq :desktop kind) (eq :local (epoch-view app))) (setf (shown app) id))
   (rebuild app))
@@ -141,7 +145,9 @@
       (when (symbol-value (inbox app))
         (dolist (event (async:channel-drain (inbox app)))
           (case (first event)
-            (:progress (feedback app (second event)) (rebuild app))
+            (:progress
+             (when (and (second event) (eq (second event) world::*pending-job*))
+               (feedback app (third event)) (rebuild app)))
             (otherwise (guarded app (lambda () (apply-read app event)))))))
       (unless (and (= (seen app) world::*world-revision*)
                    (eq (seen-entry app) world::*latest-definition*))
@@ -243,12 +249,30 @@
              (error "Installed files for ~A are ~A. Keep a trusted fallback." id (getf check :integrity))))))
 
 
+(defun slot-state (app slot flag)
+  (loop for row in (data app :slots)
+        when (and (eq slot (getf row :slot)) (getf row flag))
+          return (getf row :id)))
+
 (defun slot-action (app row op)
   (let* ((slot (getf row :slot)) (id (getf row :id))
          (name (string-downcase (string slot))) (b (data app :backend))
          (title (format nil "~:(~A~) ~A • ~A" op name id)))
     (when (and (eq op :confirm) (not (getf row :active-p)))
       (error "Select the active trial to confirm it."))
+    (when (and (not b) (data app :approval))
+      (let* ((active (slot-state app slot :active-p))
+             (trial (slot-state app slot :trial-p))
+             (good (slot-state app slot :known-good-p))
+             (target (if (eq op :rollback) good id))
+             (command (ecase op (:activate :slot-activate) (:confirm :slot-confirm) (:rollback :slot-rollback))))
+        (unless target (error "This service has no known-good fallback."))
+        (return-from slot-action
+          (system-plan app command (format nil "~:(~A~) ~A • ~A" op name target)
+                       (list :slot slot :id target :active active :known-good good :trial trial)
+                       (list (format nil "Current   ~A     Known good   ~A" (or active "—") (or good "—"))
+                             "This affects the system supervisor and can restart the service for all users."
+                             "The personal desktop choice stays unchanged.")))))
     (preview app title
              (list "This is a system service generation. The service supervisor controls the change."
                    (if (and (eq op :rollback) (getf row :active-p))
@@ -271,7 +295,12 @@
                                          (:rollback (append (list "rollback" name) (when target (list target)))))))
                           (format nil "~A complete." title))))))))
 
+(defun require-current-channel (app)
+  (unless (equal (channel app) (field app :channel (channel app)))
+    (error "The channel field changed. Refresh to verify its signed index first.")))
+
 (defun pull-release (app row)
+  (require-current-channel app)
   (let ((reg (registry app)) (ch (channel app)) (id (getf row :id)) (box (inbox app)))
     (unless (and (personal-p app) (not (desktop app id))
                  (eq row (by-id id (releases app))))
@@ -282,8 +311,9 @@
                    "Verify the signed entry, archive and installed files. No login or boot selection changes.")
              "Verify and install"
              (lambda ()
+               (require-current-channel app)
                (start app (format nil "Install ~A" id)
-                      (lambda () (herb-pull reg ch row (lambda (s) (async:channel-post box (list :progress s)))))
+                      (lambda () (herb-pull reg ch row (lambda (s) (async:channel-post box (list :progress world::*pending-job* s)))))
                       (lambda (res) (setf (after-refresh app) (getf res :id))))))))
 
 (defun send-plan (app)
@@ -298,14 +328,14 @@
     (unless (eq :herbarium (getf reg :kind)) (error "Choose a configured Herbarium publisher."))
     (when (and checkout (not (every (lambda (s) (or (null s) (uiop:string-prefix-p "/" s))) paths)))
       (error "Use absolute checkout paths."))
-    (unless (or checkout (checked-digest-p digest))
-      (error "This generation has no recorded archive digest."))
+    (unless (or checkout (publishable-p row))
+      (error "Choose a desktop with the original archive in your account."))
     (preview app "Send desktop"
              (append (list (format nil "~A   →   ~A / ~A" id (getf reg :name) ch))
                      (if checkout (cons "Build and publish these trusted local sources as your user." (remove nil paths))
                          (list "Publish the exact retained archive." digest))
                      (list "Review all source files, recorded code and assets for private material first."
-                           "Keep the channel default. The receiver chooses when to install and try it. OS and home stay local."))
+                           "Preserve the existing default. A new channel starts with its first release. The receiver chooses when to install and try it."))
              (if checkout "Build and publish" "Publish archive")
              (lambda ()
                (start app (format nil "Publish ~A" id)
@@ -336,22 +366,33 @@
 
 
 (defun cancel-approval (app)
-  (let ((request (getf *active-approval* :request)) (box (inbox app)))
+  (let ((request (getf *active-approval* :request)) (box (inbox app)) (job world::*pending-job*))
     (when (and request (eq :pending (getf *active-approval* :state)))
       (async:submit-async-job
        (lambda ()
          (handler-case (host:cancel-approval request)
-           (error (e) (async:channel-post box (list :progress (princ-to-string e))))))
+           (error (e) (async:channel-post box (list :progress job (princ-to-string e))))))
        :name "Cancel OS approval"))))
 
-(defun copy-reference (app row)
-  ;; Construct only shell-safe tokens, from a signed local receipt. Never paste or run it.
-  (let ((sha (metadata row :bundle-sha256)))
-    (unless (checked-digest-p sha) (error "Missing archive digest."))
-    (generix.hal:backend-clipboard-set
-     (generix.tier1:engine-backend (session:session-engine session:*active-session*))
-     (format nil "lilac-ctl world pull --registry ~A --channel ~A --id ~A --sha256 ~A"
-             (world::check-id (metadata row :registry)) (safe-channel (metadata row :channel))
-             (world::check-id (getf row :id)) sha))
+(defun pull-command (name channel id sha)
+  ;; Only shell-safe tokens from an authenticated entry. Never paste or run it.
+  (unless (checked-digest-p sha) (error "Missing archive digest."))
+  (format nil "lilac-ctl world pull --registry ~A --channel ~A --id ~A --sha256 ~A"
+          (world::check-id name) (safe-channel channel) (world::check-id id) sha))
+
+(defun copy-reference (app row &key remote)
+  (let* ((command
+           (if remote
+               (progn
+                 (require-current-channel app)
+                 (unless (eq row (by-id (getf row :id) (releases app)))
+                   (error "This channel changed. Review the signed entry again."))
+                 (pull-command (registry-name app) (channel app) (getf row :id) (getf row :sha256)))
+               (pull-command (metadata row :registry) (metadata row :channel)
+                             (getf row :id) (metadata row :bundle-sha256))))
+         (result (generix.hal:backend-clipboard-set
+                  (generix.tier1:engine-backend (session:session-engine session:*active-session*)) command)))
+    (unless (and result (not (and (numberp result) (minusp result))))
+      (error "The clipboard did not accept the pull command."))
     (feedback app "Copied a digest-pinned pull command. No selection will change.")
     (rebuild app)))

@@ -216,7 +216,7 @@
   (run-check "Option-like, traversal and shell arguments cannot become generation IDs"
     (every (lambda (id) (not (world:world-trial id))) '("--help" "../../bad" ";touch BAD")))
   (generix.notifications:dismiss-notification :all)
-  (pump 5)
+  (pump 16)
   (let ((before (sb-ext:get-bytes-consed)))
     (dotimes (i 4096)
       (world:poll-world-jobs *session*)

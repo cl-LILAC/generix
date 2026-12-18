@@ -188,7 +188,9 @@
         (append
          (list (heading "PRIVATE EXCHANGE")
                (paragraph path :muted :mono-small)
-               (paragraph "Move the encrypted file from outbox to the other machine’s inbox, then refresh Epoch there."))
+               (paragraph (if (member (first (selection app)) '(:stored :incoming))
+                              "Copy the complete .epoch file to this machine’s inbox and refresh. Received copies stay sealed."
+                              "Move the encrypted file from outbox to the other machine’s inbox, then refresh Epoch there.")))
          (loop for file in (getf options :outbox)
                collect (paragraph (format nil "outbox / ~A" file) :ok :mono-small))
          (loop for file in (getf options :inbox)
@@ -200,7 +202,21 @@
 
 (defun transfer-page (app)
   (let* ((full (eq (transfer-kind app) :replica)) (source (eq (transfer-kind app) :source))
+         (row (desktop app (transfer-source app)))
+         (reference (and (member (metadata row :origin) '(:verified :user-verified))
+                         (metadata row :registry) (metadata row :channel)))
          (name (if (eq :checkout (transfer-source app)) "Development checkout" (transfer-source app))))
+    ;; Keep the receiver's inspector next to the actual inbox and receipts.
+    ;; The outgoing desktop and capture choices are unrelated to their contents.
+    (when (and full (member (first (selection app)) '(:incoming :stored)))
+      (return-from transfer-page
+        (ui-well :padding 8 :gap 6
+          (heading "RECEIVE A SYSTEM")
+          (paragraph "Receive a private file into sealed storage. Preparing a local boot clone is a separate action.")
+          (datum "Next boot" "Unchanged" :ok)
+          (datum "Next login" "Unchanged" :ok)
+          (datum "Local home" "Keep mounted" :ok)
+          (replica-files app))))
     (ui-well :padding 8 :gap 6
       (heading "WHAT DO YOU WANT TO SEND?")
       (entry app :transfer-kind :desktop :desktop "Send desktop"
@@ -213,11 +229,11 @@
                (when (eq :checkout (transfer-source app)) (setf (transfer-source app) (shown app)))
                (select-object app :transfer-kind :replica)))
       (entry app :transfer-kind :source :fork "Source changes"
-             "Review source changes before rebuilding on the receiver" "Rebuild" :kw
+             "Compare a working copy with its base before sharing edits" "Review only" :kw
              (lambda () (setf (transfer-kind app) :source)
                (when (eq :checkout (transfer-source app)) (setf (transfer-source app) (shown app)))
                (select-object app :transfer-kind :source)))
-      (heading "WHAT TRAVELS")
+      (heading (if source "LOCAL COMPARISON" "WHAT TRAVELS"))
       (datum "Source" (if (and (or full source) (null (transfer-source app))) "None selected" name))
       (datum "Lisp code" (if source "Reviewed changes" "Saved executable") :ok)
       (datum "Build files" (if source "Use target toolchain" "Sources, SBCL, shims & assets") :ok)
@@ -226,7 +242,10 @@
       (datum "Home" (if (and full (include-home-p app)) "Separate snapshot" "Keep target home")
              (if (and full (include-home-p app)) :warn :muted))
       (datum "Session" "Fresh start" :muted)
-      (unless (or full source) (registry-controls app))
+      (unless (or full source)
+        (if reference
+            (paragraph "This release is already signed. Copy the reference for the other machine." :muted)
+            (registry-controls app)))
       (when full (replica-files app)))))
 
 (defun history-page (app)
@@ -294,7 +313,7 @@
              (bad (eq integrity :modified)) (fork (fork-row app id)))
         (panel (object-heading (if parent :child :desktop)
                                (case (getf row :scope)
-                                 (:personal "PERSONAL DESKTOP") (:system "SYSTEM DESKTOP")
+                                 ((:user :personal) "PERSONAL DESKTOP") (:system "SYSTEM DESKTOP")
                                  (otherwise "DESKTOP GENERATION")) id)
           (paragraph (or (getf row :description) "Desktop generation"))
           (ui-well :gap 0
@@ -416,7 +435,10 @@
             (when (getf row :trial-p)
               (action app :slot-confirm "Confirm healthy…" (lambda () (slot-action app row :confirm))))
             (action app :slot-activate "Activate trial…" (lambda () (slot-action app row :activate)) :primary t))
-        (action app :slot-rollback "Roll back…" (lambda () (slot-action app row :rollback)))))))
+        (when (or (data app :backend) (not (data app :approval))
+                  (and (getf row :active-p) (not (getf row :known-good-p))
+                       (slot-state app (getf row :slot) :known-good-p)))
+          (action app :slot-rollback "Roll back…" (lambda () (slot-action app row :rollback))))))))
 
 (defun release-info (app row)
   (if (null row)
@@ -443,7 +465,9 @@
             ((not (personal-p app)) (paragraph "Connect to a LILAC host to install this release."))
             ((getf row :abi-compatible-p)
              (action app :pull "Pull for me…" (lambda () (pull-release app row)) :primary t)))
-          (paragraph "ABI compatibility alone does not guarantee that an older image can report trial readiness." :muted)))))
+          (when (checked-digest-p sha)
+            (action app :copy-release "Copy pull command" (lambda () (copy-reference app row :remote t))))
+          (paragraph "Older releases may lack the readiness signal for automatic trial confirmation." :muted)))))
 
 
 (defun linked-os (app row)
@@ -482,7 +506,8 @@
                                 (:missing "Missing") (t "Unverified")))
             (datum "Boot" (cond (point "Never directly") (running "Running") (t (row-state row))))
             (datum "Identity" (shortened (metadata row :restore-id)))
-            (datum "Captured" (stamp (getf row :created-at))))
+            (datum "Captured" (stamp (getf row :created-at)))
+            (when (getf row :protection) (datum "Protected" (getf row :protection))))
           (paragraph (if point "Recovery creates a separate writable clone. This point stays sealed."
                          "Boot choices affect every user. Desktop selection and home stay separate."))
           (when (or (not point) (getf row :subvol))
@@ -525,7 +550,17 @@
                                       (list :id id :identity (metadata row :restore-id))
                                       (list (format nil "Boot ~A once. Keep it after checking the desktop." id)
                                             (format nil "Fallback   ~A" (os-selection app :known-good-p)))))
-                       :primary t))))))))
+                       :primary t))))
+          (when (and available (member :os-delete (getf (data app :approval) :operations))
+                     (not (getf row :protection t)) (not running)
+                     (eq (getf row :restore-mode) :read-only) (eq (getf row :boot-mode) :writable))
+            (action app :os-delete "Remove unused pair…"
+                    (lambda ()
+                      (system-plan app :os-delete "Delete this OS pair"
+                                   (list :id id :identity (metadata row :restore-id))
+                                   (list (format nil "Permanently delete ~A and its recovery point." id)
+                                         (getf row :subvol) (metadata row :restore-subvol)
+                                         "All later edits on this boot clone will be lost. This cannot be undone.")))))))))
 
 (defun volume-info (app id)
   (let ((vol (find id (data app :volumes) :key (lambda (r) (getf r :mount)) :test #'equal)))
@@ -539,7 +574,10 @@
                          (mapcar (lambda (r) (getf r :id)) (data app :desktops)))))
     (action app :transfer-source
             (let ((id (transfer-source app)))
-              (if (or (null id) (eq id :checkout)) "Development checkout" (format nil "Desktop   ~A" id)))
+              (case id
+                (:checkout "Development checkout")
+                ((nil) "No installed desktops")
+                (otherwise (format nil "Desktop   ~A" id))))
             (lambda ()
               (let ((now (member (transfer-source app) choices :test #'equal)))
                 (setf (transfer-source app) (or (second now) (first choices)))
@@ -578,6 +616,8 @@
                 (datum "Channel" (metadata row :channel))
                 (datum "Desktop" source)
                 (paragraph-lines (list (metadata row :bundle-sha256))))))
+           ((and row (not (publishable-p row)))
+            (paragraph "No original archive in your account. Choose another desktop, save a child or build from a checkout." :warn))
            (row
             (ui-col :padding 0
               (paragraph "Publish the exact retained archive. The recipient's operating system and home stay in place.")
@@ -586,7 +626,7 @@
            (t (paragraph "Select a desktop or local checkout.")))
          (unless signed
            (action app :publish "Review publication…" (lambda () (send-plan app))
-                   :primary t :enabled (and (registry app) (or row (eq source :checkout)))))
+                   :primary t :enabled (and (registry app) (or (publishable-p row) (eq source :checkout)))))
          (when signed
            (action app :copy-reference "Copy pull command"
                    (lambda () (copy-reference app row)) :primary t))
@@ -617,7 +657,9 @@
   (when peer
     (if (rest peers)
         (action app :recipient (format nil "Private peer   ~A" peer)
-                (lambda () (setf (replica-peer app) (cycle peer peers)) (rebuild app)))
+                (lambda ()
+                  (setf (replica-peer app) (cycle peer peers) (include-home-p app) nil)
+                  (rebuild app)))
         (datum "Private peer" peer :accent))))
 
 (defun receive-info (app file peer peers)
@@ -639,7 +681,9 @@
   (let ((peer (getf replica :peer)) (desktop (getf replica :desktop))
         (sha (getf replica :digest)) (ref (getf replica :id)))
     (if (null replica)
-        (panel "Stored replica unavailable" (paragraph "Refresh the exchange to choose another copy."))
+        (panel "Stored replica unavailable"
+               (paragraph "Refresh the exchange to choose another copy.")
+               (action app :back-outbox "Back to export" (lambda () (select-object app :transfer-kind :replica))))
         (panel "Sealed replica"
           (ui-well
             (datum "Sender" peer)
@@ -647,9 +691,15 @@
             (datum "Kernel" (getf replica :kernel))
             (datum "Machine" (getf replica :arch))
             (datum "Root" (if (eq (getf replica :source) :current) "Live capture" (getf replica :source)))
+            (when (getf replica :base-created)
+              (datum "Point from" (stamp (getf replica :base-created))))
             (datum "Captured" (stamp (getf replica :captured)))
-            (datum "Home" (if (getf replica :home) "Sealed separately" "Excluded")))
-          (paragraph-lines (list sha))
+            (datum "Home" (if (getf replica :home) "Sealed separately" "Excluded"))
+            (when (getf replica :home-captured)
+              (datum "Home from" (stamp (getf replica :home-captured)))))
+          (when (getf replica :restore-id)
+            (paragraph-lines (list "Source restore identity" (getf replica :restore-id)) :mono-small))
+          (paragraph-lines (list "Desktop SHA-256" sha))
           (input-row app :replica-os "New OS ID" "")
           (paragraph "Make a separate boot clone with this computer’s users, keys, mounts and network settings. Keep the received copy sealed and the current home mounted.")
           (action app :prepare "Review preparation…"
@@ -674,7 +724,8 @@
          (current (eq from :current)) (home (include-home-p app))
          (id (getf row :id)) (sha (metadata row :bundle-sha256))
          (allowed (and (getf (data app :approval) :available) (getf options :available)))
-         (ready (and allowed peer id (checked-digest-p sha) (or current (member from points :test #'equal)))))
+         (retained (and id (checked-digest-p sha) (getf row :replica-archive-p t)))
+         (ready (and allowed peer retained (or current (member from points :test #'equal)))))
     (case (first (selection app))
       (:incoming (return-from replica-info (receive-info app (second (selection app)) peer peers)))
       (:stored (return-from replica-info (stored-info app (by-id (second (selection app)) (getf options :stored))))))
@@ -694,8 +745,8 @@
       (peer-picker app peer peers)
       (if allowed
           (ui-col :padding 0
-            (unless (and id (checked-digest-p sha))
-              (paragraph "Select an installed desktop with a retained archive." :warn))
+            (unless retained
+              (paragraph "This desktop has no retained archive in the standard bundles folder or private store. Choose another desktop." :warn))
             (action app :export "Review private export…"
                     (lambda ()
                       (system-plan app :replica-export "Export private replica"
