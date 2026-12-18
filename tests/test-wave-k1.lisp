@@ -110,6 +110,27 @@
       (and (s:reveal-window win :bring-to home)
            (eq home (engine-active-activity engine)) (eq home (surface-entry-activity entry))
            (= id (engine-focused-surface-id engine))))
+    ;; A successful Activity switch doesn't guarantee the focus callback
+    ;; left this window in charge. No caller should update a replacement.
+    (let ((generix.protocol::*commands* (make-hash-table :test #'eq))
+          (windows (s:session-native-windows session)))
+      (flet ((on-focus (fn)
+               (setf (gethash 's:focus-window generix.protocol::*commands*)
+                     (make-instance 'generix.protocol:command-descriptor :name (gensym) :function fn))))
+        (unwind-protect
+             (progn
+               (on-focus (lambda (target)
+                           (declare (ignore target))
+                           (setf (engine-focused-surface-id engine) +hal-handle-null+)))
+               (run-check "Reveal reports a focus callback redirect"
+                 (not (s:reveal-window id)))
+               (on-focus (lambda (target)
+                           (setf (engine-focused-surface-id engine) (surface-entry-id target)
+                                 (s:session-native-windows session) (remove win windows))))
+               (run-check "A detached window still has a live entry but cannot receive an update"
+                 (and (not (s:reveal-window win)) (native-window-live-p win))))
+          (setf (engine-focused-surface-id engine) id
+                (s:session-native-windows session) windows))))
     (generix.protocol:invoke-command 's:close-window entry)
     (let* ((new (engine-register-native-window engine "Replacement" :activity :web))
            (ran nil))

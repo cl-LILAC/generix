@@ -1101,24 +1101,33 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
 (defun reveal-window (target &key bring-to)
   "Follow a live native window or a saved surface ID in the active session.
 With BRING-TO, move it to that Activity first. Return TARGET on success,
-or NIL for a stale reference. Never retain a recyclable surface table entry."
+or NIL for a stale reference or lost focus. A switch may already have run.
+Successful focus alone says nothing about shading or occlusion."
   (let* ((session *active-session*)
          (engine (and session (session-engine session)))
          (id (cond ((integerp target) target)
                    ((native-window-live-p target) (surface-entry-id (window-entry target)))))
          (entry (and engine id (generix.tier1::%find-surface-entry engine id))))
-    (when (and entry (or (integerp target) (eq target (surface-entry-peer entry))))
-      (when (and bring-to (not (eq bring-to (surface-entry-activity entry))))
-        (engine-move-surface-to-activity engine id bring-to)
-        (%mark-all-native-dirty session))
-      (unless (eq (engine-active-activity engine) (surface-entry-activity entry))
-        ;; Keep the Workbench and Side2 switch hooks on the normal command path.
-        (invoke-command 'switch-activity (surface-entry-activity entry)))
-      ;; Activity callbacks can close windows or reuse this table slot.
-      (when (and (eq entry (generix.tier1::%find-surface-entry engine id))
-                 (eq (engine-active-activity engine) (surface-entry-activity entry)))
-        (invoke-command 'focus-window entry)
-        target))))
+    (flet ((same-window-p ()
+             ;; Both commands can run hooks. A saved table entry alone may
+             ;; already refer to another surface, even in the same Activity.
+             (and (eq session *active-session*) (eq engine (session-engine session))
+                  (eq entry (generix.tier1::%find-surface-entry engine id))
+                  (or (integerp target)
+                      (and (native-window-live-p target)
+                           (eq entry (window-entry target))
+                           (member target (session-native-windows session))))))
+           (here-p () (eq (engine-active-activity engine) (surface-entry-activity entry))))
+      (when (and entry (same-window-p))
+        (when (and bring-to (not (eq bring-to (surface-entry-activity entry))))
+          (engine-move-surface-to-activity engine id bring-to)
+          (%mark-all-native-dirty session))
+        (unless (here-p)
+          ;; Keep the Workbench and SIDE2 switch hooks on the normal command path.
+          (invoke-command 'switch-activity (surface-entry-activity entry)))
+        (when (and (same-window-p) (here-p))
+          (invoke-command 'focus-window entry)
+          (and (same-window-p) (here-p) (= id (engine-focused-surface-id engine)) target))))))
 
 (defun open-session-tool (application &key existing)
   "Launch APPLICATION or reveal EXISTING when it still belongs to this session.

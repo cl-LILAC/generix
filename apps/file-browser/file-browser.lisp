@@ -85,22 +85,13 @@
                  (generix.tier1:surface-entry-output-id surface))))))
 
 (defun reveal-studio-window (session win app)
-  "Reveal WIN, then recheck ownership after Activity and focus callbacks."
+  "The session checks focus and identity. Also require an exposed Studio
+before replacing its game, including after Activity and focus callbacks."
   (let* ((engine (generix.session:session-engine session))
-         (surface (generix.windows:window-entry win))
-         (id (generix.tier1:surface-entry-id surface)))
+         (surface (generix.windows:window-entry win)))
     (and (studio-surface-available-p engine surface)
          (generix.session:reveal-window win)
-         (eq session generix.session:*active-session*)
-         (eq engine (generix.session:session-engine session))
-         (member win (generix.session:session-native-windows session))
-         (generix.windows:native-window-live-p win)
          (eq app (generix.windows:native-window-app win))
-         (eq surface (generix.windows:window-entry win))
-         (eq surface (generix.tier1::%find-surface-entry engine id))
-         (= id (generix.tier1:engine-focused-surface-id engine))
-         (eq (generix.tier1:engine-active-activity engine)
-             (generix.tier1:surface-entry-activity surface))
          (studio-surface-available-p engine surface))))
 
 (defun open-rom-entry (entry)
