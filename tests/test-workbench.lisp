@@ -118,8 +118,14 @@
 (defun studio-tests ()
   (let* ((root (ui-app-root *app*)) (split (find-id :inner)) (center (find-id :center))
          (drawer (find-id :right)) (rail (find-id :rail)))
-    (check "A 112 px mode rail, one workspace and the context drawer sit side by side"
-      (and (= 112 (ui-w rail)) (< (ui-x rail) (ui-x center) (ui-x drawer)) (eq :code (mode))))
+    ;; The full rail grows to fit the widest registered mode, including
+    ;; extensions. Labels vary with the active UI font.
+    (check "The full mode rail fits its labels beside the workspace and drawer"
+      (and (= 112 (ui-min-w rail))
+           (= (ui-w rail) (ui-measure rail (ui-w root) (ui-h root)))
+           (<= (+ (ui-x rail) (ui-w rail)) (ui-x center))
+           (<= (+ (ui-x center) (ui-w center)) (ui-x drawer))
+           (eq :code (mode))))
     (check "The drawer is the only tab strip left in the window"
       (equal (list drawer)
              (remove-if-not (lambda (n) (and (typep n 'ui-tab-view) (not (typep n 'wb::deck)))) (all-nodes))))

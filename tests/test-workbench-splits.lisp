@@ -298,14 +298,14 @@
   (pump 2)
   (let* ((cmds (wb::%collect-command-candidates *app*))
          (labels (mapcar #'wb::jump-item-label cmds)))
-    (check "Command Palette (> mode) includes Split Right/Below, Focus/Swap/Close, and Rename Side2 Terminal…"
+    (check "Command Palette (> mode) includes Split Right/Below, Focus/Swap/Close, and Side2 rename"
       (and (member "Split Right: Notes" labels :test #'string=)
            (member "Split Below: Notes" labels :test #'string=)
            (member "Split Right: Docs" labels :test #'string=)
            (member "Focus Other Split" labels :test #'string=)
            (member "Swap Split Panes" labels :test #'string=)
            (member "Close Split" labels :test #'string=)
-           (member "Rename Side2 Terminal…" labels :test #'string=))))
+           (member "Side2: Rename Space / Tab / Terminal…" labels :test #'string=))))
 
   ;; Execute "> Split Right: Notes" interactively via Command Palette
   (wb:open-command-palette *app*)
@@ -340,7 +340,7 @@
     (setf had-custom-fn (fboundp custom-sym)
           orig-custom-fn (and had-custom-fn (fdefinition custom-sym)))
     (unwind-protect
-         (let* ((ep (make-instance 's2:side2-endpoint :name "workstation" :socket-path "/tmp/mock-s2-splits.sock"))
+         (let* ((ep (make-instance 's2:side2-cl-endpoint :name "workstation" :socket-path "/tmp/mock-s2-splits.sock"))
                 (daemon (make-instance 's2:side2-daemon :id 88 :endpoint ep))
                 (term (s2::%intern daemon 's2:side2-terminal 74))
                 (agent (s2::%intern daemon 's2:side2-agent 74)))
@@ -431,7 +431,7 @@
     (unwind-protect
          (progn
            ;; Populate a mock Side2 daemon so Side2 has rich visible content
-           (let* ((ep (make-instance 's2:side2-endpoint :name "steam-machine" :socket-path "/tmp/mock-s2-cap.sock"))
+           (let* ((ep (make-instance 's2:side2-cl-endpoint :name "steam-machine" :socket-path "/tmp/mock-s2-cap.sock"))
                   (daemon (make-instance 's2:side2-daemon :id 1 :endpoint ep))
                   (space (s2::%intern daemon 's2:side2-space 1))
                   (tab (s2::%intern daemon 's2:side2-tab 10))
