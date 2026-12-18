@@ -1,7 +1,7 @@
 ;;;; Signed registry transport. All filesystem and subprocess work runs on workers.
 (in-package #:generix.epoch)
 
-(defun enabled-registries (rows)
+(defun enabled-registries (rows file)
   ;; lilac-ctl resolves --registry by exact name and rejects duplicates.
   (let ((names (make-hash-table :test #'equal)))
     (dolist (row rows)
@@ -16,19 +16,33 @@
   (or (loop for r in rows
             when (and (getf r :enabled t) (getf r :trusted-keys)
                       (member (getf r :kind) '(:herbarium :http :local-dir)))
-              collect r)
+              ;; The CLI's default search omits XDG_CONFIG_HOME. Keep the
+              ;; resolved file with each choice for all subsequent CLI calls.
+              collect (list* :epoch-config (sb-ext:native-namestring file) r))
       (error "No enabled registries with pinned signing keys")))
 
+(defun registry-config-file (explicit xdg home &optional (probe #'probe-file))
+  (if explicit
+      (or (funcall probe (sb-ext:parse-native-namestring explicit))
+          (error "Cannot find LILAC_REGISTRIES_CONFIG file ~A" explicit))
+      (or (when xdg
+            (funcall probe (merge-pathnames "lilac/registries.sexp"
+                                            (uiop:ensure-directory-pathname xdg))))
+          (funcall probe (merge-pathnames ".config/lilac/registries.sexp" home))
+          (funcall probe #p"/etc/lilac/registries.sexp")
+          (error "No registries configured. Set LILAC_REGISTRIES_CONFIG."))))
+
 (defun herb-registries ()
-  (let ((file (or (when (uiop:getenvp "XDG_CONFIG_HOME")
-                    (probe-file (merge-pathnames "lilac/registries.sexp"
-                                                (uiop:ensure-directory-pathname
-                                                 (uiop:getenvp "XDG_CONFIG_HOME")))))
-                  (probe-file (merge-pathnames ".config/lilac/registries.sexp"
-                                               (user-homedir-pathname)))
-                  (probe-file "/etc/lilac/registries.sexp"))))
-    (unless file (error "No registries configured in ~~/.config/lilac or /etc/lilac"))
-    (enabled-registries (getf (sm::%safe-read-cl-init-sexp (uiop:read-file-string file)) :registries))))
+  (let* ((file (registry-config-file (uiop:getenvp "LILAC_REGISTRIES_CONFIG")
+                                     (uiop:getenvp "XDG_CONFIG_HOME") (user-homedir-pathname)))
+         (spec (sm::%safe-read-cl-init-sexp (uiop:read-file-string file))))
+    (enabled-registries (getf spec :registries) file)))
+
+(defun registry-options (reg &optional (flag "--registry"))
+  (let ((path (getf reg :epoch-config)))
+    (unless (and (stringp path) (plusp (length path)))
+      (error "Missing registry configuration path. Refresh Herbarium."))
+    (list flag (getf reg :name) "--registries-config" path)))
 
 (defun herb-command (argv &optional (timeout 20))
   (multiple-value-bind (out err code truncated)
@@ -97,8 +111,8 @@
 (defun herb-list (registry channel ctl)
   (let* ((arch (and (uiop:string-prefix-p "desktop/" channel) (subseq channel 8)))
          (rows (if ctl
-                   (gen-ctl (append (list "remote-list" "desktop" "--registry" (getf registry :name)
-                                          "--channel" channel) (when arch (list "--arch" arch))))
+                   (gen-ctl (append '("remote-list" "desktop") (registry-options registry)
+                                    (list "--channel" channel) (when arch (list "--arch" arch))))
                    (herb-standalone registry channel))))
     (dolist (row rows)
       (unless (and (world::check-id (getf row :id)) (checked-digest-p (getf row :sha256))
@@ -120,8 +134,8 @@
                                                   (world-ctl #'world-ctl))
   (unless (eq t (getf row :abi-compatible-p)) (error "ABI check failed"))
   (unless (checked-digest-p (getf row :sha256)) (error "Invalid archive digest"))
-  (let ((args (list "pull" "desktop" "--registry" (getf registry :name)
-                    "--channel" channel "--id" (world::check-id (getf row :id)))))
+  (let ((args (append '("pull" "desktop") (registry-options registry)
+                      (list "--channel" channel "--id" (world::check-id (getf row :id))))))
     (funcall progress "Checking installation plan…")
     (let ((plan (funcall ctl (append args '("--plan")))))
       (unless (and (eq t (getf (getf plan :signature) :verified))
@@ -137,9 +151,9 @@
     ;; Bind the bytes shown on the card to this pull, even if the channel
     ;; changed between the final confirmation and the second index fetch.
     (let ((installed (funcall world-ctl
-                              (list "pull" "--registry" (getf registry :name)
-                                    "--channel" channel "--id" (getf row :id)
-                                    "--sha256" (getf row :sha256)) 1800)))
+                              (append '("pull") (registry-options registry)
+                                      (list "--channel" channel "--id" (getf row :id)
+                                            "--sha256" (getf row :sha256))) 1800)))
       (unless (and (getf installed :installed) (equal (getf installed :id) (getf row :id))
                    (equal (getf installed :sha256) (getf row :sha256)))
         (error "Could not verify the installed world"))
@@ -192,11 +206,13 @@
                       (epoch-command *builder*
                                      (append (list "desktop" "--generix-dir" (first checkout)
                                                    "--lilac-os-dir" (second checkout)
-                                                   "--id" id "--push" name "--channel" channel
-                                                   "--no-latest" "--sexp")
+                                                   "--id" id)
+                                             (registry-options reg "--push")
+                                             (list "--channel" channel "--no-latest" "--sexp")
                                              (when (third checkout) (list "--side2-bin" (third checkout))))
                                      1800)) :published)
-               (world-ctl (list "publish" id "--registry" name "--channel" channel "--no-latest") 1800)))
+               (world-ctl (append (list "publish" id) (registry-options reg)
+                                  (list "--channel" channel "--no-latest")) 1800)))
          (sha (getf result :sha256)))
     (unless (and (equal id (getf result :id)) (equal name (getf result :registry))
                  (equal channel (getf result :channel))

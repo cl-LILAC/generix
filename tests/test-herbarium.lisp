@@ -6,7 +6,8 @@
 (in-package #:generix.epoch)
 
 (defun test-herbarium ()
-  (let* ((registry (list :name "fixture" :kind :local-dir :url "tests/fixtures/herbarium"
+  (let* ((config "/fixture path/registries.sexp")
+         (registry (list :epoch-config config :name "fixture" :kind :local-dir :url "tests/fixtures/herbarium"
                          :trusted-keys (list (sm::%trim-ws (uiop:read-file-string
                                                        "tests/fixtures/herbarium/signer.pub")))))
          (row (first (herb-list registry "desktop/x86_64" nil)))
@@ -39,6 +40,9 @@
         (herb-pull registry "desktop/x86_64" row #'report-phase #'command #'world)
         (assert (and (= 3 (length calls)) (= 2 (length progress))
                      (equal (first calls) '("verify" "test"))
+                     (every (lambda (args)
+                              (equal config (second (member "--registries-config" args :test #'equal))))
+                            (rest calls))
                      (every (lambda (args) (not (member "--activate" args :test #'equal))) calls)))
         (setf bad t calls nil)
         (assert (handler-case (progn (herb-pull registry "desktop/x86_64" row
