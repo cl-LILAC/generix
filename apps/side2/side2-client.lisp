@@ -331,7 +331,10 @@ belongs to the editor the user is actually typing in."
    (active :initform nil :accessor side2-pane-active-p)))
 
 (defclass side2-terminal (side2-object)
-  ((cols :initform 0 :accessor side2-terminal-cols)
+  (;; A close acknowledgement is independent of the process lifecycle.
+   ;; Keep it on this exact object, never on a reusable session number.
+   (delete-status :initform nil :accessor %terminal-delete-status)
+   (cols :initform 0 :accessor side2-terminal-cols)
    (rows :initform 0 :accessor side2-terminal-rows)
    (alive :initform t :accessor side2-terminal-alive-p)
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
@@ -1442,25 +1445,6 @@ index; NIL when LEAF is invalid or is the tab's only shell (close the tab instea
         ((> (length name) 256) (format nil "~A is too long" what))
         ((find (code-char 0) name) (format nil "~A has a NUL in it" what))))
 
-(defun side2-delete-terminal (terminal &key (signal 0) (remove-pane t) continuation)
-  "Kill/close TERMINAL via side2d's TerminalClose RPC and (when REMOVE-PANE is
-true and TERMINAL is mounted in a tab pane) remove its pane from its tab so the
-sidebar updates immediately."
-  (let ((pane (and remove-pane (typep terminal 'side2-terminal) (side2-terminal-pane terminal))))
-    (side2-close-terminal
-     terminal :signal signal
-     :continuation
-     (lambda (ok problem)
-       (cond ((not ok)
-              (when continuation (funcall continuation nil problem)))
-             ((and pane (%pane-current-p pane))
-              (side2-close-pane pane
-                                (lambda (pane-ok pane-problem)
-                                  (declare (ignore pane-ok pane-problem))
-                                  (when continuation (funcall continuation t nil)))))
-             (t
-              (when continuation (funcall continuation t nil))))))))
-
 (defun %tab-current-p (tab)
   (eq tab (side2-find-tab (side2-object-daemon tab) (side2-object-id tab))))
 
@@ -1479,6 +1463,70 @@ no longer be current.")
   (:method ((object side2-pane)) (%pane-current-p object))
   (:method ((object side2-terminal))
     (eq object (side2-find-terminal (side2-object-daemon object) (side2-object-id object)))))
+
+(defun side2-delete-terminal (terminal &key (signal 0) (remove-pane t) continuation)
+  "Request TerminalClose and optionally remove the first pane showing TERMINAL.
+CONTINUATION receives (T NIL) after success, (NIL reason) on refusal or failure,
+or (:COMMITTED message) when close was acknowledged but pane removal is uncertain.
+An unknown outcome returns (NIL reason) and also prevents a repeat signal on
+this terminal object. Refresh and inspect the process and layout independently."
+  (let* ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal)))
+         (endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (unless (and daemon (side2-daemon-live-p daemon) (side2-object-current-p terminal))
+      (return-from side2-delete-terminal (%refuse continuation "That terminal is no longer current")))
+    (when (%terminal-delete-status terminal)
+      (return-from side2-delete-terminal (%refuse continuation (%terminal-delete-status terminal))))
+    (let* ((client (cl-endpoint-client endpoint))
+           (pane (and remove-pane (side2-terminal-pane terminal)))
+           (tab (and pane (side2-pane-tab pane)))
+           (revision (side2-daemon-workspace-rev daemon)))
+      (labels ((finish (result problem)
+                 (when continuation (funcall continuation result problem)))
+               (partial (reason)
+                 (let ((message (format nil "Close acknowledged. Pane removal unconfirmed. ~A" reason)))
+                   (setf (%terminal-delete-status terminal) message)
+                   (finish :committed message)))
+               (same-owner-p ()
+                 (and (eq endpoint (side2-daemon-endpoint daemon))
+                      (side2-daemon-live-p daemon)
+                      (eq client (cl-endpoint-client endpoint))))
+               (after-pane (result problem)
+                 (cond ((or (not result) (eq result :committed))
+                        (partial (or problem "Check workspace.")))
+                       ((or (not (same-owner-p))
+                            (let ((current (side2-find-tab daemon (side2-object-id tab))))
+                              (and current
+                                   (loop for p in (side2-tab-panes current)
+                                         for tm = (side2-pane-terminal p)
+                                         thereis (and tm (eql (side2-object-id tm)
+                                                              (side2-object-id terminal)))))))
+                        (partial "Check current workspace."))
+                       (t (finish t nil))))
+               (after-close (ok problem)
+                 ;; Once a signal may have been sent, never infer rejection
+                 ;; from a lost reply or send a second signal to find out.
+                 (let ((outcome (and (typep problem 'cl-side2:side2-rpc-error)
+                                     (cl-side2:side2-rpc-error-outcome problem))))
+                   (cond ((eq outcome :outcome-unknown)
+                          (let ((message "Close outcome unknown. Check the process and pane."))
+                            (setf (%terminal-delete-status terminal) message)
+                            (finish nil message)))
+                         ((eq outcome :committed) (partial "Close reply could not be applied."))
+                         ((not ok)
+                          (setf (%terminal-delete-status terminal) nil)
+                          (finish nil (princ-to-string problem)))
+                         (t
+                          (setf (%terminal-delete-status terminal) "Close already acknowledged.")
+                          (cond ((not pane) (finish t nil))
+                                ((and (same-owner-p)
+                                      (eql revision (side2-daemon-workspace-rev daemon))
+                                      (side2-object-current-p terminal)
+                                      (eq tab (side2-pane-tab pane)) (%pane-current-p pane)
+                                      (eq terminal (side2-pane-terminal pane)))
+                                 (side2-close-pane pane #'after-pane))
+                                (t (partial "Workspace or target changed."))))))))
+        (setf (%terminal-delete-status terminal) "Close pending.")
+        (%request-terminal-close terminal signal #'after-close :raw-error-p t)))))
 
 (defun %pane-cwd (pane)
   (let ((space (and pane (side2-pane-tab pane) (side2-tab-space (side2-pane-tab pane)))))

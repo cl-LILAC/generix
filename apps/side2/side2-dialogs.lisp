@@ -683,6 +683,7 @@
   ((kind     :initform :shell :accessor delete-dialog-kind)
    (revision :initform nil    :accessor delete-dialog-revision)
    (terminal :initform nil    :accessor delete-dialog-terminal)
+   (pane     :initform nil    :accessor delete-dialog-pane)
    (tab      :initform nil    :accessor delete-dialog-tab)
    (space    :initform nil    :accessor delete-dialog-space)
    (busy-p   :initform nil    :accessor delete-dialog-busy-p))
@@ -710,9 +711,12 @@
                       (delete-dialog-space panel)))
              (kind (delete-dialog-kind panel))
              (del-avail (side2-delete-available-p))
-             (shell-ok (and term del-avail))
-             (tab-ok (and tab (side2-layout-available-p)))
-             (space-ok (and sp del-avail)))
+             (receipt (and (delete-dialog-terminal panel)
+                           (generix.side2::%terminal-delete-status (delete-dialog-terminal panel))))
+             (idle (not (delete-dialog-busy-p panel)))
+             (shell-ok (and idle term del-avail (not receipt)))
+             (tab-ok (and idle tab (side2-layout-available-p)))
+             (space-ok (and idle sp del-avail)))
         ;; Never turn a pending shell deletion into a tab or space deletion.
         (%set-btn-selected (widget app :side2-delete-kind-shell) (eq kind :shell))
         (%set-btn-selected (widget app :side2-delete-kind-tab) (eq kind :tab))
@@ -727,11 +731,10 @@
                (warn (widget app :side2-delete-warning))
                (status (widget app :side2-delete-status))
                (confirm (widget app :side2-delete-confirm))
-               (can-confirm (and (not (delete-dialog-busy-p panel))
-                                 (case kind
-                                   (:shell shell-ok)
-                                   (:tab tab-ok)
-                                   (:space space-ok)))))
+               (can-confirm (case kind
+                              (:shell shell-ok)
+                              (:tab tab-ok)
+                              (:space space-ok))))
           (when badge
             (set-text badge
                       (display-text
@@ -750,11 +753,14 @@
           (when warn
             (set-text warn
                       (cond
+                        ((and (eq kind :shell) receipt)
+                         (format nil "Shell #~D. ~A" (side2-object-id (delete-dialog-terminal panel))
+                                 (display-text receipt 160)))
                         ((and (eq kind :shell) term)
                          (let* ((pane (side2-terminal-pane term))
                                 (ptab (and pane (side2-pane-tab pane)))
                                 (psp (and ptab (side2-tab-space ptab))))
-                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~:[exited~;alive~])~@[ in ~A~] on ~A via TerminalClose? The process receives SIGHUP~:[.~; and is removed from its tab.~]"
+                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~:[exited~;alive~])~@[ in ~A~] on ~A via TerminalClose? Request SIGHUP~:[.~;, then remove its pane (last pane closes tab).~]"
                                    (terminal-name term)
                                    (side2-object-id term)
                                    (side2-terminal-alive-p term)
@@ -781,6 +787,7 @@
                        (cond
                          ((and (stringp error-text) (plusp (length error-text))) error-text)
                          ((delete-dialog-busy-p panel) "Deleting on side2d...")
+                         ((and (eq kind :shell) receipt) "Dismiss and RESNAPSHOT before checking the pane.")
                          (can-confirm "Press CONFIRM DELETE to proceed, or CANCEL / Esc to abort.")
                          (t "Nothing selected to delete."))
                        86)))
@@ -845,6 +852,8 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
                                        (otherwise (cond (term :shell) (tab :tab) (space :space) (t :shell)))))))
               (setf (delete-dialog-revision panel) (and _daemon (side2-daemon-workspace-rev _daemon))
                     (delete-dialog-terminal panel) term
+                    (delete-dialog-pane panel) (and term (if (typep lt 'side2-pane) lt
+                                                            (side2-terminal-pane term)))
                     (delete-dialog-tab panel) tab
                     (delete-dialog-space panel) space
                     (delete-dialog-kind panel) default-kind
@@ -870,7 +879,7 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
   "Switch the Delete dialog target kind (:SHELL, :TAB, or :SPACE)."
   (let* ((app (%resolve-mc-app target))
          (panel (and app (widget app :side2-delete-dialog))))
-    (when (and panel (member kind '(:shell :tab :space)))
+    (when (and panel (not (delete-dialog-busy-p panel)) (member kind '(:shell :tab :space)))
       (setf (delete-dialog-kind panel) kind)
       (%refresh-delete-dialog-ui app)
       (%dialog-root-repair app)
@@ -907,29 +916,34 @@ NEVER deletes anything until the user confirms via SIDE2-CONFIRM-DELETE-DIALOG."
                 (fail "Workspace changed. Reopen Delete to verify the target."))))
           (ecase kind
             (:shell
-             (unless (%delete-target-alive-p term)
-               (return-from side2-confirm-delete-dialog (fail "That Shell is no longer live.")))
+             (when (generix.side2::%terminal-delete-status term)
+               (return-from side2-confirm-delete-dialog (fail "Close already requested. Check the workspace.")))
+             (unless (eq (delete-dialog-pane panel) (side2-terminal-pane term))
+               (return-from side2-confirm-delete-dialog (fail "Pane changed. Reopen Delete to verify the target.")))
              (let* ((label (terminal-name term))
                     (pane (side2-terminal-pane term))
                     (parent-tab (and pane (side2-pane-tab pane)))
                     (parent-sp (and parent-tab (side2-tab-space parent-tab)))
                     (daemon (side2-object-daemon term)))
-               (setf (delete-dialog-busy-p panel) t)
+               ;; The panel can be dismissed and reused while the RPCs run.
+               (setf (delete-dialog-busy-p panel) term)
                (%refresh-delete-dialog-ui app)
                (side2-delete-terminal
                 term :signal 0 :remove-pane t
                 :continuation
                 (lambda (ok problem)
-                  (unless (closed-p app)
-                    (if (not ok)
-                        (fail (or problem "Could not close Shell."))
-                        (progn
-                          (when (eq term (term-choice app))
-                            (setf (term-choice app) nil))
-                          (finish (or (and parent-tab (side2-object-current-p parent-tab) parent-tab)
-                                      (and parent-sp (side2-object-current-p parent-sp) parent-sp)
-                                      daemon)
-                                  (format nil "Closed Shell ~A" label)))))))))
+                  (when (and (not (closed-p app)) (eq term (delete-dialog-busy-p panel)))
+                    (cond ((not ok) (fail (or problem "Could not close Shell.")))
+                          ((eq ok :committed)
+                           (setf (layout-note app) "Close acknowledged. Check pane after RESNAPSHOT.")
+                           (fail "Check pane after RESNAPSHOT."))
+                          (t
+                           (when (eq term (term-choice app))
+                             (setf (term-choice app) nil))
+                           (finish (or (and parent-tab (side2-object-current-p parent-tab) parent-tab)
+                                       (and parent-sp (side2-object-current-p parent-sp) parent-sp)
+                                       daemon)
+                                   (format nil "Close acknowledged for Shell ~A" label)))))))))
             (:tab
              (unless (%delete-target-alive-p tab)
                (return-from side2-confirm-delete-dialog (fail "That Tab is no longer live.")))

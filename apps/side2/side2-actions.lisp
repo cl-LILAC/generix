@@ -5,7 +5,7 @@
 (defun %id (object key)
   (cl-side2:parse-u64-id (or (cl-side2:jget object key) 0)))
 
-(defun %request (endpoint continuation operation args &optional project)
+(defun %request (endpoint continuation operation args &optional project raw-error-p)
   (let ((client (and endpoint (cl-endpoint-client endpoint))) (done nil))
     (unless (and client (eq (endpoint-state endpoint) :connected))
       (return-from %request (%refuse continuation "side2d is not connected")))
@@ -15,7 +15,7 @@
                  (when continuation
                    (handler-case (funcall continuation value problem)
                      (error (e) (warn "Workbench callback failed: ~A" e))))))
-             (fail (condition) (finish nil (princ-to-string condition)))
+             (fail (condition) (finish nil (if raw-error-p condition (princ-to-string condition))))
              (success (&rest result)
                (handler-case
                    (progn (finish (if project (apply project result) t) nil) (%touch))
@@ -134,10 +134,13 @@
             (list :cwd cwd :cols cols :rows rows :argv (or argv (side2-template-argv template)))
             (lambda (res) (%ensure-terminal daemon (%id res "session_id")))))
 
+(defun %request-terminal-close (terminal signal continuation &key raw-error-p)
+  (%request (side2-daemon-endpoint (side2-object-daemon terminal)) continuation
+            #'cl-side2:close-terminal (list (side2-object-id terminal) :signal signal) nil raw-error-p))
+
 (defun side2-close-terminal (terminal &key (signal 0) continuation)
   "Close the terminal session."
-  (%request (side2-daemon-endpoint (side2-object-daemon terminal)) continuation
-            #'cl-side2:close-terminal (list (side2-object-id terminal) :signal signal)))
+  (%request-terminal-close terminal signal continuation))
 
 (defun side2-clear-terminal-flags (terminal &optional continuation)
   "Clear attention on the daemon as well as in the UI."
