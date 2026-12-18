@@ -1872,7 +1872,7 @@ One column stays free for the cursor after the last character of a row."
                 (status app (if line (format nil "~A · line ~D" (file-namestring path) line)
                                 "Definition not found in the open buffer"))))
             (status app (if (generix.world:packaged-p)
-                            "Source unavailable. Check this generation and its working tree in World."
+                            "Source unavailable. Check this generation and its working copy in Epoch."
                             "No recorded source for this item")))
       (file-error (e) (status app (princ-to-string e))))))
 
@@ -2954,12 +2954,18 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                    :hint "Evaluate in an isolated sandbox worker, or in the live desktop image"
                                    :on-click (lambda ()
                                                (setf (run-target app) (if (eq (run-target app) :sandbox) :live :sandbox))
-                                               (update-header app))))
+                                               (update-header app)))
+                          (button "EPOCH" (lambda () (invoke-command 'generix.world:review-world-definition app))
+                                  :id :epoch-review-code :visible-p (generix.world:packaged-p)
+                                  :hint "Review the latest LIVE definition in Generix Epoch"))
                      (bar :repl (button "CLEAR" (lambda () (clear-repl app)) :id :repl-clear
                                   :hint "Ctrl+L · clear the transcript")
                           (control app 'ui-button :repl-run :label "RUN" :primary t
                                    :hint "Enter · run the command line, or interrupt the running job"
                                    :on-click (lambda () (run-repl app)))
+                          (button "EPOCH" (lambda () (invoke-command 'generix.world:review-world-definition app))
+                                  :id :epoch-review-repl :visible-p (generix.world:packaged-p)
+                                  :hint "Review the latest LIVE definition in Generix Epoch")
                           (label "Live image  ·  GENERIX.SESSION"))
                      (bar :notes (control app 'ui-button :pages-toggle :label "PAGES"
                                    :hint "Alt+P · show or hide the Notes page sidebar"

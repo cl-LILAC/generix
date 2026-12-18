@@ -14,13 +14,20 @@
 (defvar *saved-id* nil)
 (defvar *world-message* "Fork to edit this desktop, or resume the matching working tree.")
 (defvar *world-revision* 0)
+(defvar *world-error-p* nil)
+(defvar *history* nil)
 
 (defun announce (title message &key error-p)
-  (setf *world-message* message)
+  ;; History is bounded and excludes subprocess output, definition text and credentials.
+  (setf *world-message* message *world-error-p* error-p)
+  (push (list (get-universal-time) title
+              (cond (error-p :error) ((search "in progress…" message) :started) (t :ok)))
+        *history*)
+  (when (nthcdr 100 *history*) (setf (cdr (nthcdr 99 *history*)) nil))
   (incf *world-revision*)
   (when (and (boundp 'generix.session:*active-session*) generix.session:*active-session*)
     (generix.notifications:push-notification
-     :app-name "World" :summary title :body message
+     :app-name "Generix Epoch" :summary title :body message
      :urgency (if error-p :critical :normal) :timeout-ms (if error-p 9000 6000)))
   message)
 
@@ -37,8 +44,11 @@
 
 (defun start-operation (title worker &optional (complete #'identity))
   (when *pending-job* (error "~A in progress." (car *pending-job*)))
-  (let ((thread (async:submit-async-job worker :channel *operations* :name title)))
-    (setf *pending-job* (cons title complete) *armed-action* nil)
+  ;; The worker may deliver progress immediately. Reserve its identity before
+  ;; starting the thread and relinquish the slot if creation fails.
+  (setf *pending-job* (cons title complete) *armed-action* nil)
+  (let ((thread (handler-case (async:submit-async-job worker :channel *operations* :name title)
+                  (error (e) (setf *pending-job* nil) (error e)))))
     (announce title (format nil "~A in progress…" title))
     thread))
 
@@ -71,7 +81,7 @@
              (generix.hostd:hostd-rpc :world-ready :args (list :id id :session-id session))
            (declare (ignore result))
            (unless ok (error "Could not report trial readiness. ~A" reason))
-           (format nil "Trial ~A is ready. Confirm in Workbench → World or wait for the stability check." id))))
+           (format nil "Trial ~A is ready. Confirm in Generix Epoch or wait for the stability check." id))))
      :channel *readiness* :name "World trial readiness")))
 
 (defun ctl (args)
@@ -90,9 +100,16 @@
       (let ((window (wb::surface-workbench)))
         (when window (generix.windows:native-window-app window)))))
 
+(defvar *epoch-opener* nil)
+
+(defun show-epoch (&optional (page :map))
+  (unless *epoch-opener* (error "Load generix/epoch to open the generation manager."))
+  (funcall *epoch-opener* :view page))
+
 (define-command open-workbench-world ((target presentation-object)) ()
   "Open the current generation, working tree, LIVE definition review and trial controls."
-  (with-world (wb::open-mode target :world)))
+  (declare (ignore target))
+  (handler-case (show-epoch) (error (e) (problem e))))
 
 (define-command world-status ((target presentation-object)) ()
   "Inspect the running desktop generation, local source fork and rollback state."
@@ -156,7 +173,7 @@
   "Request a trial of TARGET or the last saved generation. Repeat to confirm."
   (with-world
     (request-switch "trial" (or (and (stringp target) target) *saved-id*
-                                 (error "Enter a trial ID in Workbench → World.")))))
+                                 (error "Select an installed generation in Generix Epoch.")))))
 
 (define-command world-rollback ((target presentation-object)) ()
   "Return to the known-good desktop or selected generation ID. Repeat to confirm."
@@ -168,9 +185,10 @@
   (with-world (start-operation "Confirm World" (lambda () (ctl '("confirm"))))))
 
 (define-command review-world-definition ((target presentation-object)) ()
-  "Preview the last eligible successful LIVE DEFUN or DEFMACRO. This writes nothing."
+  "Preview the last eligible successful LIVE DEFUN or DEFMACRO in Epoch. This writes nothing."
+  (declare (ignore target))
   (with-world
-    (open-workbench-world target)
+    (show-epoch :review)
     (when *pending-review* (error "Record or discard the current review first."))
     (setf *pending-review* (review-definition *latest-definition*))
     (announce "Review LIVE definition"
@@ -206,97 +224,6 @@
             (remhash old (wb::file-versions app))))
         (wb:open-file-at-line app path)))))
 
-;;; The retained view refreshes only after an operation or a new definition.
-(defun refresh-world (app)
-  (let* ((record (wb::widget app :world-record))
-         (status (wb::widget app :world-status))
-         (trial (wb::widget app :world-id))
-         (work (handler-case (working-root) (error (e) (princ-to-string e))))
-         (preview (wb::widget app :world-preview)))
-    (setf (ui-label-text status) *world-message*
-          (ui-label-text (wb::widget app :world-source))
-          (cond ((pathnamep work) (format nil "Working tree  ~A" work))
-                (work work)
-                (t (format nil "Original source  ~A" (generation-root))))
-          (ui-label-text (wb::widget app :world-offer))
-          (if *latest-definition*
-              (format nil "Latest LIVE definition  ~S" (definition-name *latest-definition*))
-              "Evaluate one DEFUN or DEFMACRO in the LIVE Editor or REPL to review it here.")
-          (ui-enabled-p record) (not (null *pending-review*))
-          (ui-enabled-p (wb::widget app :world-discard)) (not (null *pending-review*))
-          (ui-enabled-p (wb::widget app :world-review))
-          (and *latest-definition* (not *pending-review*)))
-    (when (and *saved-id* (not (eq *saved-id* (third (ui-value record)))))
-      (setf (ui-value trial) *saved-id*))
-    (ui-rebuild-children preview
-      (when *pending-review*
-        (loop for line in (uiop:split-string (record-text (review-entry *pending-review*))
-                                             :separator '(#\Newline))
-              collect (ui-lbl line :font :mono-small))))
-    (setf (ui-visible-p preview) (not (null *pending-review*))
-          (ui-value record) (list *world-revision* *latest-definition* *saved-id*))
-    (ui-invalidate status :layout t)))
-
-(defun poll-world-view (app)
-  (let ((seen (ui-value (wb::widget app :world-record))))
-    (unless (and (eql (first seen) *world-revision*) (eq (second seen) *latest-definition*))
-      (refresh-world app))))
-
-(defun world-body (app)
-  (flet ((text (id) (wb::control app 'ui-wrapped-label id :text "" :font :mono-small))
-         (button (id label fn)
-           (wb::control app 'ui-button id :label label :on-click (lambda () (funcall fn app)))))
-    (let ((target (wb::control app 'ui-text-input :world-id :value (or *saved-id* "") :weight 1)))
-      (ui-scroll
-       (ui-col :gap 8 :padding 6
-         (make-instance 'ui-section-card :title (format nil "Desktop  ·  ~A" (generation-id))
-           :header-actions (list (button :world-refresh "Status" 'world-status))
-           :children
-           (list (text :world-source)
-                 (ui-row :gap 6 :padding 0
-                   (button :world-fork "Fork World" 'world-fork)
-                   (ui-btn "Source list" (lambda ()
-                                      (with-world
-                                        (wb:open-file-at-line app (regular-source
-                                                                   (or (working-root) (generation-root))
-                                                                   "generix.asd")))))
-                   (ui-btn "Reload" (lambda () (invoke-command 'generix.session:reload-generix nil))
-                           :hint "Super+Shift+R · Load saved changes into this desktop")
-                   (button :world-save "Save World" 'save-world))
-                 (make-instance 'ui-wrapped-label
-                   :text "Save World builds a local child from files on disk and recorded definitions. Open clients and unsaved buffers stay in this session.")
-                 (ui-well (text :world-status))))
-         (make-instance 'ui-section-card :title "LIVE definitions"
-           :header-actions (list (button :world-journal "Open journal" 'open-world-journal))
-           :children
-           (list (text :world-offer)
-                 (make-instance 'ui-wrapped-label
-                   :text "Record only reviewed source. Keep secrets out of the journal. Later definitions override earlier ones.")
-                 (wb::control app 'ui-vstack :world-preview :gap 0 :well-p t :visible-p nil)
-                 (ui-row :gap 6 :padding 0
-                   (button :world-review "Review" 'review-world-definition)
-                   (button :world-record "Record" 'record-world-definition)
-                   (wb::control app 'ui-button :world-discard :label "Discard review"
-                     :on-click (lambda ()
-                                 (setf *pending-review* nil)
-                                 (announce "World" "Review discarded. Journal unchanged."))))))
-         (make-instance 'ui-section-card :title "Trial and recovery"
-           :children
-           (list (make-instance 'ui-wrapped-label
-                   :text "Trial and rollback take effect at the next login. Confirm a healthy trial now or let it pass the stability check.")
-                 (ui-row :gap 6 :padding 0
-                   (ui-lbl "Trial ID") target
-                   (wb::control app 'ui-button :world-trial :label "Trial"
-                     :on-click (lambda () (world-trial (ui-value target)))))
-                 (ui-row :gap 6 :padding 0
-                   (button :world-confirm "Confirm running trial" 'world-confirm)
-                   (button :world-rollback "Roll back" 'world-rollback)))))
-       :shrink-p t))))
-
 (defun install-world-tools ()
-  "Expose the World workspace and nonblocking completion poller in a LILAC desktop."
-  (when (packaged-p)
-    (generix.session:register-session-poller :world 'poll-world-jobs)
-    (wb:define-workbench-mode :world :label "World" :order 42 :icon :workbench
-       :description "Edit a local fork, review LIVE definitions and save or restore a generation"
-       :body-builder #'world-body :on-enter #'refresh-world :poll-fn #'poll-world-view)))
+  "Drain desktop operations and trial readiness even with no management window."
+  (generix.session:register-session-poller :world 'poll-world-jobs))

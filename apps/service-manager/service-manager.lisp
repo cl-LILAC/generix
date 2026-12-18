@@ -52,22 +52,6 @@
     (:debug (values (theme-well-dim-bg theme) (theme-muted-fg theme)))
     (otherwise (values (theme-ok-bg theme) (theme-ok-fg theme)))))
 
-(defun %gen-status-pill (status active-p known-good-p trial-p unhealthy-p)
-  (cond
-    (unhealthy-p "UNHEALTHY")
-    (trial-p     "TRIAL")
-    (known-good-p (if active-p "ACTIVE·GOOD" "KNOWN-GOOD"))
-    (active-p    "ACTIVE")
-    ((eq status :active) "ACTIVE")
-    (t "AVAILABLE")))
-
-(defun %gen-status-colors (theme active-p known-good-p trial-p unhealthy-p)
-  (cond
-    (unhealthy-p (values (theme-err-bg theme) (theme-err-fg theme)))
-    (trial-p     (values (theme-warn-bg theme) (theme-warn-fg theme)))
-    ((or known-good-p active-p) (values (theme-ok-bg theme) (theme-ok-fg theme)))
-    (t           (values (theme-well-dim-bg theme) (theme-muted-fg theme)))))
-
 (defun %power-action-label (action)
   (case action
     (:suspend   "Suspend")
@@ -462,142 +446,6 @@
         t))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. Zero-Allocation Generation List Widget (SVC-GENERATION-LIST-VIEW)
-;;; ---------------------------------------------------------------------------
-
-(defconstant +gen-row-h+ 56)
-
-(defstruct (svc-gen-row (:conc-name grow-))
-  generation
-  (pill-str "AVAILABLE" :type string)
-  (pill-w 72 :type fixnum)
-  (active-p nil)
-  (known-good-p nil)
-  (trial-p nil)
-  (unhealthy-p nil)
-  (title-str "" :type string)
-  (created-str "" :type string)
-  (desc-str "" :type string)
-  (cmd-str "" :type string))
-
-(defclass svc-generation-list-view (ui-node)
-  ((rows :initform #() :accessor svc-gen-rows)
-   (selected-index :initform 0 :accessor svc-gen-selected-index)
-   (empty-note :initform "No generations available." :accessor svc-gen-empty-note)
-   (on-select :initarg :on-select :initform nil :accessor svc-gen-on-select))
-  (:default-initargs :focusable-p t :min-w 360 :min-h 120)
-  (:documentation "Zero-allocation list widget for rollbackable lilac-init per-slot system generations."))
-
-(defun svc-gen-list-selected (widget)
-  (let ((rows (svc-gen-rows widget))
-        (idx (svc-gen-selected-index widget)))
-    (when (and (<= 0 idx) (< idx (length rows)))
-      (grow-generation (svref rows idx)))))
-
-(defun svc-gen-list-rebuild-cache (widget generations &key empty-note)
-  (when empty-note
-    (setf (svc-gen-empty-note widget) empty-note))
-  (let* ((n (length generations))
-         (vec (make-array n)))
-    (loop for g in generations for i from 0 do
-      (let* ((pill (%gen-status-pill (generation-status g) (generation-active-p g)
-                                     (generation-known-good-p g) (generation-trial-p g)
-                                     (generation-unhealthy-p g)))
-             (pw (max 74 (+ 10 (measure-text pill :font :mono-small))))
-             (meta (%generation-metadata g))
-             (cmd (generation-command g))
-             (cmd-str (cond
-                        ((getf meta :origin)
-                         (format nil "~:[~;Running  ·  ~]~(~A~)~@[  ·  from ~A~]~@[  ·  ~A~]"
-                                 (getf meta :running-p) (getf meta :origin)
-                                 (getf meta :parent) (getf meta :os-snapshot)))
-                        ((stringp cmd) cmd)
-                        ((and (listp cmd) cmd) (format nil "~{~A~^ ~}" cmd))
-                        (t ""))))
-        (setf (svref vec i)
-              (make-svc-gen-row
-               :generation g
-               :pill-str pill
-               :pill-w pw
-               :active-p (not (null (generation-active-p g)))
-               :known-good-p (not (null (generation-known-good-p g)))
-               :trial-p (not (null (generation-trial-p g)))
-               :unhealthy-p (not (null (generation-unhealthy-p g)))
-               :title-str (format nil "~(~A~) / ~A" (generation-slot g) (generation-id g))
-               :created-str (%format-universal-time-short (generation-created-at g))
-               :desc-str (if (plusp (length (generation-description g)))
-                             (generation-description g)
-                             "(no description)")
-               :cmd-str cmd-str))))
-    (setf (svc-gen-rows widget) vec
-          (svc-gen-selected-index widget) (if (zerop n) -1 (min (max 0 (svc-gen-selected-index widget)) (1- n))))
-    (ui-invalidate widget :layout t)))
-
-(defmethod ui-measure ((w svc-generation-list-view) width height)
-  (declare (ignore height))
-  (let ((n (length (svc-gen-rows w))))
-    (values (max (ui-min-w w) width)
-            (max (ui-min-h w) (max 80 (* n +gen-row-h+))))))
-
-(defmethod ui-render ((w svc-generation-list-view) c theme root)
-  (let* ((x (ui-draw-x w root))
-         (y (ui-draw-y w root))
-         (ww (ui-w w))
-         (wh (ui-h w))
-         (rows (svc-gen-rows w))
-         (count (length rows))
-         (sel (svc-gen-selected-index w))
-         (well-bg (theme-well-base theme))
-         (cur-bg (theme-cur-line-bg theme))
-         (fg (theme-well-fg theme))
-         (muted (theme-muted-fg theme))
-         (kw-fg (theme-syn-kw theme))
-         (accent (theme-active-base theme))
-         (hair (theme-hairline theme)))
-    (canvas-fill-rect c x y ww wh well-bg)
-    (when (zerop count)
-      (canvas-draw-text c (svc-gen-empty-note w) (+ x 14) (+ y 20) muted :font :ui)
-      (return-from ui-render nil))
-    (dotimes (i count)
-      (let* ((row (svref rows i))
-             (ry (+ y (* i +gen-row-h+))))
-        (when (and (< ry (+ y wh)) (> (+ ry +gen-row-h+) y))
-          (when (= i sel)
-            (canvas-fill-rect c x ry ww +gen-row-h+ cur-bg)
-            (canvas-fill-rect c x ry 3 +gen-row-h+ accent))
-          (let ((cx (+ x 10))
-                (ly1 (+ ry 6)))
-            (multiple-value-bind (pbg pfg)
-                (%gen-status-colors theme (grow-active-p row) (grow-known-good-p row)
-                                    (grow-trial-p row) (grow-unhealthy-p row))
-              (canvas-fill-rect c cx ly1 (grow-pill-w row) 17 pbg)
-              (canvas-draw-text c (grow-pill-str row) (+ cx 5) (+ ly1 2) pfg :font :mono-small))
-            (incf cx (+ (grow-pill-w row) 10))
-            (canvas-draw-text c (grow-title-str row) cx (+ ly1 1) fg :font :ui-bold)
-            (let ((tx (+ x ww -156)))
-              (when (> tx (+ cx 120))
-                (canvas-draw-text c (grow-created-str row) tx (+ ly1 2) muted :font :mono-small))))
-          (with-widget-clip (c (+ x 10) (+ ry 25) (max 0 (- ww 20)) 15)
-            (canvas-draw-text c (grow-desc-str row) (+ x 10) (+ ry 25) fg :font :mono-small))
-          (when (plusp (length (grow-cmd-str row)))
-            (with-widget-clip (c (+ x 10) (+ ry 40) (max 0 (- ww 20)) 14)
-              (canvas-draw-text c (grow-cmd-str row) (+ x 10) (+ ry 40) kw-fg :font :mono-small)))
-          (canvas-fill-rect c (+ x 6) (+ ry +gen-row-h+ -1) (max 0 (- ww 12)) 1 hair))))))
-
-(defmethod ui-handle-pointer ((w svc-generation-list-view) phase x y button mods)
-  (declare (ignore x mods))
-  (when (and (eq phase :press) (= button 272))
-    (let* ((rows (svc-gen-rows w))
-           (n (length rows))
-           (idx (if (plusp n) (floor (- y (ui-y w)) +gen-row-h+) -1)))
-      (when (and (<= 0 idx) (< idx n))
-        (setf (svc-gen-selected-index w) idx)
-        (ui-invalidate w)
-        (when (svc-gen-on-select w)
-          (funcall (svc-gen-on-select w) (grow-generation (svref rows idx))))
-        t))))
-
-;;; ---------------------------------------------------------------------------
 ;;; 6. Service Manager Application State & Mailbox
 ;;; ---------------------------------------------------------------------------
 
@@ -615,8 +463,7 @@
 
 (defparameter +subview-tab-options+
   '((:services    . "1 Services")
-    (:faults      . "2 Faults & Restarts")
-    (:generations . "3 Generations")))
+    (:faults      . "2 Faults & Restarts")))
 
 (defparameter +service-filter-options+
   '((:core    . "Core Desktop")
@@ -625,9 +472,7 @@
     (:failed  . "Failed")))
 
 (defclass service-manager-app (ui-window-app)
-  ((herb-start :initform nil :accessor %herb-start)
-   (generation-cli :initform nil :accessor %generation-cli)
-   (backend :initarg :backend :initform nil :accessor svc-app-backend)
+  ((backend :initarg :backend :initform nil :accessor svc-app-backend)
    (backend-choice :initarg :backend-choice :initform :auto :accessor svc-app-backend-choice)
    (tab :initarg :tab :initform :services :accessor svc-app-tab)
    (filter :initarg :filter :initform :core :accessor svc-app-filter)
@@ -638,8 +483,6 @@
    (logs :initform nil :accessor svc-app-logs)
    (faults :initform nil :accessor svc-app-faults)
    (selected-fault :initform nil :accessor svc-app-selected-fault)
-   (generations :initform nil :accessor svc-app-generations)
-   (selected-generation :initform nil :accessor svc-app-selected-generation)
    (pending-power-action :initform nil :accessor svc-app-pending-power-action)
    (ping-info :initform nil :accessor %svc-ping-info)
    (inbox :initform (async:make-async-channel) :reader %svc-inbox)
@@ -669,14 +512,12 @@
    (log-view :initform nil :accessor %w-log-view)
    (fault-summary :initform nil :accessor %w-fault-summary)
    (fault-list :initform nil :accessor %w-fault-list)
-   (gen-summary :initform nil :accessor %w-gen-summary)
-   (gen-list :initform nil :accessor %w-gen-list)
    (footer-status :initform nil :accessor %w-footer-status))
   (:documentation "Native Generix Service & System Manager window application."))
 
 (dolist (pair '((svc-app-backend              . "Active SERVICE-MANAGER-PROTOCOL backend instance of APP.")
                 (svc-app-backend-choice       . "Selected backend switcher keyword (:AUTO, :LILAC-INIT, :SYSTEMD-USER, :SYSTEMD-SYSTEM, :MOCK).")
-                (svc-app-tab                  . "Active subview tab keyword (:SERVICES, :FAULTS, or :GENERATIONS).")
+                (svc-app-tab                  . "Active subview tab keyword (:SERVICES or :FAULTS).")
                 (svc-app-filter               . "Active service filter chip (:CORE, :ALL, :RUNNING, or :FAILED).")
                 (svc-app-search-query         . "Current live search query string filtering services.")
                 (svc-app-services             . "Full list of MANAGED-SERVICE objects last fetched by APP.")
@@ -685,8 +526,6 @@
                 (svc-app-logs                 . "List of SERVICE-LOG-LINE entries for the selected service.")
                 (svc-app-faults               . "List of pending SERVICE-FAULT-RECORD instances in APP.")
                 (svc-app-selected-fault       . "Currently selected SERVICE-FAULT-RECORD in APP, or NIL.")
-                (svc-app-generations          . "List of SYSTEM-GENERATION objects in APP.")
-                (svc-app-selected-generation  . "Currently selected SYSTEM-GENERATION in APP, or NIL.")
                 (svc-app-pending-power-action . "Armed destructive power action awaiting 2-click confirmation, or NIL.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
@@ -816,12 +655,10 @@
     (setf (svc-app-selected-service app) (svc-list-selected (%w-svc-list app)))
     (%svc-fetch-logs-for-selected app)))
 
-(defun %svc-apply-snapshot (app ping services faults generations &optional cli problem)
-  (setf (%generation-cli app) cli)
+(defun %svc-apply-snapshot (app ping services faults)
   (setf (%svc-ping-info app) ping
         (svc-app-services app) services
-        (svc-app-faults app) faults
-        (svc-app-generations app) generations)
+        (svc-app-faults app) faults)
   (%svc-update-header-pill app)
   (%svc-apply-filter-and-list app)
   ;; Update Faults tab
@@ -832,47 +669,22 @@
             (format nil "~D pending interactive fault~:P — select a fault and invoke a recovery restart"
                     (length faults))
             "No pending faults — all supervised services are healthy"))
-  ;; Update Generations tab
-  (let* ((backend (svc-app-backend app))
-         (systemd-p (or (typep backend 'systemd-backend)
-                        (and (typep backend 'mock-service-backend)
-                             (eq (mock-backend-mode backend) :systemd))))
-         (note (cond (problem problem)
-                     (cli "No installed generations")
-                     (systemd-p "No local LILAC generation provider. Browse remote generations on the right.")
-                     (t "No lilac-init generations found for this host."))))
-    (dolist (id '(:svc-gen-activate :svc-gen-confirm :svc-gen-rollback))
-      (let ((button (ui-find-node (ui-app-root app) id)))
-        (when button (setf (ui-enabled-p button) (not (null generations))))))
-    (let ((verify (ui-find-node (ui-app-root app) :svc-gen-verify)))
-      (when verify (setf (ui-enabled-p verify) (and (eq cli :world) (not (null generations))))))
-    (svc-gen-list-rebuild-cache (%w-gen-list app) generations :empty-note note)
-    (setf (svc-app-selected-generation app) (svc-gen-list-selected (%w-gen-list app)))
-    (setf (ui-label-text (%w-gen-summary app))
-          (cond
-            (problem problem)
-            (cli (format nil "~D installed generations" (length generations)))
-            (generations
-             (format nil "~D lilac-init generation~:P — Activate Trial, Confirm Healthy, or Rollback"
-                     (length generations)))
-            (systemd-p "Browse only")
-            (t "No generations recorded yet")))))
+  app)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 7. Public App Actions & Commands
 ;;; ---------------------------------------------------------------------------
 
 (defun svc-app-refresh (app)
-  "Refresh services, ping telemetry, faults, generations, and logs from APP's active backend."
+  "Refresh services, ping telemetry, faults and logs from APP's active backend."
   (let ((backend (svc-app-backend app)))
     (when backend
       (cond
         ((%svc-sync-p app)
          (let ((ping (svc-ping backend))
                (svcs (svc-list-services backend))
-               (faults (svc-list-faults backend))
-               (gens (svc-list-generations backend)))
-           (%svc-apply-snapshot app ping svcs faults gens)
+               (faults (svc-list-faults backend)))
+           (%svc-apply-snapshot app ping svcs faults)
            (%svc-set-footer app (format nil "Refreshed ~D services (~A)"
                                         (length svcs) (svc-backend-label backend)))))
         (t
@@ -884,20 +696,16 @@
               (let ((ping (svc-ping backend))
                     (svcs (svc-list-services backend))
                     (faults (svc-list-faults backend)))
-                (multiple-value-bind (gens cli problem) (herb-local-snapshot backend)
-                  (async:channel-post inbox (list :snapshot seq ping svcs faults gens cli problem)))))
+                (async:channel-post inbox (list :snapshot seq ping svcs faults))))
             :name "service-manager-refresh"))))))
   app)
 
 (defun svc-app-switch-backend (app choice &key backend)
   "Switch APP to backend CHOICE (:AUTO, :LILAC-INIT, :SYSTEMD-USER, :SYSTEMD-SYSTEM, :MOCK) or explicit BACKEND."
   (let ((resolved (or backend (detect-service-backend :prefer choice))))
-    ;; Discard pending snapshots and selection before switching generation providers.
+    ;; Discard pending snapshots and selection before switching service providers.
     (incf (%svc-refresh-seq app))
-    (svc-gen-list-rebuild-cache (%w-gen-list app) nil)
-    (setf (%generation-cli app) nil
-          (svc-app-selected-generation app) nil
-          (svc-app-backend-choice app) choice
+    (setf (svc-app-backend-choice app) choice
           (svc-app-backend app) resolved)
     (when (%w-backend-btn app)
       (setf (ui-value (%w-backend-btn app)) choice))
@@ -905,14 +713,21 @@
     (svc-app-refresh app)
     resolved))
 
+(defun open-generations (app)
+  (generix.epoch:open-epoch :view :local :backend (svc-app-backend app)
+    :service (let ((fault (and (eq :faults (svc-app-tab app)) (svc-app-selected-fault app))))
+               (if fault (fault-service-name fault)
+                   (when (svc-app-selected-service app) (service-name (svc-app-selected-service app)))))))
+
 (defun svc-app-select-tab (app tab)
-  "Switch APP's active subview tab to :SERVICES, :FAULTS, or :GENERATIONS."
-  (let ((idx (case tab (:services 0) (:faults 1) (:generations 2) (otherwise 0))))
-    (setf (svc-app-tab app) (nth idx '(:services :faults :generations)))
-    (when (%w-tab-bar app) (setf (ui-value (%w-tab-bar app)) (svc-app-tab app)))
-    (when (%w-deck app) (setf (ui-selected-index (%w-deck app)) idx))
-    (when (and (= idx 2) (%herb-start app)) (funcall (%herb-start app)))
-    (svc-app-tab app)))
+  "Show services or faults. The old generations shortcut opens the separate Epoch window."
+  (if (eq tab :generations)
+      (open-generations app)
+      (let ((idx (if (eq tab :faults) 1 0)))
+        (setf (svc-app-tab app) (if (zerop idx) :services :faults))
+        (when (%w-tab-bar app) (setf (ui-value (%w-tab-bar app)) (svc-app-tab app)))
+        (when (%w-deck app) (setf (ui-selected-index (%w-deck app)) idx))
+        (svc-app-tab app))))
 
 (defun svc-app-select-filter (app filter)
   "Switch APP's service filter chip to :CORE, :ALL, :RUNNING, or :FAILED."
@@ -1018,42 +833,6 @@
             :name "service-manager-fault-restart")
            (values t "Dispatched")))))))
 
-(defun svc-app-generation-action (app action &optional gen)
-  "Run generation ACTION (:ACTIVATE, :CONFIRM, :VERIFY or :ROLLBACK) on GEN (defaulting to selected generation)."
-  (let ((g (or gen (svc-app-selected-generation app)))
-        (backend (svc-app-backend app)))
-    (unless (and g backend)
-      (%svc-set-footer app "No generation selected.")
-      (return-from svc-app-generation-action (values nil "No generation selected")))
-    (let ((slot (generation-slot g))
-          (id (generation-id g))
-          (cli (%generation-cli app)))
-      (when (and (eq action :verify) (not (and (eq slot :desktop) (eq cli :world))))
-        (%svc-set-footer app "Select an installed desktop world to verify")
-        (return-from svc-app-generation-action (values nil "No desktop world selected")))
-      (flet ((run-op ()
-               (when cli
-                 (return-from run-op (herb-local-action action slot id (generation-active-p g))))
-               (ecase action
-                 (:activate (svc-activate-generation backend slot id :trial t))
-                 (:confirm  (svc-confirm-generation backend slot))
-                 (:rollback (svc-rollback-generation backend slot :id (unless (generation-active-p g) id))))))
-        (cond
-          ((%svc-sync-p app)
-           (multiple-value-bind (ok msg) (run-op)
-             (svc-app-refresh app)
-             (%svc-set-footer app (or msg (if ok "OK" "Failed")))
-             (values ok msg)))
-          (t
-           (let ((inbox (%svc-inbox app)))
-             (%svc-set-footer app (format nil "Running generation ~(~A~) on ~(~A~)..." action slot))
-             (async:submit-async-job
-              (lambda ()
-                (multiple-value-bind (ok msg) (run-op)
-                  (async:channel-post inbox (list :action-done ok msg t))))
-              :name "service-manager-generation")
-             (values t "Dispatched"))))))))
-
 (defun svc-app-arm-power-action (app action)
   "Arm 2-step confirmation banner for destructive power ACTION, or execute :LOCK immediately."
   (validate-power-action action)
@@ -1102,11 +881,10 @@
 (defun %svc-current-presentation (app)
   (case (svc-app-tab app)
     (:faults      (or (svc-app-selected-fault app) (svc-app-selected-service app)))
-    (:generations (or (svc-app-selected-generation app) (svc-app-selected-service app)))
     (otherwise    (svc-app-selected-service app))))
 
 (defun svc-app-inspect (app)
-  "Open the Generix Object Inspector on the currently selected service, fault, or generation."
+  "Open the Generix Object Inspector on the currently selected service or fault."
   (let ((obj (%svc-current-presentation app)))
     (when obj
       (%inspect-service-object obj)
@@ -1114,7 +892,7 @@
       obj)))
 
 (defun svc-app-send-to-agent (app)
-  "Dispatch the currently selected service, fault, or generation to the Agent Desk via PRESENT-TO-AGENT."
+  "Dispatch the currently selected service or fault to the Agent Desk via PRESENT-TO-AGENT."
   (let ((obj (%svc-current-presentation app)))
     (when obj
       (agent:present-to-agent obj :detail-level :standard)
@@ -1148,12 +926,11 @@
       (let ((changed nil))
         (dolist (msg msgs)
           (case (first msg)
-            (:herbarium (funcall (second msg)) (setf changed t))
             (:snapshot
-             (destructuring-bind (_ seq ping svcs faults gens &optional cli problem) msg
+             (destructuring-bind (_ seq ping svcs faults) msg
                (declare (ignore _))
                (when (= seq (%svc-refresh-seq app))
-                 (%svc-apply-snapshot app ping svcs faults gens cli problem)
+                 (%svc-apply-snapshot app ping svcs faults)
                  (%svc-set-footer app (format nil "Loaded ~D services (~A)"
                                               (length svcs) (svc-backend-label (svc-app-backend app))))
                  (setf changed t))))
@@ -1223,7 +1000,7 @@
                         :weight 1
                         :hint "Live service supervisor status"))
          (refresh-btn (ui-btn "Refresh" (lambda () (svc-app-refresh app))
-                              :id :svc-refresh-btn :hint "Refresh services, faults & generations [r]"))
+                              :id :svc-refresh-btn :hint "Refresh services and faults [r]"))
          (lock-btn (ui-btn "Lock" (lambda () (svc-app-arm-power-action app :lock))
                            :id :svc-pwr-lock :hint "Lock desktop session"))
          (suspend-btn (ui-btn "Suspend" (lambda () (svc-app-arm-power-action app :suspend))
@@ -1250,18 +1027,20 @@
                          :visible-p nil
                          :children (list (make-instance 'ui-status-led :state :err :size 9)
                                          pwr-banner-lbl pwr-confirm-btn pwr-cancel-btn)))
-         ;; Subview Tab Bar (1 / 2 / 3)
+         ;; Generation management has a separate window.
          (tab-bar (make-instance 'ui-segmented-bar
                     :id :svc-tab-bar
                     :options +subview-tab-options+
                     :value (svc-app-tab app)
-                    :min-w 420
-                    :hint "Switch subview: Services [1], Faults & Restarts [2], Generations [3]"
+                    :min-w 300
+                    :hint "Services [1] or Faults & Restarts [2]"
                     :on-change (lambda (bar val)
                                  (declare (ignore bar))
                                  (svc-app-select-tab app val))))
          (tab-strip (make-instance 'ui-hstack :gap 6 :padding 2
-                      :children (list tab-bar)))
+                      :children (list tab-bar
+                                      (ui-btn "Generix Epoch…" (lambda () (open-generations app))
+                                              :id :svc-epoch :hint "Open generations and recovery [3]"))))
          ;; --- Tab 1: Services ---
          (filter-bar (make-instance 'ui-segmented-bar
                        :id :svc-filter-bar
@@ -1365,52 +1144,13 @@
                          :children (list fault-list)))
          (tab-faults (make-instance 'ui-vstack :gap 4 :padding 2 :weight 1
                        :children (list fault-actions fault-scroll)))
-         ;; --- Tab 3: Generations ---
-         (gen-summary (make-instance 'ui-label :id :svc-gen-summary :font :mono-small :color-role :kw
-                        :text "lilac-init per-slot generations" :weight 1))
-         (gen-actions (make-instance 'ui-hstack :gap 4 :padding 2
-                        :children (list gen-summary
-                                        (ui-btn "Activate Trial"
-                                                (lambda () (svc-app-generation-action app :activate))
-                                                :id :svc-gen-activate
-                                                :hint "Activate selected generation in trial mode")
-                                        (ui-btn "Confirm Healthy"
-                                                (lambda () (svc-app-generation-action app :confirm))
-                                                :id :svc-gen-confirm :primary t
-                                                :hint "Promote active/trial generation to KNOWN-GOOD")
-                                        (ui-btn "Rollback"
-                                                (lambda () (svc-app-generation-action app :rollback))
-                                                :id :svc-gen-rollback
-                                                :hint "Roll slot back to KNOWN-GOOD or selected generation")
-                                        (ui-btn "Verify" (lambda () (svc-app-generation-action app :verify))
-                                                :id :svc-gen-verify :enabled-p nil
-                                                :hint "Check installed files against the saved digest")
-                                        (ui-btn "Inspect" (lambda () (svc-app-inspect app))
-                                                :id :svc-gen-inspect :hint "Inspect generation presentation [i]")
-                                        (ui-btn "Agent" (lambda () (svc-app-send-to-agent app))
-                                                :id :svc-gen-agent :hint "Send generation to Agent Desk [a]"))))
-         (gen-list (make-instance 'svc-generation-list-view
-                     :id :svc-gen-list
-                     :on-select (lambda (g) (setf (svc-app-selected-generation app) g))))
-         (gen-scroll (make-instance 'ui-scroll-view :id :svc-gen-scroll :well-p t :shrink-p t :weight 1
-                       :children (list gen-list)))
-         (remote (multiple-value-bind (panel start)
-                     (herb-panel (%svc-inbox app) (lambda () (svc-app-refresh app))
-                                 (lambda () (not (typep (svc-app-backend app) 'mock-service-backend))))
-                   (setf (%herb-start app) start)
-                   panel))
-         (comparison (make-instance 'ui-split-pane :orientation :horizontal
-                       :ratio 0.48f0 :preserve-ratio-p t :weight 1
-                       :children (list gen-scroll remote)))
-         (tab-generations (make-instance 'ui-vstack :gap 4 :padding 2 :weight 1
-                            :children (list gen-actions comparison)))
          ;; Deck & Footer
          (deck (make-instance 'ui-deck :id :svc-deck :selected-index 0 :weight 1
-                 :children (list tab-services tab-faults tab-generations)))
+                 :children (list tab-services tab-faults)))
          (footer-status (make-instance 'ui-label :id :svc-footer-status :font :mono-small :color-role :well
                           :text "Ready" :weight 1))
          (footer-keys (make-instance 'ui-label :font :mono-small :color-role :muted
-                        :text "[1-3] Tabs  [j/k] Nav  [/] Search  [r] Refresh  [b] Backend  [i] Inspect  [a] Agent"))
+                        :text "[1-2] Tabs  [3] Epoch  [j/k] Nav  [/] Search  [r] Refresh  [b] Backend  [i] Inspect  [a] Agent"))
          (footer-bar (make-instance 'ui-readout-strip :padding 4 :gap 8
                        :children (list footer-status footer-keys)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
@@ -1437,8 +1177,6 @@
           (%w-log-view app) log-view
           (%w-fault-summary app) fault-summary
           (%w-fault-list app) fault-list
-          (%w-gen-summary app) gen-summary
-          (%w-gen-list app) gen-list
           (%w-footer-status app) footer-status)
     (ui-attach (ui-app-root app) root-stack)
     (pushnew app *active-service-manager-apps*)
@@ -1465,15 +1203,7 @@
                  (svc-app-selected-fault app) (svc-fault-list-selected w))
            (ui-invalidate w)
            t))))
-    (:generations
-     (let* ((w (%w-gen-list app))
-            (n (length (svc-gen-rows w))))
-       (when (plusp n)
-         (let ((next (max 0 (min (1- n) (+ (svc-gen-selected-index w) delta)))))
-           (setf (svc-gen-selected-index w) next
-                 (svc-app-selected-generation app) (svc-gen-list-selected w))
-           (ui-invalidate w)
-           t))))))
+    (otherwise nil)))
 
 (defmethod win:app-handle-key ((app service-manager-app) win eng kc ks mods state)
   (let* ((root (ui-app-root app))
@@ -1532,7 +1262,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (define-application service-manager (:title "Service Manager" :default-activity :ops)
-  "Pluggable Service & System Manager for lilac-init and systemd with interactive faults, generations, logs, and safe power controls."
+  "Pluggable Service & System Manager for lilac-init and systemd with interactive faults, logs, and safe power controls."
   (let* ((choice (or *initial-backend-choice* :auto))
          (backend (or *initial-service-backend* *service-backend*
                       (detect-service-backend :prefer choice))))

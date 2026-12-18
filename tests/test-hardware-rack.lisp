@@ -28,6 +28,20 @@
     {\"id\":24,\"info\":{\"props\":{\"media.class\":\"Video/Source\"}}}]")
 
 (defun parser-tests (dir)
+  (let* ((seen nil)
+         (field (make-instance 'ui-secret-input :value "abcd"
+                                :on-change (lambda (n val) (declare (ignore n)) (push val seen)))))
+    (ui-text-set-caret field 1)
+    (ui-text-set-caret field 3 t)
+    (ui-text-insert field "XY")
+    (run-check "Secret input masks even its initial value, replaces a selection and scrubs on take"
+      (and (string= "••••" (ui-value field))
+           (string= "aXYd" (ui-take-secret field))
+           (zerop (ui-secret-length field))
+           (every (lambda (s) (every (lambda (ch) (char= ch #\Bullet)) s)) seen)))
+    (setf (ui-value field) "new")
+    (ui-handle-key field 0 #x75 4 1)
+    (run-check "Ctrl+U clears the entire secret" (equal "" (ui-take-secret field))))
   (let* ((s (rack::parse-pw-dump *dump*))
          (sink (default-audio-device s :sink))
          (stream (first (rack-state-streams s))))
@@ -740,7 +754,7 @@ done")
             (and (not (wifi-wizard-open-p app))
                  (null (rack::wifi-pass-input app))
                  (zerop (length (ui-value pass-input)))
-                 (zerop (length (rack::masked-secret-chars pass-input)))
+                 (zerop (generix.ui:ui-secret-length pass-input))
                  cafe (connected-p cafe) (interface-known-p cafe)
                  (equal "Cafe Secure" (wifi-station-network (rack-state-station net)))
                  (not (search secret dumped))))))
@@ -758,7 +772,7 @@ done")
                (hidden (find "Hidden Studio" (rack-state-networks net) :key #'interface-ssid :test #'equal)))
           (run-check "Hidden Network banner joins hidden SSID and clears passphrase"
             (and hidden (connected-p hidden) (not (wifi-wizard-open-p app))
-                 (zerop (length (rack::masked-secret-chars pass-in)))))))
+                 (zerop (generix.ui:ui-secret-length pass-in))))))
       ;; Cancel & tab-leave scrub passphrase
       (activate app :wifi-hidden)
       (let ((cancel-in (control app :wifi-passphrase-input)))
@@ -768,7 +782,7 @@ done")
         (run-check "Cancel scrubs passphrase buffer and closes Wi-Fi banner"
           (and (not (wifi-wizard-open-p app))
                (zerop (length (ui-value cancel-in)))
-               (zerop (length (rack::masked-secret-chars cancel-in))))))
+               (zerop (generix.ui:ui-secret-length cancel-in)))))
       ;; Disconnect button
       (activate app :wifi-disconnect)
       (run-check "Wi-Fi Disconnect button disconnects active station"

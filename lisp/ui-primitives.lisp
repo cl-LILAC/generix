@@ -515,7 +515,7 @@
     (apply #'make-instance 'ui-vstack :children (or (getf keys :children) children) keys)))
 
 (defun ui-scroll (content &rest args)
-  "Wrap CONTENT in a weighted UI-SCROLL-VIEW with optional keyword initargs."
+  "Wrap CONTENT in a weighted UI-SCROLL-VIEW. Use :AUTO-HIDE-P T to remove both gutters when all content fits."
   (apply #'make-instance 'ui-scroll-view :children (if content (list content) nil)
          :weight (getf args :weight 1) args))
 

@@ -5,86 +5,10 @@
 (defvar *hardware-backend* nil "Bind to a backend to override the default for new rack windows.")
 (defvar *initial-tab* :audio)
 
-;;; Masked passphrase input. Keeps the visible UI-VALUE strictly as bullet
-;;; characters so paint, inspectors, and UI dumps never see the secret.
-(defclass masked-text-input (ui-text-input)
-  ((secret-chars :initform (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)
-                 :accessor masked-secret-chars)
-   (updating-mask-p :initform nil :accessor masked-updating-p))
-  (:documentation "Single-line text input that displays bullet masks and scrubs secrets on consume/cancel."))
-
-(defun sync-masked-display (n)
-  (let* ((len (length (masked-secret-chars n)))
-         (mask (if (zerop len) "" (make-string len :initial-element #\Bullet))))
-    (setf (masked-updating-p n) t)
-    (unwind-protect
-         (progn
-           (setf (ui-value n) mask)
-           (ui-text-set-caret n len))
-      (setf (masked-updating-p n) nil))))
-
 (defun scrub-string (s)
   (when (and (stringp s) (plusp (length s)))
     (ignore-errors (fill s #\Nul)))
   nil)
-
-(defun scrub-masked-input (n)
-  (when n
-    (let ((buf (masked-secret-chars n)))
-      (dotimes (i (length buf))
-        (setf (aref buf i) #\Nul))
-      (setf (fill-pointer buf) 0))
-    (sync-masked-display n))
-  nil)
-
-(defun consume-masked-passphrase (n)
-  "Return a fresh mutable copy of N's secret and immediately scrub N."
-  (if (not n)
-      ""
-      (let* ((buf (masked-secret-chars n))
-             (len (length buf))
-             (copy (make-string len :initial-element #\Nul)))
-        (dotimes (i len)
-          (setf (char copy i) (aref buf i)))
-        (scrub-masked-input n)
-        copy)))
-
-(defmethod (setf ui-value) :around (value (n masked-text-input))
-  (cond
-    ((masked-updating-p n) (call-next-method))
-    ((stringp value)
-     (let ((buf (masked-secret-chars n)))
-       (dotimes (i (length buf)) (setf (aref buf i) #\Nul))
-       (setf (fill-pointer buf) 0)
-       (loop for c across value
-             for count from 0 below 128
-             unless (member c '(#\Newline #\Return #\Nul))
-               do (vector-push-extend c buf)))
-     (sync-masked-display n)
-     (ui-value n))
-    (t (call-next-method))))
-
-(defmethod ui-handle-key ((n masked-text-input) kc ks mods state)
-  (declare (ignore kc))
-  (when (= state 1)
-    (let ((buf (masked-secret-chars n)))
-      (cond
-        ((= ks #xff0d) (call-next-method))
-        ((or (= ks #xff08) (= ks #xffff))
-         (when (plusp (length buf))
-           (setf (aref buf (1- (length buf))) #\Nul)
-           (vector-pop buf)
-           (sync-masked-display n))
-         t)
-        ((and (logbitp 2 mods) (= ks #x75))
-         (scrub-masked-input n)
-         t)
-        ((and (zerop (logand mods #x4c)) (<= #x20 ks #x7e))
-         (when (< (length buf) 128)
-           (vector-push-extend (code-char ks) buf)
-           (sync-masked-display n))
-         t)
-        (t nil)))))
 
 (defclass hardware-rack-app (ui-window-app)
   ((backend :initarg :backend :initform (or *hardware-backend* (make-instance 'linux-hardware-backend))
@@ -420,7 +344,7 @@
     (show-bay app (last-network app) ok)))
 
 (defun close-wifi-banner (app)
-  (scrub-masked-input (wifi-pass-input app))
+  (ui-clear-secret (wifi-pass-input app))
   (setf (wifi-connect-mode app) nil
         (wifi-connect-ssid app) nil
         (wifi-connect-security app) nil
@@ -444,7 +368,7 @@
                    (wifi-connect-ssid app)))
          (sec (wifi-connect-security app))
          ;; Immediately extract & scrub the widget buffer on the UI thread.
-         (secret (consume-masked-passphrase (wifi-pass-input app))))
+         (secret (ui-take-secret (wifi-pass-input app))))
     (cond
       ((not (and (stringp ssid) (plusp (length ssid))))
        (scrub-string secret)
@@ -478,7 +402,7 @@
            (sec-cap (security-pill-caption (wifi-connect-security app)))
            (pass-widget (or (wifi-pass-input app)
                             (setf (wifi-pass-input app)
-                                  (make-instance 'masked-text-input :id :wifi-passphrase-input :weight 1
+                                  (make-instance 'ui-secret-input :id :wifi-passphrase-input :weight 1
                                     :action (lambda (n) (declare (ignore n)) (funcall submit)))))))
       (apply #'ui-well :padding 8 :gap 5 :id :wifi-connect-banner
              (append

@@ -800,7 +800,8 @@
            #:ui-mouse-doc #:ui-pointer-action #:ui-repeatable-key-p #:ui-active-children
            #:ui-vstack #:ui-hstack #:ui-split-pane #:split-collapsed-p #:ui-tab-view #:ui-scroll-view
            #:ui-label #:ui-divider #:ui-button #:ui-toggle #:ui-radio-group #:ui-slider
-           #:ui-text-input #:ui-readline-input #:readline-edit-text
+           #:ui-text-input #:ui-secret-input #:ui-clear-secret #:ui-take-secret #:ui-secret-length
+           #:ui-readline-input #:readline-edit-text
            #:ui-chooser-chip #:ui-chooser-header #:ui-chooser-viewport
            #:ui-chooser-row #:ui-chooser-panel
            #:chooser-row-badge #:chooser-row-badge-color #:chooser-row-detail

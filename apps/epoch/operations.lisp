@@ -1,0 +1,357 @@
+(in-package #:generix.epoch)
+
+(declaim (ftype function rebuild))
+
+(defun feedback (app text &optional problem)
+  (setf (message app) text (problem-p app) problem))
+
+(defun guarded (app fn)
+  (handler-case (funcall fn)
+    (error (e) (feedback app (princ-to-string e) t) (rebuild app))))
+
+(defun read-in-background (app task name fn)
+  ;; Only one in-flight read. A write can invalidate it before completion.
+  (let ((seq (incf (read-seq app))) (box (inbox app)))
+    (setf (loading app) task)
+    (async:submit-async-job
+     (lambda ()
+       (handler-case (async:channel-post box (list :read seq task (funcall fn)))
+         (serious-condition (e)
+           (async:channel-post box (list :error seq task (princ-to-string e))))))
+     :name name)))
+
+(defun epoch-refresh (app)
+  "Refresh the local inventory without accessing remote registries or changing selections."
+  (when (auto-load-p app)
+    (if (or (loading app) world::*pending-job*)
+        (setf (pending-local app) t)
+        (let ((backend (provider app)))
+          (setf (pending-local app) nil)
+          (read-in-background app :local "Epoch inventory" (lambda () (read-local backend)))))))
+
+(defun fetch-index (app &key reload)
+  (when (or (member (loading app) '(:registry :config)) world::*pending-job*)
+    (error "Wait for the current operation to finish."))
+  (let ((ch (safe-channel (field app :channel (channel app))))
+        (choices (unless reload (registries app))))
+    (when (eq :local (loading app)) (setf (pending-local app) t))
+    (setf (channel app) ch (releases app) nil (registry-status app) "Checking signature…"
+          (pending-plan app) nil (selection app) nil)
+    (read-in-background app :registry "Epoch signed channel" (lambda () (read-channel choices ch)))))
+
+(defun refresh-if-needed (app)
+  (when (and (auto-load-p app) (not (loading app)) (not world::*pending-job*))
+    (cond ((pending-local app) (epoch-refresh app))
+          ((and (member (epoch-view app) '(:herbarium :transfer))
+                (null (registries app)) (null (registry-status app)))
+           ;; Opening Transfer never contacts a registry. Only load the pinned configuration.
+           (if (eq (epoch-view app) :herbarium) (fetch-index app)
+               (read-in-background app :config "Epoch registry configuration" #'herb-registries)))
+          ((and (eq (epoch-view app) :herbarium) (null (registry-status app)))
+           (fetch-index app)))))
+
+(defun show-page (app page &optional kind id)
+  (setf (epoch-view app) page (pending-plan app) nil
+        (selection app) (when kind (list kind id)))
+  (when (and (eq kind :desktop) (desktop app id)) (setf (shown app) id))
+  (when (eq page :transfer)
+    (unless (transfer-source app)
+      (setf (transfer-source app) (or (shown app) :checkout))))
+  (refresh-if-needed app)
+  (rebuild app))
+
+(defun select-object (app kind &optional id)
+  (setf (selection app) (list kind id) (pending-plan app) nil)
+  (when (and (eq :desktop kind) (eq :local (epoch-view app))) (setf (shown app) id))
+  (rebuild app))
+
+(defun toggle-guide (app)
+  (unless (or *active-approval* (pending-plan app))
+    (if (eq :help (car (selection app)))
+        (setf (selection app) (before-help app) (before-help app) nil)
+        (setf (before-help app) (selection app) (selection app) '(:help)))
+    (rebuild app)))
+
+(defun preview (app title details label action)
+  (when world::*pending-job* (error "Finish the active operation first."))
+  (setf (pending-plan app) (make-plan :title title :details details :action action :label label))
+  (rebuild app))
+
+(defun accept-plan (app plan)
+  (unless (eq plan (pending-plan app)) (error "This plan changed. Review it again."))
+  (setf (pending-plan app) nil)
+  (funcall (plan-action plan))
+  (rebuild app))
+
+(defun start (app title work &optional on-success)
+  (when (closed-p app) (error "Epoch has closed."))
+  (when world::*pending-job* (error "Another World operation is in progress."))
+  (when (loading app)
+    (incf (read-seq app))
+    (when (member (loading app) '(:config :registry)) (setf (registry-status app) nil))
+    (setf (loading app) nil))
+  (setf (pending-local app) t)
+  (world::start-operation
+   title work
+   (lambda (result)
+     (when (and on-success (not (closed-p app))) (funcall on-success result))
+     (if (stringp result) result (format nil "~A complete." title)))))
+
+(defun apply-read (app event)
+  (destructuring-bind (kind seq task result) event
+    (when (= seq (read-seq app))
+      (setf (loading app) nil)
+      (cond
+        ((eq kind :error)
+         (case task
+           (:local (setf (snapshot app) nil (pending-plan app) nil))
+           (otherwise (setf (registry-status app) "Unavailable" (releases app) nil)))
+         (feedback app result t))
+        ((eq task :config) (setf (registries app) result))
+        ((eq task :registry)
+         (setf (registries app) (first result) (releases app) (second result)
+               (registry-status app) (format nil "Signed index  ·  ~A" (third result)))
+         (feedback app (format nil "~D signed release~:P in ~A." (length (releases app)) (channel app))))
+        (t
+         (let ((initial (null (snapshot app))))
+           (install-inventory app result)
+           (when (and initial (not (problem-p app)))
+             (feedback app (or (data app :notice) "Selections loaded. Select an object to inspect it.")))
+           (when (after-refresh app)
+             (let ((id (after-refresh app)))
+               (setf (after-refresh app) nil)
+               (when (desktop app id) (show-page app :map :desktop id)))))))
+      (refresh-if-needed app)
+      (rebuild app))))
+
+
+(defvar *approval-replies* (async:make-async-channel))
+
+(defun poll-epoch (session)
+  "Drain worker replies on the compositor thread. No filesystem access or allocation at idle."
+  (declare (ignore session))
+  (when (symbol-value *approval-replies*)
+    (dolist (event (async:channel-drain *approval-replies*))
+      (when (eq (first event) world::*pending-job*)
+        (setf *active-approval* (second event))
+        (dolist (app *apps*) (rebuild app)))))
+  (unless world::*pending-job* (setf *active-approval* nil))
+  (dolist (app *apps*)
+    (unless (closed-p app)
+      (when (symbol-value (inbox app))
+        (dolist (event (async:channel-drain (inbox app)))
+          (case (first event)
+            (:progress (feedback app (second event)) (rebuild app))
+            (otherwise (guarded app (lambda () (apply-read app event)))))))
+      (unless (and (= (seen app) world::*world-revision*)
+                   (eq (seen-entry app) world::*latest-definition*))
+        (when (/= (seen app) world::*world-revision*)
+          (feedback app world::*world-message* world::*world-error-p*)
+          (unless world::*pending-job*
+            (setf (pending-local app) t *active-approval* nil)))
+        (setf (seen app) world::*world-revision* (seen-entry app) world::*latest-definition*)
+        (refresh-if-needed app)
+        (rebuild app))
+      (when (and (ledger app :trial) (not (pending-plan app))
+                 (null (loading app)) (not world::*pending-job*)
+                 (>= (get-internal-real-time) (next-update app)))
+        (epoch-refresh app)))))
+
+(defun check-selection (before now)
+  ;; A running trial can auto-confirm while its review page is open.
+  (dolist (k '(:active :trial :running :known-good :os-snapshot))
+    (unless (equal (getf before k) (getf now k))
+      (error "The current selection changed. Refresh and review the new fallback."))))
+
+(defun choose-desktop (app op id)
+  (let ((state (data app :status))
+        (verb (ecase op (:trial "Try at next login") (:rollback "Return at next login")
+                        (:confirm "Keep running desktop"))))
+    (when (and (eq op :trial) (or (ledger app :trial) (find-if (lambda (r) (getf r :trial-p))
+                                                            (data app :snapshots))))
+      (error "Resolve the pending trial before starting another."))
+    (world::check-id id)
+    (preview app verb
+             (list (format nil "Running   ~A" (running app))
+                   (format nil "Next login   ~A" id)
+                   (format nil "Known good   ~A" (ledger app :known-good))
+                   (if (eq op :trial)
+                       "The first stable session confirms automatically. Two failed starts normally restore the fallback."
+                       "This changes the known-good choice for your account.")
+                   "No OS boot, open windows or home files will change.")
+             (ecase op (:trial "Schedule trial") (:rollback "Select desktop") (:confirm "Confirm"))
+             (lambda ()
+               (start app verb
+                      (lambda ()
+                        (check-selection state (world-ctl '("status")))
+                        (world-ctl (ecase op (:trial (list "trial" id))
+                                             (:confirm '("confirm")) (:rollback (list "rollback" id))) 180)
+                        (format nil "~A  ·  ~A" verb id)))))))
+
+(defun fork-desktop (app id)
+  (world::check-id id)
+  (preview app "Fork World"
+           (list (format nil "Create or reopen a private working copy of ~A." id)
+                 "The installed desktop stays intact. Reopen editor buffers to use the writable sources.")
+           "Open working copy"
+           (lambda ()
+             (start app "Fork World" (lambda () (world-ctl (list "fork" "--id" id) 300))
+                    (lambda (res)
+                      (unless (and (equal id (getf res :id)) (getf res :path))
+                        (error "The host did not return the requested fork."))
+                      (setf (epoch-view app) :map (shown app) id (selection app) (list :fork id)))))))
+
+(defun save-fork (app id)
+  (let* ((fork (fork-row app id))
+         (root (and fork (world::absolute-directory (getf fork :path)))))
+    (unless root (error "Reopen the working copy before saving."))
+    (preview app "Save World"
+             (list (format nil "Build a new private child of ~A from the frozen working tree." id)
+                   (namestring root)
+                   "Saved files and recorded definitions are included. Transient evaluations and unsaved buffers stay in memory."
+                   "The OS link records the current base. Save leaves the boot and login selections alone.")
+             "Build saved desktop"
+             (lambda ()
+               (when world::*pending-review* (error "Record or discard the open LIVE review first."))
+               (world::check-buffers root)
+               (start app "Save World" (lambda () (world-ctl (list "save" "--base" id) 1800))
+                      (lambda (result)
+                        (let ((saved (world::check-id (getf result :id))))
+                          (setf world::*saved-id* saved (after-refresh app) saved))))))))
+
+(defun set-aside (app id)
+  (let ((path (getf (fork-row app id) :path)))
+    (preview app "Set working copy aside"
+             (list path "Move this fork to recovery storage and remove the editor link. Saved generations remain intact.")
+             "Set aside"
+             (lambda ()
+               (when world::*pending-review* (error "Resolve the open review first."))
+               (world::check-buffers (world::absolute-directory path))
+               (start app "Set aside"
+                      (lambda ()
+                        (let ((record (world-ctl (list "discard" "--id" id "--yes"))))
+                          (format nil "Kept working files at ~A" (getf record :path))))
+                      (lambda (result) (declare (ignore result)) (setf (selection app) (list :desktop id))))))))
+
+(defun verify-files (app id)
+  (start app "Verify files"
+         (lambda () (world-ctl (list "verify" id) 300))
+         (lambda (check)
+           (unless (equal id (getf check :id)) (error "Integrity check returned another desktop."))
+           (setf (gethash id (verifications app)) check)
+           (unless (eq :intact (getf check :integrity))
+             (error "Installed files for ~A are ~A. Keep a trusted fallback." id (getf check :integrity))))))
+
+
+(defun slot-action (app row op)
+  (let* ((slot (getf row :slot)) (id (getf row :id))
+         (name (string-downcase (string slot))) (b (data app :backend))
+         (title (format nil "~:(~A~) ~A • ~A" op name id)))
+    (when (and (eq op :confirm) (not (getf row :active-p)))
+      (error "Select the active trial to confirm it."))
+    (preview app title
+             (list "This is a system service generation. The service supervisor controls the change."
+                   (if (and (eq op :rollback) (getf row :active-p))
+                       "Return this slot to its known-good generation." "The desktop login selection stays separate."))
+             "Apply to slot"
+             (lambda ()
+               (start app title
+                      (lambda ()
+                        (let ((target (unless (getf row :active-p) id)))
+                          (if b
+                              (multiple-value-bind (ok detail)
+                                  (ecase op
+                                    (:activate (sm:svc-activate-generation b slot id :trial t))
+                                    (:confirm (sm:svc-confirm-generation b slot))
+                                    (:rollback (sm:svc-rollback-generation b slot :id target)))
+                                (unless ok (error "~A" detail)))
+                              (gen-ctl (ecase op
+                                         (:activate (list "activate" name id))
+                                         (:confirm (list "confirm" name))
+                                         (:rollback (append (list "rollback" name) (when target (list target)))))))
+                          (format nil "~A complete." title))))))))
+
+(defun pull-release (app row)
+  (let ((reg (registry app)) (ch (channel app)) (id (getf row :id)) (box (inbox app)))
+    (unless (and (personal-p app) (not (desktop app id))
+                 (eq row (by-id id (releases app))))
+      (error "Select an available release on a connected LILAC host."))
+    (preview app "Pull for my account"
+             (list (format nil "~A  /  ~A  /  ~A" (getf reg :name) ch id)
+                   (getf row :sha256)
+                   "Verify the signed entry, archive and installed files. No login or boot selection changes.")
+             "Verify and install"
+             (lambda ()
+               (start app (format nil "Install ~A" id)
+                      (lambda () (herb-pull reg ch row (lambda (s) (async:channel-post box (list :progress s)))))
+                      (lambda (res) (setf (after-refresh app) (getf res :id))))))))
+
+(defun send-plan (app)
+  (let* ((checkout (eq (transfer-source app) :checkout))
+         (row (unless checkout (desktop app (transfer-source app))))
+         (reg (registry app)) (ch (safe-channel (field app :channel (channel app))))
+         (id (world::check-id (if checkout (field app :build-id) (getf row :id))))
+         (digest (metadata row :bundle-sha256))
+         (paths (when checkout
+                  (let ((side (field app :side2)))
+                    (list (field app :generix) (field app :lilac-os) (when (plusp (length side)) side))))))
+    (unless (eq :herbarium (getf reg :kind)) (error "Choose a configured Herbarium publisher."))
+    (when (and checkout (not (every (lambda (s) (or (null s) (uiop:string-prefix-p "/" s))) paths)))
+      (error "Use absolute checkout paths."))
+    (unless (or checkout (checked-digest-p digest))
+      (error "This generation has no recorded archive digest."))
+    (preview app "Send desktop"
+             (append (list (format nil "~A   →   ~A / ~A" id (getf reg :name) ch))
+                     (if checkout (cons "Build and publish these trusted local sources as your user." (remove nil paths))
+                         (list "Publish the exact retained archive." digest))
+                     (list "Review all source files, recorded code and assets for private material first."
+                           "Keep the channel default. The receiver chooses when to install and try it. OS and home stay local."))
+             (if checkout "Build and publish" "Publish archive")
+             (lambda ()
+               (start app (format nil "Publish ~A" id)
+                      (lambda () (send-desktop reg ch id digest paths))
+                      (lambda (res)
+                        (setf (channel app) ch (releases app) (getf res :rows)
+                              (registry-status app) "Signed receipt verified")
+                        (show-page app :herbarium :release id)))))))
+
+(defun system-plan (app operation title args description)
+  (let ((ops (getf (data app :approval) :operations)))
+    (when (and ops (not (member operation ops))) (error "Host policy denies this operation.")))
+  (unless (getf (data app :approval) :available)
+    (error "System approval is unavailable on this host. Refresh or use the administrative CLI."))
+  (let ((expected (data app :os-state))
+        (session (uiop:getenvp "XDG_SESSION_ID")))
+    (unless session (error "An active LILAC desktop session is required."))
+    (preview app title
+             (append description
+                     (list "Machine-wide operation. The desktop will never ask for your administrator password."
+                           "Continue, then switch to the LILAC OS approval console with Ctrl+Alt+F12. Check the operation and target there."))
+             "Request OS approval"
+             (lambda ()
+               (start app title
+                      (lambda ()
+                        (host:request-approval operation args expected session
+                          (lambda (info) (async:channel-post *approval-replies* (list world::*pending-job* info))))))))))
+
+
+(defun cancel-approval (app)
+  (let ((request (getf *active-approval* :request)) (box (inbox app)))
+    (when (and request (eq :pending (getf *active-approval* :state)))
+      (async:submit-async-job
+       (lambda ()
+         (handler-case (host:cancel-approval request)
+           (error (e) (async:channel-post box (list :progress (princ-to-string e))))))
+       :name "Cancel OS approval"))))
+
+(defun copy-reference (app row)
+  ;; Construct only shell-safe tokens, from a signed local receipt. Never paste or run it.
+  (let ((sha (metadata row :bundle-sha256)))
+    (unless (checked-digest-p sha) (error "Missing archive digest."))
+    (generix.hal:backend-clipboard-set
+     (generix.tier1:engine-backend (session:session-engine session:*active-session*))
+     (format nil "lilac-ctl world pull --registry ~A --channel ~A --id ~A --sha256 ~A"
+             (world::check-id (metadata row :registry)) (safe-channel (metadata row :channel))
+             (world::check-id (getf row :id)) sha))
+    (feedback app "Copied a digest-pinned pull command. No selection will change.")
+    (rebuild app)))

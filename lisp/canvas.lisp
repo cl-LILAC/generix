@@ -22,6 +22,7 @@
 (sb-alien:define-alien-routine ("generix_font_has_glyph" %ft-has-glyph) sb-alien:int
   (font sb-sys:system-area-pointer) (codepoint (sb-alien:unsigned 32)))
 
+(declaim (inline %ft-metrics))
 (sb-alien:define-alien-routine ("generix_font_metrics" %ft-metrics) sb-alien:void
   (font sb-sys:system-area-pointer)
   (out-cell-w (* sb-alien:int))
@@ -1084,22 +1085,40 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                   (ch (max 10 (+ px 4))))
              (values cw ch (max 8 (round (* px 11) 13))))))))
 
-(defun measure-text (text &key (scale 1) font)
+(defun %measure-prefix (f text count)
+  ;; The existing cell renderer returns pen advance even for a transparent,
+  ;; empty clip. Pin the same characters as CANVAS-DRAW-TEXT instead of
+  ;; allocating a substring and a UTF-8 foreign buffer per label or caret.
+  (if (%font-cells-available-p)
+      (sb-kernel:with-array-data ((data (the string text)) (start) (end count)
+                                  :force-inline t)
+        (let ((unit (if (typep data 'simple-base-string) 1 4)))
+          (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
+            (sb-sys:with-pinned-objects (data)
+              (%ft-draw-cells f (sb-alien:alien-sap (sb-alien:addr scratch))
+                              0 0 0 0 0 (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                              (- end start) unit 0 0 0 0)))))
+      (%ft-measure f (%font-text (if (= count (length text)) text (subseq text 0 count))))))
+
+(defun measure-text (text &key (scale 1) font (end (length text)))
+  "Return the advance in pixels of TEXT up to the exclusive character index END."
+  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
   (let ((f (%resolve-font scale font)))
     (if f
-        (%ft-measure f (%font-text text))
+        (%measure-prefix f text end)
         (if (and (consp font) (integerp (cdr font)))
-            (* (length text) (max 6 (round (* (cdr font) 8) 13)))
-            (* (length text) 8 scale)))))
+            (* end (max 6 (round (* (cdr font) 8) 13)))
+            (* end 8 scale)))))
 
-(defun measure-text-at-scale (text scale-fp &key (scale 1) font)
-  "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT at 16.16 SCALE-FP."
+(defun measure-text-at-scale (text scale-fp &key (scale 1) font (end (length text)))
+  "Measure TEXT through END in logical pixels matching CANVAS-DRAW-TEXT at 16.16 SCALE-FP."
+  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
   (if (or (null scale-fp) (<= scale-fp +canvas-scale-fp-one+))
-      (measure-text text :scale scale :font font)
+      (measure-text text :scale scale :font font :end end)
       (let ((f (scaled-font-handle font scale-fp :scale scale)))
         (if f
-            (values (round (* (%ft-measure f (%font-text text)) +canvas-scale-fp-one+) scale-fp))
-            (measure-text text :scale scale :font font)))))
+            (values (round (* (%measure-prefix f text end) +canvas-scale-fp-one+) scale-fp))
+            (measure-text text :scale scale :font font :end end)))))
 
 (defun canvas-measure-text (canvas text &key (scale 1) font)
   "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT on CANVAS (HiDPI-aware)."
