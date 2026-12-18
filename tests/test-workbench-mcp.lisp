@@ -204,6 +204,25 @@
     (run-check "Single and double Markdown suffixes remain independently addressable"
       (and (equal "Bench/Log" (jget (tool-payload (fetch "Bench/Log.md")) "content"))
            (equal "Bench/Log.md.md" (jget (tool-payload (fetch "Bench/Log.md.md")) "content"))))
+    (dolist (id (list "" "   " (string #\Tab) "Bench//Log" "Bench/../Log"))
+      (run-check "Empty, blank and invalid note IDs are still refused"
+        (and (eql -32602 (jget (fetch id) "error" "code"))
+             (eql -32602 (jget (put id "invalid") "error" "code")))))
+    (put "Plan" "untouched")
+    (dolist (id (list " Plan" (format nil "~CPlan" #\Tab) "Plan " "Bench/Log.md.md"))
+      (let* ((receipt (tool-payload (put id "initial")))
+             (listing (tool-payload (tool-call 88 "wb_list_notes")))
+             (row (find (jget receipt "path") (jget listing "notes")
+                        :key (lambda (r) (jget r "path")) :test #'equal))
+             (readback (and row (tool-payload (fetch (jget row "id")))))
+             (rewrite (and readback (tool-payload (put (jget readback "id") "revised")))))
+        (run-check "A listed ID can be read and rewritten without changing its plain sibling"
+          (and (equal "initial" (jget readback "content"))
+               (equal (jget receipt "path") (jget readback "path"))
+               (equal (jget receipt "path") (jget rewrite "path"))
+               (equal "revised" (jget (tool-payload (fetch id)) "content"))
+               (equal "untouched" (jget (tool-payload (fetch "Plan")) "content"))
+               (equal "Bench/Log" (jget (tool-payload (fetch "Bench/Log")) "content"))))))
     (let ((alias (merge-pathnames (sb-ext:parse-native-namestring "Link [1]") wb:*notes-dir*)))
       (sb-posix:symlink "Bench" alias)
       (run-check "Literal escaped characters cannot hide a symlink to another notebook folder"
