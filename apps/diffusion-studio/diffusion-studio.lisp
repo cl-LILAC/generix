@@ -480,12 +480,11 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
             ((typep path-or-image 'generix-image)
              (or (and (image-path path-or-image) (probe-file (image-path path-or-image))
                       (pathname (image-path path-or-image)))
-                 (let ((dest (merge-pathnames
-                              (format nil "src-~A.png" (diff-format-timestamp))
-                              (or (%diff-cache-dir app) (resolve-diffusion-cache-dir)))))
-                   (write-rgba-png dest (image-rgba path-or-image)
-                                   (image-width path-or-image) (image-height path-or-image))
-                   dest)))
+                 ;; A queued job may still need the previous capture. Reuse the
+                 ;; screenshot writer's exclusive creation in our own cache.
+                 (let ((imgstudio:*screenshots-dir*
+                         (or (%diff-cache-dir app) (resolve-diffusion-cache-dir))))
+                   (generix.screenshot-overlay:write-screenshot-png path-or-image :prefix "src"))))
             ((or (pathnamep path-or-image) (stringp path-or-image))
              (pathname path-or-image))
             (t nil))))
@@ -900,9 +899,11 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                                                 :hint "Capture compositor output as img2img source")
                                           (%btn "From File"
                                                 (lambda ()
-                                                  (when (find-command 'generix.front-panel::open-file-browser)
-                                                    (ignore-errors (invoke-command 'generix.front-panel::open-file-browser nil)))
-                                                  (%diff-set-footer app "Use Send to Diffusion img2img from File Browser"))
+                                                  (let ((browser (invoke-command 'generix.file-browser:open-file-browser nil)))
+                                                    (when browser
+                                                      (invoke-command 'focus-window (win:window-entry browser))
+                                                      (%diff-set-footer app "Select an image in File Browser and click Send to Diffusion"))))
+                                                :id :diff-from-file
                                                 :hint "Pick an image via File Browser")
                                           (%btn "From Selected"
                                                 (lambda () (diff-app-send-to-img2img app))
@@ -1303,13 +1304,10 @@ Return true on delivery. Do not create a window, probe an endpoint or queue work
   "Send this GENERIX-IMAGE directly into Diffusion Studio as an img2img source."
   (send-image-to-diffusion-img2img image))
 
-;; Optional File Browser integration when generix.file-browser is loaded
-(eval-when (:load-toplevel :execute)
-  (let ((pkg (find-package :generix.file-browser)))
-    (when pkg
-      (let ((sym (find-symbol "FS-IMAGE-FILE" pkg))
-            (path-fn (find-symbol "ENTRY-PATH" pkg)))
-        (when (and sym path-fn)
-          (eval `(define-command send-fs-image-to-diffusion ((entry ,sym)) ()
-                   "Send this image file from File Browser into Diffusion Studio img2img."
-                   (send-image-to-diffusion-img2img (,path-fn entry)))))))))
+(define-command send-fs-image-to-diffusion ((entry generix.file-browser:fs-image-file)) ()
+  "Send this image file from File Browser into Diffusion Studio img2img."
+  (send-image-to-diffusion-img2img (generix.file-browser:entry-path entry)))
+
+;; File Browser builds both preview and inspector actions from this generic.
+(defmethod generix.file-browser::entry-commands ((entry generix.file-browser:fs-image-file))
+  (cons '("Send to Diffusion" send-fs-image-to-diffusion) (call-next-method)))
