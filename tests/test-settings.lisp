@@ -326,12 +326,17 @@ open(sys.argv[2], 'wb').write(png)"
 ;; the desktop user's config. mkdtemp also isolates concurrent test processes.
 (require :sb-posix)
 (let* ((home (uiop:getenv "HOME"))
+       (config (uiop:getenv "XDG_CONFIG_HOME"))
        (temporary (uiop:ensure-directory-pathname
                    (sb-posix:mkdtemp (namestring (merge-pathnames "build/settings-home-XXXXXX"
                                                                   (uiop:getcwd)))))))
   (unwind-protect
-       (progn (setf (uiop:getenv "HOME") (namestring temporary)) (run-settings-tests))
+       (progn
+         (sb-posix:unsetenv "XDG_CONFIG_HOME")
+         (setf (uiop:getenv "HOME") (namestring temporary))
+         (run-settings-tests))
     (setf (uiop:getenv "HOME") home)
+    (when config (setf (uiop:getenv "XDG_CONFIG_HOME") config))
     (uiop:delete-directory-tree temporary :validate t)))
 (format t "~&Settings Studio: ~D passed, ~D failed.~%" *passed* *failed*)
 (sb-ext:exit :code (if (zerop *failed*) 0 1))

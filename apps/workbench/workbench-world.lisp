@@ -12,7 +12,7 @@
 (defvar *pending-job* nil)
 (defvar *armed-action* nil)
 (defvar *saved-id* nil)
-(defvar *world-message* "Fork this generation to edit its source.")
+(defvar *world-message* "Fork to edit this desktop, or resume the matching working tree.")
 (defvar *world-revision* 0)
 
 (defun announce (title message &key error-p)
@@ -113,9 +113,10 @@
               (error "Fork returned an unexpected directory. Check World status."))
             (format nil "Editing ~A. Reopen any source you opened before forking." path)))))))
 
-(defun check-buffers (root)
+(defun check-buffers (root &optional file)
   (flet ((check (b)
            (when (and (ed:buffer-modified-p b) (ed:buffer-pathname b)
+                      (or (not file) (equal file (ed:buffer-pathname b)))
                       (uiop:subpathp (ed:buffer-pathname b) root))
              (error "Save the open buffer ~A first." (ed:buffer-name b)))))
     (maphash (lambda (app value)
@@ -148,7 +149,7 @@
         (progn
           (setf *armed-action* (cons args (+ now (* 15 internal-time-units-per-second))))
           (announce "Confirm desktop change"
-                    (format nil "Save open work. Repeat ~{~A~^ ~} within 15 seconds for a fresh session."
+                    (format nil "Repeat ~{~A~^ ~} within 15 seconds to switch at next login."
                             args))))))
 
 (define-command world-trial ((target presentation-object)) ()
@@ -182,6 +183,9 @@
   (declare (ignore target))
   (with-world
     (when *pending-job* (error "Wait for the active World operation to finish."))
+    (when *pending-review*
+      (let ((root (review-root *pending-review*)))
+        (check-buffers root (merge-pathnames *journal-relative* root))))
     (record-definition *pending-review*)
     (when (eq *latest-definition* (review-entry *pending-review*))
       (setf *latest-definition* nil))
@@ -251,7 +255,7 @@
            (list (text :world-source)
                  (ui-row :gap 6 :padding 0
                    (button :world-fork "Fork World" 'world-fork)
-                   (ui-btn "Source" (lambda ()
+                   (ui-btn "Source list" (lambda ()
                                       (with-world
                                         (wb:open-file-at-line app (regular-source
                                                                    (or (working-root) (generation-root))

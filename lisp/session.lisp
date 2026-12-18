@@ -1490,7 +1490,9 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
     (generix.workbench:refresh-workbench-extensions)
     (generix.palette:invalidate-project-files-cache)
     (let* ((*defer-native-dirty* t)
-           (config (load-user-config))
+           (config-error nil)
+           (config (handler-case (load-user-config)
+                     (error (e) (setf config-error e) nil)))
            (plugins (generix.plugins:reload-generix-plugins))
            (failed (remove-if-not (lambda (plugin) (eq :failed (generix.plugins:plugin-status plugin)))
                                   plugins)))
@@ -1510,8 +1512,9 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
             (engine-reconfigure-surfaces eng))
           (setf (%session-last-theme-gen session) (theme-generation))
           (%mark-all-native-dirty session)))
-      (when failed
-        (error "~A Failed plugins: ~{~A~^, ~}" message (mapcar #'generix.plugins:plugin-name failed)))
+      (when (or config-error failed)
+        (error "~A~@[ Config failed: ~A~]~@[ Failed plugins: ~{~A~^, ~}~]"
+               message config-error (mapcar #'generix.plugins:plugin-name failed)))
       (unless packaged (sb-ext:gc :full t))
       (format nil "~A ~:[No user config.~;Config reloaded.~] ~D plugin~:P reloaded."
               message config (length plugins)))))
@@ -2847,9 +2850,11 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                (%spawn-terminal session))
              (loop with trial = (and (generix.world:packaged-p)
                                      (equal "1" (uiop:getenvp "LILAC_WORLD_TRIAL")))
+                   for faults = (session-fault-count session)
                    while (session-running-p session) do
                (session-step-guarded session :timeout-ms 150)
                (when (and trial (session-running-p session)
+                          (= faults (session-fault-count session))
                           (plusp (engine-frame-count (session-engine session))))
                  (setf trial nil)
                  (generix.world:report-trial-ready)))))

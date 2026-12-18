@@ -240,7 +240,8 @@ its sound, and a pulse of the Front Panel's lambda light."
                    :pathname pathname
                    :world-source (when (and pathname (generix.world:packaged-p))
                                    (let ((work (ignore-errors (generix.world:working-root))))
-                                     (and work (uiop:subpathp pathname work) (cons work text))))
+                                     (and work (uiop:subpathp pathname work)
+                                          (cons work (and (probe-file pathname) text)))))
                    :lines lines
                    :package-name pkg
                    :syntax (or syntax (%detect-buffer-syntax name pathname lines))
@@ -512,19 +513,30 @@ Returns a simple-vector of the displaced elements."
 
 (defun buffer-save (buf &optional new-path)
   "Write BUF to NEW-PATH or its visited file as UTF-8. Clear the dirty flag after success."
-  (let ((path (or new-path (buffer-pathname buf)))
-        (state (%world-source buf)))
+  (let* ((path (or new-path (buffer-pathname buf)))
+         (state (%world-source buf))
+         (target (when (and path (generix.world:packaged-p))
+                   (or (probe-file path)
+                       (let* ((absolute (merge-pathnames path))
+                              (dir (uiop:pathname-directory-pathname absolute)))
+                         (merge-pathnames (uiop:enough-pathname absolute dir) (truename dir))))))
+         (work (when target (ignore-errors (generix.world:working-root)))))
     (unless path
       (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
     (cond
-      ((and (generix.world:packaged-p)
-            (uiop:subpathp (merge-pathnames path) (generix.world:generation-root)))
+      ((and target (uiop:subpathp target (generix.world:generation-root)))
        (error "Read-only generation. Fork World, then reopen the definition."))
       ((and state (equal (pathname path) (buffer-pathname buf)))
        (let ((text (buffer-text buf)))
          (generix.world::replace-source (car state) (enough-namestring path (car state))
                                         (cdr state) text)
          (setf (cdr state) text)))
+      ((and work (uiop:subpathp target work))
+       ;; Save As may create a source, never clobber another open document or
+       ;; a journal appended since the user visited a different pathname.
+       (let ((text (buffer-text buf)))
+         (generix.world::replace-source work (enough-namestring target work) nil text)
+         (setf path target (%world-source buf) (cons work text))))
       (t
        (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
                                  :external-format :utf-8)
@@ -2176,7 +2188,7 @@ worker has taken it."
             (when (and buf (member buf (editor-buffers app)))
               (editor-eval-feedback buf start end)))
           (values last-val t))
-      (error (c)
+      ((or error sb-c:compiler-error) (c)
         (setf (%editor-sandbox-state app) :error
               (editor-status-message app) (format nil "PROMOTE ERR: ~A" c))
         (values nil nil)))))
