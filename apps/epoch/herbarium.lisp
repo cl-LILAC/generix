@@ -1,6 +1,24 @@
 ;;;; Signed registry transport. All filesystem and subprocess work runs on workers.
 (in-package #:generix.epoch)
 
+(defun enabled-registries (rows)
+  ;; lilac-ctl resolves --registry by exact name and rejects duplicates.
+  (let ((names (make-hash-table :test #'equal)))
+    (dolist (row rows)
+      (let ((name (getf row :name)))
+        (unless (and (stringp name) (plusp (length name))
+                     (not (search ".." name))
+                     (every (lambda (c) (or (alphanumericp c) (find c "._-"))) name))
+          (error "Invalid registry name in registries.sexp"))
+        (when (gethash name names)
+          (error "Duplicate registry name ~S. Fix registries.sexp and refresh." name))
+        (setf (gethash name names) t))))
+  (or (loop for r in rows
+            when (and (getf r :enabled t) (getf r :trusted-keys)
+                      (member (getf r :kind) '(:herbarium :http :local-dir)))
+              collect r)
+      (error "No enabled registries with pinned signing keys")))
+
 (defun herb-registries ()
   (let ((file (or (when (uiop:getenvp "XDG_CONFIG_HOME")
                     (probe-file (merge-pathnames "lilac/registries.sexp"
@@ -10,11 +28,7 @@
                                                (user-homedir-pathname)))
                   (probe-file "/etc/lilac/registries.sexp"))))
     (unless file (error "No registries configured in ~~/.config/lilac or /etc/lilac"))
-    (or (loop for r in (getf (sm::%safe-read-cl-init-sexp (uiop:read-file-string file)) :registries)
-              when (and (getf r :enabled t) (getf r :trusted-keys)
-                        (member (getf r :kind) '(:herbarium :http :local-dir)))
-                collect r)
-        (error "No enabled registries with pinned signing keys"))))
+    (enabled-registries (getf (sm::%safe-read-cl-init-sexp (uiop:read-file-string file)) :registries))))
 
 (defun herb-command (argv &optional (timeout 20))
   (multiple-value-bind (out err code truncated)
@@ -142,9 +156,17 @@
     (error "Choose a channel such as desktop/x86_64 or local/laptop."))
   channel)
 
-(defun read-channel (options channel)
-  (let* ((choices (or options (herb-registries)))
-         (reg (car choices))
+(defun registry-order (choices name)
+  "Rotate fresh configuration so NAME remains selected and cycling follows file order."
+  (if name
+      (let ((tail (member name choices :key (lambda (row) (getf row :name)) :test #'equal)))
+        (unless tail
+          (error "Registry ~S unavailable. Check registries.sexp or use Find registries." name))
+        (append tail (ldiff choices tail)))
+      choices))
+
+(defun read-channel (choices channel)
+  (let* ((reg (car choices))
          (live (sm::%command-in-path-p world::*ctl-program*))
          (health (cond ((eq :local-dir (getf reg :kind)) "Local")
                        ((ignore-errors (herb-fetch reg "v1/health")) "Online")
