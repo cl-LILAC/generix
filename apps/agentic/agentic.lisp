@@ -116,7 +116,7 @@
     (error () (format nil "#<unprintable ~A>" (type-of object)))))
 
 (defparameter *sensitive-name-fragments*
-  '("password" "passwd" "secret" "token" "apikey" "api-key" "api_key" "credential"
+  '("password" "passwd" "passphrase" "secret" "token" "apikey" "api-key" "api_key" "credential"
     "private-key" "private_key" "cookie" "authorization")
   "A slot, key or file whose name contains one of these never has its value sent.")
 
@@ -431,12 +431,13 @@ character names do not count."
     (let* ((path (generix.world:resolve-source (sb-introspect:definition-source-pathname source)))
            (file (and path (ignore-errors (namestring (translate-logical-pathname path))))))
       (when file
-        (let* ((text (and excerpt
+        ;; Apply the same path and opened-descriptor checks as file packets.
+        (let* ((text (and excerpt (not (sensitive-file-p file))
                           (ignore-errors
                             (let ((stat (sb-posix:stat file)))
                               (and (sb-posix:s-isreg (sb-posix:stat-mode stat))
                                    (< (sb-posix:stat-size stat) (* 2 1024 1024))
-                                   (uiop:read-file-string file :external-format :utf-8))))))
+                                   (read-context-file file stat (sb-posix:stat-size stat)))))))
                ;; The recorded offset counts octets, so a name match is preferred.
                (offset (sb-introspect:definition-source-character-offset source))
                (start (and text (plusp (length text))
@@ -508,7 +509,10 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
          (setting (find-setting object))
          (ptype (find-presentation-type object)))
     (multiple-value-bind (file line source)
-        (source-location object (symbol-name object) :excerpt (by-detail nil 1400 6000))
+        (source-location object (symbol-name object)
+                         :excerpt (unless (or (sensitive-name-p object)
+                                              (and setting (sensitive-setting-p setting)))
+                                    (by-detail nil 1400 6000)))
       (make-context-packet
        :symbol (let ((*package* (find-package :keyword))) (safe-print object 100))
        :fields
@@ -536,8 +540,10 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
                                      (mapcar #'sb-mop:slot-definition-name
                                              (sb-mop:class-direct-slots class))))))
          "Command" (and command (doc-text (command-documentation command)))
-         "Setting" (and setting (format nil "~A (default ~A)" (safe-print (setting-value object) 120)
-                                        (safe-print (setting-default-value setting) 80)))
+         "Setting" (and setting
+                        (format nil "~A (default ~A)"
+                                (guarded-value object (setting-display-value setting) 120)
+                                (guarded-value object (setting-display-value setting :default-p t) 80)))
          "Presentation type" (and ptype (doc-text (presentation-type-documentation ptype)))
          "Documentation" (doc-text (or (ignore-errors (documentation object 'function))
                                        (ignore-errors (documentation object 'variable))
@@ -645,8 +651,8 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
   (let ((name (setting-name object)))
     (make-context-packet
      :setting (safe-print name 80)
-     :fields (context-fields "Value" (guarded-value name (setting-value name) 200)
-                             "Default" (guarded-value name (setting-default-value object) 200)
+     :fields (context-fields "Value" (guarded-value name (setting-display-value object) 200)
+                             "Default" (guarded-value name (setting-display-value object :default-p t) 200)
                              "Type" (safe-print (setting-value-type object) 200)
                              "Changed by" (setting-modified-by object)
                              "Documentation" (doc-text (setting-documentation object))))))
@@ -668,6 +674,11 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
   (let* ((slash (position #\/ native :from-end t))
          (name (string-downcase (subseq native (if slash (1+ slash) 0)))))
     (or (sensitive-name-p name)
+        ;; XDG_CONFIG_HOME can be anywhere. Protect the generated snapshot
+        ;; and its temporary replacement without hiding lisp/settings.lisp.
+        (and slash (member name '("settings.lisp" "settings.tmp.lisp") :test #'equal)
+             (string= "generix" native :end2 slash
+                      :start2 (1+ (or (position #\/ native :end slash :from-end t) -1))))
         (member name '(".env" ".netrc" ".npmrc" ".pgpass" "id_rsa" "id_ed25519" "id_ecdsa" "id_dsa")
                 :test #'string=)
         (and (> (length name) 5) (string= ".env." name :end2 5))
@@ -696,6 +707,15 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
              (values (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?))
                      (find 0 bytes :end n) n)))
       (sb-posix:close fd))))
+
+(defmethod serialize-for-agent ((buffer generix.editor:editor-buffer) &key detail-level)
+  (declare (ignore detail-level))
+  ;; Generic slot serialization would include lines and undo history.
+  (let ((path (generix.editor:buffer-pathname buffer)))
+    (if (and path (sensitive-file-p (sb-ext:native-namestring (merge-pathnames path))))
+        (make-context-packet :object "Editor buffer"
+                             :fields (context-fields "Contents" "withheld by file policy"))
+        (call-next-method))))
 
 (defun directory-names (native limit)
   "Values: up to LIMIT sorted entry names (directories end in /), and the entry count, capped at 10000."
@@ -841,6 +861,19 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
 (defun desktop-engine ()
   (let ((s session:*active-session*)) (and s (ignore-errors (session:session-engine s)))))
 
+(defun private-control-p (node)
+  (let ((object (ui-object node)))
+    (or (typep node 'ui-secret-input)
+        (and (typep object 'setting-descriptor) (sensitive-setting-p object))
+        (and (symbolp object) (find-setting object) (sensitive-setting-p object))
+        (and (ui-id node) (sensitive-name-p (ui-id node))))))
+
+(defmethod serialize-for-agent ((node ui-node) &key detail-level)
+  (declare (ignore detail-level))
+  (if (private-control-p node)
+      (make-context-packet :object "Private control" :fields (context-fields "Value" "[redacted]"))
+      (call-next-method)))
+
 (defun ui-outline (root limit)
   "Values: an indented outline of the visible widgets under ROOT, and whether it was cut at LIMIT lines."
   (let ((lines nil) (count 0))
@@ -848,8 +881,9 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
                (when (ui-visible-p node)
                  (incf count)
                  (when (<= count limit)
-                   (let ((label (ui-label-text node))
-                         (value (ignore-errors (ui-value node))))
+                   (let* ((private (private-control-p node))
+                          (label (if private "[redacted]" (ui-label-text node)))
+                          (value (unless private (ignore-errors (ui-value node)))))
                      (push (format nil "~A~(~A~)~@[ ~S~]~@[ = ~A~]"
                                    (make-string (* 2 depth) :initial-element #\Space)
                                    (class-name (class-of node))

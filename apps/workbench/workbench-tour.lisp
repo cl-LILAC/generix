@@ -273,9 +273,21 @@ improper lists are navigable. Limit work even for a large container."
     ((or standard-object structure-object)
      (loop for slot in (sb-mop:class-slots (class-of object)) repeat limit
            for name = (sb-mop:slot-definition-name slot)
-           collect (if (slot-boundp object name)
-                       (value-row (symbol-name name) (slot-value object name))
-                       (make-row :label (symbol-name name) :bound-p nil :preview "<unbound>"))))
+           collect (cond
+                     ;; Rows carry their own drill-down target. Do not capture
+                     ;; either value behind a redacted preview.
+                     ((and (typep object 'generix.ui:ui-secret-input)
+                           (eq name 'generix.ui::storage))
+                      (make-row :label (symbol-name name) :bound-p nil :preview "[redacted]"))
+                     ((and (typep object 'registry:setting-descriptor)
+                           (member name '(registry::value registry::default-value))
+                           (registry:sensitive-setting-p object))
+                      (make-row :label (symbol-name name) :bound-p nil
+                                :preview (registry:setting-display-value
+                                          object :default-p (eq name 'registry::default-value))))
+                     ((slot-boundp object name)
+                      (value-row (symbol-name name) (slot-value object name)))
+                     (t (make-row :label (symbol-name name) :bound-p nil :preview "<unbound>")))))
     (otherwise (when (plusp limit) (list (value-row "Value" object))))))
 
 (defstruct (inspector (:constructor %make-inspector)) path)
@@ -334,9 +346,9 @@ improper lists are navigable. Limit work even for a large container."
        (case section
          (:settings
           (dolist (s (registry:list-settings))
-            (let* ((name (registry:setting-name s)) (value (registry:setting-value name))
-                   (descriptor s) (by (registry:setting-modified-by s)))
-              (push (lambda () (or (not (eql value (registry:setting-value name)))
+            (let ((value (registry:setting-display-value s))
+                  (descriptor s) (by (registry:setting-modified-by s)))
+              (push (lambda () (or (not (eql value (registry:setting-display-value descriptor)))
                                    (not (eq by (registry:setting-modified-by descriptor))))) tests))))
          (:keymaps
           (push (table-change-test registry::*commands*) tests)

@@ -66,6 +66,49 @@
           while line when (and (>= (length line) (length prefix)) (string= prefix line :end2 (length prefix)))
                        return number)))
 
+(defun private-context-tests (dir)
+  (let ((generix.protocol::*settings* (make-hash-table :test #'eq))
+        (*setting-change-hook* nil))
+    (define-setting :lock-passphrase string "fixture-default" "Private fixture")
+    (setf (setting-value :lock-passphrase) "fixture-live")
+    (let* ((desc (find-setting :lock-passphrase))
+           (objects (list desc :lock-passphrase '(:passphrase "fixture-live"))))
+      (check "Descriptor, keyword and plist keep passphrases out of both packet formats"
+        (loop for obj in objects always
+          (loop for level in '(:brief :standard :full)
+                for packet = (serialize-for-agent obj :detail-level level)
+                always (and (eq obj (packet-object packet))
+                            (loop for format in '(:markdown :sexp)
+                                  for rendered = (render-packet packet format)
+                                  always (and (has rendered "[redacted]")
+                                              (not (has rendered "fixture-live"))
+                                              (not (has rendered "fixture-default"))))))))
+      (check "UI outlines and direct controls withhold both private label and value"
+        (loop for binding in (list desc :lock-passphrase)
+              for field = (make-instance 'ui-text-input :object binding
+                                         :label "fixture-default" :value "fixture-live")
+              always (loop for text in (list (ag::ui-outline field 4) (markdown field :full))
+                           always (and (has text "[redacted]") (not (has text "fixture-"))))))
+      (check "Masked controls never dump their backing storage"
+        (let ((text (markdown (make-instance 'ui-secret-input :value "fixture-live") :full)))
+          (and (has text "[redacted]") (not (has text "fixture-live")))))
+      (check "Trusted Lisp still reads the original setting"
+        (and (equal "fixture-live" (setting-value :lock-passphrase))
+             (equal "fixture-default" (setting-default-value desc))))))
+  (let* ((path (write-text (merge-pathnames "generix/settings.lisp" dir) "fixture-generated"))
+         (buffer (generix.editor:make-editor-buffer
+                  :pathname path :text "fixture-unsaved" :sandbox-mode :bare)))
+    (check "Generated settings and open settings buffers are metadata only"
+      (loop for obj in (list path buffer)
+            for packet = (serialize-for-agent obj :detail-level :full)
+            always (and (has (packet-markdown packet) "withheld")
+                        (not (has (packet-sexp-string packet) "fixture-generated"))
+                        (not (has (packet-sexp-string packet) "fixture-unsaved"))
+                        (null (packet-body packet)))))
+    (check "Protect the temporary settings export without withholding the Lisp implementation"
+      (and (ag::sensitive-file-p "generix/settings.tmp.lisp")
+           (not (ag::sensitive-file-p "generix/lisp/settings.lisp"))))))
+
 (defun serialization-tests (dir)
   (let* ((name 'generix.protocol:invoke-command)
          (packet (serialize-for-agent name))
@@ -783,6 +826,7 @@
   (with-temp-dir (dir "work-" :in (user-homedir-pathname))
     (check "The suite runs in its own home" (uiop:string-prefix-p "/tmp/generix-test-" (namestring (user-homedir-pathname))))
     (serialization-tests dir)
+    (private-context-tests dir)
     (dispatch-tests dir)
     (attention-tests)
     (side2-bridge-tests)
