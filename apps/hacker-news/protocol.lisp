@@ -50,7 +50,7 @@
    #:hn-app-boosted-only-p #:hn-app-search-query #:hn-app-focus-pane
    #:hn-app-select-feed #:hn-app-select-story #:hn-app-search
    #:hn-app-toggle-boosted-only #:hn-app-refresh
-   #:hn-app-toggle-collapse #:hn-app-toggle-collapse-all
+   #:hn-app-toggle-stories #:hn-app-toggle-collapse #:hn-app-toggle-collapse-all
    #:hn-app-jump-top-level #:hn-app-toggle-save
    #:hn-app-open-article #:hn-app-open-thread
    #:hn-app-clip-notes #:hn-app-send-to-agent #:hn-app-inspect
@@ -142,7 +142,28 @@
   (unless (integerp (story-descendants s)) (setf (story-descendants s) 0)))
 
 (defun make-hn-story (&rest initargs)
+  "Construct an HN-STORY from INITARGS, deriving a missing domain from the URL."
   (apply #'make-instance 'hn-story initargs))
+
+(dolist (pair '((story-id . "Hacker News item ID of the story.")
+                (story-title . "Headline shown in the list and thread header.")
+                (story-url . "External article URL, if supplied by the submitter.")
+                (story-domain . "Host label shown beside the story.")
+                (story-by . "Username of the story submitter.")
+                (story-score . "Number of points reported for the story.")
+                (story-time . "Submission time in Unix seconds.")
+                (story-descendants . "Reported comment count, including nested replies.")
+                (story-text . "Body of a text submission, or an empty string.")
+                (story-kids . "IDs of the top-level comments in display order.")
+                (story-kind . "Kind of submission, such as :STORY, :ASK or :SHOW.")
+                (story-feed . "Feed from which the story was retrieved.")
+                (story-read-p . "Whether this reader has marked the story as read.")
+                (story-saved-p . "Whether the story is bookmarked for offline reading.")
+                (story-last-seen-comments . "Comment count at the last read, or NIL if unseen.")
+                (story-new-comments-delta . "Increase in comment count since the last read.")
+                (story-boosted-p . "Whether a live boost predicate matched the story.")
+                (story-boost-tag . "Badge text from the matching boost predicate, if any.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defclass hn-comment ()
   ((id :initarg :id :initform 0 :accessor comment-id)
@@ -164,7 +185,22 @@
   (unless (comment-text c) (setf (comment-text c) "")))
 
 (defun make-hn-comment (&rest initargs)
+  "Construct an HN-COMMENT from INITARGS."
   (apply #'make-instance 'hn-comment initargs))
+
+(dolist (pair '((comment-id . "Hacker News item ID of the comment.")
+                (comment-parent-id . "ID of the story or comment being answered.")
+                (comment-story-id . "ID of the story containing this discussion.")
+                (comment-by . "Comment author's username or a placeholder for a deleted account.")
+                (comment-time . "Comment posting time in Unix seconds.")
+                (comment-text . "Decoded body of the comment.")
+                (comment-kids . "IDs of direct replies in display order.")
+                (comment-depth . "Nesting depth, starting at zero for top-level comments.")
+                (comment-collapsed-p . "Whether the reader has folded this comment and its replies.")
+                (comment-op-p . "Whether the comment author submitted the story.")
+                (comment-deleted-p . "Whether the comment was deleted.")
+                (comment-children-loaded-p . "Whether the reader has loaded this comment's replies.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defclass hn-user ()
   ((id :initarg :id :initform "" :accessor user-id)
@@ -174,7 +210,14 @@
   (:documentation "A Hacker News user profile presentation."))
 
 (defun make-hn-user (&rest initargs)
+  "Construct an HN-USER from INITARGS."
   (apply #'make-instance 'hn-user initargs))
+
+(dolist (pair '((user-id . "Hacker News username identifying the account.")
+                (user-karma . "Karma points reported for the account.")
+                (user-created . "Account creation time in Unix seconds.")
+                (user-about . "Profile text supplied by the user.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Presentations, Object Inspector & Agentic Serialization

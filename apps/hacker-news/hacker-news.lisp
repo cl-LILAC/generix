@@ -4,7 +4,7 @@
 ;;;;   - Feed tabs (Top, Best, New, Ask, Show, Saved) + live Algolia search (/)
 ;;;;   - Live Lisp filter/boost predicates (*HN-MUTE-DOMAINS*, *HN-BOOST-PREDICATES*)
 ;;;;   - Ranked 2-line story list with orange score badges, boost pills, ★ saved,
-;;;;     read dimming, and +N new comment deltas
+;;;;     read dimming, and +N new comment deltas. Toggle with s for full-width reading.
 ;;;;   - Foldable nested comment tree with color-coded depth bars, [OP] badges,
 ;;;;     collapsed child counts [+N], and tinted code blocks
 ;;;;   - Nyxt handoff (o / O), SilverBullet Notes clipping (c), present-to-agent (a),
@@ -721,6 +721,7 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (search-input :accessor %hn-search-input)
    (boost-btn :accessor %hn-boost-btn)
    (status-label :accessor %hn-status-label)
+   (split :accessor %hn-split)
    (story-scroll :accessor %hn-story-scroll)
    (story-list :accessor %hn-story-list)
    (story-pane-hdr :accessor %hn-story-pane-hdr)
@@ -732,6 +733,17 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (comment-scroll :accessor %hn-comment-scroll)
    (comment-tree :accessor %hn-comment-tree))
   (:documentation "Native Generix Hacker News desktop reader application."))
+
+(dolist (pair '((hn-app-backend . "Provider used to fetch stories and discussions.")
+                (hn-app-state . "Reader's local bookmarks and read history.")
+                (hn-app-feed . "Selected feed, also retained while searching.")
+                (hn-app-stories . "Stories in display order after applying the current filters.")
+                (hn-app-selected-story . "Story shown in the detail pane, or NIL for an empty list.")
+                (hn-app-comments . "Loaded discussion, including replies hidden by folds.")
+                (hn-app-boosted-only-p . "Whether the list shows only boosted stories.")
+                (hn-app-search-query . "Submitted search text, or an empty string for a feed.")
+                (hn-app-focus-pane . "Pane targeted by reader navigation, :STORIES or :COMMENTS.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defun %hn-thread-current-p (app)
   (let ((story (hn-app-selected-story app)))
@@ -749,7 +761,8 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
   "Hacker News")
 
 (defun %hn-set-status (app text)
-  (setf (ui-label-text (%hn-status-label app)) text))
+  (setf (ui-node-tooltip (%hn-status-label app)) text
+        (ui-label-text (%hn-status-label app)) text))
 
 (defun %hn-scroll-story-into-view (app idx)
   (let* ((sv (%hn-story-scroll app))
@@ -967,7 +980,16 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
       (hn-app-search app (hn-app-search-query app))
       (hn-app-select-feed app (hn-app-feed app) :force t)))
 
+(defun %hn-set-stories-collapsed (app collapsed)
+  ;; The sash can reopen the pane itself. Keep the split as the only state.
+  (let ((split (%hn-split app)))
+    (unless (eq collapsed (split-collapsed-p split))
+      (setf (split-collapsed-p split) collapsed)
+      (ui-repair-root (ui-app-root app)))))
+
 (defun hn-app-set-focus-pane (app pane)
+  ;; Tab, Left and submitting a search all need a visible target.
+  (when (eq pane :stories) (%hn-set-stories-collapsed app nil))
   (setf (hn-app-focus-pane app) pane)
   (let ((root (ui-app-root app)))
     (when root
@@ -975,6 +997,14 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
   (ui-invalidate (%hn-story-list app))
   (ui-invalidate (%hn-comment-tree app))
   pane)
+
+(defun hn-app-toggle-stories (app)
+  "Toggle the story list in APP, focusing the revealed list or the full-width thread.
+Return true when the list is visible."
+  (let ((show (split-collapsed-p (%hn-split app))))
+    (unless show (%hn-set-stories-collapsed app t))
+    (hn-app-set-focus-pane app (if show :stories :comments))
+    show))
 
 (defun hn-app-toggle-collapse (app)
   "Collapse or expand the currently selected comment subtree."
@@ -1168,6 +1198,22 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
 ;;; 7. App Construction & Keyboard Dispatch
 ;;; ---------------------------------------------------------------------------
 
+(defclass hn-control-row (ui-hstack) ()
+  (:default-initargs :padding 0 :gap 4)
+  (:documentation "Keep two control groups together, stacking them when the pane is narrow."))
+
+(defmethod ui-measure ((row hn-control-row) width height)
+  (multiple-value-bind (w h) (call-next-method)
+    (if (> w width) (values width (+ (* 2 h) 4)) (values w h))))
+
+(defmethod ui-layout ((row hn-control-row) x y w h)
+  (destructuring-bind (a b) (ui-children row)
+    (if (<= (+ (ui-measure a w h) 4 (ui-measure b w h)) w)
+        (call-next-method)
+        (let ((half (max 0 (floor (- h 4) 2))))
+          (ui-layout a x y w half)
+          (ui-layout b x (+ y half 4) w half)))))
+
 (defmethod initialize-instance :after ((app hacker-news-app) &key)
   (unless (hn-app-backend app)
     (setf (hn-app-backend app) (or *initial-hn-backend* *hn-backend* (make-instance 'firebase-hn-backend))))
@@ -1177,7 +1223,7 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                      :id :hn-feed-bar
                      :options +hn-feed-options+
                      :value (hn-app-feed app)
-                     :min-w 306
+                     :min-w 306 :weight 1
                      :hint "Switch Hacker News feed [1-6]"
                      :on-change (lambda (bar val)
                                   (declare (ignore bar))
@@ -1205,16 +1251,18 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                         :on-click (lambda () (hn-app-refresh app))))
          (status-lbl (make-instance 'ui-label
                        :id :hn-status :font :mono-small :color-role :well
-                       :text "Ready" :weight 1))
-         (toolbar (make-instance 'ui-hstack :raised-p t :gap 5 :padding 4
-                    :children (list feed-bar
-                                    (make-instance 'ui-label :text "/" :font :mono-bold)
-                                    search-in
-                                    search-btn
-                                    boost-btn
-                                    refresh-btn
-                                    (make-instance 'ui-readout-strip :padding 2 :gap 4 :min-w 165
-                                      :children (list status-lbl)))))
+                       :text "Ready" :weight 1 :shrink-p t))
+         (stories-btn (ui-btn "Stories [s]" (lambda () (hn-app-toggle-stories app))
+                        :id :hn-toggle-stories
+                        :hint "Show or hide the story list [s]"
+                        :tooltip "Toggle the story list with s. Click the left sash to reopen it."
+                        :active-fn (lambda () (not (split-collapsed-p (%hn-split app))))))
+         (toolbar (ui-col :raised-p t :padding 4
+                    (make-instance 'hn-control-row :children
+                      (list (ui-row :padding 0 :gap 5 stories-btn feed-bar)
+                            (ui-row :padding 0 :gap 5 :weight 1
+                              (ui-lbl "/" :font :mono-bold) search-in search-btn boost-btn refresh-btn
+                              (ui-status-bar :padding 2 :min-w 176 :weight 1 status-lbl))))))
          ;; Left pane: ranked story list
          (story-pane-hdr (make-instance 'ui-label
                            :id :hn-story-hdr :font :mono-small :color-role :kw
@@ -1247,24 +1295,21 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                      :id :hn-btn-save :text "Save ★ [b]"
                      :hint "Bookmark story for offline Saved tab [b]"
                      :on-click (lambda () (hn-app-toggle-save app))))
-         (actions-bar (make-instance 'ui-hstack :gap 4 :padding 0
-                        :children
-                        (list (make-instance 'ui-button :id :hn-btn-nyxt :text "Open in Nyxt [o]" :primary t
-                                             :hint "Open article URL in Nyxt [o]"
-                                             :on-click (lambda () (hn-app-open-article app)))
-                              (make-instance 'ui-button :id :hn-btn-thread :text "HN Thread [O]"
-                                             :hint "Open HN discussion page in Nyxt [O]"
-                                             :on-click (lambda () (hn-app-open-thread app)))
-                              save-btn
-                              (make-instance 'ui-button :id :hn-btn-clip :text "Clip to Notes [c]"
-                                             :hint "Clip story + thread to SilverBullet Notes [c]"
-                                             :on-click (lambda () (hn-app-clip-notes app)))
-                              (make-instance 'ui-button :id :hn-btn-agent :text "Send to Agent [a]"
-                                             :hint "Present story/comment to Agent Desk [a]"
-                                             :on-click (lambda () (hn-app-send-to-agent app)))
-                              (make-instance 'ui-button :id :hn-btn-inspect :text "Inspect [i]"
-                                             :hint "Inspect CLOS presentation [i]"
-                                             :on-click (lambda () (hn-app-inspect app))))))
+         (actions-bar (make-instance 'hn-control-row :children
+                        (list
+                         (ui-row :padding 0
+                           (ui-btn "Open in Nyxt [o]" (lambda () (hn-app-open-article app))
+                                   :id :hn-btn-nyxt :primary t :hint "Open article URL in Nyxt [o]")
+                           (ui-btn "HN Thread [O]" (lambda () (hn-app-open-thread app))
+                                   :id :hn-btn-thread :hint "Open HN discussion page in Nyxt [O]")
+                           save-btn)
+                         (ui-row :padding 0
+                           (ui-btn "Clip to Notes [c]" (lambda () (hn-app-clip-notes app))
+                                   :id :hn-btn-clip :hint "Clip story + thread to SilverBullet Notes [c]")
+                           (ui-btn "Send to Agent [a]" (lambda () (hn-app-send-to-agent app))
+                                   :id :hn-btn-agent :hint "Present story/comment to Agent Desk [a]")
+                           (ui-btn "Inspect [i]" (lambda () (hn-app-inspect app))
+                                   :id :hn-btn-inspect :hint "Inspect CLOS presentation [i]")))))
          (comment-pane-hdr (make-instance 'ui-label
                              :id :hn-comment-hdr :font :mono-small :color-role :kw
                              :text "COMMENTS  [j/k, n/p, Space/z fold, Z all]"))
@@ -1282,12 +1327,14 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                                        (make-instance 'ui-hstack :well-p t :padding 4 :gap 4
                                          :children (list comment-pane-hdr))
                                        comment-scroll)))
-         (split (make-instance 'ui-split-pane :orientation :horizontal
+         (split (make-instance 'ui-split-pane :id :hn-split :orientation :horizontal
+                  :collapse-side :first :click-sash-to-reopen-p t
                   :ratio 0.43f0 :preserve-ratio-p t :weight 1
                   :children (list left-pane right-pane)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
                        :children (list toolbar split))))
-    (setf (%hn-feed-bar app) feed-bar
+    (setf (%hn-split app) split
+          (%hn-feed-bar app) feed-bar
           (%hn-search-input app) search-in
           (%hn-boost-btn app) boost-btn
           (%hn-status-label app) status-lbl
@@ -1330,7 +1377,7 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
     ;; Escape exits search box cleanly
     (when (and (= state 1) (= ks #xff1b) (zerop (logand mods #x4c)))
       (when (eq focused (%hn-search-input app))
-        (hn-app-set-focus-pane app :stories)
+        (hn-app-set-focus-pane app (if (split-collapsed-p (%hn-split app)) :comments :stories))
         (return-from win:app-handle-key t)))
     ;; While typing in the search input, let ui-text-input handle keys normally
     (when (typep focused 'ui-text-input)
@@ -1347,6 +1394,11 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
         ;; '/' -> focus search box
         ((= ks #x2f)
          (ui-focus root (%hn-search-input app))
+         (return-from win:app-handle-key t))
+        ;; s -> toggle the story list independently of comment folds
+        ((= ks #x73)
+         (hn-app-toggle-stories app)
+         (ui-play-sound :click)
          (return-from win:app-handle-key t))
         ;; Tab -> toggle focus between stories and comments panes
         ((= ks #xff09)
