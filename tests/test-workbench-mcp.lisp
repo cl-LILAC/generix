@@ -149,6 +149,68 @@
       (remhash buffer (wb::note-buffers notes))
       (setf (wb::documents app) old (wb::notes-model app) saved-notes))))
 
+(defun check-local-note-targets ()
+  "Exercise ambiguous reads and literal writes inside the temporary notebook."
+  (flet ((put (id text)
+           (tool-payload (tool-call 83 "wb_write_note" :args (jobj "id" id "content" text))))
+         (fetch (id)
+           (tool-call 84 "wb_read_note" :args (jobj "id" id))))
+    (let* ((old (format nil "# Lamp~%One~%"))
+           (new (format nil "# Lamp~%Two~%"))
+           (first (put "Bench/Run..1" old))
+           (path (jget first "path")))
+      (run-check "Repeated dots inside a segment round-trip through the local note tools"
+        (and path (equal old (jget (tool-payload (fetch "Bench/Run..1.md")) "content"))))
+      (put "Bench/run..1" "# Lamp")
+      (dolist (id '("Lamp" "lamp" "Bench/RUN..1.md"))
+        (let ((reply (fetch id)))
+          (run-check "Ambiguous note title or folded ID requires a specific destination"
+            (and (eql -32602 (jget reply "error" "code"))
+                 (search "wb_list_notes" (jget reply "error" "message"))))))
+      (run-check "A literal write creates a new page whose exact path wins over duplicate titles"
+        (and (equal "Lamp" (jget (put "Lamp" "# Hold") "id"))
+             (equal "Hold" (jget (tool-payload (fetch "Lamp")) "title"))
+             (equal old (jget (tool-payload (fetch "Bench/Run..1")) "content"))
+             (equal "# Lamp" (jget (tool-payload (fetch "Bench/run..1")) "content"))))
+      (sb-posix:chmod path #o640)
+      (let ((base (wb::file-version (sb-posix:stat path) old)))
+        (run-check "Replacement preserves ordinary file permissions"
+          (and (eq t (jget (put "Bench/Run..1" new) "ok"))
+               (= #o640 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))))
+        (run-check "A stale Notes save following an MCP replacement cannot silently undo it"
+          (and (handler-case (progn (wb::atomic-note-save (pathname path) old base) nil)
+                 (error (e) (search "changed on disk" (princ-to-string e))))
+               (equal new (jget (tool-payload (fetch "Bench/Run..1")) "content"))))))))
+
+(defun check-native-note-ids ()
+  "MCP IDs must survive a round trip without Lisp pathname escaping or suffix loss."
+  (flet ((put (id text)
+           (tool-call 85 "wb_write_note" :args (jobj "id" id "content" text)))
+         (fetch (id)
+           (tool-call 86 "wb_read_note" :args (jobj "id" id))))
+    (dolist (id '("Bench/Run..1" "Bench/Run.2" "Bench [1]/Run?.*" "Bench/Log" "Bench/Log.md.md"))
+      (let* ((receipt (tool-payload (put id id)))
+             (listing (tool-payload (tool-call 87 "wb_list_notes" :args (jobj "query" id))))
+             (row (find id (jget listing "notes") :key (lambda (r) (jget r "id")) :test #'equal))
+             (page (and row (tool-payload (fetch (jget row "id"))))))
+        (run-check "Listed local IDs and native paths match both read and write replies"
+          (and (equal id (jget receipt "id"))
+               (equal id (jget page "id"))
+               (equal id (jget page "content"))
+               (equal (jget receipt "path") (jget row "path"))
+               (equal (jget page "path") (jget row "path"))
+               (null (find #\\ (jget row "path")))
+               (probe-file (sb-ext:parse-native-namestring (jget row "path")))))))
+    (run-check "Single and double Markdown suffixes remain independently addressable"
+      (and (equal "Bench/Log" (jget (tool-payload (fetch "Bench/Log.md")) "content"))
+           (equal "Bench/Log.md.md" (jget (tool-payload (fetch "Bench/Log.md.md")) "content"))))
+    (let ((alias (merge-pathnames (sb-ext:parse-native-namestring "Link [1]") wb:*notes-dir*)))
+      (sb-posix:symlink "Bench" alias)
+      (run-check "Literal escaped characters cannot hide a symlink to another notebook folder"
+        (and (eql -32602 (jget (fetch "Link [1]/Log") "error" "code"))
+             (eql -32602 (jget (put "Link [1]/Log" "changed") "error" "code"))
+             (equal "Bench/Log" (jget (tool-payload (fetch "Bench/Log")) "content")))))))
+
 (defun check-association (live)
   (let ((closed (make-instance 'wb:workbench-app)))
     (generix.windows:app-window-closing closed nil)
@@ -276,6 +338,9 @@
                (run-check "wb_read_note reads note by relative id and by title"
                  (and (search "Hello from Workbench MCP." (or (jget rn-id-body "content") ""))
                       (search "Hello from Workbench MCP." (or (jget rn-title-body "content") "")))))
+
+             (check-local-note-targets)
+             (check-native-note-ids)
 
              ;; Path traversal rejection on both read and write
              (let ((bad-w1 (tool-call 16 "wb_write_note" :args (jobj "id" "../escape" "content" "bad")))

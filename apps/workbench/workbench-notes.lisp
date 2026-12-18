@@ -109,10 +109,15 @@
   "True when PATH is a Markdown page of this notebook: really below its root,
 at any depth, and in no hidden folder."
   (let ((root (probe-file (uiop:ensure-directory-pathname *notes-dir*))) (actual (probe-file path)))
-    (and root actual (uiop:subpathp actual root)
-         (equal (pathname-type actual) "md")
-         (notany #'hidden-note-name-p
-                 (rest (pathname-directory (pathname (enough-namestring actual root))))))))
+    (let ((relative (and root actual (uiop:subpathp actual root))))
+      (and relative (equal (pathname-type actual) "md")
+           (notany #'hidden-note-name-p (rest (pathname-directory relative)))))))
+
+(defun local-note-id (path root)
+  "Return the native relative stem of a local Markdown page under ROOT."
+  (let ((relative (or (uiop:subpathp path root) (error "Page outside this notebook"))))
+    (sb-ext:native-namestring (make-pathname :type nil :defaults relative))))
+
 (defun markdown-title (path)
   (with-open-file (s path :external-format :utf-8)
     (loop repeat 100 for line = (read-line s nil nil) while line
@@ -121,20 +126,25 @@ at any depth, and in no hidden folder."
 (defun scan-pages ()
   "Every Markdown page of the notebook: its root and all of its folders, as the
 SilverBullet space lays them out. Symbolic links and hidden folders are skipped."
-  (let ((root (uiop:ensure-directory-pathname *notes-dir*)) pages)
+  (let ((root (probe-file (uiop:ensure-directory-pathname *notes-dir*))) pages)
     (labels ((visit (dir)
                (sb-ext:map-directory
                 (lambda (path)
                   (let ((mode (sb-posix:stat-mode (sb-posix:lstat path))))
                     (cond ((hidden-note-name-p (file-namestring path)))
-                          ((sb-posix:s-isdir mode) (visit (uiop:ensure-directory-pathname path)))
+                          ;; MAP-DIRECTORY hands us a file pathname. Preserve
+                          ;; literal punctuation when moving its last component
+                          ;; into the directory, including brackets and stars.
+                          ((sb-posix:s-isdir mode)
+                           (visit (sb-ext:parse-native-namestring
+                                   (concatenate 'string (sb-ext:native-namestring path) "/"))))
                           ((and (sb-posix:s-isreg mode) (equal "md" (pathname-type path))
                                 (note-path-under-root-p path))
-                           (let ((id (enough-namestring (make-pathname :type nil :defaults path) root)))
+                           (let ((id (local-note-id path root)))
                              (push (make-page :kind :local :id id :path (truename path)
                                               :title (markdown-title path)) pages))))))
                 dir :directories :as-files :classify-symlinks nil)))
-      (when (probe-file root) (visit root)))
+      (when root (visit root)))
     (sort pages #'string-lessp :key #'page-id)))
 
 ;;; The cache of one Switchyard note. CONTENT at REVISION is the server's copy
