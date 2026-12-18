@@ -144,25 +144,6 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
       (t
        (values nil (format nil "File not on local disk: ~A" (namestring raw)))))))
 
-(defun %bus-find-side2-agent (bus-agent)
-  "Gracefully locate a matching SIDE2 agent if generix.side2 is loaded; NIL otherwise."
-  (let ((pkg (find-package :generix.side2)))
-    (when (and pkg bus-agent)
-      (let ((find-fn (find-symbol "SIDE2-FIND-AGENT" pkg))
-            (all-fn  (find-symbol "SIDE2-ALL-AGENTS" pkg))
-            (id-fn   (find-symbol "SIDE2-OBJECT-ID" pkg))
-            (name-fn (find-symbol "SIDE2-AGENT-NAME" pkg)))
-        (or (and find-fn (fboundp find-fn) (agent-id bus-agent)
-                 (ignore-errors (funcall find-fn (agent-id bus-agent))))
-            (and all-fn (fboundp all-fn)
-                 (loop for sa in (ignore-errors (funcall all-fn))
-                       when (or (and id-fn (fboundp id-fn)
-                                     (equal (agent-id bus-agent) (ignore-errors (funcall id-fn sa))))
-                                (and name-fn (fboundp name-fn)
-                                     (string-equal (or (agent-name bus-agent) "")
-                                                   (or (ignore-errors (funcall name-fn sa)) ""))))
-                         return sa)))))))
-
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Custom Tactile Motif Widgets (Strictly 0 B Allocated in ui-render)
 ;;; ---------------------------------------------------------------------------
@@ -414,7 +395,7 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
                             ((or (= ks #xff52) (= ks #x6b)) -1)
                             (t nil))))
           (when delta
-            (let* ((next (max 0 (min (1- (length rows)) (+ (or cur 0) delta))))
+            (let* ((next (max 0 (min (1- (length rows)) (if cur (+ cur delta) 0))))
                    (row (nth next rows)))
               (setf (generix.ui:ui-value mq) (generix.ui:ui-object row))
               (generix.ui:ui-play-sound :click)
@@ -700,8 +681,11 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
   (let* ((tbl (bus-ui-agents-table state))
          (ag (and tbl (generix.ui:ui-value tbl)))
          (s2-btn (bus-ui-agent-side2-btn state)))
-    (if ag
-        (let ((s2-match (%bus-find-side2-agent ag)))
+    (when s2-btn
+      (setf (generix.ui:ui-enabled-p s2-btn)
+            (not (null (find-command 'generix.protocol:open-side2-mission-control)))))
+    (cond
+        (ag
           (setf (generix.ui:ui-label-text (bus-ui-agent-ins-title state))
                 (format nil "~A  [~A · ~A]"
                         (or (agent-name ag) (agent-id ag) "Agent")
@@ -728,18 +712,15 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
                 (generix.ui:ui-label-text (bus-ui-agent-ins-cwd state))
                 (format nil "CWD: ~A" (%bus-short-path (agent-cwd ag) 54))
                 (generix.ui:ui-label-text (bus-ui-agent-ins-detail state))
-                (format nil "Detail: ~A" (or (agent-detail ag) "(none)")))
-          (when s2-btn
-            (setf (generix.ui:ui-enabled-p s2-btn) (not (null s2-match)))))
-        (progn
+                (format nil "Detail: ~A" (or (agent-detail ag) "(none)"))))
+        (t
           (setf (generix.ui:ui-label-text (bus-ui-agent-ins-title state)) "No agent selected"
                 (generix.ui:label-color-role (bus-ui-agent-ins-title state)) :muted
                 (generix.ui:ui-label-text (bus-ui-agent-ins-meta state)) "Select an agent on the left to inspect PID, worktree, branch, and state."
                 (generix.ui:ui-label-text (bus-ui-agent-ins-repo state)) ""
                 (generix.ui:ui-label-text (bus-ui-agent-ins-branch state)) ""
                 (generix.ui:ui-label-text (bus-ui-agent-ins-cwd state)) ""
-                (generix.ui:ui-label-text (bus-ui-agent-ins-detail state)) "")
-          (when s2-btn (setf (generix.ui:ui-enabled-p s2-btn) nil))))))
+                (generix.ui:ui-label-text (bus-ui-agent-ins-detail state)) "")))))
 
 (defun %bus-update-tool-detail (state)
   (let* ((tbl (bus-ui-tools-table state))
@@ -809,7 +790,8 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
 
 (defun agent-bus-refresh-ui (app &key (refresh-proc-p nil) (scan-git-p nil))
   "Reload Agent Bus & Merge Master model state into APP's retained widgets."
-  (let ((state (agent-bus-ui-state app)))
+  (let* ((state (agent-bus-ui-state app))
+         (initial-p (and state (null (bus-ui-selected-repo state)))))
     (unless state (return-from agent-bus-refresh-ui nil))
     (when scan-git-p
       (setf (bus-ui-selected-repo state) nil))
@@ -878,8 +860,9 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
           (when mq
             (setf (mq-entries mq) queue)
             (setf (generix.ui:ui-value mq)
-                  (or (and prev-id (find prev-id queue :key #'train-entry-id :test #'equal))
-                      (first queue)))
+                  ;; A missed jump or a vanished selection must stay cleared on poll.
+                  (cond (prev-id (find prev-id queue :key #'train-entry-id :test #'equal))
+                        (initial-p (first queue))))
             (generix.ui:ui-invalidate mq)))
         (when (bus-ui-mq-section-bar state)
           (setf (section-bar-badge (bus-ui-mq-section-bar state))
@@ -1185,24 +1168,47 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
       (generix.ui:ui-play-sound :click)
       (agent-bus-refresh-ui app :scan-git-p nil))))
 
+(defun %bus-agent-train-entry (agent repo queue)
+  "Use the displayed snapshot only. Never guess from a partial match."
+  (unless agent
+    (return-from %bus-agent-train-entry (values nil "Select an agent first.")))
+  (let ((id (agent-id agent)) (branch (agent-branch agent)) (hit nil))
+    (unless (every (lambda (s) (and (stringp s) (plusp (length s))))
+                   (list repo (agent-repo agent) id branch))
+      (return-from %bus-agent-train-entry
+        (values nil "Jump requires a repository, agent ID and branch.")))
+    (unless (equal repo (agent-repo agent))
+      (return-from %bus-agent-train-entry
+        (values nil "Agent repository differs from the selected train.")))
+    (dolist (entry queue)
+      (when (and (equal repo (train-entry-repo entry))
+                 (equal id (train-entry-agent-id entry))
+                 (equal branch (train-entry-branch entry)))
+        (when hit
+          (return-from %bus-agent-train-entry
+            (values nil "Multiple entries match this agent and branch. Select one manually.")))
+        (setf hit entry)))
+    (if hit
+        (values hit (format nil "Selected ~A for ~A (~A)." (train-entry-id hit) id branch))
+        (values nil "No entry matches this agent and branch in the selected train."))))
+
 (defun %bus-action-jump-agent-to-train (app)
   (let* ((state (agent-bus-ui-state app))
-         (ag (and state (bus-ui-agents-table state) (generix.ui:ui-value (bus-ui-agents-table state)))))
-    (when state
-      (agent-bus-select-subview app :merge-train)
-      (when (and ag (bus-ui-mq-list state))
-        (let ((hit (find-if (lambda (e)
-                              (or (and (agent-id ag) (equal (agent-id ag) (train-entry-agent-id e)))
-                                  (and (agent-branch ag) (equal (agent-branch ag) (train-entry-branch e)))))
-                            (bus-ui-queue state))))
-          (when hit
-            (setf (generix.ui:ui-value (bus-ui-mq-list state)) hit)
-            (%bus-update-mq-detail state)
-            (generix.ui:ui-invalidate (bus-ui-mq-list state))
-            (%bus-set-feedback state
-                               (format nil "Focused Merge Train entry for ~A (~A)."
-                                       (or (agent-name ag) (agent-id ag)) (train-entry-branch hit))
-                               :kw)))))))
+         (mq (and state (bus-ui-mq-list state)))
+         (table (and state (bus-ui-agents-table state))))
+    (when mq
+      (multiple-value-bind (hit message)
+          (%bus-agent-train-entry (and table (generix.ui:ui-value table))
+                                  (bus-ui-selected-repo state) (mq-entries mq))
+        ;; A confirmation captures the old entry ID independently of selection.
+        (let ((banner (bus-ui-confirm-banner state)))
+          (when (and banner (generix.ui:ui-visible-p banner))
+            (generix.ui:banner-close banner)))
+        (setf (generix.ui:ui-value mq) hit)
+        (%bus-update-mq-detail state)
+        (generix.ui:ui-invalidate mq)
+        (%bus-set-feedback state message (if hit :kw :warn))
+        (agent-bus-select-subview app :merge-train)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Super-Workbench Mode Builders, Polling (0 B Idle) & Registration
@@ -1315,11 +1321,11 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
          (ins-branch (generix.ui:ui-lbl "" :font :mono-small :color-role :ok))
          (ins-cwd    (generix.ui:ui-lbl "" :font :mono-small :color-role :muted))
          (ins-detail (generix.ui:ui-lbl "" :font :mono-small :color-role :well))
-         (s2-btn (generix.ui:ui-btn "Focus in SIDE2"
+         (s2-btn (generix.ui:ui-btn "Open SIDE2"
                    (lambda ()
                      (let ((cmd (generix.protocol:find-command 'generix.protocol:open-side2-mission-control)))
                        (when cmd (generix.protocol:invoke-command 'generix.protocol:open-side2-mission-control nil))))
-                   :id :bus-btn-focus-side2 :enabled-p nil :hint "Open matching agent in Side2 Mission Control"))
+                   :id :bus-btn-focus-side2 :enabled-p nil :hint "Open SIDE2 Mission Control. Choose the session there."))
          (ins-actions (generix.ui:ui-toolbar :raised-p t
                         (generix.ui:ui-btn "Inspect Object"
                           (lambda ()
@@ -1328,7 +1334,7 @@ Uses theme-adaptive pill backgrounds and AUTO-CONTRAST-FG for dark & light theme
                           :id :bus-btn-inspect-agent :primary t :hint "Inspect selected agent object")
                         (generix.ui:ui-btn "Jump to Merge Train"
                           (lambda () (%bus-action-jump-agent-to-train app))
-                          :id :bus-btn-jump-train :hint "Locate this agent's branch in Merge Train")
+                          :id :bus-btn-jump-train :hint "Find one entry matching this agent ID and branch in the selected repository")
                         s2-btn))
          (ins-pane (generix.ui:ui-col :gap 6 :padding 2 :min-w 280
                      (make-instance 'bus-section-bar :title "AGENT INSPECTOR" :badge "LIVE" :badge-role :ok)
