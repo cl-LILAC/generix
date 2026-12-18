@@ -776,6 +776,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
              (:logs (focus-logs-workspace app))
              (:docs (case (ui-selected-index (widget app :docs-deck))
                       (0 (widget app :docs-filter)) (1 (widget app :cards))
+                      (3 (ui-find-node (widget app :reader-host) :reader-scroll))
                       (2 (let ((table (widget app :chapters)))
                            (when table (find (handbook-chapter app) (ui-children table) :key #'ui-object))))))
              (otherwise
@@ -1919,11 +1920,20 @@ One column stays free for the cursor after the last character of a row."
 (defun display-docs (app section &key clear-filter chapter)
   ;; The Examiner remembers its selected registry while a guide is open.
   (let ((deck (widget app :docs-deck)))
+    (when (and (eq section :handbook)
+               (or (not *handbook-reader*) (and chapter (symbolp chapter))))
+      (setf section :quick-guides))
     (case section
       (:handbook
+       ;; Add the fourth pane on demand, including to an already open Workbench.
+       (let ((host (or (widget app :reader-host)
+                       (ui-attach deck (control app 'ui-vstack :reader-host :padding 0 :weight 1)))))
+         (funcall *handbook-reader* host chapter)
+         (setf (ui-selected-index deck) 3)))
+      (:quick-guides
        (let ((host (widget app :handbook)))
          (if (fboundp 'show-handbook-chapter)
-             (show-handbook-chapter app (or chapter (handbook-chapter app)))
+             (show-handbook-chapter app (if (and chapter (symbolp chapter)) chapter (handbook-chapter app)))
              (unless (ui-children host)
                (ui-attach host (label "The Handbook module is not loaded.")))))
        (setf (ui-selected-index deck) 2))
@@ -1938,8 +1948,8 @@ One column stays free for the cursor after the last character of a row."
   (display-docs app (if (= 1 (ui-selected-index (widget app :docs-deck)))
                         (docs-section app) :tour)))
 
-(defun open-workbench-handbook (&optional (chapter-id :quickstart))
-  "Surface the Workbench and open CHAPTER-ID in its Handbook."
+(defun open-workbench-handbook (&optional chapter-id)
+  "Open the book at a page ID or page#anchor. A keyword selects a built-in quick guide."
   (let ((win (surface-workbench)))
     (when win (display-docs (native-window-app win) :handbook :chapter chapter-id) win)))
 
@@ -2895,7 +2905,8 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                            (pane :mode :docs
                                  (column
                                   (strip (guide-link app :handbook-link "Handbook" :handbook :ptype :file)
-                                         (guide-link app :examiner-link "Symbol Examiner" :protocols :ptype :protocol))
+                                         (guide-link app :guides-link "Quick guides" :quick-guides :ptype :file)
+                                         (guide-link app :examiner-link "Examiner" :protocols :ptype :protocol))
                                   (control app 'deck :docs-deck :weight 1
                                            :children (list (docs-pane app) (tour-pane app)
                                                            (control app 'ui-vstack :handbook :weight 1))))))))

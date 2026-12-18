@@ -3,6 +3,10 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export 'audit-exported-docstrings))
 
+(defvar *handbook-reader* nil
+  "Optional function of HOST and DESTINATION installed by generix/handbook.
+The base system retains the built-in guides without loading an edition.")
+
 (defparameter *handbook-chapters*
   '((:quickstart "Welcome & Quickstart"
      "Press Super+Space to open Meta-Run. Type part of a command or application name, use the arrows to select it, and press Return. Escape dismisses the search. Try searching for Workbench."

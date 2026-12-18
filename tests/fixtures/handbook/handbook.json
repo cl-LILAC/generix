@@ -1,0 +1,30 @@
+{
+  "schema":"generix-handbook-preview/2",
+  "repos":{"generix":"fixture"},
+  "volumes":[{"id":"test","label":"Fixture","start":"start"}],
+  "files":[{"name":"example.lisp","text":"#.(error \"Do not read this as Lisp\")"}],
+  "shortcuts":[{"kind":"key","target":"open-meta-run","label":"open-meta-run","chords":["Super+Space"],"doc":"Open Meta-Run."}],
+  "pages":[
+    {"id":"start","title":"A question","label":"Start","group":"Test","precis":"Start here",
+     "volume":"test","verified":"fixture","status":"draft","examples":["example.lisp"],"figures":[],
+     "lines":[
+       {"kind":"heading","line":1,"layer":"user","parts":["# A question"]},
+       {"kind":"text","line":2,"layer":"user","parts":["Follow ",{"kind":"link","target":"next#second","label":"this link"},"."]},
+       {"kind":"text","line":3,"layer":"user","parts":[{"kind":"key","label":"Super+Space","target":"open-meta-run","chords":["Super+Space"]}]},
+       {"kind":"fence","line":4,"layer":"user","parts":["```lisp"]},
+       {"kind":"code","line":5,"layer":"user","parts":["(+ 17 25)"]},
+       {"kind":"fence","line":6,"layer":"user","parts":["```"]},
+       {"kind":"heading","line":7,"layer":"hacker","parts":["## Under the hood"]},
+       {"kind":"text","line":8,"layer":"hacker","parts":["Try the expression in a Listener."]},
+       {"kind":"text","line":9,"layer":"designer","parts":["A private session owns the registry."]}
+     ]},
+    {"id":"next","title":"Next page","label":"Next","group":"Test","precis":"A different chapter",
+     "volume":"test","verified":"fixture","status":"draft","examples":[],"figures":[],
+     "lines":[
+       {"kind":"heading","line":11,"layer":"user","parts":["# Next page"]},
+       {"kind":"heading","line":12,"layer":"hacker","parts":["## The next step ",{"kind":"anchor","target":"second","label":""}]},
+       {"kind":"text","line":13,"layer":"hacker","parts":["needle and thread"]},
+       {"kind":"text","line":14,"layer":"designer","parts":[{"kind":"file","label":"Unsafe path","target":"file","source":"generix/apps/../../other.lisp"}]}
+     ]}
+  ]
+}

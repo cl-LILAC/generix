@@ -1,0 +1,38 @@
+# Handbook
+
+Choose **Applications → Handbook**, type `>open-handbook` in Meta-Run, or select **Workbench → Docs → Handbook**. Each host remembers its own place while open. Reopening the standalone reader follows it to its Activity.
+
+## Try a question
+
+1. Press **Ctrl+F**, type `Super+Space` and choose **Keys**. Search matches the current global map and the published defaults. Select a command to compare them. **Find in Settings** shows its rows without changing a binding. Watch the argument on each row.
+2. Choose **Find** to search the text of both volumes as well. Follow a result into a chapter. **User**, **Lisp hacker** and **System designer** show progressively more of the same explanation. A link can reveal a deeper section. **Alt+Left** and **Alt+Right** return to previous locations.
+3. Select an underlined command to inspect its live object or visit its definition in Editor. In Inspector, **Find in Handbook** searches for the selected command, application or setting. File links that only have an edition line number can move with later edits.
+4. Click a figure to see it in Image Viewer. **Copy example** copies the original text, including line breaks. Review examples before running them.
+
+The edition stays local. **Reload** rereads it and the keymap. A failed reload keeps the previous book open. A successful reload starts a fresh navigation history. Quick guides and the live key list work without a book.
+
+## Supply the edition
+
+A source checkout looks for [generix-handbook](https://github.com/cl-LILAC/generix-handbook) beside `generix`. The published `examples/handbook.json` and `examples/figures/*.png` are ready to read. Set `GENERIX_HANDBOOK_DIR` to select another Handbook checkout or a directory containing `handbook.json` and `figures/`.
+
+To include the book in a LILAC desktop generation, run this in Generix before assembling the desktop tree.
+
+```sh
+make stage-handbook HANDBOOK_DIR=../generix-handbook
+```
+
+This stages the data in the ignored `handbook/edition/` directory. The desktop builder already includes that tree. A packaged reader uses its own generation, so switching the current generation cannot move an open book to a different source tree.
+
+## Lisp entry points
+
+```lisp
+(generix.handbook:open-handbook "bindings#move")
+(generix.handbook:open-handbook (generix.protocol:find-setting :window-gap))
+(generix.workbench:open-workbench-handbook "studio-anatomy")
+(generix.workbench:open-workbench-handbook :quickstart)
+(generix.handbook:handbook-path)
+```
+
+`generix/handbook` installs the reader in the aggregate desktop. A core-only image keeps the six Workbench quick guides. Both reader hosts use the same retained UI. The session owns the reveal operation. The data reader accepts JSON and PNGs, never evaluates markup or examples, and resolves registered commands, applications and settings against the running image. The book repository owns the prose, examples, figures and pinned source evidence.
+
+`make test-handbook` exercises a small local fixture in headless wlroots. When the published book is available it also lays out every chapter, verifies links and captures both hosts under `build/handbook-*.png`.

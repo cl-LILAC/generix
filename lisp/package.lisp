@@ -124,6 +124,7 @@
    #:reset-layout-hook
    #:toggle-probe-mode
    #:launch-docs-window
+   #:open-handbook
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control
@@ -1377,6 +1378,7 @@
    #:reset-layout-hook
    #:toggle-probe-mode
    #:launch-docs-window
+   #:open-handbook
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control

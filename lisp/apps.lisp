@@ -281,6 +281,12 @@
 (defun edit-source-item (obj)
   (item "[EDIT SOURCE]" obj 'presentation-object 'edit-source))
 
+(defun descriptor-actions (obj)
+  ;; A minimal generix/core image has the Examiner, but no external book.
+  (cons (edit-source-item obj)
+        (when (find-command 'open-handbook)
+          (list (item "[FIND IN HANDBOOK]" obj 'presentation-object 'open-handbook)))))
+
 (defmethod render-inspection (obj (body item-list))
   (let ((*print-circle* t) (*print-length* 12) (*print-level* 4))
     (show-rows body
@@ -338,7 +344,7 @@
               (when (eq name :window-gap)
                 (list (item "[GAP +8]" :gap-inc 'presentation-object #'adjust-inspected-gap)
                       (item "[GAP -8]" :gap-dec 'presentation-object #'adjust-inspected-gap)))
-              (list (edit-source-item obj))))))
+              (descriptor-actions obj)))))
 
 (defmethod render-inspection ((obj protocol-descriptor) (body item-list))
   (show-rows body
@@ -357,17 +363,17 @@
 
 (defmethod render-inspection ((obj application-descriptor) (body item-list))
   (show-rows body
-    (list (format nil "Application   ~A" (application-name obj)) (application-title obj)
+    (list* (format nil "Application   ~A" (application-name obj)) (application-title obj)
           (application-documentation obj)
           (item "[LAUNCH APPLICATION]" obj 'desktop-application #'launch-inspected-app)
-          (edit-source-item obj))))
+          (descriptor-actions obj))))
 
 (defmethod render-inspection ((obj command-descriptor) (body item-list))
   (show-rows body
-    (list (format nil "Command   ~A" (command-name obj))
+    (list* (format nil "Command   ~A" (command-name obj))
           (format nil "Keybinding   ~A" (or (command-keybinding-hint obj) "-"))
           (format nil "Arguments   ~S" (command-arg-specs obj)) (command-documentation obj)
-          (edit-source-item obj))))
+          (descriptor-actions obj))))
 
 (defmethod render-inspection ((obj keymap-descriptor) (body item-list))
   (show-rows body

@@ -317,6 +317,17 @@
                  (:file "scenarios")
                  (:file "semantic-debug")))))
 
+(asdf:defsystem "generix/handbook"
+  :description "Native Handbook reader and Workbench documentation panel"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/handbook"
+    :serial t
+    :components ((:file "edition")
+                 (:file "article")
+                 (:file "handbook")))))
+
 (asdf:defsystem "generix/calendar"
   :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
   :version "0.1.0"
@@ -394,6 +405,7 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
+               "generix/handbook"
                "generix/hacker-news"
                "generix/llm-chat"
                "generix/diffusion-studio"

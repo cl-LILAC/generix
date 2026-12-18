@@ -14,6 +14,7 @@ A Symbolics Genera × Motif/CDE-inspired, deeply dynamic desktop environment bui
 
 ## Documents
 
+- [Native Handbook](apps/handbook/README.md) — Open **Applications → Handbook** or **Workbench → Docs → Handbook**. Put [generix-handbook](https://github.com/cl-LILAC/generix-handbook) next to this checkout for the Desktop and CHROMA Studio volumes.
 - [Save World](docs/SAVE_WORLD.md) — Edit a private LILAC generation, reload Lisp, record reviewed LIVE definitions and try or roll back a desktop.
 - [CHROMA Studio field guide](docs/chroma-guide.md) — Play and debug Game Boy Color games, write games in CHROMA and edit palettes, tiles and rooms in CHROMA Asset Editors.
 - [docs/architecture.md](docs/architecture.md) — Design pillars, 3-tier memory architecture, two-layer fault isolation, discoverability model, and language/DSL strategy.
