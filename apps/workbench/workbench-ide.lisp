@@ -251,8 +251,10 @@
   (let ((code (workbench-code app)))
     (when pathname
       (let ((resolved (ignore-errors (truename pathname))))
-        (when resolved
-          (open-document app resolved))))
+        (unless resolved
+          (status app (format nil "Source unavailable: ~A" pathname))
+          (return-from %jump-to-location nil))
+        (open-document app resolved)))
     (let* ((b (code-buffer code))
            (lines (ed:buffer-lines b))
            (target-line (max 0 (min (1- (length lines)) (or line 0))))
@@ -281,6 +283,8 @@
                          (or sym name) :package-name (ed:buffer-package-name b))))
                 (hit (find-if (lambda (d) (getf d :pathname)) defs)))
            (cond
+             ((and hit (not (ignore-errors (probe-file (getf hit :pathname)))))
+              (status app (format nil "Source unavailable: ~A" (getf hit :pathname))) nil)
              (hit
               (generix.lisp-intel:push-jump-location
                (ide-state-jump-stack st)
@@ -291,6 +295,8 @@
                                   (file-namestring (getf hit :pathname))
                                   (1+ (or (getf hit :line) 0))))
               t)
+             ((some (lambda (d) (getf d :source-error)) defs)
+              (status app (some (lambda (d) (getf d :source-error)) defs)) nil)
              (t
               ;; Fallback to legacy buffer-source-location
               (multiple-value-bind (path fname) (ed:buffer-source-location b)
@@ -531,7 +537,7 @@
                                        (format nil "~A" c)
                                        (if p
                                            (format nil "~A · ~A:~D" (string-downcase (symbol-name k)) (file-namestring p) (1+ l))
-                                           (string-downcase (symbol-name k)))))))
+                                           (or (getf x :source-error) (string-downcase (symbol-name k))))))))
         (setf (ide-state-subtab st) :xref)
         (%ide-set-drawer-rows app
                               (format nil "Xref · ~A (~D)" (or name "none") (length rows))

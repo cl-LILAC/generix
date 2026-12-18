@@ -219,11 +219,17 @@ Return NIL for an unknown operator. :ARGLIST is the Lisp lambda list."
         (end-of-file () nil)))
     offsets))
 
-(defun source-position (location files)
+(defun source-pathname (location)
+  ;; This module is also loadable on its own with just the SBCL contribs.
+  (let* ((path (sb-introspect:definition-source-pathname location))
+         (pkg (find-package :generix.world))
+         (resolver (and pkg (find-symbol "RESOLVE-SOURCE" pkg))))
+    (if (and resolver (fboundp resolver)) (funcall resolver path) path)))
+
+(defun source-position (location files &optional (path (source-pathname location)))
   ;; FILES lasts for one query, so xrefs share reads without caching stale
   ;; buffer contents across an edit or reload.
-  (let ((path (sb-introspect:definition-source-pathname location))
-        (offset (sb-introspect:definition-source-character-offset location))
+  (let ((offset (sb-introspect:definition-source-character-offset location))
         (number (first (sb-introspect:definition-source-form-path location))))
     (when path
       (handler-case
@@ -253,11 +259,11 @@ line and column, and form path. Unknown source coordinates are NIL."
                           :symbol-macro :setf-expander :method-combination :package
                           :declaration :alien-type :alien-callback)
             append (loop for location in (sb-introspect:find-definition-sources-by-name symbol kind)
-                         collect (multiple-value-bind (offset line col) (source-position location files)
-                                   (list :kind kind :name symbol
-                                         :pathname (sb-introspect:definition-source-pathname location)
-                                         :offset offset :line line :col col
-                                         :form-path (sb-introspect:definition-source-form-path location))))))))
+                         collect (multiple-value-bind (path reason) (source-pathname location)
+                                   (multiple-value-bind (offset line col) (source-position location files path)
+                                     (list :kind kind :name symbol :pathname path :source-error reason
+                                           :offset offset :line line :col col
+                                           :form-path (sb-introspect:definition-source-form-path location)))))))))
 
 (defstruct (jump-stack (:constructor %make-jump-stack))
   "An editor-owned LIFO history of source locations."
@@ -287,9 +293,9 @@ line and column, and form path. Unknown source coordinates are NIL."
 
 (defun xref-rows (entries kind files)
   (loop for (name . location) in entries
-        collect (list :caller name :kind kind
-                      :pathname (sb-introspect:definition-source-pathname location)
-                      :line (nth-value 1 (source-position location files)))))
+        collect (multiple-value-bind (path reason) (source-pathname location)
+                  (list :caller name :kind kind :pathname path :source-error reason
+                        :line (nth-value 1 (source-position location files path))))))
 
 (defun xref-callers (symbol)
   "List recorded call sites of SYMBOL with caller name, pathname and zero-based line."
@@ -356,7 +362,7 @@ qualifiers, specializer names (including EQL objects) and available source coord
                                               collect (if (typep spec 'sb-mop:eql-specializer)
                                                           (list 'eql (sb-mop:eql-specializer-object spec))
                                                           (class-name spec)))
-                          :pathname (sb-introspect:definition-source-pathname location)
+                          :pathname (source-pathname location)
                           :line (nth-value 1 (source-position location files)))))))
 
 

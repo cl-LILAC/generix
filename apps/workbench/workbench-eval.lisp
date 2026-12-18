@@ -18,6 +18,7 @@
   job function (state :queued) value)
 
 (defvar *live-job* nil "Bound exclusively inside a trusted evaluation.")
+(defvar *live-definitions* (make-hash-table :test #'eq :weakness :key :synchronized t))
 
 (defun job-changed-p (job state generation)
   "Cheap observation for the compositor. Construct a snapshot only on change."
@@ -85,7 +86,12 @@ SINK records the snapshot. Ordinary error propagation continues immediately."
                (when (eq (getf (job-snapshot job) :state) :running)
                  (worker::call-evaluation
                   (job-id job) source package (lambda (msg) (%await-decision job msg))
-                  (lambda (status value) (%receive job (list status (job-id job) value)))))
+                  (lambda (status value)
+                    (when (and (eq status :ok) (zerop (job-generation job))
+                               (generix.world:packaged-p))
+                      (let ((entry (generix.world::definition-candidate source package value)))
+                        (when entry (setf (gethash job *live-definitions*) entry))))
+                    (%receive job (list status (job-id job) value)))))
              (error (c) (%receive job (list :err (job-id job) (worker::bounded-print c :escape nil)))))))
     (%receive job (list :disconnected (job-id job) "Live evaluator exited")))
   (values))

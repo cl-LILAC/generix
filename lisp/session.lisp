@@ -1210,32 +1210,26 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       (when ew
         (let ((eapp (native-window-app ew)))
           (cond
-            ((typep target 'protocol-descriptor)
-             (when (protocol-source-location target)
-               (editor-open-file eapp (protocol-source-location target)
-                                 :symbol-name (protocol-name target))))
-            ((typep target 'command-descriptor)
-             (when (command-source-location target)
-               (editor-open-file eapp (command-source-location target)
-                                 :symbol-name (command-name target))))
-            ((typep target 'application-descriptor)
-             (when (application-source-location target)
-               (editor-open-file eapp (application-source-location target)
-                                 :symbol-name (application-name target))))
-            ((typep target 'setting-descriptor)
-             (when (setting-source-location target)
-               (editor-open-file eapp (setting-source-location target)
-                                 :symbol-name (setting-name target))))
+            ((typep target '(or protocol-descriptor command-descriptor application-descriptor
+                                setting-descriptor keymap-descriptor))
+             (multiple-value-bind (path operator name) (generix.workbench-tour::doc-definition target)
+               (declare (ignore operator))
+               (if (and path (probe-file path))
+                   (editor-open-file eapp path :symbol-name name)
+                   (setf (editor-status-message eapp) "Source unavailable for this definition."))))
             ((typep target 'guarded-hook)
              (let ((sym (find-if #'symbolp
                                  (list (guarded-hook-last-good-fn target)
                                        (guarded-hook-active-fn target)
                                        (guarded-hook-fallback-fn target)))))
                (or (and sym (editor-jump-to-symbol eapp sym))
-                   (let ((asd-dir (ignore-errors (asdf:system-source-directory :generix))))
-                     (when asd-dir
-                       (editor-open-file eapp (merge-pathnames "lisp/tier1.lisp" asd-dir)
-                                         :symbol-name "default-tiled-layout"))))))
+                   (let ((dir (if (generix.world:packaged-p)
+                                  (or (generix.world:working-root) (generix.world:generation-root))
+                                  (asdf:system-source-directory :generix))))
+                     (let ((file (merge-pathnames "lisp/tier1.lisp" dir)))
+                       (if (probe-file file)
+                           (editor-open-file eapp file :symbol-name "default-tiled-layout")
+                           (setf (editor-status-message eapp) "Layout source unavailable.")))))))
             ((typep target 'source-reference)
              (editor-open-file eapp (source-reference-path target)
                                :line (source-reference-line target)))
@@ -1477,60 +1471,73 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
              (sync-input-grab s))))
     t))
 
+(defun %reload-desktop (plan)
+  (let* ((*suppress-config-autosave* t)
+         (packaged (generix.world:packaged-p))
+         (message
+           (if packaged
+               (generix.world::apply-reload plan)
+               (handler-bind ((sb-int:package-at-variance #'muffle-warning))
+                 (let ((uiop:*compile-file-warnings-behaviour* :warn))
+                   (asdf:load-system :generix))
+                 "ASDF checked the Generix system."))))
+    (generix.workbench-eval:expire-evaluations)
+    (when (fboundp 'generix.icons:reload-icons)
+      (generix.icons:reload-icons))
+    (let ((wi (find-symbol "*WORKBENCH-ICONS*" :generix.workbench)))
+      (when (and wi (boundp wi) (hash-table-p (symbol-value wi)))
+        (clrhash (symbol-value wi))))
+    (generix.workbench:refresh-workbench-extensions)
+    (generix.palette:invalidate-project-files-cache)
+    (let* ((*defer-native-dirty* t)
+           (config (load-user-config))
+           (plugins (generix.plugins:reload-generix-plugins))
+           (failed (remove-if-not (lambda (plugin) (eq :failed (generix.plugins:plugin-status plugin)))
+                                  plugins)))
+      (when *active-session*
+        (let* ((session *active-session*)
+               (*defer-native-dirty* nil)
+               (eng (session-engine session))
+               (desired-theme (setting-value :active-theme)))
+          (unless (eq (find-theme desired-theme) (active-theme))
+            (set-active-theme desired-theme))
+          (cancel-ui-capture session)
+          (%disarm-key-repeat session)
+          (invalidate-ui-layouts session)
+          (when eng
+            (setf (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
+                  (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
+            (engine-reconfigure-surfaces eng))
+          (setf (%session-last-theme-gen session) (theme-generation))
+          (%mark-all-native-dirty session)))
+      (when failed
+        (error "~A Failed plugins: ~{~A~^, ~}" message (mapcar #'generix.plugins:plugin-name failed)))
+      (unless packaged (sb-ext:gc :full t))
+      (format nil "~A ~:[No user config.~;Config reloaded.~] ~D plugin~:P reloaded."
+              message config (length plugins)))))
+
 (define-command reload-generix ((ignored presentation-object))
     (:keybinding "Super-Shift-r")
-  "Hot-reload the :GENERIX Lisp system live, re-apply user config overrides, and redraw all surfaces."
+  "Reload changed Generix Lisp, startup code, settings and trusted plugins, then repaint."
   (declare (ignore ignored))
-  (let ((*suppress-config-autosave* t))
-    (handler-case
-        (progn
-          ;; Later files add exports at load time; muffle SBCL package-at-variance
-          ;; warnings during live recompile so ASDF does not abort on package.lisp.
-          (handler-bind ((sb-int:package-at-variance #'muffle-warning))
-            (let ((uiop:*compile-file-warnings-behaviour* :warn))
-              (asdf:load-system :generix)))
-          (generix.workbench-eval:expire-evaluations)
-          (when (fboundp 'generix.icons:reload-icons)
-            (generix.icons:reload-icons))
-          (let ((wi (find-symbol "*WORKBENCH-ICONS*" :generix.workbench)))
-            (when (and wi (boundp wi) (hash-table-p (symbol-value wi)))
-              (clrhash (symbol-value wi))))
-          (generix.workbench:refresh-workbench-extensions)
-          (generix.palette:invalidate-project-files-cache)
-          (let ((*defer-native-dirty* t))
-            (load-user-config))
-          (when *active-session*
-            (let* ((session *active-session*)
-                   (eng (session-engine session))
-                   (desired-theme (setting-value :active-theme)))
-              (unless (eq (find-theme desired-theme) (active-theme))
-                (set-active-theme desired-theme))
-              (cancel-ui-capture session)
-              (%disarm-key-repeat session)
-              (invalidate-ui-layouts session)
-              (when eng
-                (setf (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
-                      (engine-jewel-accent-rgba eng) (theme-jewel-color (engine-active-activity eng)))
-                (engine-reconfigure-surfaces eng))
-              (setf (%session-last-theme-gen session) (theme-generation))
-              (%mark-all-native-dirty session)
-              (push-notification :app-name "generix"
-                                 :summary "Generix Hot-Reloaded"
-                                 :body "Lisp system reloaded & user config re-applied live."
-                                 :timeout-ms 3500)))
-          (sb-ext:gc :full t)
-          t)
-      (error (c)
-        (let ((msg (format nil "Hot-reload failed (desktop kept alive): ~A" c)))
-          (format *error-output* "~&[generix] ~A~%" msg)
-          (push-notification :app-name "generix-fault"
-                             :summary "Hot-Reload Error"
-                             :body msg
-                             :urgency :critical
-                             :timeout-ms 7000)
-          (when *active-session*
-            (%mark-all-native-dirty *active-session*))
-          nil)))))
+  (handler-case
+      (if (and (generix.world:packaged-p) *active-session* *auto-save-config-p*)
+          ;; The scan reads both trees. Only LOAD and desktop changes need the UI thread.
+          (generix.world::start-operation "Reload Generix" #'generix.world::plan-reload
+                                           #'%reload-desktop)
+          (let ((message (%reload-desktop (when (generix.world:packaged-p)
+                                             (generix.world::plan-reload)))))
+            (when *active-session*
+              (push-notification :app-name "generix" :summary "Generix Reload"
+                                 :body message :timeout-ms 5000))
+            (values t message)))
+    (error (c)
+      (let ((msg (format nil "Reload stopped. Earlier changes may still be live. ~A" c)))
+        (format *error-output* "~&[generix] ~A~%" msg)
+        (push-notification :app-name "generix-fault" :summary "Hot-Reload Error"
+                           :body msg :urgency :critical :timeout-ms 7000)
+        (when *active-session* (%mark-all-native-dirty *active-session*))
+        (values nil msg)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Interactive Presentation Listener Evaluation (Shared by HUD & Native Window)
@@ -2715,13 +2722,10 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
         0))))
 
 (defun %load-user-config-safe ()
-  "Load ~/.config/generix/config.lisp at session startup, reporting any error cleanly."
-  (let ((path (settings-default-config-path)))
-    (handler-case
-        (when (load-user-config path)
-          (format t "  Loaded user config: ~A~%" path))
-      (error (c)
-        (format *error-output* "~&[generix] Warning loading ~A: ~A~%" path c)))))
+  "Load startup Lisp and generated settings, reporting errors without killing the desktop."
+  (handler-case
+      (when (load-user-config) (format t "  Loaded user configuration.~%"))
+    (error (c) (format *error-output* "~&[generix] Warning loading configuration: ~A~%" c))))
 
 (defun %load-user-plugins-safe ()
   "Discover and load external plugins from :plugin-search-paths safely."
@@ -2767,6 +2771,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
 
 (defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
+  (generix.world:install-world-tools)
   (let ((session (make-workspace-session :nested-p t :headless-p nil
                                          :width width :height height
                                          :initial-layout :bsp
@@ -2813,6 +2818,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
 (defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
   "Launch generix directly on bare DRM/KMS (clean daily-driver workspace).
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
+  (generix.world:install-world-tools)
   (let ((session (make-workspace-session :nested-p nil :headless-p nil
                                          :width 0 :height 0
                                          :initial-layout :bsp
@@ -2839,7 +2845,13 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))
-             (loop while (session-running-p session) do
-               (session-step-guarded session :timeout-ms 150))))
+             (loop with trial = (and (generix.world:packaged-p)
+                                     (equal "1" (uiop:getenvp "LILAC_WORLD_TRIAL")))
+                   while (session-running-p session) do
+               (session-step-guarded session :timeout-ms 150)
+               (when (and trial (session-running-p session)
+                          (plusp (engine-frame-count (session-engine session))))
+                 (setf trial nil)
+                 (generix.world:report-trial-ready)))))
       (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))
