@@ -103,6 +103,12 @@
         (and (eq win (invoke-command 'hb:open-handbook nil))
              (eq :dev (generix.tier1:engine-active-activity (s:session-engine s)))
              (= 2 (hb::depth-of panel)) (equal "next" (where))))
+      (run-check "The Applications menu resumes the reader without opening a second copy"
+        (let ((item (generix.desktop-menu:find-desktop-menu-item :handbook)))
+          (and item (generix.desktop-menu:desktop-menu-item-invoke item (s:session-engine s))
+               (= 1 (count-if (lambda (w) (typep (w:native-window-app w) 'hb:handbook-app))
+                              (s:session-native-windows s)))
+               (equal "next" (where)))))
       (hb:open-handbook "start")
       (pump s)
       (generix.ui::activate (node :reader-copy))
@@ -234,7 +240,16 @@
       (capture s "workbench")
       (run-check "Workbench mounts its own instance of the same panel"
         (and (typep embedded 'hb::reader-panel) (not (eq panel embedded))
-             (equal (hb::place-value (hb::current panel)) (hb::place-value (hb::current embedded))))))))
+             (equal (hb::place-value (hb::current panel)) (hb::place-value (hb::current embedded)))))
+      (run-check "Workbench passes Ctrl+F and Return to its reader without moving the standalone reader"
+        (flet ((key (ks mods)
+                 (w:app-handle-key (w:native-window-app other) other (s:session-engine s) 0 ks mods 1)))
+          (let ((field (ui-find-node embedded :reader-query)))
+            (key #x66 4)
+            (and (eq (ui-focused-node host) field)
+                 (progn (setf (ui-value field) "Super+Space") (key #xff0d 0)
+                        (eq :search (hb::place-kind (hb::current embedded))))
+                 (eq :chapter (hb::place-kind (hb::current panel))))))))))
 
 (with-checks ("Handbook")
   (with-temp-dir (dir "handbook-" :in "build/")

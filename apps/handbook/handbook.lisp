@@ -409,13 +409,14 @@
                         maximize (ui-id widget) into id
                       finally (return (and id (ui-find-node article id)))))
               (place-offset place)))
-    (cond ((load-problem reader) (message reader (load-problem reader) :warn))
-          ((and chapter (review-warning chapter)) (message reader (review-warning chapter) :warn))
-          (chapter (message reader (format nil "~A    ·    ~A    ·    ~A"
-                                           (volume-label (book reader) chapter)
-                                           (string-capitalize (json-field chapter "status"))
-                                           (json-field chapter "verified")) :muted))
-          (t (message reader "Ctrl+F  Find    ·    Alt+Left  Back    ·    Page Up / Down  Read" :muted)))
+    ;; The volume is already in the article. Keep the verification pin in
+    ;; view even when Docs shares a tile with the Workbench inspector.
+    (let ((warning (or (load-problem reader) (and chapter (review-warning chapter)))))
+      (cond (warning (message reader warning :warn))
+            (chapter (message reader (format nil "~A · ~A"
+                                             (string-capitalize (json-field chapter "status"))
+                                             (json-field chapter "verified")) :muted))
+            (t (message reader "Ctrl+F  Find    ·    Alt+Left  Back    ·    Page Up / Down  Read" :muted))))
     (focus-pane reader)
     (ui-invalidate reader :layout t)))
 
