@@ -307,6 +307,49 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
 ;;; 2. Workbench Shader Playground & Settings Studio Row Tests
 ;;; ---------------------------------------------------------------------------
 
+(defun test-preview-driver-fault (preview lbuf)
+  ;; Keep the actual registry, compiler, CPU renderer and widgets. Substitute
+  ;; only the three EGL calls, without pumping events while a fake handle exists.
+  (let* ((hooks '(shal:egl-shader-available-p shal:egl-shader-compile
+                  shal:egl-shader-render-to-canvas))
+         (originals (mapcar #'symbol-function hooks))
+         (old-id (wb::shader-preview-egl-prog-id preview))
+         (old-rev (sh:shader-revision (sh:find-shader :plasma-prism)))
+         (gpu-draws 0))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'shal:egl-shader-available-p) (constantly t)
+                 (symbol-function 'shal:egl-shader-compile)
+                 (lambda (source) (declare (ignore source)) (values nil "Synthetic driver rejection"))
+                 (symbol-function 'shal:egl-shader-render-to-canvas)
+                 (lambda (&rest args) (declare (ignore args)) (incf gpu-draws) t)
+                 (wb::shader-preview-egl-prog-id preview) 77)
+           (ed:buffer-replace-text lbuf "(vec4 1.0 0.0 0.0 1.0)")
+           (multiple-value-bind (prog ok err) (wb::shader-playground-compile *app*)
+             (check "Driver rejection follows registration, with the new preview still pending"
+               (and ok (null err) (not (sh:shader-faulted-p prog))
+                    (> (sh:shader-revision prog) old-rev)
+                    (search "PENDING" (ui-label-text (find-id :shader-meta)))))
+             (dolist (handle '(77 0))
+               (setf (wb::shader-preview-egl-prog-id preview) handle)
+               (wb::%render-shader-preview preview 16 16 (active-theme))
+               (let ((meta (ui-label-text (find-id :shader-meta))))
+                 (check (if (plusp handle)
+                            "A stale GPU handle cannot substitute its pixels for the new revision"
+                            "A driver fault without a cached handle also shows the current CPU revision")
+                   (and (zerop gpu-draws)
+                        (eq :cpu (wb:shader-preview-backend preview))
+                        (= (sh:shader-revision prog) (wb::shader-preview-rendered-rev preview))
+                        (= #xffff0000 (nth-value 1 (canvas-sample-signature (wb:shader-preview-canvas preview))))
+                        (search (format nil "rev #~D  " (sh:shader-revision prog)) meta)
+                        (search "CPU" meta)
+                        (eq :err (led-state (find-id :shader-status-led)))
+                        (equal "GLES3 FAULT" (ui-label-text (find-id :shader-status-badge)))
+                        (ui-visible-p (find-id :shader-error-box))
+                        (equal "Synthetic driver rejection" (ui-label-text (find-id :shader-error-label)))))))))
+      (setf (wb::shader-preview-egl-prog-id preview) old-id)
+      (mapc (lambda (name fn) (setf (symbol-function name) fn)) hooks originals))))
+
 (defun test-workbench-shader-playground ()
   ;; Mode registration & zero key-chord collisions across all Workbench modes
   (let* ((modes (wb:list-workbench-modes))
@@ -385,6 +428,7 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
 
                ;; Live edit to custom solid bright green shader -> COMPILE -> preview turns green!
                (let ((lbuf (wb:code-buffer (find-id :shader-lisp-editor))))
+                 (test-preview-driver-fault preview lbuf)
                  (ed:buffer-replace-text
                   lbuf
                   "(define-shader :plasma-prism (:title \"Custom Green\" :kind :effect :animated-p nil) (vec4 0.12 0.88 0.22 1.0))")
@@ -414,7 +458,7 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
                          (g (ldb (byte 8 8) guard-center)))
                      (check "Broken shader triggers Fault Guard UI while keeping last-good preview alive"
                        (and (eq :err (led-state (find-id :shader-status-led)))
-                            (search "FAULT" (ui-label-text (find-id :shader-status-badge)))
+                            (equal "FAULT · LAST GOOD" (ui-label-text (find-id :shader-status-badge)))
                             (ui-visible-p (find-id :shader-error-box))
                             (plusp (length (ui-label-text (find-id :shader-error-label))))
                             (< r 70) (> g 190)))))
