@@ -76,6 +76,25 @@
 ;;; Settings Tab Tests
 ;;; ---------------------------------------------------------------------------
 
+(defun theme-choice-tests ()
+  (let* ((crimson (find-theme :motif-crimson))
+         (indigo (find-theme :motif-indigo))
+         (*themes* (make-hash-table :test #'eq))
+         (generix.theme::*theme-generation* 0))
+    (setf (gethash :motif-indigo *themes*) indigo
+          (gethash :motif-crimson *themes*) crimson)
+    (define-theme :test-custom
+      :active-base #x335599FF :chrome-base #x8899AAFF
+      :backdrop-base #x334455FF :well-base #x112233FF)
+    (check "Theme buttons omit unregistered presets and a registered but disallowed theme"
+      (and (find-theme :test-custom)
+           (equal (wb::%theme-setting-choices) '(:motif-crimson :motif-indigo))))
+    (let ((generix.protocol::*settings* (make-hash-table :test #'eq)))
+      (define-setting :active-theme (member :test-custom :missing :motif-indigo :motif-crimson)
+        :motif-indigo "Private theme choices")
+      (check "An allowed custom theme follows declaration order"
+        (equal (wb::%theme-setting-choices) '(:test-custom :motif-indigo :motif-crimson))))))
+
 (defun settings-navigation-tests ()
   (check "Settings mode is registered in the mode rail with :settings icon"
     (and (find-id :rail-settings)
@@ -292,6 +311,7 @@
                        (probe-file "build/workbench-settings-large-fonts.png"))
                      (wb:workbench-reset-settings *app*))
                    (progn
+                     (theme-choice-tests)
                      (settings-navigation-tests)
                      (font-sizing-tests)
                      (element-controls-and-persistence-tests)
