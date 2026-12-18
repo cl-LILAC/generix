@@ -50,6 +50,32 @@
         (and (= 38 (q:remaining-percent p)) (eq :current (q:quota-state p))
              (= 54.5 (q:remaining-percent (third (q:quota-providers))))
              (equal "$18.50" (q::bucket-value (third (q:provider-buckets p))))))
+      (let* ((codex (second (q:quota-providers)))
+             (primary (first (q:provider-buckets codex)))
+             (record (q::bucket-record primary)))
+        (check "Different providers can each own a credits key"
+          (and (equal "240" (q::bucket-value (third (q:provider-buckets codex))))
+               (not (eq (third (q:provider-buckets p)) (third (q:provider-buckets codex))))))
+        (flet ((reject (items message)
+                 (write-text path (format nil "{\"schema_version\":1,\"providers\":[
+                   {\"id\":\"claude\",\"items\":[]},~A]}" items))
+                 (q:refresh-quota 109)
+                 (check message
+                   (and (equal message q::*snapshot-message*)
+                        (eq b (first (q:provider-buckets p))) (= 38 (q:remaining-percent p))
+                        (eq primary (first (q:provider-buckets codex)))
+                        (eq record (q::bucket-record primary)) (= 66 (q:remaining-percent codex))))))
+          (reject "{\"id\":\"codex\",\"items\":[
+                    {\"key\":\"primary\",\"kind\":\"percent\",\"label\":\"Short\",\"available\":true,\"remaining_pct\":12},
+                    {\"key\":\"primary\",\"kind\":\"percent\",\"label\":\"Long\",\"available\":true,\"remaining_pct\":67}]}"
+                  "Duplicate quota item key")
+          (reject "{\"id\":\"claude\",\"items\":[]}" "Duplicate quota provider ID"))
+        (write-text path (snapshot 100 120))
+        (q:refresh-quota 109)
+        (check "A corrected snapshot reuses the original bucket with a fresh record"
+          (and (equal "Collector snapshot" q::*snapshot-message*)
+               (eq primary (first (q:provider-buckets codex)))
+               (not (eq record (q::bucket-record primary))))))
       (q:refresh-quota 110)
       (check "Staleness uses quota_captured_at including equality" (eq :stale (q:quota-state p)))
       (q:refresh-quota 119)
