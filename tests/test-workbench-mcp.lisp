@@ -104,6 +104,62 @@
     "wb_set_fonts"
     "wb_layout"))
 
+(defun check-buffer-targets (app home)
+  (let* ((saved-notes (wb::notes-model app))
+         (notes (make-instance 'wb::notes-state))
+         (page (wb:make-page :kind :switchyard :id "synthetic" :title "Lamp"))
+         (buffer (ed:make-editor-buffer :name "Lamp" :text "Unsent"))
+         (a (ed:make-editor-buffer :name "count.txt" :text "one"
+                                   :pathname (merge-pathnames "a/count.txt" home)))
+         (b (ed:make-editor-buffer :name "count.txt" :text "two"
+                                   :pathname (merge-pathnames "b/count.txt" home)))
+         (old (wb::documents app)))
+    ;; Exercise the real note ownership table with no provider or outbox entry.
+    (unwind-protect
+         (progn
+           (setf (wb::notes-model app) notes
+                 (gethash buffer (wb::note-buffers notes)) page
+                 (wb::documents app) (list* buffer a b old))
+           (let ((before (ed:buffer-revision buffer))
+                 (read-back (tool-payload (tool-call 77 "wb_read_buffer" :app app
+                                                     :args (jobj "name" "Lamp"))))
+                 (list-back (tool-payload (tool-call 76 "wb_list_buffers" :app app))))
+             (run-check "Remote notes are readable but cannot be edited or synced by Editor tools"
+               (and (string= "Unsent" (jget read-back "text"))
+                    (eq t (jget read-back "remote_note"))
+                    (eq t (jget list-back "buffers" 0 "remote_note"))
+                    (eq :false (jget list-back "buffers" 1 "remote_note"))
+                    (eql -32602 (jget (tool-call 78 "wb_edit_buffer" :app app
+                                                :args (jobj "name" "Lamp" "text" "Changed" "save" :false))
+                                      "error" "code"))
+                    (eql -32602 (jget (tool-call 82 "wb_edit_buffer" :app app
+                                                :args (jobj "name" "Lamp" "text" "Changed" "save" t))
+                                      "error" "code"))
+                    (eql -32602 (jget (tool-call 79 "wb_save_buffer" :app app
+                                                :args (jobj "name" "Lamp" "force" t)) "error" "code"))
+                    (string= (ed:buffer-text buffer) "Unsent")
+                    (= before (ed:buffer-revision buffer)))))
+           (run-check "An ambiguous name cannot pick the first buffer in display order"
+             (and (eql -32602 (jget (tool-call 80 "wb_edit_buffer" :app app
+                                              :args (jobj "name" "count.txt" "text" "Changed"))
+                                    "error" "code"))
+                  (string= "one" (ed:buffer-text a))
+                  (string= "two" (ed:buffer-text b))
+                  (eq b (wb::%wb-find-buffer app (namestring (ed:buffer-pathname b)))))))
+      (remhash buffer (wb::note-buffers notes))
+      (setf (wb::documents app) old (wb::notes-model app) saved-notes))))
+
+(defun check-association (live)
+  (let ((closed (make-instance 'wb:workbench-app)))
+    (generix.windows:app-window-closing closed nil)
+    (let ((wb::*mcp-workbench-app* closed))
+      (run-check "A closed Workbench cannot receive requests or redirect them to a different app"
+        (and (null (wb::%resolve-mcp-workbench closed))
+             (null (wb::%resolve-mcp-workbench))
+             (eq live (wb::%resolve-mcp-workbench live))
+             (equal "no_workbench" (jget (tool-payload (tool-call 81 "wb_status" :app closed))
+                                         "code")))))))
+
 (with-checks ("Generix Super-Workbench MCP Server suite")
   (with-temp-dir (home "workbench-mcp-test-" :in "build/")
     (let* ((wb:*notes-dir* (merge-pathnames "notes/" home))
@@ -262,6 +318,8 @@
              (let ((app (make-instance 'wb:workbench-app)))
                (unwind-protect
                     (progn
+                      (check-association app)
+                      (check-buffer-targets app home)
                       ;; wb_status & wb_select_mode
                       (let ((st (tool-payload (tool-call 30 "wb_status" :app app))))
                         (run-check "wb_status reports mode, layout flags, fonts, counts, and socket_path"

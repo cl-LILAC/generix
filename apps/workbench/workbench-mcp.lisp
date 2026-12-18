@@ -235,34 +235,25 @@ $XDG_RUNTIME_DIR/generix/workbench-mcp.sock -> /tmp/generix-workbench-mcp.sock."
       (workbench-mcp-socket-path)))
 
 (defun %resolve-mcp-workbench (&optional app)
-  "Resolve the active WORKBENCH-APP: explicit APP -> *MCP-WORKBENCH-APP* ->
-active server app -> active session's SESSION-WORKBENCH-WIN -> first entry in *LIVE-WORKBENCHES*."
-  (cond
-    ((typep app 'workbench-app) app)
-    ((typep *mcp-workbench-app* 'workbench-app) *mcp-workbench-app*)
-    ((and *workbench-mcp-server* (typep (%wb-mcp-server-app *workbench-mcp-server*) 'workbench-app))
-     (%wb-mcp-server-app *workbench-mcp-server*))
-    (t
-     (or (let* ((pkg (find-package :generix.session))
-                (active-sym (and pkg (find-symbol "*ACTIVE-SESSION*" pkg)))
-                (wb-win-fn (and pkg (find-symbol "SESSION-WORKBENCH-WIN" pkg)))
-                (sess (and active-sym (boundp active-sym) (symbol-value active-sym)))
-                (win (and sess wb-win-fn (fboundp wb-win-fn)
-                          (ignore-errors (funcall wb-win-fn sess))))
-                (wapp (and win (ignore-errors (native-window-app win)))))
-           (when (typep wapp 'workbench-app) wapp))
-         (block first-live
-           (maphash (lambda (k v)
-                      (declare (ignore v))
-                      (when (typep k 'workbench-app)
-                        (return-from first-live k)))
-                    *live-workbenches*)
-           nil)))))
+  "A pinned target must still be live. Never retarget a closed Workbench.
+Stowing a window keeps its app in the live table."
+  (let ((target (or app *mcp-workbench-app*
+                    (and *workbench-mcp-server* (%wb-mcp-server-app *workbench-mcp-server*)))))
+    (flet ((live (candidate)
+             (and (typep candidate 'workbench-app)
+                  (gethash candidate *live-workbenches*) candidate)))
+      (if target
+          (live target)
+          (let* ((session (current-session))
+                 (win (and session (generix.session:session-workbench-win session))))
+            (or (and (native-window-live-p win) (live (native-window-app win)))
+                (loop for candidate being the hash-keys of *live-workbenches*
+                      thereis (live candidate))))))))
 
 (defun %require-mcp-workbench (&optional app)
   (or (%resolve-mcp-workbench app)
       (error '%wb-mcp-no-workbench
-             :message "No live Generix Super-Workbench is open. Open Workbench first or pass an active app.")))
+             :message "No live target. Open Workbench or restart the Workbench MCP server from the intended window.")))
 
 (defun %wb-live-session-for-marshal ()
   (let* ((pkg (find-package :generix.session))
@@ -332,16 +323,30 @@ through the compositor main-loop eval mailbox."
       (progn
         (unless (stringp name)
           (%wb-invalid-params "'name' must be a string"))
-        (let ((docs (documents app)))
-          (or (find name docs :key #'ed:buffer-name :test #'string=)
-              (find name docs :key (lambda (b) (and (ed:buffer-pathname b) (namestring (ed:buffer-pathname b))))
-                              :test #'equal)
-              (find name docs :key #'ed:buffer-name :test #'string-equal)
-              (find name docs :key (lambda (b) (and (ed:buffer-pathname b) (file-namestring (ed:buffer-pathname b))))
-                              :test #'equal)
+        (flet ((one (key &optional (test #'equal))
+                 (let ((matches (loop for buffer in (documents app)
+                                      when (funcall test name (funcall key buffer)) collect buffer)))
+                   (when (rest matches)
+                     (%wb-invalid-params "Ambiguous buffer name ~S. Use a unique full path." name))
+                   (first matches))))
+          (or (one (lambda (b) (when (ed:buffer-pathname b) (namestring (ed:buffer-pathname b)))))
+              (one #'ed:buffer-name)
+              (one #'ed:buffer-name #'string-equal)
+              (one (lambda (b) (when (ed:buffer-pathname b) (file-namestring (ed:buffer-pathname b)))))
               (%wb-invalid-params "Buffer not found: ~A" name))))))
 
-(defun %wb-buffer-summary-json (buf active-buf)
+(defun %wb-remote-note-p (app buffer)
+  (let ((page (and (notes-model app) (note-buffer-p app buffer))))
+    (and page (not (eq :local (page-kind page))))))
+
+(defun %wb-editable-buffer (app name)
+  ;; EDITED on a remote note can journal and sync even with save=false.
+  (let ((buffer (%wb-find-buffer app name)))
+    (when (%wb-remote-note-p app buffer)
+      (%wb-invalid-params "Remote note. Review changes and sync explicitly in Notes."))
+    buffer))
+
+(defun %wb-buffer-summary-json (app buf active-buf)
   (let ((path (ed:buffer-pathname buf)))
     (%wb-jobj "name" (ed:buffer-name buf)
               "path" (and path (namestring path))
@@ -349,6 +354,7 @@ through the compositor main-loop eval mailbox."
               "lines" (length (ed:buffer-lines buf))
               "cursor_line" (1+ (ed:buffer-cursor-line buf))
               "cursor_col" (ed:buffer-cursor-col buf)
+              "remote_note" (%wb-jbool (%wb-remote-note-p app buf))
               "active" (%wb-jbool (eq buf active-buf)))))
 
 (defun %wb-font-sizes-json (app)
@@ -656,7 +662,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                                               "start_line" (%wb-jobj "type" "integer" "minimum" 1 "description" "Optional 1-based start line (inclusive).")
                                               "end_line" (%wb-jobj "type" "integer" "minimum" 1 "description" "Optional 1-based end line (inclusive)."))))
            (%wb-jobj "name" "wb_edit_buffer"
-                     "description" "Replace full buffer text ('text') or a 1-based inclusive line range ('start_line', 'end_line', 'replacement') in the active or named Editor buffer, optionally saving."
+                     "description" "Replace full buffer text ('text') or a 1-based inclusive line range ('start_line', 'end_line', 'replacement') in the active or named Editor buffer, optionally saving. Remote notes are read-only here. Use a full path for duplicate names."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "name" (%wb-jobj "type" "string" "description" "Optional buffer name or file path; defaults to active Editor buffer.")
                                               "text" (%wb-jobj "type" "string" "description" "Full replacement text for the buffer.")
@@ -665,7 +671,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                                               "replacement" (%wb-jobj "type" "string" "description" "Replacement text for lines start_line..end_line.")
                                               "save" (%wb-jobj "type" "boolean" "default" :false "description" "When true, save the buffer after editing."))))
            (%wb-jobj "name" "wb_save_buffer"
-                     "description" "Save the active or named Editor buffer to disk (supports force=true for externally modified local notes)."
+                     "description" "Save the active or named Editor buffer to disk (supports force=true for externally modified local notes). Remote notes require an explicit sync in Notes."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "name" (%wb-jobj "type" "string" "description" "Optional buffer name or file path; defaults to active Editor buffer.")
                                               "force" (%wb-jobj "type" "boolean" "default" :false "description" "Force save even if a local note changed on disk."))))
@@ -782,7 +788,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
               "fonts" (%wb-font-sizes-json wb)
               "buffer_count" (length (documents wb))
               "pins_count" (length (list-workbench-pins))
-              "active_buffer" (when active (%wb-buffer-summary-json active active))
+              "active_buffer" (when active (%wb-buffer-summary-json wb active active))
               "active_buffer_name" (and active (ed:buffer-name active))
               "active_buffer_path" (and active-path (namestring active-path))
               "socket_path" (%wb-active-socket-path)
@@ -803,7 +809,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
   (let* ((wb (%require-mcp-workbench app))
          (active (%wb-active-editor-buffer wb))
          (items (loop for b in (documents wb)
-                      collect (%wb-buffer-summary-json b active))))
+                      collect (%wb-buffer-summary-json wb b active))))
     (%wb-jobj "count" (length items)
               "buffers" (coerce items 'vector))))
 
@@ -855,6 +861,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
         (%wb-jobj "name" (ed:buffer-name buf)
                   "path" (and bpath (namestring bpath))
                   "modified" (%wb-jbool (ed:buffer-modified-p buf))
+                  "remote_note" (%wb-jbool (%wb-remote-note-p wb buf))
                   "total_lines" total
                   "start_line" s
                   "end_line" e
@@ -882,7 +889,7 @@ in vector LINES with REPLACEMENT."
 (defun %tool-wb-edit-buffer (app args)
   (let* ((wb (%require-mcp-workbench app))
          (name (%wb-arg args "name"))
-         (buf (%wb-find-buffer wb name))
+         (buf (%wb-editable-buffer wb name))
          (has-text (%wb-arg-present-p args "text"))
          (has-range (or (%wb-arg-present-p args "start_line")
                         (%wb-arg-present-p args "end_line")
@@ -931,7 +938,7 @@ in vector LINES with REPLACEMENT."
   (let* ((wb (%require-mcp-workbench app))
          (name (%wb-arg args "name"))
          (force-p (%wb-json-truthy-p (%wb-arg args "force" :false)))
-         (buf (%wb-find-buffer wb name))
+         (buf (%wb-editable-buffer wb name))
          (saved (save-document wb buf :force force-p)))
     (%wb-jobj "ok" t
               "name" (ed:buffer-name buf)
