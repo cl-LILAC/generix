@@ -610,7 +610,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
       (check "Matching resolution clears the prompt"
         (and (not (side2-prompt-open-p p)) (null (side2-daemon-prompts daemon)))))))
 
-(defun reviewer-tests (daemon)
+(defun mock-review-buffer (daemon)
   (let* ((snapshot (cl-side2:jhash "id" "4" "revision" "22" "path" "/tmp/review"
                                    "text" "λabc"))
          (buffer (generix.side2::%snapshot daemon snapshot)))
@@ -623,6 +623,10 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                              "hunks" (vector (cl-side2:jhash
                                                               "index" 0 "start" 2 "end" 4
                                                               "replacement" "中"))))))
+    (values buffer snapshot)))
+
+(defun reviewer-tests (daemon)
+  (multiple-value-bind (buffer snapshot) (mock-review-buffer daemon)
     (let ((h (first (side2-buffer-hunks buffer))))
       (check "Hunk offsets are bytes and preview selection offsets are characters"
         (and (side2-hunk-open-p h)
@@ -721,6 +725,67 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (zerop (hash-table-count
                        (mc::chat-stream-state-messages (mc::chat-stream-index app))))))))))
 
+(defun peer-review-tests (app da db left right)
+  "Send a left-side hunk to an explicitly selected right-side agent, then lose it."
+  (let* ((buffer (mock-review-buffer da))
+         (target (mc::widget app :send-target))
+         (send (mc::widget app :send-hunk))
+         (input (mc::widget app :review-comment))
+         (recipient (side2-find-agent db 41))
+         (comment "Please explain this change."))
+    (flet ((press (button) (funcall (ui-action button) button))
+           (clear-queues ()
+             (cl-side2:mock-transport-clear-sent left)
+             (cl-side2:mock-transport-clear-sent right))
+           (pastes (tr)
+             (loop for message = (cl-side2:mock-transport-pop-sent tr)
+                   for data = (and (eq :text (car message)) (cl-side2:json-parse (cdr message)))
+                   while message
+                   when (and data (equal "terminal.paste" (cl-side2:jget data "type")))
+                     collect data)))
+      (mc::select-review-buffer app buffer)
+      (setf (ui-value input) comment)
+      (check "Reviewer starts without a recipient even with an agent row selected"
+        (and (mc::review-hunk app) (null (mc::review-target app)) (not (ui-enabled-p send))))
+      (press target)
+      (let ((one (ui-label-text target)))
+        (press target)
+        (check "TO distinguishes identical agent names on different daemons"
+          (let ((two (ui-label-text target)))
+            (and (search "#41" one) (search "#41" two)
+                 (or (and (search "@left" one) (search "@right" two))
+                     (and (search "@right" one) (search "@left" two)))))))
+      (unless (eq recipient (mc::review-target app)) (press target))
+      (check "Explicit choice enables a cross-host review"
+        (and (eq recipient (mc::review-target app)) (search "[302]" (ui-label-text target))
+             (ui-enabled-p send)))
+      (clear-queues)
+      (let ((limit (cl-side2::mock-max-send-bytes right)))
+        (unwind-protect
+             (progn (setf (cl-side2::mock-max-send-bytes right) 0)
+                    (press send))
+          (setf (cl-side2::mock-max-send-bytes right) limit)))
+      (check "A rejected paste cannot claim a queue success or consume the draft"
+        (and (equal comment (ui-value input)) (search "unconfirmed" (mc::review-note app))
+             (null (pastes left)) (null (pastes right))))
+      (press send)
+      (let ((requests (pastes right)))
+        (check "One paste goes to the explicit peer and the status promises only queueing"
+          (and (= 1 (length requests)) (null (pastes left))
+               (equal "41" (cl-side2:jget (first requests) "session_id"))
+               (search comment (cl-side2:jget (first requests) "text"))
+               (search "Queued for @right" (mc::review-note app))
+               (equal comment (ui-value input)))))
+      ;; Fire the old callback before a model refresh could disable the button.
+      (setf (side2-agent-state recipient) :exited)
+      (press send)
+      (check "Recipient loss cannot redirect a draft to the remaining agent"
+        (and (null (pastes left)) (null (pastes right)) (equal comment (ui-value input))
+             (search "unavailable" (ui-label-text target)) (not (ui-enabled-p send))))
+      (press target)
+      (check "TO can explicitly select the remaining peer"
+        (and (eq (side2-find-agent da 41) (mc::review-target app)) (ui-enabled-p send))))))
+
 (defun peer-prompt-tests ()
   "Two synthetic daemons deliberately reuse the session, prompt ID and epoch."
   (let* ((left (cl-side2:make-mock-transport :auto-open-p t))
@@ -797,6 +862,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                      (funcall (ui-action prompts) prompts)
                      (check "Explicit prompt selection can still choose another host"
                        (eq pa (mc::selected-prompt app)))))
+                 (peer-review-tests app da db left right)
                  (mc::close-terminal app)
                  (mc::close-reviewer app))))
         (side2-disconnect a)

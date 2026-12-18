@@ -1405,17 +1405,30 @@ the first buffer with something to review."
       (side2-watch-buffer wanted))))
 
 (defun review-agents ()
-  "Agents a note can be sent to: sessions running a harness, busiest first."
-  (remove-if (lambda (agent)
-               (or (zerop (length (side2-agent-harness agent)))
-                   (eq (side2-agent-state agent) :exited)))
-             (stable-sort (side2-all-agents) #'< :key #'agent-rank)))
+  "Live harnesses on all connected hosts, busiest first."
+  (stable-sort
+   (loop for agent in (side2-all-agents)
+         for terminal = (side2-agent-terminal agent)
+         when (and terminal (side2-terminal-alive-p terminal)
+                   (plusp (length (side2-agent-harness agent)))
+                   (not (eq (side2-agent-state agent) :exited)))
+           collect agent)
+   #'< :key #'agent-rank))
 
 (defun choose-review-target (app)
-  (let ((agents (review-agents)) (picked (ui-value (widget app :agents))))
-    (cond ((member (review-target app) agents) (review-target app))
-          (t (setf (review-target app)
-                   (if (member picked agents) picked (first agents)))))))
+  "Validate the explicit TO choice again at send time. Never substitute a peer."
+  (let ((agent (review-target app)))
+    (when (typep agent 'side2-agent)
+      (if (member agent (review-agents))
+          agent
+          (progn (setf (review-target app) :unavailable) nil)))))
+
+(defun review-recipient-label (agent)
+  "Include daemon identity even for endpoints with the same short display name."
+  (let* ((daemon (side2-object-daemon agent))
+         (endpoint (side2-daemon-endpoint daemon)))
+    (format nil "@~A  ~A  [~D]" (display-text (endpoint-name endpoint) 16)
+            (side2-agent-name agent) (side2-daemon-id daemon))))
 
 (defun hunk-lines-text (hunk)
   (let ((preview (side2-hunk-preview hunk)))
@@ -1582,7 +1595,9 @@ the first buffer with something to review."
                       (eq (check-mode current) :generix)))
     (set-enabled (widget app :send-hunk) (and hunk target t))
     (set-text (widget app :send-target)
-              (if target (format nil "TO: ~A" (side2-agent-name target)) "TO: no agent"))
+              (cond (target (format nil "TO: ~A" (review-recipient-label target)))
+                    ((eq :unavailable (review-target app)) "TO: unavailable — choose again")
+                    (t "TO: choose agent")))
     (set-text (widget app :review-status)
               (cond ((plusp (length (review-note app))) (review-note app))
                     ((null buffer) "Nothing is waiting for review.")
@@ -1632,14 +1647,14 @@ reviewer wrote, and the sandbox verdict if there is a current one."
          (:send
           (let ((agent (choose-review-target app)) (input (widget app :review-comment)))
             (if (null agent)
-                (review-say app "No agent is running to send this to")
+                (review-say app "Choose a live recipient with TO")
                 (multiple-value-bind (sent problem)
                     (invoke-command 'send-to-side2-agent agent
                                     (hunk-message app hunk (ui-value input)))
+                  ;; Queue acceptance cannot confirm delivery. Keep the draft.
                   (cond (sent
-                         (setf (ui-value input) "")
-                         (review-say app "Pasted into ~A's input; it is not submitted until Enter is pressed there"
-                                     (side2-agent-name agent)))
+                         (review-say app "Queued for ~A. Check input before Enter."
+                                     (review-recipient-label agent)))
                         (t (review-say app "~A" (or problem "side2d did not take the request")))))))))))
     (refresh app)))
 
@@ -1647,6 +1662,7 @@ reviewer wrote, and the sandbox verdict if there is a current one."
   (let* ((agents (review-agents))
          (next (second (member (review-target app) agents))))
     (setf (review-target app) (or next (first agents)))
+    (review-say app (if agents "" "No live agent available"))
     (refresh app)))
 
 (defun build-reviewer (app)
@@ -1674,10 +1690,11 @@ reviewer wrote, and the sandbox verdict if there is a current one."
                              (action :reject-hunk "REJECT HUNK" :reject)
                              (action :test-hunk "TEST IN SANDBOX" :test)
                              (action :accept-reload "ACCEPT & RELOAD" :reload))
-                     (ui-row (control app 'ui-button :send-target :label "TO: no agent"
-                                      :action (lambda (node) (declare (ignore node))
-                                                (cycle-review-target app)))
-                             (control app 'ui-text-input :review-comment :weight 1)
+                     (control app 'ui-button :send-target :label "TO: choose agent"
+                              :hint "Cycle live agents across hosts. The bracketed number identifies the daemon."
+                              :action (lambda (node) (declare (ignore node))
+                                        (cycle-review-target app)))
+                     (ui-row (control app 'ui-text-input :review-comment :weight 1)
                              (action :send-hunk "SEND TO AGENT" :send))
                      (control app 'ui-badge :review-status)))))))
 

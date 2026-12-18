@@ -1018,17 +1018,18 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
       ((not (and client (cl-side2:client-connected-p client))) (values nil "side2d is not connected"))
       (t
        (handler-case
-           (progn
-             (cl-side2:send-paste client (side2-object-id terminal) text
-                                  :on-success (lambda (res)
-                                                (declare (ignore res))
-                                                (when continuation
-                                                  (funcall continuation (list :kind :ack))))
-                                  :on-error (lambda (err)
-                                              (when continuation
-                                                (funcall continuation
-                                                         (list :kind :error :message (princ-to-string err))))))
-             t)
+           ;; With an error callback, SEND-PASTE can reject the write and
+           ;; return NIL without signalling. Only a request ID means queued.
+           (if (cl-side2:send-paste
+                client (side2-object-id terminal) text
+                :on-success (lambda (res)
+                              (declare (ignore res))
+                              (when continuation (funcall continuation (list :kind :ack))))
+                :on-error (lambda (err)
+                            (when continuation
+                              (funcall continuation (list :kind :error :message (princ-to-string err))))))
+               t
+               (values nil "Paste unconfirmed. Check terminal input before retrying."))
          (error (c) (values nil (princ-to-string c))))))))
 
 (defun %cl-claim-terminal-size (terminal cols rows continuation cell-width cell-height)
