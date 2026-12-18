@@ -29,7 +29,7 @@
 (defun %push-render-toast (app job)
   "Fire a native Generix desktop notification toast when a background render finishes."
   (when (and job (fboundp 'notif:push-notification))
-    (let ((jid (job-id job))
+    (let ((image (gethash (job-id job) (%diff-gallery-by-id app)))
           (summary (format nil "Render Complete (#~A)" (job-id job)))
           (body (format nil "~Dx~D · ~A · ~,1Fs — ~A"
                         (job-width job) (job-height job)
@@ -42,11 +42,8 @@
          :body body
          :urgency :normal
          :timeout-ms 5500
-         :action-fn (lambda ()
-                      (let ((gi (find jid (diff-app-gallery app)
-                                      :key (lambda (x) (and (gen-image-job x) (job-id (gen-image-job x))))
-                                      :test #'string=)))
-                        (when gi (diff-app-select-image app gi)))))))))
+         ;; Another endpoint may have a render with the same ID.
+         :action-fn (lambda () (diff-app-select-image app image)))))))
 
 (defun %sync-backend-p (backend)
   (and (typep backend 'mock-diffusion-backend) (backend-sync-p backend)))
@@ -91,7 +88,8 @@
    (queue :initform nil :accessor diff-app-queue)
    (history :initform nil :accessor diff-app-history)
    (gallery :initform nil :accessor diff-app-gallery)
-   (gallery-by-id :initform (make-hash-table :test 'equal) :reader %diff-gallery-by-id)
+   (gallery-owner :initform nil :accessor %diff-gallery-owner)
+   (gallery-by-id :initform (make-hash-table :test 'equal) :accessor %diff-gallery-by-id)
    (seen-statuses :initform (make-hash-table :test 'equal) :reader %diff-seen-statuses)
    (selected-image :initform nil :accessor diff-app-selected-image)
    ;; Form / darkroom generation state
@@ -357,12 +355,20 @@
   "Reconcile fresh QUEUE and HISTORY job lists, detect :running/:queued -> :done transitions
 for desktop notifications, fetch cached PNGs, and update gallery + hero preview."
   (let ((seen (%diff-seen-statuses app))
-        (by-id (%diff-gallery-by-id app))
+        (previous (%diff-gallery-by-id app))
+        (by-id (make-hash-table :test 'equal))
         (prev-sel-id (and (diff-app-selected-image app)
                           (gen-image-job (diff-app-selected-image app))
                           (job-id (gen-image-job (diff-app-selected-image app)))))
         (new-done nil)
         (gallery nil))
+    ;; Only reuse presentation objects across consecutive reports from
+    ;; the same backend. A disappeared ID may later name a different job.
+    (unless (eq (%diff-gallery-owner app) (diff-app-backend app))
+      (clrhash previous)
+      (clrhash seen)
+      (setf prev-sel-id nil
+            (%diff-gallery-owner app) (diff-app-backend app)))
     ;; Record queued/running statuses so future transitions to :done fire notifications
     (dolist (j queue)
       (setf (gethash (job-id j) seen) (job-status j)))
@@ -376,17 +382,19 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
           (push j new-done))
         (setf (gethash jid seen) (job-status j))
         (when (eq (job-status j) :done)
-          (let ((existing (gethash jid by-id)))
+          (let ((existing (gethash jid previous)))
             (if existing
                 (progn
-                  (setf (gen-image-job existing) j)
+                  (setf (gen-image-job existing) j
+                        (gethash jid by-id) existing)
                   (when (and (job-image-path j) (null (gen-image-path existing)))
                     (setf (gen-image-path existing) (job-image-path j)))
                   (push existing gallery))
                 (let ((gi (make-generated-image :job j :path (job-image-path j))))
                   (setf (gethash jid by-id) gi)
                   (push gi gallery)))))))
-    (setf (diff-app-queue app) queue
+    (setf (%diff-gallery-by-id app) by-id
+          (diff-app-queue app) queue
           (diff-app-history app) history
           (diff-app-gallery app) (nreverse gallery))
     ;; Persist snapshot into local state (for offline / sd-a1111 convenience)
@@ -404,9 +412,17 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 ;;; 3. Interactive App Actions (Exported & REPL-Scriptable)
 ;;; ---------------------------------------------------------------------------
 
+(defun %diff-current-render-p (app image)
+  ;; The selection can also come from a retained presentation or toast.
+  (and (typep image 'generated-image)
+       (not (%diff-closed-p app))
+       (eq (%diff-gallery-owner app) (diff-app-backend app))
+       (let ((job (gen-image-job image)))
+         (and job (eq image (gethash (job-id job) (%diff-gallery-by-id app)))))))
+
 (defun diff-app-select-image (app gen-img)
   "Select GEN-IMG into the Hero Image Preview and Metadata Strip."
-  (when gen-img
+  (when (%diff-current-render-p app gen-img)
     (setf (diff-app-selected-image app) gen-img
           (ui-value (%diff-gallery-grid app)) gen-img)
     (%diff-update-hero-and-meta app)
@@ -475,8 +491,9 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
   (let ((resolved
           (cond
             ((typep path-or-image 'generated-image)
-             (or (gen-image-path path-or-image)
-                 (and (gen-image-job path-or-image) (job-image-path (gen-image-job path-or-image)))))
+             (when (%diff-current-render-p app path-or-image)
+               (or (gen-image-path path-or-image)
+                   (job-image-path (gen-image-job path-or-image)))))
             ((typep path-or-image 'generix-image)
              (or (and (image-path path-or-image) (probe-file (image-path path-or-image))
                       (pathname (image-path path-or-image)))
@@ -510,7 +527,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-load-settings (app &optional (gen-img (diff-app-selected-image app)))
   "Restore prompt, negative prompt, dimensions, steps, CFG, sampler, scheduler, and seed from GEN-IMG."
-  (let ((job (and gen-img (gen-image-job gen-img))))
+  (let ((job (and (%diff-current-render-p app gen-img) (gen-image-job gen-img))))
     (when job
       (setf (diff-app-prompt app) (job-prompt job)
             (diff-app-negative-prompt app) (job-negative-prompt job)
@@ -529,7 +546,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-reuse-seed (app &optional (gen-img (diff-app-selected-image app)))
   "Copy the selected render's seed into the Seed input field."
-  (let ((job (and gen-img (gen-image-job gen-img))))
+  (let ((job (and (%diff-current-render-p app gen-img) (gen-image-job gen-img))))
     (when job
       (setf (diff-app-seed app) (job-seed job)
             (ui-value (%diff-seed-input app)) (format nil "~D" (job-seed job)))
@@ -544,6 +561,8 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-copy-prompt (app &optional (gen-img (diff-app-selected-image app)))
   "Copy the selected render's prompt (or current editor prompt) to the clipboard."
+  (when (and gen-img (not (%diff-current-render-p app gen-img)))
+    (return-from diff-app-copy-prompt nil))
   (let* ((job (and gen-img (gen-image-job gen-img)))
          (txt (if (and job (plusp (length (job-prompt job))))
                   (job-prompt job)
@@ -556,7 +575,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-open-in-viewer (app &optional (gen-img (diff-app-selected-image app)))
   "Open the selected render in Generix Image Viewer & Pixel Loupe."
-  (when gen-img
+  (when (%diff-current-render-p app gen-img)
     (let ((im (or (generated-image-ensure-loaded gen-img) (gen-image-path gen-img))))
       (when im
         (prog1 (imgstudio:view-image im)
@@ -565,7 +584,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-clip-notes (app &key (gen-img (diff-app-selected-image app)) directory)
   "Clip the selected render's prompt, settings, seed, model, and local PNG link to SilverBullet Notes."
-  (when gen-img
+  (when (%diff-current-render-p app gen-img)
     (multiple-value-bind (path md)
         (clip-generation-to-notes gen-img :directory (or directory (resolve-diffusion-notes-directory)))
       (when (and (null *diffusion-open-note-fn*) session:*active-session* (find-command 'edit-source))
@@ -576,7 +595,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-present-to-agent (app &optional (gen-img (diff-app-selected-image app)))
   "Present the selected GENERATED-IMAGE to Generix Agent Desk."
-  (when gen-img
+  (when (%diff-current-render-p app gen-img)
     (let ((rec (ignore-errors (agent:present-to-agent gen-img :notify nil))))
       (%diff-set-footer app "Sent generated-image presentation to Agent Desk")
       (ui-play-sound :click)
@@ -584,7 +603,9 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-inspect (app &optional (gen-img (diff-app-selected-image app)))
   "Open the Generix Object Inspector on the selected GENERATED-IMAGE (or active endpoint)."
-  (let ((target (or gen-img (diff-app-endpoint app))))
+  (let ((target (if gen-img
+                    (and (%diff-current-render-p app gen-img) gen-img)
+                    (diff-app-endpoint app))))
     (when target
       (%inspect-diff-object target)
       (%diff-set-footer app (format nil "Inspecting ~A" (type-of target)))
@@ -688,7 +709,7 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
 
 (defun diff-app-delete-selected (app &optional (gen-img (diff-app-selected-image app)))
   "Delete the selected render from backend/local history."
-  (let ((job (and gen-img (gen-image-job gen-img))))
+  (let ((job (and (%diff-current-render-p app gen-img) (gen-image-job gen-img))))
     (when job
       (let ((jid (job-id job))
             (backend (diff-app-backend app))
@@ -721,6 +742,9 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                  (find-diffusion-endpoint endpoint-or-id (%diff-endpoints app))))
          (chosen-ep (or ep (first (%diff-endpoints app)))))
     (when chosen-ep
+      ;; Keep the edited form, but never carry a staged upload or the old
+      ;; backend's selectable results through an asynchronous refresh.
+      (%diff-read-form-params app)
       (setf (diff-app-endpoint app) chosen-ep
             (diff-app-backend app) (or backend
                                        (make-backend-for-endpoint
@@ -730,8 +754,12 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
       (when (endpoint-default-workflow chosen-ep)
         (setf (diff-app-workflow app) (endpoint-default-workflow chosen-ep)))
       (setf (ui-value (%diff-endpoint-bar app)) (endpoint-id chosen-ep))
-      (clrhash (%diff-gallery-by-id app))
-      (clrhash (%diff-seen-statuses app))
+      (setf (diff-app-src-image-path app) nil
+            (diff-app-selected-image app) nil
+            (%diff-gallery-owner app) nil
+            (%diff-loading-p app) nil)
+      (%diff-apply-info app nil)
+      (%diff-apply-state app nil nil :notify-completions nil)
       (%sync-cancel-buttons app)
       (%diff-sync-form-widgets app)
       (when (diff-app-state app)
@@ -772,10 +800,11 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                  (setf changed t))))
             (:error
              (destructuring-bind (_ seq err) msg
-               (declare (ignore _ seq))
-               (setf (%diff-loading-p app) nil)
-               (%diff-set-footer app (format nil "Backend error: ~A" (%truncate-str err 72)))
-               (setf changed t)))))
+               (declare (ignore _))
+               (when (= seq (%diff-poll-seq app))
+                 (setf (%diff-loading-p app) nil)
+                 (%diff-set-footer app (format nil "Backend error: ~A" (%truncate-str err 72)))
+                 (setf changed t))))))
         changed))))
 
 (defun poll-diffusion-studio (session)
