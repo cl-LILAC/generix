@@ -8,6 +8,10 @@
 
 (defvar *next-worker-id* 0)
 (defvar *next-job-id* 0)
+(defvar *generation-executable* nil
+  "The installed image sets this to its own absolute pathname at startup.
+Leave NIL for source-based sessions. Never infer the executable from an
+environment variable inherited by an unrelated Lisp process.")
 
 (defclass worker-eval-result ()
   ((job-id      :initarg :job-id      :initform 0  :accessor worker-eval-result-job-id)
@@ -43,6 +47,7 @@
    (receiver :initform nil :accessor worker-receiver)
    (completion :initform nil :accessor worker-completion)
    (transport :initform nil :accessor worker-transport)
+   (failure-reason :initform nil :accessor worker-failure-reason)
    (job-count       :initarg :job-count   :initform 0 :accessor worker-job-count)
    (pending-job-id  :initarg :pending-job-id :initform 0 :accessor worker-pending-job-id)
    (pending-expr    :initarg :pending-expr   :initform "" :accessor worker-pending-expr)
@@ -275,6 +280,7 @@ decision frame. RESULT-FN receives status and the actual primary value."
   (let ((in *standard-input*) (out *standard-output*))
     (%write-frame '(:ready) out)
     (loop
+      (unless (peek-char nil in nil nil) (return))
       (destructuring-bind (op id source package debug) (%read-frame in)
         (unless (eq op :eval) (error "Expected evaluation"))
         (let ((start (get-internal-real-time)))
@@ -291,9 +297,8 @@ decision frame. RESULT-FN receives status and the actual primary value."
 (defun list-workers ()
   (sb-thread:with-mutex (*workers-lock*) (copy-list *workers*)))
 
-(defun %start-process (worker asd-path preload-system)
-  (let* ((root (asdf:system-source-directory :generix))
-         (init (append
+(defun %sbcl-arguments (worker root asd-path preload-system)
+  (let* ((init (append
                 (when preload-system
                   (list (list 'asdf:load-asd
                               (namestring (or asd-path (merge-pathnames "generix.asd" root))))
@@ -306,14 +311,54 @@ decision frame. RESULT-FN receives status and the actual primary value."
                             (list 'load (namestring (merge-pathnames "lisp/worker.lisp" root)))))))
          (*package* (find-package :cl-user))
          (*print-pretty* nil))
+    (list "--dynamic-space-size" (princ-to-string (worker-memory-mb worker))
+          "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
+          "--eval" "(require :asdf)"
+          "--eval" (write-to-string (list* 'let '((*standard-output* (make-broadcast-stream))) init))
+          "--eval" "(generix.worker::child-main)")))
+
+(defun %start-process (worker asd-path preload-system)
+  ;; SAVE-RUNTIME-OPTIONS executables parse application arguments. Passing
+  ;; SBCL flags to one re-enters the compositor's CLI before the handshake.
+  (let* ((root (asdf:system-source-directory :generix))
+         (image-p (and *generation-executable* (null asd-path)
+                       preload-system (string-equal preload-system "generix")))
+         (program (cond (image-p *generation-executable*)
+                        (*generation-executable*
+                         (or (probe-file (merge-pathnames "toolchain/bin/sbcl" root))
+                             "/usr/bin/sbcl"))
+                        (t sb-ext:*runtime-pathname*))))
     (sb-ext:run-program
-     sb-ext:*runtime-pathname*
-     (list "--dynamic-space-size" (princ-to-string (worker-memory-mb worker))
-           "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"
-           "--eval" "(require :asdf)"
-           "--eval" (write-to-string (list* 'let '((*standard-output* (make-broadcast-stream))) init))
-           "--eval" "(generix.worker::child-main)")
-     :wait nil :input :stream :output :stream :error nil :external-format :utf-8)))
+     program (if image-p '("--worker")
+                 (%sbcl-arguments worker root asd-path preload-system))
+     :wait nil :input :stream :output :stream :error :stream :external-format :utf-8)))
+
+(defun %collect-stderr (stream)
+  ;; Drain continuously, including during startup. A full stderr pipe must
+  ;; neither deadlock the greeting nor grow an unbounded desktop-side buffer.
+  (let ((text (make-string 2048)) (n 0))
+    (ignore-errors
+      (loop for c = (read-char stream nil nil) while c
+            when (< n (length text)) do (setf (char text n) c) (incf n)))
+    (string-trim '(#\Newline #\Return #\Space) (subseq text 0 n))))
+
+(defun %finish-process (proc diagnostics reason)
+  (unwind-protect
+       (progn
+         (ignore-errors (close (sb-ext:process-input proc) :abort t))
+         ;; An EOF can race waitpid. Let an exiting child supply its real
+         ;; status, but don't let a malformed reply leave a worker behind.
+         (handler-case (sb-ext:with-timeout 0.2 (sb-ext:process-wait proc))
+           (sb-ext:timeout ()
+             (ignore-errors (sb-ext:process-kill proc 9))
+             (sb-ext:process-wait proc)))
+         (let ((stderr (and diagnostics
+                            (sb-thread:join-thread diagnostics :timeout 0.5 :default nil))))
+           (format nil "~A (worker ~A ~A)~@[: ~A~]" reason
+                   (if (eq (sb-ext:process-status proc) :signaled) "signal" "exit")
+                   (sb-ext:process-exit-code proc)
+                   (when (and stderr (plusp (length stderr))) stderr))))
+    (ignore-errors (sb-ext:process-close proc))))
 
 (defun %receive (worker msg)
   (let ((receiver nil))
@@ -363,11 +408,15 @@ decision frame. RESULT-FN receives status and the actual primary value."
           (%receive worker msg))))))
 
 (defun %transport (worker asd-path preload-system)
-  (let ((proc nil) (reason "Worker disconnected"))
+  (let ((proc nil) (diagnostics nil) (reason "Worker disconnected"))
     (unwind-protect
          (handler-case
              (progn
                (setf proc (%start-process worker asd-path preload-system))
+               (setf diagnostics
+                     (sb-thread:make-thread
+                      (lambda () (%collect-stderr (sb-ext:process-error proc)))
+                      :name (format nil "~A stderr" (worker-name worker))))
                (sb-thread:with-mutex ((worker-lock worker))
                  (when (eq (worker-status worker) :killed) (return-from %transport))
                  (setf (worker-process worker) proc (worker-pid worker) (sb-ext:process-pid proc)))
@@ -380,22 +429,19 @@ decision frame. RESULT-FN receives status and the actual primary value."
            (sb-ext:timeout () (setf reason "Worker startup timed out"))
            (error (c) (setf reason (bounded-print c :escape nil))))
       (let ((receiver nil) (id nil))
+        (when proc
+          (setf reason (or (ignore-errors (%finish-process proc diagnostics reason)) reason)))
         (sb-thread:with-mutex ((worker-lock worker))
           (setf receiver (shiftf (worker-receiver worker) nil) id (worker-pending-job-id worker)
                 (worker-process worker) nil (worker-outgoing worker) nil)
           (unless (eq (worker-status worker) :killed)
+            (setf (worker-failure-reason worker) reason)
             (when (and (eq (worker-status worker) :busy) (null receiver)
                        (null (worker-completion worker)))
               (setf (worker-completion worker)
                     (make-worker-eval-result :job-id id :worker-name (worker-name worker)
                                              :expr (worker-pending-expr worker) :value-str reason)))
             (setf (worker-status worker) :dead)))
-        (when proc
-          (ignore-errors (sb-ext:process-kill proc 9))
-          (ignore-errors (sb-ext:process-wait proc))
-          (ignore-errors (close (sb-ext:process-input proc) :abort t))
-          (ignore-errors (close (sb-ext:process-output proc)))
-          (ignore-errors (sb-ext:process-close proc)))
         (when receiver (funcall receiver (list :disconnected id reason 0)))))))
 
 (defun spawn-worker (name &key (memory-mb 128) (mode :bare) asd-path preload-system (wait-p t))
@@ -414,14 +460,15 @@ constructor. Views use NIL and may submit their first job immediately."
       (loop while (eq (worker-status worker) :starting) do (sleep 0.005))
       (unless (eq (worker-status worker) :ready)
         (destroy-worker worker)
-        (error "Failed to start worker ~A" name)))
+        (error "Failed to start worker ~A~@[: ~A~]" name (worker-failure-reason worker))))
     worker))
 
 (defun submit-worker-job (worker id source package receiver)
   (when (> (length source) +source-limit+) (error "Worker source too large"))
   (sb-thread:with-mutex ((worker-lock worker))
     (unless (member (worker-status worker) '(:starting :ready))
-      (error "Worker ~A is ~S" (worker-name worker) (worker-status worker)))
+      (error "Worker ~A is ~S~@[: ~A~]" (worker-name worker) (worker-status worker)
+             (worker-failure-reason worker)))
     (setf (worker-status worker) :busy (worker-pending-job-id worker) id
           (worker-pending-expr worker) source (worker-receiver worker) receiver
           (worker-outgoing worker) (list :eval id source package (not (null receiver)))))
