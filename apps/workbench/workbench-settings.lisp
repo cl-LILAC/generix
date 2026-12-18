@@ -688,10 +688,15 @@
                                    (button "START"
                                            (lambda ()
                                              (when (fboundp 'start-workbench-mcp-server)
-                                               (ignore-errors (funcall 'start-workbench-mcp-server :app app))
-                                               (%refresh-settings-ui app)
-                                               (status app (format nil "Workbench MCP: ~A"
-                                                                   (funcall 'workbench-mcp-socket-path)))))
+                                               (let ((message
+                                                       (handler-case
+                                                           (progn
+                                                             (funcall 'start-workbench-mcp-server :app app)
+                                                             (format nil "Workbench MCP: ~A"
+                                                                     (funcall 'workbench-mcp-socket-path)))
+                                                         (error (e) (format nil "MCP start failed: ~A" e)))))
+                                                 (%refresh-settings-ui app)
+                                                 (status app message))))
                                            :id :set-mcp-start)
                                    (button "STOP"
                                            (lambda ()

@@ -209,6 +209,7 @@ $XDG_RUNTIME_DIR/generix/workbench-mcp.sock -> /tmp/generix-workbench-mcp.sock."
    (socket-path    :initarg :socket-path :initform nil :accessor %wb-mcp-server-socket-path)
    (running-p      :initform nil         :accessor %wb-mcp-server-running-p)
    (socket         :initform nil         :accessor %wb-mcp-server-socket)
+   (socket-identity :initform nil        :accessor %wb-mcp-server-socket-identity)
    (thread         :initform nil         :accessor %wb-mcp-server-thread)
    (lock           :initform (sb-thread:make-mutex :name "generix-workbench-mcp") :reader %wb-mcp-server-lock)
    (client-threads :initform nil         :accessor %wb-mcp-server-client-threads)
@@ -806,6 +807,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
               "active_buffer_name" (and active (ed:buffer-name active))
               "active_buffer_path" (and active-path (sb-ext:native-namestring active-path))
               "socket_path" (%wb-active-socket-path)
+              "server_pid" (sb-posix:getpid)
               "available_modes" (coerce modes 'vector))))
 
 (defun %tool-wb-select-mode (app args)
@@ -1641,10 +1643,8 @@ Returns the WORKBENCH-MCP-SERVER instance."
          (started nil))
     (unwind-protect
          (progn
-           (ensure-directories-exist (pathname path))
-           (ignore-errors (sb-posix:unlink path))
-           (sb-bsd-sockets:socket-bind sock path)
-           (sb-bsd-sockets:socket-listen sock 16)
+           (setf (%wb-mcp-server-socket-identity server)
+                 (generix.local-listener:bind-listener sock path 16))
            (setf (sb-bsd-sockets:non-blocking-mode sock) t
                  (%wb-mcp-server-socket server) sock
                  (%wb-mcp-server-running-p server) t
@@ -1657,8 +1657,7 @@ Returns the WORKBENCH-MCP-SERVER instance."
            server)
       (unless started
         (setf (%wb-mcp-server-running-p server) nil)
-        (ignore-errors (sb-bsd-sockets:socket-close sock))
-        (ignore-errors (sb-posix:unlink path))))))
+        (generix.local-listener:close-listener sock path (%wb-mcp-server-socket-identity server))))))
 
 (defun stop-workbench-mcp-server (&optional (server *workbench-mcp-server*))
   "Stop SERVER cleanly, join/teardown threads, close and unlink the Unix domain socket,
@@ -1681,11 +1680,9 @@ and close any lazy sandbox evaluator."
           (ignore-errors (sb-thread:join-thread ct :timeout 0.5))
           (when (sb-thread:thread-alive-p ct)
             (ignore-errors (sb-thread:terminate-thread ct))))))
-    (when (%wb-mcp-server-socket server)
-      (ignore-errors (sb-bsd-sockets:socket-close (%wb-mcp-server-socket server)))
-      (setf (%wb-mcp-server-socket server) nil))
-    (when (%wb-mcp-server-socket-path server)
-      (ignore-errors (sb-posix:unlink (%wb-mcp-server-socket-path server))))
+    (generix.local-listener:close-listener
+     (%wb-mcp-server-socket server) (%wb-mcp-server-socket-path server) (%wb-mcp-server-socket-identity server))
+    (setf (%wb-mcp-server-socket server) nil (%wb-mcp-server-socket-identity server) nil)
     (when (eq *workbench-mcp-server* server)
       (setf *workbench-mcp-server* nil))
     (when (and (%wb-mcp-server-app server) (eq *mcp-workbench-app* (%wb-mcp-server-app server)))

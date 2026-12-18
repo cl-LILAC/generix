@@ -438,7 +438,11 @@ test-wave-b-apps: mock wlroots font
 test-studio-reveal: mock font
 	$(TEST_SBCL) --load tests/test-studio-reveal.lisp
 
-test-all: test-studio-reveal
+.PHONY: test-local-listeners
+test-local-listeners: mock font
+	$(TEST_SBCL) --load tests/test-local-listeners.lisp
+
+test-all: test-studio-reveal test-local-listeners
 
 test-extensible-bar: mock wlroots font
 	$(TEST_SBCL) --load tests/test-extensible-bar.lisp

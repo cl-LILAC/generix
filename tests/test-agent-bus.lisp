@@ -77,7 +77,8 @@
       (find "wb_status" (list-bus-tools :namespace "wb") :key #'bus-tool-name :test #'equal)))
   (run-check "Status and application discovery work without a display"
     (let ((status (tool "sys_status")))
-      (and (zerop (field status "window_count")) (equalp #() (field status "outputs"))
+      (and (= (sb-posix:getpid) (field status "server_pid"))
+           (zerop (field status "window_count")) (equalp #() (field status "outputs"))
            (zerop (field status "merge_train" "total"))
            (plusp (length (field (tool "sys_list_apps") "apps")))
            (equalp #() (field (tool "sys_list_windows") "windows"))

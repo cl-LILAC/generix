@@ -750,6 +750,7 @@
                                             (and (eql (jget st-resp "id") 102)
                                                  (eq (jget st-resp "result" "isError") :false)
                                                  (string= (or (jget st-body "mode") "") "code")
+                                                 (= (sb-posix:getpid) (jget st-body "server_pid"))
                                                  (string= (or (jget st-body "socket_path") "") sock-path)))))
                                    (ignore-errors (sb-bsd-sockets:socket-close client)))))
                           (wb:stop-workbench-mcp-server))

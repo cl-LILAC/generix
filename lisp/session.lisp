@@ -2346,7 +2346,8 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                (let* ((wb-pkg (find-package :generix.workbench))
                       (wb-fn (and wb-pkg (find-symbol "START-WORKBENCH-MCP-SERVER" wb-pkg))))
                  (when (and wb-fn (fboundp wb-fn))
-                   (ignore-errors (funcall wb-fn)))))
+                   (handler-case (funcall wb-fn)
+                     (error (e) (format *error-output* "~&Workbench MCP unavailable. ~A~%" e))))))
              (setf completed-p t)
              session)
         (unless completed-p

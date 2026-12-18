@@ -431,6 +431,7 @@ Never evaluates code or interns symbols from the wire."
 (defvar *event-listener-socket* nil)
 (defvar *event-listener-running-p* nil)
 (defvar *event-listener-path* nil)
+(defvar *event-listener-identity* nil)
 
 (defun nyxt-event-listener-running-p ()
   (and *event-listener-running-p*
@@ -513,16 +514,16 @@ Never evaluates code or interns symbols from the wire."
   (setf *event-listener-running-p* nil)
   (let ((sock *event-listener-socket*)
         (thread *event-listener-thread*)
-        (path *event-listener-path*))
+        (path *event-listener-path*)
+        (identity *event-listener-identity*))
     (setf *event-listener-socket* nil
           *event-listener-thread* nil
-          *event-listener-path* nil)
-    (when sock (ignore-errors (sock:socket-close sock)))
+          *event-listener-path* nil
+          *event-listener-identity* nil)
+    (generix.local-listener:close-listener sock path identity)
     (when (and thread (sb-thread:thread-alive-p thread)
                (not (eq thread sb-thread:*current-thread*)))
-      (ignore-errors (sb-thread:terminate-thread thread)))
-    (when (and path (probe-file path))
-      (ignore-errors (sb-posix:unlink path))))
+      (ignore-errors (sb-thread:terminate-thread thread))))
   t)
 
 (defun nyxt-start-event-listener (&key path sync-if-present-p restart-p)
@@ -535,19 +536,11 @@ Returns the bound socket path or NIL if startup fails. Safe to call repeatedly o
           (nyxt-stop-event-listener)))
     (when (or *event-listener-socket* *event-listener-thread*)
       (nyxt-stop-event-listener))
-    (let* ((parent (uiop:pathname-directory-pathname target))
-           (socket (make-instance 'sock:local-socket :type :stream)))
+    (let ((socket (make-instance 'sock:local-socket :type :stream)))
       (handler-case
           (progn
-            (ensure-directories-exist target)
-            (ignore-errors (sb-posix:chmod (string-right-trim "/" (namestring parent)) #o700))
-            (when (probe-file target)
-              (when (sb-posix:s-issock (sb-posix:stat-mode (sb-posix:lstat target)))
-                (sb-posix:unlink target)))
-            (sock:socket-bind socket target)
-            (ignore-errors (sb-posix:chmod target #o600))
-            (sock:socket-listen socket 8)
-            (setf *event-listener-socket* socket
+            (setf *event-listener-identity* (generix.local-listener:bind-listener socket target 8)
+                  *event-listener-socket* socket
                   *event-listener-path* target
                   *event-listener-running-p* t
                   *event-listener-thread*
@@ -558,7 +551,9 @@ Returns the bound socket path or NIL if startup fails. Safe to call repeatedly o
               (refresh-nyxt))
             target)
         (error ()
-          (ignore-errors (sock:socket-close socket))
+          (if (eq socket *event-listener-socket*)
+              (nyxt-stop-event-listener)
+              (ignore-errors (sock:socket-close socket)))
           nil)))))
 
 ;;; One bounded FIFO. UI polling does no work while idle, and never waits for

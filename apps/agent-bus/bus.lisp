@@ -573,7 +573,8 @@ exact case-insensitive live title first, then exact base title/app-id, then subs
      (lambda ()
        (let* ((engine (current-engine))
               (workspace (when engine (string-downcase (tier:engine-active-activity engine)))))
-         (object "outputs" (map 'vector #'output-json (and engine (tier:engine-list-outputs engine)))
+         (object "server_pid" (sb-posix:getpid)
+                 "outputs" (map 'vector #'output-json (and engine (tier:engine-list-outputs engine)))
                  "activity" workspace "workspace" workspace "window_count" (length (live-windows))
                  "apps" (app-catalog) "agent_count" (length (bus-list-agents))
                  "merge_train" (object "total" (length queue) "statuses" summary)))))))
@@ -962,32 +963,11 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                   (error () (net:socket-close client))))))
         (net:socket-error () (sleep 0.02))))))
 
-(defun owned-socket-inode (path)
-  (let ((st (ignore-errors (sb-posix:lstat path))))
-    (when st
-      (unless (and (sb-posix:s-issock (sb-posix:stat-mode st))
-                   (= (sb-posix:stat-uid st) (sb-posix:geteuid)))
-        (error "Refusing to replace ~A" path))
-      (sb-posix:stat-ino st))))
-
-(defun clear-stale-socket (path)
-  (let ((inode (owned-socket-inode path)))
-    (when inode
-      (let ((probe (make-instance 'net:local-socket :type :stream)))
-        (unwind-protect
-             (handler-case
-                 (progn (net:socket-connect probe path) (error "Socket already in use at ~A" path))
-               (net:connection-refused-error ()
-                 (when (eql inode (owned-socket-inode path)) (sb-posix:unlink path))))
-          (net:socket-close probe))))))
-
 (defun close-listener (s)
   (setf (bus-server-running s) nil)
-  (ignore-errors (net:socket-close (bus-server-socket s)))
-  (let ((path (bus-server-path s)))
-    (when (and (bus-server-inode s)
-               (eql (bus-server-inode s) (ignore-errors (owned-socket-inode path))))
-      (ignore-errors (sb-posix:unlink path)))))
+  (generix.local-listener:close-listener (bus-server-socket s) (bus-server-path s)
+                                         (bus-server-inode s))
+  (setf (bus-server-inode s) nil))
 
 (defun start-agent-bus-server (&key socket-path)
   (sb-thread:with-mutex (*server-lock*)
@@ -995,16 +975,11 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
       (when (agent-bus-running-p)
         (unless (equal path (bus-server-path *server*)) (error "Agent bus already running"))
         (return-from start-agent-bus-server *server*))
-      (ensure-directories-exist (uiop:parse-native-namestring path))
-      (clear-stale-socket path)
       (let* ((sock (make-instance 'net:local-socket :type :stream))
              (s (make-bus-server :path path :socket sock :store *merge-train-store-path*)))
         (unwind-protect
              (progn
-               (net:socket-bind sock path)
-               (setf (bus-server-inode s) (owned-socket-inode path))
-               (sb-posix:chmod path #o600)
-               (net:socket-listen sock 16)
+               (setf (bus-server-inode s) (generix.local-listener:bind-listener sock path 16))
                (setf (net:non-blocking-mode sock) t
                      (bus-server-thread s) (sb-thread:make-thread (lambda () (listen-for-clients s))
                                                                   :name "Generix MCP listener")

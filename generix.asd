@@ -26,6 +26,7 @@
     :components
     (;; Foundation: packages, JSON, async jobs, structural/syntax engines, brightness
      (:file "package"            :pathname "lisp/package")
+     (:file "local-listener"     :pathname "lisp/local-listener"     :depends-on ("package"))
      (:file "json"               :pathname "lisp/json"               :depends-on ("package"))
      (:file "async-jobs"         :pathname "lisp/async-jobs"         :depends-on ("package"))
      (:file "lisp-structural"    :pathname "lisp/lisp-structural")

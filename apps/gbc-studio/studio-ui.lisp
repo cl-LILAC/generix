@@ -3470,9 +3470,11 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                       (funcall 'stop-gbc-mcp-server srv)
                                       (setf (studio-status-message app) "MCP server stopped"))
                                      ((fboundp 'start-gbc-mcp-server)
-                                      (let ((started (funcall 'start-gbc-mcp-server :machine (studio-machine app))))
-                                        (setf (studio-status-message app)
-                                              (format nil "MCP live: ~A" (mcp-server-socket-path started)))))
+                                      (setf (studio-status-message app)
+                                            (handler-case
+                                                (let ((started (funcall 'start-gbc-mcp-server :machine (studio-machine app))))
+                                                  (format nil "MCP live: ~A" (mcp-server-socket-path started)))
+                                              (error (e) (format nil "MCP start failed: ~A" e)))))
                                      (t
                                       (setf (studio-status-message app) "MCP server not loaded")))
                                    (%studio-sync app))))

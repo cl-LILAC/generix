@@ -226,6 +226,7 @@
    (transport      :initarg :transport   :initform :live :accessor mcp-server-transport)
    (running-p      :initform nil         :accessor mcp-server-running-p)
    (socket         :initform nil         :accessor %mcp-server-socket)
+   (socket-identity :initform nil        :accessor %mcp-server-socket-identity)
    (thread         :initform nil         :accessor %mcp-server-thread)
    (lock           :initform (sb-thread:make-mutex :name "generix-gbc-mcp") :reader %mcp-server-lock)
    (client-threads :initform nil         :accessor %mcp-server-client-threads)
@@ -842,6 +843,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
         (srv *current-mcp-server*))
     (setf (gethash "mcp_transport" st) (%mcp-transport-label srv)
           (gethash "studio_attached" st) (%jbool (not (null (%mcp-resolve-attached-studio srv m))))
+          (gethash "server_pid" st) (sb-posix:getpid)
           (gethash "socket_path" st) (and srv (mcp-server-socket-path srv))
           (gethash "tool_count" st) (length (gbc-mcp-tool-definitions))
           (gethash "build_commit" st) (%mcp-resolve-build-commit)
@@ -2404,10 +2406,8 @@ Returns the GBC-MCP-SERVER instance and stores it in *GBC-MCP-SERVER*."
          (started nil))
     (unwind-protect
          (progn
-           (ensure-directories-exist (pathname path))
-           (ignore-errors (sb-posix:unlink path))
-           (sb-bsd-sockets:socket-bind sock path)
-           (sb-bsd-sockets:socket-listen sock 16)
+           (setf (%mcp-server-socket-identity server)
+                 (generix.local-listener:bind-listener sock path 16))
            (setf (sb-bsd-sockets:non-blocking-mode sock) t
                  (%mcp-server-socket server) sock
                  (mcp-server-running-p server) t
@@ -2419,8 +2419,7 @@ Returns the GBC-MCP-SERVER instance and stores it in *GBC-MCP-SERVER*."
            server)
       (unless started
         (setf (mcp-server-running-p server) nil)
-        (ignore-errors (sb-bsd-sockets:socket-close sock))
-        (ignore-errors (sb-posix:unlink path))))))
+        (generix.local-listener:close-listener sock path (%mcp-server-socket-identity server))))))
 
 (defun stop-gbc-mcp-server (&optional (server *gbc-mcp-server*))
   "Stop SERVER cleanly, close its Unix domain socket, and remove the socket file."
@@ -2442,11 +2441,9 @@ Returns the GBC-MCP-SERVER instance and stores it in *GBC-MCP-SERVER*."
           (ignore-errors (sb-thread:join-thread ct :timeout 0.5))
           (when (sb-thread:thread-alive-p ct)
             (ignore-errors (sb-thread:terminate-thread ct))))))
-    (when (%mcp-server-socket server)
-      (ignore-errors (sb-bsd-sockets:socket-close (%mcp-server-socket server)))
-      (setf (%mcp-server-socket server) nil))
-    (when (mcp-server-socket-path server)
-      (ignore-errors (sb-posix:unlink (mcp-server-socket-path server))))
+    (generix.local-listener:close-listener
+     (%mcp-server-socket server) (mcp-server-socket-path server) (%mcp-server-socket-identity server))
+    (setf (%mcp-server-socket server) nil (%mcp-server-socket-identity server) nil)
     (when (eq *gbc-mcp-server* server)
       (setf *gbc-mcp-server* nil))
     t))
