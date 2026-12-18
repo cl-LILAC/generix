@@ -172,7 +172,32 @@
   (assert (= -1 (backend-wait-events b 0)))
   (passed "Timed wait, cross-thread input and shutdown during a drain"))
 
+(defclass text-recorder ()
+  ((reply :accessor copy-reply :initform nil)
+   (calls :accessor copy-calls :initform nil)))
+
+(defmethod backend-clipboard-set ((b text-recorder) text)
+  (push text (copy-calls b))
+  (when (eq :error (copy-reply b)) (error "Synthetic write failure"))
+  (copy-reply b))
+
+(defun text-copy-tests ()
+  (let ((b (make-instance 'text-recorder))
+        (text "Aλ"))
+    (assert (null (copy-clipboard-text nil text)))
+    (dolist (invalid '(nil "" 42))
+      (assert (null (copy-clipboard-text b invalid))))
+    (assert (null (copy-calls b)))
+    ;; Two characters, three UTF-8 bytes. No optimistic success for T or
+    ;; an unsupported result. Do not replay a partial write.
+    (dolist (result '(:error nil t "A" "Bλ" -1 0 2 4 3 "Aλ"))
+      (setf (copy-reply b) result (copy-calls b) nil)
+      (assert (eq (or (eql result 3) (equal result text)) (copy-clipboard-text b text)))
+      (assert (equal (list text) (copy-calls b))))
+    (passed "Clipboard acceptance requires the complete UTF-8 byte count or exact text")))
+
 (defun unit-tests ()
+  (text-copy-tests)
   (multiple-value-bind (ok missing) (protocol-compliance-report 'display-backend 'lisp-framebuffer-backend)
     (assert (and ok (null missing)))
     (passed "100% display-backend protocol compliance"))
@@ -180,7 +205,8 @@
     (unwind-protect
          (progn
            (backend-start b)
-           (backend-clipboard-set b "Lisp λ")
+           (assert (eq t (copy-clipboard-text b "Lisp λ")))
+           (assert (null (copy-clipboard-text b "")))
            (assert (equal (backend-clipboard-get b) "Lisp λ"))
            (backend-clipboard-set b "")
            (assert (null (backend-clipboard-get b)))

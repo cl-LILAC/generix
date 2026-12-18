@@ -680,16 +680,16 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
            t))
        (values t "Opened in Nyxt"))
       (t
-       (when session:*active-session*
-         (ignore-errors
-           (generix.hal:backend-clipboard-set (session:session-backend session:*active-session*) url)))
-       (if generix.settings:*auto-save-config-p*
-           (progn
-             (async:submit-async-job
-              (lambda () (ignore-errors (async:run-bounded-command (list "xdg-open" url) :timeout 5)))
-              :name "HN xdg-open")
-             (values t "Opened via xdg-open (Nyxt offline)"))
-           (values nil "Nyxt offline — URL copied to clipboard"))))))
+       (let* ((s session:*active-session*)
+              (copied (generix.hal:copy-clipboard-text (and s (session:session-backend s)) url)))
+         (if generix.settings:*auto-save-config-p*
+             (progn
+               (async:submit-async-job
+                (lambda () (ignore-errors (async:run-bounded-command (list "xdg-open" url) :timeout 5)))
+                :name "HN xdg-open")
+               (values t "Opened via xdg-open (Nyxt offline)"))
+             (values nil (if copied "Nyxt offline — URL copied to clipboard"
+                             "Nyxt offline — URL copy failed"))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Hacker News Desktop Application (HACKER-NEWS-APP)

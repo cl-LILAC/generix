@@ -516,7 +516,7 @@
     (if (and (stringp url) (plusp (length url)))
         (progn
           (generix-copy-to-system-clipboard url)
-          (nyxt:echo \"Copied URL: ~A\" url))
+          (nyxt:echo \"URL copy requested for ~A\" url))
         (nyxt:echo-warning \"No URL to copy.\"))))
 
 (nyxt:define-command-global generix-copy-title ()
@@ -526,7 +526,7 @@
     (if (and (stringp title) (plusp (length title)))
         (progn
           (generix-copy-to-system-clipboard title)
-          (nyxt:echo \"Copied title: ~A\" title))
+          (nyxt:echo \"Title copy requested for ~A\" title))
         (nyxt:echo-warning \"No title to copy.\"))))
 
 (nyxt:define-command-global generix-open-clipboard-url ()
@@ -601,7 +601,7 @@
   \"Splice current Nyxt buffer (or selection) as Markdown to Generix Notes + clipboard.\"
   (let* ((buf (generix-active-buffer))
          (row (and buf (generix-buffer-row buf t :include-excerpt t :prefer-selection t))))
-    (when row (generix-send-event (list \"splice-notes\" row) \"Clipped to Notes + clipboard\"))))
+    (when row (generix-send-event (list \"splice-notes\" row) \"Notes and clipboard request sent\"))))
 
 (nyxt:define-command-global generix-present-to-agent ()
   \"Present current Nyxt buffer to Generix Agent Desk.\"

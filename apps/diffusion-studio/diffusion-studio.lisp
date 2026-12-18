@@ -16,10 +16,7 @@
 
 (defun %copy-to-clipboard (text)
   (let ((s session:*active-session*))
-    (when (and s text (plusp (length text)))
-      (ignore-errors
-        (generix.hal:backend-clipboard-set (session:session-backend s) text))
-      t)))
+    (generix.hal:copy-clipboard-text (and s (session:session-backend s)) text)))
 
 (defun %inspect-diff-object (obj)
   (when (and obj session:*active-session*)
@@ -552,8 +549,9 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
          (txt (if (and job (plusp (length (job-prompt job))))
                   (job-prompt job)
                   (ui-value (%diff-prompt-input app)))))
-    (%copy-to-clipboard txt)
-    (%diff-set-footer app (format nil "Copied prompt (~D chars)" (length txt)))
+    (%diff-set-footer app (if (%copy-to-clipboard txt)
+                              (format nil "Copied prompt (~D chars)" (length txt))
+                              "Prompt copy failed"))
     (ui-play-sound :click)
     txt))
 

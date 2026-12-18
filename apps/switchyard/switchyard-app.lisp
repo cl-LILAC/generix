@@ -104,7 +104,7 @@
 (defvar *switchyard-browser-env* :env
   "Optional override for $BROWSER used by %RESOLVE-BROWSER-ARGV (:ENV reads POSIX BROWSER).")
 (defvar *last-copied-artifact-url* nil
-  "Most recently copied artifact URL (retained for diagnostics and headless fallback).")
+  "Most recent artifact URL accepted by the clipboard.")
 
 (defun %socket-exists-p (path)
   "Return T when PATH names an existing Unix domain socket (probe-file can fail on sockets in SBCL)."
@@ -474,19 +474,8 @@ Returns (values T url via) on success, or (values NIL reason) on failure."
            *embedded-desks*))
 
 (defun %write-system-clipboard (text)
-  (let ((ui-clip (find-symbol "UI-SET-CLIPBOARD" :generix.ui)))
-    (cond
-      ((and ui-clip (fboundp ui-clip))
-       (ignore-errors (funcall ui-clip text))
-       t)
-      ((and generix.session:*active-session*
-            (generix.session:session-backend generix.session:*active-session*))
-       (ignore-errors
-         (generix.hal:backend-clipboard-set
-          (generix.session:session-backend generix.session:*active-session*)
-          text))
-       t)
-      (t nil))))
+  (let ((s generix.session:*active-session*))
+    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
 
 (defun copy-artifact-url (artifact &key download-p app)
   "Copy ARTIFACT's validated URL (or download URL) to clipboard and update desk status."
@@ -494,12 +483,13 @@ Returns (values T url via) on success, or (values NIL reason) on failure."
     (unless url
       (when app (%set-desk-status-text app reason))
       (return-from copy-artifact-url (values nil reason)))
-    (setf *last-copied-artifact-url* url)
-    (%write-system-clipboard url)
-    (if app
-        (%set-desk-status-text app "Copied URL")
-        (%broadcast-desk-status "Copied URL"))
-    (values t url)))
+    (let* ((copied (%write-system-clipboard url))
+           (status (if copied "Copied URL" "URL copy failed")))
+      (when copied (setf *last-copied-artifact-url* url))
+      (if app
+          (%set-desk-status-text app status)
+          (%broadcast-desk-status status))
+      (values copied (if copied url status)))))
 
 (defun open-artifact-in-desk (app artifact &key download-p)
   (multiple-value-bind (ok detail via) (open-artifact-url artifact :download-p download-p)

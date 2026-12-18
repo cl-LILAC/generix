@@ -115,18 +115,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun copy-text-to-clipboard (text)
-  "Return true only if the backend accepted all of TEXT."
-  (let ((session generix.session:*active-session*))
-    (when (and session (stringp text))
-      (handler-case
-          (let ((accepted (generix.hal:backend-clipboard-set
-                           (generix.session:session-backend session) text)))
-            ;; The C HAL returns the UTF-8 byte count. The Lisp framebuffer
-            ;; returns the stored string. Neither promises a subsequent paste.
-            (typecase accepted
-              (integer (= accepted (length (sb-ext:string-to-octets text :external-format :utf-8))))
-              (string (string= accepted text))))
-        (error () nil)))))
+  (let ((s generix.session:*active-session*))
+    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
 
 (defun inspect-target (obj)
   (when obj

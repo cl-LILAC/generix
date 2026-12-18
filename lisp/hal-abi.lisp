@@ -1016,6 +1016,19 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
                                (sb-sys:vector-sap octets)
                                len))))
 
+(defun copy-clipboard-text (backend text)
+  "Return T only if BACKEND accepts all of nonempty TEXT, otherwise NIL.
+C backends report UTF-8 bytes accepted. The Lisp framebuffer returns the
+stored string. Acceptance does not guarantee a subsequent paste.
+Use BACKEND-CLIPBOARD-SET directly to clear the clipboard."
+  (when (and backend (stringp text) (plusp (length text)))
+    (handler-case
+        (let ((accepted (backend-clipboard-set backend text)))
+          (typecase accepted
+            (integer (= accepted (length (sb-ext:string-to-octets text :external-format :utf-8))))
+            (string (string= accepted text))))
+      (error () nil))))
+
 (defmethod backend-clipboard-get ((backend c-hal-backend))
   (let* ((cap 65536)
          (octets (make-array cap :element-type '(unsigned-byte 8)))

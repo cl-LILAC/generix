@@ -386,18 +386,19 @@ Never evaluates code or interns symbols from the wire."
     (let* ((heading (if (plusp (length title)) title url))
            (md (format nil "# ~A~%~%Source: <~A>~%~@[~%> ~A~%~]"
                        heading url (and (plusp (length excerpt)) excerpt)))
-           (session session:*active-session*))
-      (when session
-        (ignore-errors
-          (generix.hal:backend-clipboard-set (session:session-backend session) md)))
+           (session session:*active-session*)
+           (copied (generix.hal:copy-clipboard-text (and session (session:session-backend session)) md)))
       (let ((window (invoke-command 'open-workbench nil)))
         (when window
           (let ((app (win:native-window-app window)))
             (wb::select-buffer app (generix.editor:make-editor-buffer
                                     :name (format nil "Nyxt ~A.md" id) :text md))
             (ui-focus (ui-app-root app) (wb:workbench-code app))))
-        (setf *message* (if window "Markdown clipping added & copied" "Workbench unavailable"))
-        (notify-desktop "Nyxt → Notes" (format nil "Clipped ~A (copied to clipboard)" heading))
+        (setf *message* (cond ((and window copied) "Markdown clipping added & copied")
+                               (window "Markdown clipping added — clipboard copy failed")
+                               (copied "Workbench unavailable — Markdown copied")
+                               (t "Workbench unavailable — clipboard copy failed")))
+        (notify-desktop "Nyxt → Notes" (format nil "~A — ~A" *message* heading))
         md))))
 
 (defun present-row-to-agent (row)
@@ -470,10 +471,12 @@ Never evaluates code or interns symbols from the wire."
       ((equal tag "inspect-buffer")
        (inspect-row-in-desktop (second event)))
       ((equal tag "set-clipboard")
-       (when session:*active-session*
-         (ignore-errors
-           (generix.hal:backend-clipboard-set (session:session-backend session:*active-session*)
-                                              (second event)))))
+       (let ((backend (and session:*active-session* (session:session-backend session:*active-session*)))
+             (text (second event)))
+         (if (zerop (length text))
+             (when backend (ignore-errors (generix.hal:backend-clipboard-set backend text)))
+             (unless (generix.hal:copy-clipboard-text backend text)
+               (setf *message* "Nyxt clipboard copy failed")))))
       ((equal tag "open-desk")
        (invoke-command 'open-nyxt-bridge nil))
       ((equal tag "cycle-theme")
@@ -1004,11 +1007,9 @@ NIL includes the active Generix colors. Pass :NO-THEME to keep Nyxt's theme."
 (defun copy-config (app)
   (let* ((session session:*active-session*)
          (text (nyxt-generate-generix-config nil))
-         (utf8-len (length (sb-ext:string-to-octets text :external-format :utf-8)))
-         (result (when session
-                   (generix.hal:backend-clipboard-set (session:session-backend session) text))))
+         (backend (and session (session:session-backend session))))
     (setf (ui-label-text (desk-message app))
-          (if (or (equal result text) (eql result (length text)) (eql result utf8-len))
+          (if (generix.hal:copy-clipboard-text backend text)
               "Config copied (Generix Evil preset + bridge)."
               "Could not copy Nyxt config."))))
 

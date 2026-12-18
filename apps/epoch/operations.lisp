@@ -405,9 +405,8 @@
                  (pull-command (registry-name app) (channel app) (getf row :id) (getf row :sha256)))
                (pull-command (metadata row :registry) (metadata row :channel)
                              (getf row :id) (metadata row :bundle-sha256))))
-         (result (generix.hal:backend-clipboard-set
-                  (generix.tier1:engine-backend (session:session-engine session:*active-session*)) command)))
-    (unless (and result (not (and (numberp result) (minusp result))))
+         (s session:*active-session*))
+    (unless (generix.hal:copy-clipboard-text (and s (session:session-backend s)) command)
       (error "The clipboard did not accept the pull command."))
     (feedback app "Copied a digest-pinned pull command. No selection will change.")
     (rebuild app)))
