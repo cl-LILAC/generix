@@ -448,8 +448,18 @@
              (ui-object (current-chip)))
            (revert () (generix.ui::activate (find-id :revert)) (pump)))
       (select :keymaps)
-      (check "Keybinding Tour resolves the live command descriptor"
-        (eq (find-command (lookup-key :global-wm #x40 #\e)) (run)))
+      (let ((expected (find-command 'open-workbench)))
+        (check "Super+E resolves the actual Workbench command in the Keybinding Tour"
+          (and expected (eq expected (run)))))
+      (multiple-value-bind (cmd arg bound-p) (lookup-key :global-wm #x40 #x65)
+        (unwind-protect
+             (progn
+               (bind-key :global-wm #x40 #x65 'open-editor)
+               (let ((expected (find-command 'open-editor)))
+                 (check "The same lesson follows a changed binding"
+                   (and expected (eq expected (run))))))
+          (if bound-p (bind-key :global-wm #x40 #x65 cmd arg)
+              (unbind-key :global-wm #x40 #x65))))
       (select :themes)
       (let ((theme (setting-value :active-theme)) (backdrop (setting-value :backdrop-pattern)))
         (unwind-protect

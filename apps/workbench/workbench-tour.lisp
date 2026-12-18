@@ -36,8 +36,8 @@
          "Run twice to try Genera BeOS and Amiga Workbench. Revert restores your theme and backdrop. The preview is not saved."
          :live :theme "(generix.workbench-tour:preview-theme)")
    (card :keymaps "Follow a live keybinding"
-         "Look up Super+E in the live window-manager keymap. Inspect the returned command, then press ? to explore other bindings. Revert resets this snippet."
-         :live :snippet "(let ((binding (generix.protocol:lookup-key :global-wm #x40 #\\e)))
+         "Look up Super+E (#x40 and #x65) in the live keymap. Inspect the command or click ? in the header to check your bindings. Revert resets the snippet."
+         :live :snippet "(let ((binding (generix.protocol:lookup-key :global-wm #x40 #x65)))
   (generix.protocol:find-command binding))")
    (card :workspace "Route a window to an Activity"
          "Create a tiled Activity and match a demo window against its routing rule. Inspect the returned Activity and rule. Revert removes the unchanged rule and unused Activity."
