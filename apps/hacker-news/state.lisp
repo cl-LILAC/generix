@@ -234,8 +234,15 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
            (clipped (subseq trimmed 0 (min max-len (length trimmed)))))
       (if (plusp (length clipped)) clipped "story"))))
 
+(defun %hn-thread-matches-p (story comments &optional selected-comment)
+  (flet ((belongs-p (c) (eql (story-id story) (comment-story-id c))))
+    (and (every #'belongs-p comments)
+         (or (null selected-comment) (belongs-p selected-comment)))))
+
 (defun hn-format-story-markdown (story &key comments selected-comment)
   "Format STORY plus optional SELECTED-COMMENT and top COMMENTS as valid SilverBullet Markdown."
+  (unless (%hn-thread-matches-p story comments selected-comment)
+    (error "Cannot clip comments from another story."))
   (let ((title (%sanitize-silverbullet-text (story-title story)))
         (url (or (story-url story) (hn-story-hn-url story)))
         (hn-url (hn-story-hn-url story))

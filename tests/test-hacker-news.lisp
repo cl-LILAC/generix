@@ -168,6 +168,102 @@
     (write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
+;; Queue real worker closures locally. Each completion runs on demand against
+;; the mock dataset, including the normal error-posting and mailbox paths.
+(defclass delayed-backend (hn:mock-hn-backend) ())
+(defvar *reply* :normal)
+
+(defmethod hn:hn-fetch-comments :around ((backend delayed-backend) story &key max-depth max-count)
+  (declare (ignore max-depth max-count))
+  (case *reply*
+    (:normal (call-next-method))
+    (:fail (error "fixture failure"))
+    (otherwise *reply*)))
+
+(defun request-order-tests (app)
+  (let* ((original (hn:hn-app-backend app))
+         (backend (make-instance 'delayed-backend :sync-p nil))
+         (jobs nil)
+         (hn::*hn-submit-job* (lambda (job &key name) (declare (ignore name)) (push job jobs)))
+         (a (hn:hn-fetch-item backend 42001001))
+         (b (hn:hn-fetch-item backend 42001002))
+         (foreign (first (hn:hn-fetch-comments backend a))))
+    (labels ((select (story) (hn:hn-app-select-story app story :mark-read nil))
+             (status () (ui-label-text (hn::%hn-status-label app)))
+             (finish (&optional (reply :normal))
+               (let ((*reply* reply)) (funcall (pop jobs)))
+               (hn::%hn-drain-inbox app))
+             (blocked ()
+               (and (null (hn:hn-app-selected-comment app))
+                    (null (hn:hn-app-comments app))
+                    (zerop (length (hn::ctree-blocks (hn::%hn-comment-tree app))))
+                    (null (hn::%hn-action-target app))
+                    (null (hn:hn-app-clip-notes app :directory :must-not-write)))))
+      (unwind-protect
+           (progn
+             (setf (hn:hn-app-backend app) backend)
+             (hn:hn-app-select-feed app :top)
+             (finish)
+             (finish)
+             (hn::hn-app-set-focus-pane app :comments)
+             (check "Initial replies belong to the first story"
+               (= 42001001 (hn:comment-story-id (hn:hn-app-selected-comment app))))
+             (select b)
+             (check "Pending story clears the prior tree and refuses comment handoffs and clipping"
+               (and (eq b (hn:hn-app-selected-story app)) (blocked)))
+             (select a)
+             (select b)
+             (finish)
+             (let ((loaded (status)))
+               (check "A late failure and an older success for the same ID cannot disturb the new thread"
+                 (and (not (finish :fail)) (not (finish)) (equal loaded (status))
+                      (= 42001002 (hn:comment-story-id (hn::%hn-action-target app))))))
+             (check "Markdown rejects unrelated selected and excerpt comments independently"
+               (and (handler-case (progn (hn:hn-format-story-markdown b :selected-comment foreign) nil)
+                      (error () t))
+                    (handler-case (progn (hn:hn-format-story-markdown b :comments (list foreign)) nil)
+                      (error () t))))
+             (hn:hn-app-refresh app)
+             (check "Refreshing clears stale rows and restores selection by ID"
+               (and (null (hn:hn-app-selected-story app)) (finish)
+                    (= 42001002 (hn:story-id (hn:hn-app-selected-story app)))))
+             (finish (list foreign))
+             (check "A malformed current reply cannot enable a handoff" (blocked))
+             (select b)
+             (hn:hn-app-search app "Game Boy")
+             (setf jobs (reverse jobs))
+             (let ((searching (status)))
+               (check "Late comments cannot settle the replacement search"
+                 (and (not (finish)) (equal searching (status)) (eq :search (hn::%hn-loading-p app)))))
+             (finish)
+             (finish :fail)
+             (check "Current failure offers retry even with only one row"
+               (and (= 1 (length (hn:hn-app-stories app))) (search "fixture failure" (status))
+                    (search "retry" (ui-label-text (hn::%hn-comment-pane-hdr app))) (blocked)))
+             (hn::hn-app-set-focus-pane app :stories)
+             (hn::%hn-move-selection app 1)
+             (finish nil)
+             (check "Reselecting the only row retries and zero replies is a completed thread"
+               (and (hn::%hn-thread-current-p app) (null (hn:hn-app-comments app))
+                    (= 42001003 (hn:story-id (hn::%hn-action-target app)))))
+             (hn:hn-app-select-feed app :top)
+             (let ((old-seq (hn::%hn-feed-seq app)))
+               (hn:hn-app-search app "no-such-fixture-xyz")
+               (let ((searching (status)))
+                 (hn:hn-app-toggle-boosted-only app)
+                 (hn:hn-app-toggle-boosted-only app)
+                 (check "Changing the local filter preserves the outstanding request"
+                   (and (eq :search (hn::%hn-loading-p app)) (equal searching (status))))
+                 (async:channel-post (hn::hn-app-inbox app) (list :request-error :feed old-seq "late feed"))
+                 (async:channel-post (hn::hn-app-inbox app)
+                                     (list :request-error :comments (hn::%hn-comments-seq app) "wrong kind"))
+                 (check "A stale feed error and a wrong-kind failure leave the search pending"
+                   (and (null (hn::%hn-drain-inbox app)) (equal searching (status)))))
+               (finish)
+               (check "Late feed cannot repopulate empty search results"
+                 (and (not (finish)) (null (hn:hn-app-selected-story app)) (null jobs)))))
+        (setf (hn:hn-app-backend app) original)))))
+
 (defun compositor-tests (s dir)
   (let* ((opened-urls nil)
          (opened-notes nil)
@@ -344,6 +440,8 @@
         (check "Session poller poll-hacker-news drains async worker mailbox on compositor thread"
           (and (= 1 (length (hn:hn-app-stories app)))
                (= 99999 (hn:story-id (first (hn:hn-app-stories app)))))))
+
+      (request-order-tests app)
 
       ;; Restore Top feed before idle gate
       (hn:hn-app-select-feed app :top :force t)
