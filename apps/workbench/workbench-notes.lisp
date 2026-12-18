@@ -656,19 +656,34 @@ the folder tree, or the flat list of matches while a filter is typed."
   (let ((fd (sb-posix:open (uiop:pathname-directory-pathname path) sb-posix:o-rdonly)))
     (unwind-protect (sb-posix:fsync fd) (sb-posix:close fd))))
 
-(defun write-note-atomically (path content &key mode before-rename (sync-dir t))
+(defun same-note-owners-p (a b)
+  (and (= (sb-posix:stat-uid a) (sb-posix:stat-uid b))
+       (= (sb-posix:stat-gid a) (sb-posix:stat-gid b))))
+
+(defun write-note-atomically (path content &key replacing create-only before-rename (sync-dir t))
   (ensure-directories-exist path)
   (multiple-value-bind (fd tmp) (sb-posix:mkstemp (concatenate 'string (sb-ext:native-namestring path) ".XXXXXX"))
     (unwind-protect
          (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :auto-close t))
            (write-string content out)
            (finish-output out)
-           (when mode (sb-posix:fchmod fd mode))
+           ;; A temporary file can have a different group, even in the same
+           ;; directory. Never apply the original permissions to that group.
+           ;; If we can't retain ownership, leave the old file in place.
+           (when replacing
+             (unless (same-note-owners-p replacing (sb-posix:fstat fd))
+               (sb-posix:fchown fd (sb-posix:stat-uid replacing) (sb-posix:stat-gid replacing)))
+             (sb-posix:fchmod fd (logand #o777 (sb-posix:stat-mode replacing))))
            (sb-posix:fsync fd)
            (when before-rename (funcall before-rename))
-           (sb-posix:rename tmp path)
+           ;; A check for absence followed by rename can still replace a
+           ;; synchronizer's new file. Link publishes only into a free name.
+           (if create-only
+               (progn (sb-posix:link tmp path) (sb-posix:unlink tmp))
+               (sb-posix:rename tmp path))
+           (setf tmp nil)
            (when sync-dir (sync-note-directory path)))
-      (ignore-errors (sb-posix:unlink tmp))))
+      (when tmp (ignore-errors (sb-posix:unlink tmp)))))
   path)
 
 (defun journal-entry (app entry)
@@ -1107,14 +1122,18 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
 
 (defun atomic-note-save (path content base &key force)
   (unless (note-path-under-root-p path) (error "Page moved outside this notebook"))
-  (write-note-atomically
-   path content :mode (logand #o777 (sb-posix:stat-mode (sb-posix:stat path)))
-   :before-rename
-   (lambda ()
-     (unless (and (note-path-under-root-p path)
-                  (or force (equal base (file-version (sb-posix:stat path)
-                                                      (uiop:read-file-string path :external-format :utf-8)))))
-       (error "Page changed on disk. Review it first. Ctrl+Shift+S forces replacement.")))))
+  (let ((previous (sb-posix:stat path)))
+    (write-note-atomically
+     path content :replacing previous
+     :before-rename
+     (lambda ()
+       (unless (note-path-under-root-p path) (error "Page moved outside this notebook"))
+       (let ((now (sb-posix:stat path)))
+         (unless (and (same-note-owners-p previous now)
+                      (= (sb-posix:stat-mode previous) (sb-posix:stat-mode now)))
+           (error "Page ownership or permissions changed during save. Review the file."))
+         (unless (or force (equal base (file-version now (uiop:read-file-string path :external-format :utf-8))))
+           (error "Page changed on disk. Review it first. Ctrl+Shift+S forces replacement.")))))))
 
 (defmethod save-document :around ((app workbench-app) (buffer ed:editor-buffer) &key force)
   (let* ((state (notes-model app)) (page (and state (gethash buffer (note-buffers state)))))

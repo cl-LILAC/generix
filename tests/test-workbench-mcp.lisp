@@ -240,6 +240,40 @@
                  (error (e) (search "changed on disk" (princ-to-string e))))
                (equal new (jget (tool-payload (fetch "Bench/Run..1")) "content"))))))))
 
+(defun check-shared-note-replacement ()
+  (let ((path (merge-pathnames "First.md" wb:*notes-dir*)))
+    (run-check "A file created between the last check and publication survives"
+      (and (handler-case
+               (progn
+                 (wb::write-note-atomically path "proposed" :create-only t
+                   :before-rename (lambda ()
+                                    (with-open-file (out path :direction :output :if-exists :error)
+                                      (write-string "arrived" out))))
+                 nil)
+             (sb-posix:syscall-error (e) (= sb-posix:eexist (sb-posix:syscall-errno e))))
+           (equal "arrived" (uiop:read-file-string path)))))
+  ;; Some builders have a single group. Never require privilege or change
+  ;; anything outside the suite's scratch notebook.
+  (flet ((put (text)
+           (tool-payload (tool-call 95 "wb_write_note"
+                                    :args (jobj "id" "Shared/Plan" "content" text)))))
+    (let* ((path (jget (put "first") "path"))
+           (st (sb-posix:stat path))
+           (uid (sb-posix:stat-uid st))
+           (gid (sb-posix:stat-gid st))
+           (groups (mapcar #'parse-integer (uiop:split-string
+                                            (uiop:run-program '("id" "-G") :output :line)
+                                            :separator '(#\Space)))))
+      (let ((other (find-if (lambda (n) (/= n gid)) groups)))
+        (when other (sb-posix:chown path uid other))
+        (sb-posix:chmod path #o640)
+        (run-check "Notes replacement retains the file owner and group before granting group read"
+          (let* ((result (put "second")) (after (sb-posix:stat path)))
+            (and (jget result "ok") (= uid (sb-posix:stat-uid after))
+                 (= (or other gid) (sb-posix:stat-gid after))
+                 (= #o640 (logand #o777 (sb-posix:stat-mode after)))
+                 (equal "second" (uiop:read-file-string path)))))))))
+
 (defun check-native-note-ids ()
   "MCP IDs must survive a round trip without Lisp pathname escaping or suffix loss."
   (flet ((put (id text)
@@ -287,6 +321,29 @@
         (and (eql -32602 (jget (fetch "Link [1]/Log") "error" "code"))
              (eql -32602 (jget (put "Link [1]/Log" "changed") "error" "code"))
              (equal "Bench/Log" (jget (tool-payload (fetch "Bench/Log")) "content")))))))
+
+(defun check-native-open (app)
+  (let* ((id "Bench [1]/Run?.*")
+         (note (tool-payload (tool-call 94 "wb_read_note" :args (jobj "id" id))))
+         (native (jget note "path"))
+         (legacy (namestring (sb-ext:parse-native-namestring native))))
+    (assert (and native (find #\\ legacy) (not (equal native legacy))))
+    (dolist (path (list native legacy))
+      (run-check "Both the note path and the older Lisp spelling open the same literal file"
+        (let* ((op (tool-payload (tool-call 95 "wb_open_file" :app app :args (jobj "path" path))))
+               (rb (tool-payload (tool-call 96 "wb_read_buffer" :app app :args (jobj "name" path))))
+               (ls (tool-payload (tool-call 97 "wb_list_buffers" :app app))))
+          (and (eq t (jget op "ok")) (equal native (jget op "path"))
+               (equal native (jget rb "path")) (equal id (jget rb "text"))
+               (= 1 (count native (jget ls "buffers") :key (lambda (b) (jget b "path")) :test #'equal))))))
+    (let ((other (sb-ext:parse-native-namestring legacy)))
+      (assert (uiop:subpathp other (truename wb:*notes-dir*)))
+      (ensure-directories-exist other)
+      (with-open-file (out other :direction :output :if-exists :error)
+        (write-string "another file" out))
+      (run-check "A legacy path which is itself a literal file is ambiguous"
+        (eql -32602 (jget (tool-call 98 "wb_open_file" :app app :args (jobj "path" legacy))
+                         "error" "code"))))))
 
 (defun check-association (live)
   (let ((closed (make-instance 'wb:workbench-app)))
@@ -418,6 +475,7 @@
 
              (check-local-note-targets)
              (check-native-note-ids)
+             (check-shared-note-replacement)
 
              ;; Path traversal rejection on both read and write
              (let ((bad-w1 (tool-call 16 "wb_write_note" :args (jobj "id" "../escape" "content" "bad")))
@@ -486,6 +544,7 @@
 
                       (check-note-file-route app)
                       (check-mode-and-font-validation app)
+                      (check-native-open app)
 
                       ;; wb_open_file, wb_list_buffers, wb_read_buffer, wb_edit_buffer, wb_save_buffer
                       (let ((sample-path (namestring (merge-pathnames "sample.lisp" home))))

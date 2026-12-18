@@ -329,7 +329,10 @@ through the compositor main-loop eval mailbox."
                    (when (rest matches)
                      (%wb-invalid-params "Ambiguous buffer name ~S. Use a unique full path." name))
                    (first matches))))
-          (or (one (lambda (b) (when (ed:buffer-pathname b) (namestring (ed:buffer-pathname b)))))
+          (or (one #'ed:buffer-pathname
+                   (lambda (name path)
+                     (and path (or (equal name (sb-ext:native-namestring path))
+                                   (equal name (namestring path))))))
               (one #'ed:buffer-name)
               (one #'ed:buffer-name #'string-equal)
               (one (lambda (b) (when (ed:buffer-pathname b) (file-namestring (ed:buffer-pathname b)))))
@@ -349,7 +352,7 @@ through the compositor main-loop eval mailbox."
 (defun %wb-buffer-summary-json (app buf active-buf)
   (let ((path (ed:buffer-pathname buf)))
     (%wb-jobj "name" (ed:buffer-name buf)
-              "path" (and path (namestring path))
+              "path" (and path (sb-ext:native-namestring path))
               "modified" (%wb-jbool (ed:buffer-modified-p buf))
               "lines" (length (ed:buffer-lines buf))
               "cursor_line" (1+ (ed:buffer-cursor-line buf))
@@ -660,7 +663,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                      "description" "List open Super-Workbench Editor buffers with name, path, modified flag, line count, 1-based cursor_line, 0-based cursor_col, and active flag."
                      "inputSchema" (%wb-schema-obj (%wb-jobj)))
            (%wb-jobj "name" "wb_open_file"
-                     "description" "Open a file in Editor or its retained Notes view, optionally jumping to a 1-based line number. Check the returned mode and path."
+                     "description" "Open a regular file by its literal filesystem path in Editor or its retained Notes view, optionally jumping to a 1-based line number. Check the returned mode and path."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "path" (%wb-jobj "type" "string" "description" "Filesystem path to open.")
                                               "line" (%wb-jobj "type" "integer" "minimum" 1
@@ -801,7 +804,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
               "pins_count" (length (list-workbench-pins))
               "active_buffer" (when active (%wb-buffer-summary-json wb active active))
               "active_buffer_name" (and active (ed:buffer-name active))
-              "active_buffer_path" (and active-path (namestring active-path))
+              "active_buffer_path" (and active-path (sb-ext:native-namestring active-path))
               "socket_path" (%wb-active-socket-path)
               "available_modes" (coerce modes 'vector))))
 
@@ -824,6 +827,23 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
     (%wb-jobj "count" (length items)
               "buffers" (coerce items 'vector))))
 
+(defun %wb-existing-file (raw)
+  ;; JSON paths are literal OS filenames. Older buffer replies returned
+  ;; Lisp namestrings, which can contain escapes for [, * and friends.
+  (flet ((existing (file)
+           (when (and file (not (wild-pathname-p file)))
+             (let ((actual (probe-file file)))
+               (when (and actual (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:stat actual))))
+                 actual)))))
+    (let ((native (ignore-errors (existing (sb-ext:parse-native-namestring raw))))
+          (legacy (and (find #\\ raw)
+                       (ignore-errors
+                         (let ((file (pathname raw)))
+                           (when (equal raw (namestring file)) (existing file)))))))
+      (when (and native legacy (not (equal native legacy)))
+        (%wb-invalid-params "Ambiguous path matches two files: ~A" raw))
+      (or native legacy (%wb-invalid-params "File does not exist or is not a regular file: ~A" raw)))))
+
 (defun %tool-wb-open-file (app args)
   (let* ((wb (%require-mcp-workbench app))
          (path (%wb-require-string args "path"))
@@ -831,12 +851,10 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                  (gethash "line" args))))
     (when (and line (not (and (integerp line) (plusp line))))
       (%wb-invalid-params "'line' must be a positive integer"))
-    (unless (ignore-errors (probe-file path))
-      (%wb-invalid-params "File does not exist: ~A" path))
-    (let ((buf (nth-value 1 (open-file-at-line wb path line))))
+    (let ((buf (nth-value 1 (open-file-at-line wb (%wb-existing-file path) line))))
       (%wb-jobj "ok" t
                 "name" (ed:buffer-name buf)
-                "path" (namestring (ed:buffer-pathname buf))
+                "path" (sb-ext:native-namestring (ed:buffer-pathname buf))
                 "line" (1+ (ed:buffer-cursor-line buf))
                 "lines" (length (ed:buffer-lines buf))
                 "mode" (string-downcase (symbol-name (workbench-mode wb)))))))
@@ -868,7 +886,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                                   (write-string (aref lines idx) out)))))
              (bpath (ed:buffer-pathname buf)))
         (%wb-jobj "name" (ed:buffer-name buf)
-                  "path" (and bpath (namestring bpath))
+                  "path" (and bpath (sb-ext:native-namestring bpath))
                   "modified" (%wb-jbool (ed:buffer-modified-p buf))
                   "remote_note" (%wb-jbool (%wb-remote-note-p wb buf))
                   "total_lines" total
@@ -937,11 +955,11 @@ in vector LINES with REPLACEMENT."
           (setf saved-path (save-document wb buf)))
         (%wb-jobj "ok" t
                   "name" (ed:buffer-name buf)
-                  "path" (and (ed:buffer-pathname buf) (namestring (ed:buffer-pathname buf)))
+                  "path" (and (ed:buffer-pathname buf) (sb-ext:native-namestring (ed:buffer-pathname buf)))
                   "modified" (%wb-jbool (ed:buffer-modified-p buf))
                   "lines" (length (ed:buffer-lines buf))
                   "saved" (%wb-jbool (not (null saved-path)))
-                  "saved_path" (and saved-path (namestring saved-path)))))))
+                  "saved_path" (and saved-path (sb-ext:native-namestring saved-path)))))))
 
 (defun %tool-wb-save-buffer (app args)
   (let* ((wb (%require-mcp-workbench app))
@@ -951,7 +969,7 @@ in vector LINES with REPLACEMENT."
          (saved (save-document wb buf :force force-p)))
     (%wb-jobj "ok" t
               "name" (ed:buffer-name buf)
-              "path" (and saved (namestring saved))
+              "path" (and saved (sb-ext:native-namestring saved))
               "modified" (%wb-jbool (ed:buffer-modified-p buf)))))
 
 (defun %tool-wb-eval-lisp (app args)
@@ -1093,7 +1111,7 @@ in vector LINES with REPLACEMENT."
                                                  (uiop:read-file-string target :external-format :utf-8))))
                 (t
                  (write-note-atomically
-                  target content
+                  target content :create-only t
                   :before-rename (lambda ()
                                    (when (or (%wb-path-has-symlink-ancestor-p real-root target)
                                              (%wb-note-lstat target))
