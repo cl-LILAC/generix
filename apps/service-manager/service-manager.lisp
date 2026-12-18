@@ -402,13 +402,12 @@
          (muted (theme-muted-fg theme))
          (err-bg (theme-err-bg theme))
          (err-fg (theme-err-fg theme))
-         (ok-fg (theme-ok-fg theme))
          (kw-fg (theme-syn-kw theme))
          (hair (theme-hairline theme)))
     (canvas-fill-rect c x y ww wh well-bg)
     (when (zerop count)
-      (canvas-draw-text c "All clear — no pending interactive service faults."
-                        (+ x 14) (+ y 20) ok-fg :font :ui-bold)
+      (canvas-draw-text c "Check Services → Failed for failed services."
+                        (+ x 14) (+ y 20) muted :font :ui-bold)
       (return-from ui-render nil))
     (dotimes (i count)
       (let* ((row (svref rows i))
@@ -668,7 +667,7 @@
         (if faults
             (format nil "~D pending interactive fault~:P — select a fault and invoke a recovery restart"
                     (length faults))
-            "No pending faults — all supervised services are healthy"))
+            "No pending faults reported"))
   app)
 
 ;;; ---------------------------------------------------------------------------
