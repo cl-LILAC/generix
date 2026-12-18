@@ -416,10 +416,45 @@
                    (probe-file (ds:job-image-path latest-job)))))))
 
       ;; 6. Cross-app handoff: send-image-to-diffusion-img2img + Clip Notes ('n') + Agent ('a') + Viewer ('v') + Delete
+      ;; Exercise From File without starting a browser in the user's home.
+      (let ((opened nil)
+            (generix.protocol::*commands* (make-hash-table :test #'eq)))
+        (setf (gethash 'generix.file-browser:open-file-browser generix.protocol::*commands*)
+              (make-instance 'command-descriptor :name (gensym) :arg-specs nil
+                             :function (lambda (arg) (setf opened (null arg)) nil)))
+        (generix.ui::activate (ui-find-node (ui-app-root app) :diff-from-file))
+        (check "From File invokes the registered File Browser symbol" opened))
+
+      (let* ((red (img:make-generix-image 1 1 '(255 0 0 255)))
+             (blue (img:make-generix-image 1 1 '(0 0 255 255)))
+             (a (ds:diff-app-set-source-image app red))
+             (b (ds:diff-app-set-source-image app blue))
+             (c (ds:diff-app-set-source-image app red)))
+        (check "Rapid pathless captures each keep their own pixels in the Studio cache"
+          (and (= 3 (length (remove-duplicates (list a b c) :test #'equal)))
+               (every (lambda (path image)
+                        (and (equal (uiop:pathname-directory-pathname path) cache-dir)
+                             (equalp (img::read-file-octets path)
+                                     (img:encode-rgba-png (img:image-rgba image) 1 1))))
+                      (list a b c) (list red blue red)))))
+
       (let* ((extra-png (merge-pathnames "handoff-shot.png" dir)))
         (write-rgba-png extra-png (make-array (* 4 32 32) :element-type '(unsigned-byte 8)
                                                           :initial-element 200)
                         32 32)
+        (let* ((entry (generix.file-browser:intern-fs-entry extra-png))
+               (action (assoc "Send to Diffusion" (generix.file-browser::entry-commands entry)
+                              :test #'string=))
+               (queued (length (ds:diff-app-queue app)))
+               (before (length (ds:diff-app-gallery app))))
+          (ds:diff-app-set-mode app :txt2img)
+          (when action
+            (generix.ui::activate (generix.file-browser::preview-action nil entry (first action) (second action))))
+          (check "File Browser preview sets the selected file on the existing Studio without a new render"
+            (and action (eq :img2img (ds:diff-app-mode app))
+                 (equal (namestring (generix.file-browser:entry-path entry)) (ds:diff-app-src-image-path app))
+                 (= queued (length (ds:diff-app-queue app)))
+                 (= before (length (ds:diff-app-gallery app))))))
         (ds:send-image-to-diffusion-img2img extra-png :backend backend)
         (pump s 2)
         (check "send-image-to-diffusion-img2img loads external image/screenshot into img2img source"
