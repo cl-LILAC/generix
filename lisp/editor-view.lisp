@@ -8,6 +8,8 @@
 (defclass ui-editor-view (generix.ui:ui-node editor-core)
   ((buffer :initarg :buffer :accessor editor-view-buffer)
    (read-only-p :initarg :read-only-p :initform t :accessor editor-view-read-only-p)
+   (read-only-message :initarg :read-only-message :initform "Read-only preview"
+                      :reader editor-view-read-only-message)
    (on-save :initarg :on-save :initform nil :accessor editor-view-on-save)
    (on-status :initarg :on-status :initform nil :accessor editor-view-on-status))
   (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal))
@@ -46,12 +48,14 @@
     (cond
       ((or (string= trimmed "w") (string= trimmed "write") (string= trimmed "wq"))
        (if (editor-view-read-only-p view)
-           (setf (editor-status-message view) "Read-only preview (click Edit Inline first)")
-           (progn
-             (buffer-save (editor-view-buffer view))
-             (setf (editor-status-message view) "Saved")
-             (when (editor-view-on-save view)
-               (funcall (editor-view-on-save view) (editor-view-buffer view)))))
+           (setf (editor-status-message view) (editor-view-read-only-message view))
+           (handler-case (buffer-save (editor-view-buffer view))
+             (error (c) (setf (editor-status-message view) (format nil "Save failed: ~A" c)))
+             (:no-error (path)
+               (declare (ignore path))
+               (setf (editor-status-message view) "Saved")
+               (when (editor-view-on-save view)
+                 (funcall (editor-view-on-save view) (editor-view-buffer view))))))
        t)
       (t (call-next-method)))))
 
@@ -225,7 +229,7 @@
        (return-from generix.ui:ui-handle-key t))
       ;; Block mutations when read-only
       ((ev-read-only-blocked-p view ks mods)
-       (setf (editor-status-message view) "Read-only preview (click Edit Inline to edit)")
+       (setf (editor-status-message view) (editor-view-read-only-message view))
        (return-from generix.ui:ui-handle-key t))
       (t
        (when (editor-handle-key view nil generix.ui::*input-engine* ks mods)

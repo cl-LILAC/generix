@@ -38,6 +38,9 @@
    (pathname     :initarg :pathname     :initform nil         :accessor buffer-pathname)
    ;; An appending journal writer or a second editor may race a source buffer.
    (world-source :initarg :world-source :initform nil :accessor %world-source)
+   ;; A host may have read only part of the file. Keep its proof of a
+   ;; complete visit with the buffer, independent of any view's edit mode.
+   (save-check :initarg :save-check :initform nil :reader %save-check)
    (lines        :initarg :lines                              :accessor buffer-lines)
    (cursor-line  :initarg :cursor-line  :initform 0           :accessor buffer-cursor-line)
    (cursor-col   :initarg :cursor-col   :initform 0           :accessor buffer-cursor-col)
@@ -226,8 +229,10 @@ its sound, and a pulse of the Front Panel's lambda light."
        (let ((lang (generix.syntax:detect-language name first-line)))
          (if (eq lang :plain) :lisp lang))))))
 
-(defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode syntax)
-  "Create an editor buffer. SYNTAX defaults from PATHNAME/NAME via generix.syntax (:LISP for *scratch*)."
+(defun make-editor-buffer (&key (name "*scratch*") pathname (text "") sandbox-mode syntax save-check)
+  "Create an editor buffer, inferring SYNTAX from PATHNAME or NAME.
+Optional SAVE-CHECK is called with the destination and the last successfully
+visited or saved text. Signal an error there to reject the write."
   (let* ((lines (%string->lines-vector text))
          (pkg (%detect-buffer-package lines))
          (smode (or sandbox-mode
@@ -238,6 +243,7 @@ its sound, and a pulse of the Front Panel's lambda light."
     (make-instance 'editor-buffer
                    :name name
                    :pathname pathname
+                   :save-check (when save-check (cons save-check text))
                    :world-source (when (and pathname (generix.world:packaged-p))
                                    (let ((work (ignore-errors (generix.world:working-root))))
                                      (and work (uiop:subpathp pathname work)
@@ -523,25 +529,27 @@ Returns a simple-vector of the displaced elements."
          (work (when target (ignore-errors (generix.world:working-root)))))
     (unless path
       (error "Buffer ~A has no file path; use :w <path>" (buffer-name buf)))
-    (cond
-      ((and target (uiop:subpathp target (generix.world:generation-root)))
-       (error "Read-only generation. Fork World, then reopen the definition."))
-      ((and state (equal (pathname path) (buffer-pathname buf)))
-       (let ((text (buffer-text buf)))
+    (let ((check (%save-check buf)))
+      (when check (funcall (car check) path (cdr check))))
+    (let ((text (buffer-text buf)))
+      (cond
+        ((and target (uiop:subpathp target (generix.world:generation-root)))
+         (error "Read-only generation. Fork World, then reopen the definition."))
+        ((and state (equal (pathname path) (buffer-pathname buf)))
          (generix.world::replace-source (car state) (enough-namestring path (car state))
                                         (cdr state) text)
-         (setf (cdr state) text)))
-      ((and work (uiop:subpathp target work))
-       ;; Save As may create a source, never clobber another open document or
-       ;; a journal appended since the user visited a different pathname.
-       (let ((text (buffer-text buf)))
+         (setf (cdr state) text))
+        ((and work (uiop:subpathp target work))
+         ;; Save As may create a source, never clobber another open document or
+         ;; a journal appended since the user visited a different pathname.
          (generix.world::replace-source work (enough-namestring target work) nil text)
-         (setf path target (%world-source buf) (cons work text))))
-      (t
-       (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
-                                 :external-format :utf-8)
-         (write-string (buffer-text buf) out))
-       (setf (%world-source buf) nil)))
+         (setf path target (%world-source buf) (cons work text)))
+        (t
+         (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create
+                                   :external-format :utf-8)
+           (write-string text out))
+         (setf (%world-source buf) nil)))
+      (when (%save-check buf) (setf (cdr (%save-check buf)) text)))
     (setf (buffer-pathname buf) (pathname path)
           (buffer-name buf) (file-namestring (pathname path))
           (buffer-modified-p buf) nil)

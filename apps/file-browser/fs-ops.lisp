@@ -383,16 +383,30 @@ dir-p, lisp-p, image-p, text-p, hidden-p, marked-p."
                                (typep a 'fs-directory))))))
 
 (defun preview-file-text (entry &optional (max-bytes 65536))
-  "Safely read up to MAX-BYTES of a regular file (O_NOFOLLOW | O_NONBLOCK) as UTF-8 text."
-  (let* ((fd (sb-posix:open (sb-ext:native-namestring (entry-path entry))
-                            (logior sb-posix:o-rdonly sb-posix:o-nonblock sb-posix:o-nofollow)))
-         (bytes (make-array max-bytes :element-type '(unsigned-byte 8))))
+  "Read a bounded UTF-8 preview without following links or blocking on pipes.
+Return the text and :COMPLETE, :TRUNCATED or :LOSSY. Only :COMPLETE can
+round-trip to the entire file. Return NIL for a non-regular file."
+  (check-type max-bytes (integer 0))
+  ;; Read one extra byte to distinguish an exact fit from a prefix, even
+  ;; when stat's cached file size is stale. A short read need not mean EOF.
+  (let* ((bytes (make-array (1+ max-bytes) :element-type '(unsigned-byte 8)))
+         (fd (sb-posix:open (sb-ext:native-namestring (entry-path entry))
+                            (logior sb-posix:o-rdonly sb-posix:o-nonblock sb-posix:o-nofollow))))
     (unwind-protect
          (when (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:fstat fd)))
-           (let ((n (sb-sys:with-pinned-objects (bytes)
-                      (sb-posix:read fd (sb-sys:vector-sap bytes) (length bytes)))))
-             (when (and n (>= n 0))
-               (sb-ext:octets-to-string bytes :end n :external-format '(:utf-8 :replacement #\?)))))
+           (let ((n 0))
+             (sb-sys:with-pinned-objects (bytes)
+               (loop while (< n (length bytes))
+                     for count = (sb-posix:read fd (sb-sys:sap+ (sb-sys:vector-sap bytes) n)
+                                                (- (length bytes) n))
+                     until (zerop count) do (incf n count)))
+             (let ((text (sb-ext:octets-to-string bytes :end (min n max-bytes)
+                                                  :external-format '(:utf-8 :replacement #\?))))
+               (values text
+                       (cond ((> n max-bytes) :truncated)
+                             ((mismatch bytes (sb-ext:string-to-octets text :external-format :utf-8)
+                                        :end1 n) :lossy)
+                             (t :complete))))))
       (sb-posix:close fd))))
 
 (defun preview-text (entry)

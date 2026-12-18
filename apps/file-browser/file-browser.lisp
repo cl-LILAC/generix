@@ -552,21 +552,38 @@ Returns IMG unchanged when it already fits within MAX-DIM."
               (list (make-instance 'ui-image-viewport :image img :fit-p t :loupe-p t
                                    :min-w 200 :min-h 240 :weight 1)))))))
 
+(defun check-preview-save (entry reason path original)
+  ;; The entry and its cached size can outlive the file that was selected.
+  ;; Recheck the bytes even on a same-size edit or a second save.
+  (when reason (error "~A" reason))
+  (unless (equal (entry-path entry) (pathname path))
+    (error "Open the full document to save to a different path."))
+  (multiple-value-bind (current state)
+      (preview-file-text entry (length (sb-ext:string-to-octets original :external-format :utf-8)))
+    (unless (and (eq state :complete) (equal current original))
+      (error "File changed on disk. Copy your edits and reopen the file."))))
+
 (defun build-embedded-editor-preview (app entry)
-  (let* ((text (handler-case (or (preview-file-text entry 65536) "")
-                 (error () nil))))
+  (multiple-value-bind (text state)
+      (handler-case (preview-file-text entry) (error () nil))
     (if (null text)
         (list (ui-lbl "Preview unavailable" :font :mono-small :color-role :muted))
-        (let* ((syntax (if (typep entry 'fs-lisp-file) :lisp :plain))
+        (let* ((reason (ecase state
+                         (:complete nil)
+                         (:truncated "Read-only: first 64 KiB. Open the full file to edit.")
+                         (:lossy "Read-only: invalid UTF-8. Check the file encoding.")))
+               (syntax (if (typep entry 'fs-lisp-file) :lisp :plain))
                (buf (generix.editor:make-editor-buffer
                      :name (entry-name entry)
                      :pathname (entry-path entry)
                      :text text
+                     :save-check (lambda (path original) (check-preview-save entry reason path original))
                      :syntax syntax))
                (ed-view (make-instance 'generix.editor:ui-editor-view
                           :id :preview-editor
                           :buffer buf
                           :read-only-p t
+                          :read-only-message (or reason "Read-only preview (click Edit Inline first)")
                           :weight 1
                           :min-h 180
                           :on-save (lambda (b)
@@ -578,8 +595,12 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                                        (setf (ui-label-text (status-label app)) msg))))
                (edit-btn nil)
                (save-btn nil))
-          (setf (preview-editor-widget app) ed-view
-                save-btn (entry-btn "Save"
+          (setf (preview-editor-widget app) ed-view)
+          (when reason
+            (return-from build-embedded-editor-preview
+              (list (make-instance 'ui-wrapped-label :text reason :color-role :warn :font :mono-small)
+                    ed-view)))
+          (setf save-btn (entry-btn "Save"
                                     (lambda (n)
                                       (declare (ignore n))
                                       (generix.editor:editor-ex-command ed-view "w" nil nil nil))
