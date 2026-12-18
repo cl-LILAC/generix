@@ -899,19 +899,12 @@ Allocates 0 B in headless tests and on non-tick frames."
 
 (define-command open-calendar ((object presentation-object)) ()
   "Open or focus the native Calendar & Agenda window (optionally jumping to a CALENDAR-DATE)."
-  (let ((s generix.session:*active-session*))
-    (when s
-      (let ((eng (generix.session:session-engine s))
-            (win *calendar-window*))
-        (unless (and win (generix.windows:native-window-live-p win)
-                     (member win (generix.session:session-native-windows s)))
-          (setf win (generix.windows:launch-application 'calendar eng)
-                *calendar-window* win)
-          (push win (generix.session:session-native-windows s)))
-        (when (typep object 'calendar-date)
-          (calendar-app-select-date (generix.windows:native-window-app win) object))
-        (invoke-command 'focus-window (generix.windows:window-entry win))
-        win))))
+  (let ((win (generix.session:open-session-tool 'calendar :existing *calendar-window*)))
+    (when win
+      (setf *calendar-window* win)
+      (when (typep object 'calendar-date)
+        (calendar-app-select-date (generix.windows:native-window-app win) object))
+      win)))
 
 (define-command toggle-calendar ((object presentation-object)) ()
   "Toggle the native Calendar & Agenda window open or closed."

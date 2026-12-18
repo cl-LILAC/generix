@@ -1303,7 +1303,7 @@
    #:bsp-flip-split #:bsp-flip-parent-split #:bsp-toggle-split-axis
    #:bsp-rotate-tree #:bsp-resize-split-grow #:bsp-resize-split-shrink #:bsp-equalize
    #:brightness-up #:brightness-down #:cycle-layout-mode
-   #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool
+   #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool #:reveal-window
    #:register-session-high-rate-hook #:unregister-session-high-rate-hook
    #:*session-high-rate-hooks* #:session-high-rate-active-p
    #:draw-panel-text

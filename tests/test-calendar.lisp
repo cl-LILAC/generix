@@ -543,6 +543,16 @@ END:VCALENDAR")))
       (check "Keyboard 't' returns calendar selection to today"
         (calendar-date-equal today (cal:calendar-app-selected-date app)))
 
+      (let ((date (calendar-date-shift today 1)))
+        (cal:calendar-app-select-date app date)
+        (invoke-command 'switch-activity :web)
+        (run-check "Open follows the same Calendar back to its Activity and retains the date"
+          (and (eq win (invoke-command 'cal:open-calendar nil))
+               (member (window-entry win) (engine-list-active-surfaces eng))
+               (= (surface-entry-id (window-entry win)) (engine-focused-surface-id eng))
+               (calendar-date-equal date (cal:calendar-app-selected-date app))))
+        (invoke-command 'cal:open-calendar today))
+
       ;; 3. Inline + New Event composer -> persists to personal.ics
       (cal:calendar-app-open-composer app :open t)
       (setf (ui-value (cal::%cal-title-input app)) "Evening Synth Jam"

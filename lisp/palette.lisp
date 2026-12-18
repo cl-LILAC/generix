@@ -453,7 +453,7 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                   (if cmd (invoke-command (command-name cmd) nil)
                       (let ((win (launch-application name engine)))
                         (push win (generix.session:session-native-windows generix.session:*active-session*))
-                        (invoke-command 'focus-window (window-entry win))
+                        (generix.session:reveal-window win)
                         win))))))
 
 ;;; Candidate sources. Each returns new items in the order they are listed.
@@ -513,23 +513,39 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
 (defparameter *chooser-app-ids* '("command-palette" "run-launcher" "meta-run")
   "The chooser dialogs themselves, which Meta-Run does not list among the windows.")
 
+(defmethod initialize-instance :after ((item palette-item) &key)
+  ;; Snapshot presentation rows provided by extensions too. Reused entries
+  ;; cannot tell us which window the user originally selected.
+  (when (and (member (palette-item-kind item) '(:win :buf))
+             (null (candidate-window-sid item))
+             (typep (palette-item-object item) 'surface-entry))
+    (setf (slot-value item 'window-sid) (surface-entry-id (palette-item-object item)))))
+
+(defun window-candidate-p (item)
+  (and item (or (eq :win (palette-item-kind item))
+                (and (eq :buf (palette-item-kind item)) (candidate-window-sid item)))))
+
+(defun candidate-window-entry (engine item)
+  (let ((id (and (window-candidate-p item) (candidate-window-sid item))))
+    (when id (generix.tier1::%find-surface-entry engine id))))
+
+(defun activate-window-item (item &optional bring-to)
+  ;; Resolve the saved ID after dismissal. Only a live target may run a
+  ;; row-specific action, such as selecting a particular editor buffer.
+  (when (generix.session:reveal-window (candidate-window-sid item) :bring-to bring-to)
+    (when (palette-item-action-fn item) (funcall (palette-item-action-fn item)))
+    item))
+
 (defun %window-items (engine &optional (excluded-app-ids '("command-palette")))
   "Active windows across all Activities."
   (loop for surf in (engine-list-all-active-surfaces engine)
         unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
-          collect (let ((s surf))
-                    (make-palette-item
-                     :kind :win :window-sid (surface-entry-id s)
-                     :label (surface-entry-title s)
-                     :detail (format nil "[~S] ~A~A"
-                                     (surface-entry-activity s)
-                                     (surface-entry-kind s)
-                                     (if (surface-entry-floating-p s) " FLOAT" ""))
-                     :object s
-                     :action-fn (lambda ()
-                                  (unless (eq (surface-entry-activity s) (engine-active-activity engine))
-                                    (invoke-command 'switch-activity (surface-entry-activity s)))
-                                  (invoke-command 'focus-window s))))))
+          collect (make-palette-item
+                   :kind :win :object surf :label (surface-entry-title surf)
+                   :detail (format nil "[~S] ~A~A"
+                                   (surface-entry-activity surf)
+                                   (surface-entry-kind surf)
+                                   (if (surface-entry-floating-p surf) " FLOAT" "")))))
 
 (defun %buffer-items (editor-app &optional plain window)
   "Open editor buffers. With PLAIN the label is the bare name and the detail says
@@ -544,7 +560,7 @@ what it names, so that the word \"buffer\" does not match every buffer equally."
                                      (buffer-package-name b) (buffer-sandbox-mode b))
                      :object b
                      :action-fn (lambda ()
-                                  (invoke-command 'open-editor nil)
+                                  (unless window (invoke-command 'open-editor nil))
                                   (setf (editor-current-buffer editor-app) b)))))))
 
 (defun %nyxt-items ()
@@ -646,8 +662,9 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
          (chosen (and res (< idx (length res)) (nth idx res))))
     ;; Close palette first so focus/layout changes apply cleanly to target
     (invoke-command 'close-window (window-entry win))
-    (when (and chosen (functionp (palette-item-action-fn chosen)))
-      (funcall (palette-item-action-fn chosen)))
+    (cond ((window-candidate-p chosen) (activate-window-item chosen))
+          ((and chosen (functionp (palette-item-action-fn chosen)))
+           (funcall (palette-item-action-fn chosen))))
     chosen))
 
 (define-application command-palette
@@ -1351,17 +1368,6 @@ presentation Target Lighting."))
 (defmethod chooser-make-hint-label ((app meta-run-app))
   (make-instance 'meta-run-hint-label :app app :text (chooser-hint app)))
 
-(defun window-candidate-p (item)
-  (and item (or (eq :win (palette-item-kind item))
-                (and (eq :buf (palette-item-kind item))
-                     (or (candidate-window-sid item) (typep (palette-item-object item) 'surface-entry))))))
-
-(defun candidate-window-entry (engine item)
-  (when (window-candidate-p item)
-    (let ((id (candidate-window-sid item)) (obj (palette-item-object item)))
-      (cond (id (generix.tier1::%find-surface-entry engine id))
-            ((and (typep obj 'surface-entry) (surface-entry-active-p obj)) obj)))))
-
 (defmethod chooser-hint ((app meta-run-app))
   (if (litho-theme-p (active-theme))
       (%meta-run-litho-hint-text app)
@@ -1713,7 +1719,6 @@ command line, or NIL when there was nothing to run and the dialog stays open."
            (item (and results (< index (length results)) (nth index results)))
            (kind (and item (palette-item-kind item)))
            (window-p (window-candidate-p item))
-           (target (candidate-window-entry eng item))
            (chosen (and item
                         (or window-p (not (and force-raw-p runnable)))
                         (or (null (position #\Space term))
@@ -1727,21 +1732,8 @@ command line, or NIL when there was nothing to run and the dialog stays open."
         (let ((here (engine-active-activity eng)))
           (dismiss-meta-run win eng)
           (when window-p
-            ;; A window may have disappeared while the user was typing.
-            (when target
-              (unless (eq here (surface-entry-activity target))
-                (if force-raw-p
-                    (engine-move-surface-to-activity eng (surface-entry-id target) here)
-                    (invoke-command 'switch-activity (surface-entry-activity target))))
-              ;; Preserve the row action (including selecting the specific
-              ;; editor buffer). Stock window and buffer actions focus and
-              ;; raise their window; plain presentation rows need that here.
-              (let ((action (palette-item-action-fn item)))
-                (when action (funcall action))
-                (when (and (surface-entry-active-p target)
-                           (or (not action) (/= (engine-focused-surface-id eng) (surface-entry-id target))))
-                  (invoke-command 'focus-window target))))
-            (return-from meta-run-execute-selected (and target item))))
+            (return-from meta-run-execute-selected
+              (activate-window-item item (and force-raw-p here)))))
         (cond (chosen
                (when (functionp (palette-item-action-fn chosen))
                  (funcall (palette-item-action-fn chosen)))
