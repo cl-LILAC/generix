@@ -348,14 +348,12 @@ Never evaluates code or interns symbols from the wire."
   (when session:*active-session*
     (let* ((engine (session:session-engine session:*active-session*))
            (entry (find-if #'nyxt-surface-p
-                           (wm:engine-list-all-active-surfaces engine))))
-      (when entry
-        (unless (eq (wm:surface-entry-activity entry) (wm:engine-active-activity engine))
-          (invoke-command 'switch-activity (wm:surface-entry-activity entry)))
-        (invoke-command 'raise-window entry)
-        (invoke-command 'focus-window entry)
-        (wm:engine-mark-dirty engine)
-        entry))))
+                           (wm:engine-list-all-active-surfaces engine)))
+           (id (and entry (wm:surface-entry-id entry))))
+      ;; A switch hook can recycle ENTRY. Keep Nyxt's explicit raise even
+      ;; for tiled windows, resolving the original ID again after reveal.
+      (when (and id (session:reveal-window id))
+        (wm:engine-raise-window engine id)))))
 
 (defun notify-desktop (title body)
   (let* ((pkg (find-package :generix.notifications))

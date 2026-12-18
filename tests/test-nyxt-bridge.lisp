@@ -354,6 +354,34 @@
       (when (typep node 'ui-container)
         (loop for child in (ui-children node) thereis (find-widget child id)))))
 
+(defun recycle-during-switch (engine entry)
+  ;; Simulate a switch hook replacing the browser. Intercept only this
+  ;; thread's dispatch and run the real Activity switch before recycling.
+  (let* ((id (surface-entry-id entry))
+         (commands (list-commands))
+         (generix.protocol::*commands* (make-hash-table :test 'eq))
+         (replacement nil) (z nil) (focus nil))
+    (dolist (cmd commands)
+      (setf (gethash (command-name cmd) generix.protocol::*commands*) cmd))
+    (setf (gethash 'switch-activity generix.protocol::*commands*)
+          (make-instance 'command-descriptor
+            :name (gensym) :arg-specs (command-arg-specs (find-command 'switch-activity))
+            :function (lambda (activity)
+                        (switch-activity activity)
+                        (engine-unregister-window engine id)
+                        (setf replacement (engine-register-native-window engine "Unrelated")
+                              z (surface-entry-z-order replacement)
+                              focus (engine-focused-surface-id engine))
+                        activity)))
+    (unwind-protect
+         (let ((result (n::focus-nyxt-window)))
+           (check "Nyxt leaves a recycled slot alone if its surface disappears during reveal"
+                  (and (eq replacement entry) (/= id (surface-entry-id replacement))
+                       (null result)
+                       (= z (surface-entry-z-order replacement))
+                       (= focus (engine-focused-surface-id engine)))))
+      (when replacement (engine-unregister-window engine (surface-entry-id replacement))))))
+
 (defun mapped-window-test (s)
   ;; Insert a fixture into the desktop surface registry on :WEB activity. No external browser.
   (let* ((engine (session-engine s)) (id #x70000042)
@@ -374,7 +402,9 @@
            (settle)
            (check "Opening a Nyxt bookmark from Meta-Run also jumps to Nyxt"
                   (and (eq :web (engine-active-activity engine))
-                       (= id (engine-focused-surface-id engine)))))
+                       (= id (engine-focused-surface-id engine))))
+           (invoke-command 'switch-activity :dev)
+           (recycle-during-switch engine entry))
       (engine-unregister-window engine id)
       (invoke-command 'switch-activity :dev))))
 

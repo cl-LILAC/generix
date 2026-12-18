@@ -917,10 +917,10 @@ No transport is queried. Returns NIL without an open deck."
             :track (when track (copy-audio-track track))))))
 
 (defun focus-or-open-lispamp ()
-  "Focus the active LispAmp window if open, otherwise launch LispAmp."
+  "Follow the active deck to its Activity, or launch LispAmp if none is open."
   (multiple-value-bind (app win) (active-deck)
     (if (and app win (win:native-window-live-p win))
-        (invoke-command 'focus-window (win:window-entry win))
+        (and (session:reveal-window win) (win:window-entry win))
         (open-lispamp))))
 
 (session:register-session-poller :lispamp 'poll-decks)
