@@ -699,6 +699,122 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (= 74 (third (first (generix.side2::saved-edits ep)))))))
         (side2-disconnect ep)))))
 
+(defun delete-shell-tests ()
+  ;; Real projection, dialog and continuations. The transport is entirely local.
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "delete" :transport tr))
+         (app nil) (answers nil))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (workspace (id)
+               (cl-side2:jhash
+                "active_space_id" "2"
+                "spaces" (vector (cl-side2:jhash "space_id" "2" "name" "demo"
+                                                 "active_tab_id" "3" "tab_order" #("3")))
+                "tabs" (if id
+                           (vector (cl-side2:jhash
+                                    "tab_id" "3" "space_id" "2" "title" "shell"
+                                    "shells" (vector (cl-side2:jhash "kind" "terminal" "session_id" id))))
+                           #())))
+             (project (id)
+               (deliver (cl-side2:jhash "type" "event" "event" "workspace.updated"
+                                        "host" "delete" "payload" (workspace id))))
+             (request (method)
+               (let ((req (cl-side2:json-parse (cdr (cl-side2:mock-transport-pop-sent tr)))))
+                 (assert (equal method (cl-side2:jget req "type")))
+                 (cl-side2:jget req "id")))
+             (reply (id &optional (payload (cl-side2:jhash)))
+               (deliver (if payload
+                            (cl-side2:jhash "type" "response" "id" id "ok" :true "payload" payload)
+                            (cl-side2:jhash "type" "response" "id" id "ok" :false
+                                            "error" (cl-side2:jhash "code" "io" "message" "edit refused")))))
+             (record-answer (result problem) (push (list result problem) answers))
+             (quiet () (null (cl-side2:mock-transport-pop-sent tr))))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "delete"
+                                      "epoch" "1" "daemon_id" "915" "workspace" (workspace "1")
+                                      "terminals" (vector (cl-side2:jhash "session_id" "1" "alive" :true
+                                                                          "cols" 80 "rows" 24))))
+             (setf app (make-instance 'mc:mission-control-app))
+             (let* ((daemon (endpoint-daemon ep))
+                    (term (side2-find-terminal daemon 1))
+                    (panel (mc::widget app :side2-delete-dialog))
+                    (confirm (mc::widget app :side2-delete-confirm)))
+               (setf (mc::layout-target app) term)
+               (mc:side2-open-delete-dialog app :kind :shell)
+               (cl-side2:mock-transport-clear-sent tr)
+               (mc:side2-confirm-delete-dialog app)
+               (reply (request "terminal.close") nil)
+               (check "Rejected TerminalClose permits confirmation and sends no pane edit"
+                 (and (ui-visible-p panel) (ui-enabled-p confirm) (quiet)))
+               (mc:side2-confirm-delete-dialog app)
+               (let ((id (request "terminal.close")))
+                 (check "No second signal while awaiting TerminalClose"
+                   (and (not (side2-delete-terminal term)) (quiet)))
+                 (reply id))
+               (reply (request "tab.close") nil)
+               (mc:refresh-side2-dialogs app)
+               (check "Pane failure survives a dialog refresh without offering another kill"
+                 (let ((warning (ui-label-text (mc::widget app :side2-delete-warning))))
+                   (and (ui-visible-p panel) (not (ui-enabled-p confirm))
+                        (search "Close acknowledged" warning) (search "edit refused" warning)
+                        (side2-terminal-pane term) (not (search "Closed Shell" (mc::layout-note app))))))
+               (mc:side2-close-delete-dialog app)
+               (mc:side2-open-delete-dialog app :kind :shell)
+               (mc:side2-confirm-delete-dialog app)
+               (check "Reopening Delete and retrying directly leave the wire quiet"
+                 (and (not (ui-enabled-p confirm)) (not (side2-delete-terminal term)) (quiet)))
+               (mc:side2-close-delete-dialog app)
+               (project "8")
+               (let ((stale (side2-find-terminal daemon 8)))
+                 (deliver (cl-side2:jhash "type" "event" "event" "terminal.removed" "epoch" "1"
+                                          "cursor" "12" "data" (cl-side2:jhash "session_id" "8")))
+                 (deliver (cl-side2:jhash "type" "event" "event" "terminal.created" "epoch" "1"
+                                          "cursor" "13" "data" (cl-side2:jhash
+                                                                "session_id" "8" "alive" :true
+                                                                "cols" 80 "rows" 24)))
+                 (check "An obsolete terminal object cannot signal a reused session ID"
+                   (and stale (side2-find-terminal daemon 8)
+                        (not (eq stale (side2-find-terminal daemon 8)))
+                        (not (side2-delete-terminal stale)) (quiet))))
+               (project "7")
+               (let ((uncertain (side2-find-terminal daemon 7)) (message nil))
+                 (side2-delete-terminal uncertain :continuation
+                                        (lambda (result reason) (assert (not result)) (setf message reason)))
+                 (deliver (cl-side2:jhash "type" "response" "id" (request "terminal.close")
+                                          "ok" :false "error" (cl-side2:jhash
+                                                              "code" "outcome_unknown" "message" "timeout")))
+                 (check "An ambiguous terminal reply blocks repeat signals and pane edits"
+                   (and (search "outcome unknown" message)
+                        (not (side2-delete-terminal uncertain)) (quiet))))
+               (project "4")
+               (side2-delete-terminal (side2-find-terminal daemon 4) :continuation #'record-answer)
+               (let ((id (request "terminal.close")))
+                 (project "5")
+                 (reply id))
+               (check "A replacement shell in the same tab survives an old close reply"
+                 (and (eq :committed (caar answers)) (search "changed" (second (first answers)))
+                      (side2-terminal-pane (side2-find-terminal daemon 5)) (quiet)))
+               (side2-delete-terminal (side2-find-terminal daemon 5) :continuation #'record-answer)
+               (reply (request "terminal.close"))
+               (reply (request "tab.close"))
+               (reply (request "workspace.get") (workspace nil))
+               (check "Confirmed pane removal reports full success"
+                 (and (equal '(t nil) (first answers)) (= 2 (length answers))
+                      (null (side2-find-tab daemon 3)) (quiet)))
+               (project "6")
+               (side2-delete-terminal (side2-find-terminal daemon 6) :continuation #'record-answer)
+               (reply (request "terminal.close"))
+               (reply (request "tab.close"))
+               (reply (request "workspace.get") nil)
+               (check "Lost readback reports the accepted close and pending refresh"
+                 (and (eq :committed (caar answers)) (search "Refresh pending" (second (first answers)))
+                      (= 3 (length answers)) (quiet)))))
+        (when app (mc::close-terminal app) (mc::close-reviewer app))
+        (side2-disconnect ep)))))
+
 (defun transcript-window-tests ()
   (let* ((app (make-instance 'mc::mission-control-app))
          (pane (mc::build-moshi-chat-pane app))
@@ -1096,6 +1212,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
                   (committed-edit-tests)
+                  (delete-shell-tests)
                   (transcript-window-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
