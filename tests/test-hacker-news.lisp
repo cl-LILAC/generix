@@ -388,7 +388,24 @@
             (and (not (split-collapsed-p split))
                  (eq (hn::%hn-story-list app) (ui-focused-node root)))))
         (setf (ui-sash-position split) original)
-        (pump s 2)))))
+        (pump s 2))
+      ;; Reflow both control groups in a small tile, then restore the
+      ;; compositor's layout. The wider thread can fit its actions in one row.
+      (let ((nyxt (ui-find-node root :hn-btn-nyxt))
+            (inspect (ui-find-node root :hn-btn-inspect))
+            (status (ui-find-node root :hn-status)))
+        (ui-layout root 0 0 800 540)
+        (check "A narrow tile keeps the feed status and all thread controls visible"
+          (and (> (ui-y status) (ui-y button)) (plusp (ui-w status))
+               (> (ui-y inspect) (ui-y nyxt)) (plusp (ui-w inspect))))
+        (key #x73)
+        (ui-layout root 0 0 800 540)
+        (check "A full-width thread fits its actions on one row in the same tile"
+          (and (= (ui-y inspect) (ui-y nyxt)) (plusp (ui-w inspect))))
+        (key #x73)
+        (pump s 2)
+        (check "Restoring the window also restores the split ratio"
+          (= original (ui-sash-position split)))))))
 
 (defun check-reader-allocation (s win app)
   (let* ((root (ui-app-root app))
