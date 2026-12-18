@@ -28,7 +28,13 @@ Defaults to ~/.local/share/generix/hn-state.sexp.")
 and last-seen comment counts for computing +N new comment deltas."))
 
 (defun make-hn-local-state ()
+  "Return an empty reader state without accessing the saved state file."
   (make-instance 'hn-local-state))
+
+(dolist (pair '((hn-state-read-ids . "Hash table of story IDs marked as read.")
+                (hn-state-saved-stories . "Offline story snapshots, most recently saved first.")
+                (hn-state-seen-comment-counts . "Table mapping story IDs to comment counts at last read.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defun %story-to-plist (s)
   (list :id (story-id s)

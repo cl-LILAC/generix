@@ -28,6 +28,9 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun hn-unit-tests (dir)
+  (check "All public Hacker News definitions have documentation"
+    (null (generix.workbench:audit-exported-docstrings :generix.hacker-news)))
+
   ;; 1. HTML entity & tag decoding
   (let* ((raw (format nil "Hello &amp; welcome! It&#x27;s &quot;fast&quot; &lt;1ms&gt; &mdash; <i>really</i>.<p>Inline <code>(car x)</code> and link: <a href=\"https://sbcl.org/manual/#Memory&amp;GC\" rel=\"nofollow\">https://sbcl.org/manual/...</a><p><pre><code>(defun hi ()~%  (+ 1 2))</code></pre>"))
          (decoded (hn:hn-decode-html raw)))

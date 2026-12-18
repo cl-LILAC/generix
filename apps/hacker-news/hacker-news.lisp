@@ -733,6 +733,17 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (comment-tree :accessor %hn-comment-tree))
   (:documentation "Native Generix Hacker News desktop reader application."))
 
+(dolist (pair '((hn-app-backend . "Provider used to fetch stories and discussions.")
+                (hn-app-state . "Reader's local bookmarks and read history.")
+                (hn-app-feed . "Selected feed, also retained while searching.")
+                (hn-app-stories . "Stories in display order after applying the current filters.")
+                (hn-app-selected-story . "Story shown in the detail pane, or NIL for an empty list.")
+                (hn-app-comments . "Loaded discussion, including replies hidden by folds.")
+                (hn-app-boosted-only-p . "Whether the list shows only boosted stories.")
+                (hn-app-search-query . "Submitted search text, or an empty string for a feed.")
+                (hn-app-focus-pane . "Pane targeted by reader navigation, :STORIES or :COMMENTS.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
 (defun %hn-thread-current-p (app)
   (let ((story (hn-app-selected-story app)))
     (and story (eql (story-id story) (%hn-comments-story-id app))
