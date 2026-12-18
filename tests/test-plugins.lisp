@@ -22,7 +22,8 @@
 (defun painted (text) (make-instance 'painted-label :text text))
 
 (defun install-demo ()
-  (wb:define-workbench-mode :demo-ext :order 60 :label "Demo" :key-chord "Ctrl+5"
+  ;; Insert the extension between Editor and REPL. Ctrl+5 belongs to glish.
+  (wb:define-workbench-mode :demo-ext :order 15 :label "Demo" :key-chord "Ctrl+Alt+5"
     :badge-fn (lambda (app) (declare (ignore app)) *badge*)
     :header-builder (lambda (app) (declare (ignore app)) (painted "Extension actions"))
     :body-builder (lambda (app) (declare (ignore app)) (painted "Extension workspace"))
@@ -52,6 +53,7 @@
   (with-temp-dir (dir "generix-plugins")
     (let* ((app (make-instance 'wb:workbench-app))
            (code (wb:workbench-code app))
+           (before (mapcar #'wb:extension-id (wb:list-workbench-modes)))
            (drop (fixture dir "demo.lisp"
                    "(in-package :generix.plugin-tests)
                     (define-generix-plugin :demo :version \"1\" :author \"Fixture\"
@@ -77,12 +79,13 @@
                     (let ((bad (find-generix-plugin "plugin")))
                       (and (eq :failed (plugin-status bad)) (search "broken drop-in" (plugin-error bad))))))
              (run-check "Rail and drawer order published into already open Workbench"
-               (and (equal (mapcar #'wb:extension-id (wb:list-workbench-modes))
-                           '(:code :repl :notes :docs :demo-ext))
+               (and (eq :code (first before)) (eq :repl (second before))
+                    (equal (mapcar #'wb:extension-id (wb:list-workbench-modes))
+                           (list* :code :demo-ext (rest before)))
                     (equal "Demo  2 RUN" (ui-label-text (wb::widget app :rail-demo-ext)))
                     (find "Demo drawer" (generix.ui::tab-titles (wb::widget app :right)) :test #'equal)))
              (run-check "The extension chord selects its mode from the editor"
-               (and (generix.windows:app-handle-key app nil nil 0 (char-code #\5) 4 1)
+               (and (generix.windows:app-handle-key app nil nil 0 (char-code #\5) 12 1)
                     (eq :demo-ext (wb:workbench-mode app))))
              (wb::show-drawer app :demo-drawer)
              (render-studio app)

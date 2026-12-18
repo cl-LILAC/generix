@@ -149,7 +149,7 @@
          (equal '("File Browser" "Calendar & Agenda" "Handbook" "Hacker News"
                   "LLM Studio" "Diffusion Studio" "Side2 Mission Control" "Browser Desk"
                   "Display Arranger" "LispCalc" "LispAmp" "Hardware Rack"
-                  "Service Manager" "Process Inspector" "Settings Studio")
+                  "Generix Epoch" "Service Manager" "Process Inspector" "Settings Studio")
                 (mapcar #'desktop-menu-item-label
                         (desktop-menu-item-children (find-desktop-menu-item :applications)))))
   (check "Layout offers BSP, Tabbed and Floating"
