@@ -487,8 +487,9 @@ falling back to SURFACE-ENTRY-TITLE."
     (when parsed
       (let ((mapped (sb-thread:with-mutex (*window-id-lock*)
                       (gethash parsed *mcp-window-id->surface*))))
-        (or (and mapped (find mapped entries :key #'tier:surface-entry-id))
-            (find parsed entries :key #'tier:surface-entry-id))))))
+        ;; A known MCP id always denotes its original surface, even after
+        ;; closure. Only unmapped numbers can double as raw surface ids.
+        (find (or mapped parsed) entries :key #'tier:surface-entry-id)))))
 
 (defun %find-window-by-title (query entries &optional active-ws)
   "Match QUERY against ENTRIES by live displayed title, base title, or app-id:
@@ -502,21 +503,33 @@ exact case-insensitive live title first, then exact base title/app-id, then subs
                        (first matches)))))
              (str-eq (a b) (and (stringp a) (string-equal a b)))
              (str-sub (needle hay) (and (stringp hay) (search needle hay :test #'char-equal))))
-      (or (pick (lambda (e) (str-eq query (live-window-title e))))
-          (pick (lambda (e) (or (str-eq query (tier:surface-entry-title e))
-                                (str-eq query (tier:surface-entry-app-id e)))))
-          (pick (lambda (e) (or (str-sub query (live-window-title e))
-                                (str-sub query (tier:surface-entry-title e))
-                                (str-sub query (tier:surface-entry-app-id e)))))))))
+      ;; APP-TITLE on any peer can run code while PICK enumerates the table.
+      (let* ((ids (mapcar #'tier:surface-entry-id entries))
+             (match
+               (or (pick (lambda (e) (str-eq query (live-window-title e))))
+                   (pick (lambda (e) (or (str-eq query (tier:surface-entry-title e))
+                                         (str-eq query (tier:surface-entry-app-id e)))))
+                   (pick (lambda (e) (or (str-sub query (live-window-title e))
+                                         (str-sub query (tier:surface-entry-title e))
+                                         (str-sub query (tier:surface-entry-app-id e))))))))
+        (when (and match (/= (tier:surface-entry-id match) (nth (position match entries) ids)))
+          (error "Window target changed. List windows again."))
+        match))))
 
-(defun %switch-to-window-workspace (engine entry)
-  "Switch ENGINE to ENTRY's workspace via SWITCH-ACTIVITY (falling back to ENGINE-SET-ACTIVITY)."
-  (let ((target-ws (tier:surface-entry-activity entry)))
-    (unless (eq target-ws (tier:engine-active-activity engine))
-      (if (find-command 'switch-activity)
-          (invoke-command 'switch-activity target-ws)
-          (tier:engine-set-activity engine target-ws))
-      t)))
+(defun %check-window-target (engine entry sid)
+  "Reject a closed, recycled or off-workspace target after calling desktop hooks."
+  (unless (and (eq engine (current-engine))
+               (eq entry (tier::%find-surface-entry engine sid))
+               (eq (tier:engine-active-activity engine) (tier:surface-entry-activity entry)))
+    (error "Window target changed. List windows again."))
+  entry)
+
+(defun %reveal-window-target (engine entry sid)
+  ;; REVEAL-WINDOW rechecks the id after Activity hooks, before focus.
+  ;; Focus itself can also run callbacks.
+  (unless (session:reveal-window sid)
+    (error "Window target changed. List windows again."))
+  (%check-window-target engine entry sid))
 
 (defun %flush-compositor-frame (session engine)
   "Synchronize dirty native windows/chrome and commit a Tier 0 scene frame before pixel readback."
@@ -574,10 +587,12 @@ exact case-insensitive live title first, then exact base title/app-id, then subs
             (entry (if id (%find-window-by-id id entries)
                        (%find-window-by-title title entries active-ws))))
        (unless entry (error "No matching window"))
-       (%switch-to-window-workspace engine entry)
-       (invoke-command 'focus-window entry)
-       (tier:engine-mark-dirty engine)
-       (window-json entry)))))
+       (let ((sid (tier:surface-entry-id entry)))
+         (%reveal-window-target engine entry sid)
+         (tier:engine-mark-dirty engine)
+         (prog1 (window-json entry)
+           ;; A native APP-TITLE method can run application code.
+           (%check-window-target engine entry sid)))))))
 
 (defun launch-app (args)
   (desktop-call
@@ -699,25 +714,21 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                                     (let ((fid (tier:engine-focused-surface-id engine)))
                                       (or (find fid entries :key #'tier:surface-entry-id)
                                           (error "No focused window to capture")))))))
-                        (need-flush nil))
-                   (when (and entry (not (eq (tier:surface-entry-activity entry) active-ws)))
-                     (if focus-p
-                         (progn
-                           (%switch-to-window-workspace engine entry)
-                           (invoke-command 'focus-window entry)
-                           (setf active-ws (tier:engine-active-activity engine)
-                                 need-flush t))
-                         (error "Window ~S (id ~D) is on workspace ~(~A~); focus it first or pass focus=true"
-                                (live-window-title entry)
-                                (mcp-window-id (tier:surface-entry-id entry))
-                                (tier:surface-entry-activity entry))))
-                   (when (and entry focus-p (not need-flush))
-                     (invoke-command 'focus-window entry)
-                     (setf need-flush t))
+                        (sid (and entry (tier:surface-entry-id entry)))
+                        (need-flush (and entry focus-p)))
+                   (when entry
+                     (cond (focus-p
+                            (%reveal-window-target engine entry sid)
+                            (setf active-ws (tier:engine-active-activity engine)))
+                           ((not (eq (tier:surface-entry-activity entry) active-ws))
+                            (error "Window ~S (id ~D) is on workspace ~(~A~); focus it first or pass focus=true"
+                                   (live-window-title entry) (mcp-window-id sid)
+                                   (tier:surface-entry-activity entry)))))
                    ;; Commit any workspace switch, focus change, or pending dirty frame to Tier 0
                    ;; BEFORE reading back output pixels so capture never sees the prior workspace.
                    (when (or need-flush (tier:engine-scene-dirty-p engine))
                      (%flush-compositor-frame s engine))
+                   (when entry (%check-window-target engine entry sid))
                    (let* ((outputs (tier:engine-list-outputs engine))
                           (parsed-out-id (and req-out-id (%parse-int-or-decimal req-out-id)))
                           (out (cond
@@ -739,6 +750,7 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                           (out-scale (if out (/ (tier:output-entry-scale-fp out) 65536.0) 1.0)))
                      (multiple-value-bind (rgba bw bh)
                          (shot:capture-compositor-rgba s backend engine :output out :width ow :height oh)
+                       (when entry (%check-window-target engine entry sid))
                        (multiple-value-bind (lx ly lw lh)
                            (ecase mode-kw
                              (:screen (values 0 0 ow oh))
@@ -750,11 +762,12 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                              (:region (values (max 0 (or req-x 0)) (max 0 (or req-y 0)) req-w req-h)))
                          (multiple-value-bind (px py pw ph)
                              (shot:screenshot-pixel-rect lx ly lw lh ow oh bw bh)
-                           (let ((cap-sid (and entry (tier:surface-entry-id entry))))
+                           (let ((title (and entry (live-window-title entry))))
+                             (when entry (%check-window-target engine entry sid))
                              (list rgba bw bh px py pw ph lx ly lw lh
-                                   (and cap-sid (mcp-window-id cap-sid))
-                                   (and cap-sid (princ-to-string cap-sid))
-                                   (and entry (live-window-title entry))
+                                   (and sid (mcp-window-id sid))
+                                   (and sid (princ-to-string sid))
+                                   title
                                    (string-downcase active-ws)
                                    out-id out-scale))))))))))))
       ;; Phase 2: crop, PNG encode, disk write, and base64 encode off the compositor thread.
