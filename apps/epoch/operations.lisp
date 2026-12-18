@@ -29,21 +29,29 @@
           (setf (pending-local app) nil)
           (read-in-background app :local "Epoch inventory" (lambda () (read-local backend)))))))
 
+(defun channel-query (app ch reload &optional (load-config #'herb-registries) (read-index #'read-channel))
+  ;; Capture on the UI thread. A failed reload must not leave old keys or
+  ;; endpoints available for a subsequent Refresh or Publish.
+  (let ((name (or (registry-name app) (retry-registry app)))
+        (choices (unless reload (registries app))))
+    (when reload (setf (retry-registry app) name (registries app) nil))
+    (lambda ()
+      (funcall read-index (or choices (registry-order (funcall load-config) name)) ch))))
+
 (defun fetch-index (app &key reload)
   (when (or (member (loading app) '(:registry :config)) world::*pending-job*)
     (error "Wait for the current operation to finish."))
-  (let ((ch (safe-channel (field app :channel (channel app))))
-        (choices (unless reload (registries app))))
+  (let ((ch (safe-channel (field app :channel (channel app)))))
     (when (eq :local (loading app)) (setf (pending-local app) t))
     (setf (channel app) ch (releases app) nil (registry-status app) "Checking signature…"
           (pending-plan app) nil (selection app) nil)
-    (read-in-background app :registry "Epoch signed channel" (lambda () (read-channel choices ch)))))
+    (read-in-background app :registry "Epoch signed channel" (channel-query app ch reload))))
 
 (defun refresh-if-needed (app)
   (when (and (auto-load-p app) (not (loading app)) (not world::*pending-job*))
     (cond ((pending-local app) (epoch-refresh app))
           ((and (member (epoch-view app) '(:herbarium :transfer))
-                (null (registries app)) (null (registry-status app)))
+                (null (registries app)) (null (registry-status app)) (null (retry-registry app)))
            ;; Opening Transfer never contacts a registry. Only load the pinned configuration.
            (if (eq (epoch-view app) :herbarium) (fetch-index app)
                (read-in-background app :config "Epoch registry configuration" #'herb-registries)))
@@ -111,9 +119,14 @@
            (:local (setf (snapshot app) nil (pending-plan app) nil))
            (otherwise (setf (registry-status app) "Unavailable" (releases app) nil)))
          (feedback app result t))
-        ((eq task :config) (setf (registries app) result))
+        ((eq task :config)
+         (setf (registries app) result)
+         (when (retry-registry app)
+           ;; Explicit rediscovery after a failure. Show the first choice before fetching.
+           (setf (retry-registry app) nil (registry-status app) "Choose a registry, then Refresh.")
+           (feedback app (registry-status app))))
         ((eq task :registry)
-         (setf (registries app) (first result) (releases app) (second result)
+         (setf (retry-registry app) nil (registries app) (first result) (releases app) (second result)
                (registry-status app) (format nil "Signed index  ·  ~A" (third result)))
          (feedback app (format nil "~D signed release~:P in ~A." (length (releases app)) (channel app))))
         (t
@@ -338,6 +351,8 @@
                            "Preserve the existing default. A new channel starts with its first release. The receiver chooses when to install and try it."))
              (if checkout "Build and publish" "Publish archive")
              (lambda ()
+               (unless (and (eq reg (registry app)) (equal ch (field app :channel (channel app))))
+                 (error "Publication destination changed. Review the registry and channel again."))
                (start app (format nil "Publish ~A" id)
                       (lambda () (send-desktop reg ch id digest paths))
                       (lambda (res)

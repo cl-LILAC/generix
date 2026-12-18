@@ -41,6 +41,7 @@
    (problem :initform nil :accessor problem-p)
    (verified :initform (make-hash-table :test 'equal) :reader verifications)
    (registries :initform nil :accessor registries)
+   (retry-registry :initform nil :accessor retry-registry)
    (channel :initform #+arm64 "desktop/aarch64" #-arm64 "desktop/x86_64" :accessor channel)
    (index :initform nil :accessor releases)
    (registry-status :initform nil :accessor registry-status)

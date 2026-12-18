@@ -135,7 +135,8 @@
                 (when (or world::*pending-job* (loading app)) (error "Wait for the current lookup."))
                 (if (registries app)
                     (setf (registries app) (append (rest (registries app)) (list (registry app)))
-                          (releases app) nil (registry-status app) nil (selection app) nil)
+                          (releases app) nil (registry-status app) nil (selection app) nil
+                          (pending-plan app) nil)
                     (read-in-background app :config "Epoch pinned registries" #'herb-registries))
                 (when (and (eq (epoch-view app) :herbarium) (registries app)) (fetch-index app))
                 (rebuild app))
