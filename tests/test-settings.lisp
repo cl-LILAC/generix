@@ -291,6 +291,11 @@ open(sys.argv[2], 'wb').write(png)"
                     (load-user-config startup) (config-write-blocked-p)
                     (not (auto-save-user-config)) (refused #'export-user-config)
                     (equal text (uiop:read-file-string file)))))
+      (let ((alias (merge-pathnames "./settings.lisp" (uiop:pathname-directory-pathname file))))
+        (check "A second spelling of the same settings destination stays protected"
+          (and (config-write-blocked-p alias)
+               (refused (lambda () (export-user-config alias)))
+               (equal original (uiop:read-file-string file)))))
       (generix.settings::write-studio-setting app :ui-font-mode
         (if (eq (setting-value :ui-font-mode) :mono) :sans :mono))
       (setf (settings-capture-target app) (list :global-wm #x40 #x79 'toggle-floating nil))

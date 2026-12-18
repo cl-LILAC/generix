@@ -47,9 +47,17 @@
 (defvar *incomplete-configs* (make-hash-table :test #'equal)
   "Paths whose last load failed. A partial registry cannot replace their unread forms.")
 
+(defun config-destination (path)
+  ;; Rename replaces this directory entry. Resolve the containing directory
+  ;; (including . and aliases), keeping the key stable if the file moves away.
+  (let* ((pn (merge-pathnames path))
+         (dir (ignore-errors (truename (uiop:pathname-directory-pathname pn)))))
+    (if dir (make-pathname :directory (pathname-directory dir) :defaults pn) pn)))
+
 (defun config-write-blocked-p (&optional (path (settings-default-config-path)))
   "True if PATH failed to load. Repair or move the file aside and reload that path to resume saving."
-  (gethash (merge-pathnames path) *incomplete-configs*))
+  (and (plusp (hash-table-count *incomplete-configs*))
+       (gethash (config-destination path) *incomplete-configs*)))
 
 (defun %sorted-keymap-entries (km)
   "Return a deterministic list of ((MODS . KEYSYM) . (CMD . ARG)) sorted by command name."
@@ -170,7 +178,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                                          :test #'equal)))
       ;; Record failure per destination. Loading config.lisp, a plugin or
       ;; an arbitrary file cannot release the guard on settings.lisp.
-      (let ((key (merge-pathnames file)))
+      (let ((key (config-destination file)))
         (handler-case
             (progn
               (when (probe-file file)
