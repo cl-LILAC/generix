@@ -15,8 +15,17 @@
   (:export #:reset-checks #:record-check #:run-check #:finish-checks #:with-checks
            #:check-count #:failure-count #:*failure-limit*
            #:write-rgba-png #:capture-session-png #:distinct-octet-count
-           #:with-temp-dir))
+           #:with-temp-dir #:settled-heap-bytes))
 (in-package #:generix.test-helpers)
+
+(defun settled-heap-bytes ()
+  "Read GET-BYTES-CONSED after charging this thread's unfinished regions.
+Use at both ends of an allocation test. An arena switch can otherwise
+attribute warmup to an idle step, or leave a small allocation uncounted.
+This is a process-wide counter. Finish background work before sampling."
+  (when (fboundp 'sb-vm::close-thread-alloc-region)
+    (sb-vm::close-thread-alloc-region))
+  (sb-ext:get-bytes-consed))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Checks. A failed check is counted and the suite goes on, so the summary

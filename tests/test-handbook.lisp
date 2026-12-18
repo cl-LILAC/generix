@@ -25,15 +25,6 @@
                        (+ (ui-x passage) (hb::span-x span) 2)
                        (+ (ui-y passage) (hb::span-y span) 2) 272 0)))
 
-(defun heap-counter ()
-  ;; GET-BYTES-CONSED need not include a partly filled allocation region.
-  ;; Settle the UI thread's regions on both sides of the sample so a later
-  ;; arena switch cannot charge warmup bytes to the loop, or hide a small
-  ;; allocation made inside it.
-  (when (fboundp 'sb-vm::close-thread-alloc-region)
-    (sb-vm::close-thread-alloc-region))
-  (sb-ext:get-bytes-consed))
-
 (defun idle-check (s win)
   (let* ((app (w:native-window-app win)) (root (ui-app-root app))
          (canvas (w:native-window-canvas win)) (theme (generix.theme:active-theme))
@@ -47,9 +38,9 @@
            (sb-ext:gc :full t)
            (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
            (dotimes (i 16) (ui-render root canvas theme root))
-           (let ((before (heap-counter)))
+           (let ((before (settled-heap-bytes)))
              (dotimes (i 60) (ui-render root canvas theme root))
-             (let ((bytes (- (heap-counter) before)))
+             (let ((bytes (- (settled-heap-bytes) before)))
                (record-check "60 warmed full reader paints allocate 0 B" (zerop bytes) bytes)))
            ;; As with Settings, warm after GC. GET-BYTES-CONSED also
            ;; charges finalizers that were still running when GC returned.
@@ -57,9 +48,9 @@
            (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
            (pump s 80 0)
            (let ((paints (ui-paint-count root)) (uploads (ui-upload-count root))
-                 (before (heap-counter)))
+                 (before (settled-heap-bytes)))
              (pump s 4096 0)
-             (let ((bytes (- (heap-counter) before)))
+             (let ((bytes (- (settled-heap-bytes) before)))
                (record-check "4096 idle steps allocate 0 B without paint or upload"
                              (and (zerop bytes) (= paints (ui-paint-count root))
                                   (= uploads (ui-upload-count root))) bytes))))

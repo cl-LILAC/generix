@@ -4,8 +4,10 @@
        (root (truename (merge-pathnames "../" this-dir))))
   (asdf:load-asd (merge-pathnames "generix.asd" root))
   (asdf:load-system :generix))
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.settings-test
+  (:import-from #:generix.test-helpers #:settled-heap-bytes)
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.windows
         #:generix.ui #:generix.apps #:generix.settings #:generix.session))
@@ -417,9 +419,9 @@ open(sys.argv[2], 'wb').write(png)"
            (zerop (loop repeat 60 sum (engine-tick engine)))))
   (let ((paints (ui-paint-count *root*)) (uploads (ui-upload-count *root*))
         (layouts (ui-layout-count *root*)))
-    (let ((before (sb-ext:get-bytes-consed)))
+    (let ((before (settled-heap-bytes)))
       (pump 4096 0)
-      (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+      (let ((bytes (- (settled-heap-bytes) before)))
         (check (format nil "4096 whole idle session steps with Settings open allocated ~D B" bytes)
                (and (zerop bytes) (= layouts (ui-layout-count *root*))
                     (= paints (ui-paint-count *root*)) (= uploads (ui-upload-count *root*))))))))
