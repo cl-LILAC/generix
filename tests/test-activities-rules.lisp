@@ -229,10 +229,71 @@
     (allocation-gate "Forced engine-tick" (lambda () (engine-tick eng :force-commit t)) eng 4096)
     (allocation-gate "Full idle session-step" (lambda () (pump s)) eng 0)))
 
+(defun check-layout-config ()
+  (with-temp-dir (dir "activity-layout-")
+    (let ((path (merge-pathnames "settings.lisp" dir)))
+      (let ((s (start-session)))
+        (unwind-protect
+             (let ((engine (session-engine s)))
+               (engine-set-activity engine :web)
+               (engine-set-layout-mode engine :tabbed)
+               (generix.settings:export-user-config path))
+          (destroy-desktop-session s)))
+      (let* ((s (start-session))
+             (engine (session-engine s))
+             (web (engine-find-activity engine :web))
+             (resident (window-entry (session-listener-win s)))
+             (id (surface-entry-id resident)))
+        (unwind-protect
+             (progn
+               (engine-move-surface-to-activity engine id :web)
+               (engine-set-activity engine :web)
+               (engine-set-layout-mode engine :floating)
+               (engine-set-activity engine :dev)
+               (let ((focus (engine-focused-surface-id engine)))
+                 (generix.settings:load-user-config path)
+                 (check "Export on WEB restores each layout on DEV without changing focus"
+                        (and (eq :dev (engine-active-activity engine))
+                             (eq :bsp (engine-layout-mode engine))
+                             (= focus (engine-focused-surface-id engine))
+                             (eq web (engine-find-activity engine :web))
+                             (eq :tabbed (activity-layout web))
+                             (not (surface-entry-floating-p resident)))))
+               (engine-set-activity engine :web)
+               (check "Switching to WEB installs the saved tabbed layout"
+                      (eq :tabbed (engine-layout-mode engine)))
+               (generix.tier1::apply-activity-config
+                engine '((:web :research :floating) (:dev :dev :monocle)))
+               (check "An active rename and layout change keep the resident with its descriptor"
+                      (and (eq web (engine-find-activity engine :research))
+                           (eq :research (engine-active-activity engine))
+                           (eq :research (surface-entry-activity resident))
+                           (eq :floating (engine-layout-mode engine))
+                           (surface-entry-floating-p resident)
+                           (eq :tabbed (activity-layout (engine-find-activity engine :dev)))))
+               (check "A malformed layout does not partially rename or reconfigure Activities"
+                      (and (signals-error-p
+                            (lambda ()
+                              (generix.tier1::apply-activity-config
+                               engine '((:web :web :bsp) (:dev :dev :bad)))))
+                           (eq :research (activity-name web))
+                           (eq :floating (engine-layout-mode engine))))
+               ;; Replaying the default :BSP before the per-Activity record would
+               ;; undo this placement even though the saved layout didn't change.
+               (engine-set-floating engine id t :x 73 :y 94 :width 390 :height 310)
+               (generix.settings:export-user-config path)
+               (generix.settings:load-user-config path)
+               (check "Restoring the same layout preserves a manually positioned window"
+                      (and (eq :floating (engine-layout-mode engine))
+                           (= 73 (surface-entry-float-x resident))
+                           (= 94 (surface-entry-float-y resident)))))
+          (destroy-desktop-session s))))))
+
 (defun run-tests ()
   (let ((generix.side2-ui:*side2-auto-connect* nil)
         (generix.session::*window-rules* nil))
     (uiop:with-temporary-file (:pathname snapshot :type "sexp")
+      (check-layout-config)
       (uiop:with-temporary-file (:stream out :pathname source :type "lisp")
         (write-line "(in-package :cl-user)" out)
         (finish-output out)

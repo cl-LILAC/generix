@@ -1847,7 +1847,7 @@ presentation pills into scrollback."
   (%mark-all-native-dirty session))
 
 (define-session-setting-handler :default-layout (session new-val)
-  (when (session-engine session)
+  (when (and (session-engine session) (not generix.settings::*restoring-activity-layouts*))
     (engine-set-layout-mode (session-engine session) new-val)
     (%mark-all-native-dirty session)))
 

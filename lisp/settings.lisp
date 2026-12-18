@@ -80,6 +80,10 @@
                          (symbol-name (cadr pair))
                          (format-key-chord (caar pair) (cdar pair)))))))
 
+(defvar *restoring-activity-layouts* nil
+  "A saved Activity list supplies each layout. Changing the default first
+would briefly rearrange the current Activity and reset its floating windows.")
+
 (defun export-user-config (&optional (path (settings-default-config-path)))
   "Atomically write live settings and :GLOBAL-WM keybind overrides as clean Common Lisp to PATH.
 Writes ONLY keybind deltas (unbinds/adds/rebinds vs defaults) so future Generix updates that add
@@ -95,29 +99,18 @@ Refuse to overwrite a file that did not load completely."
       (format out ";;; Replaced by Settings Studio. Put handwritten startup code in config.lisp.~%~%")
       (format out "(in-package #:generix.session)~%~%")
       (format out ";;; --- Live Desktop Settings ---~%")
-      (dolist (s (sort (copy-list (list-settings)) #'string< :key (lambda (d) (symbol-name (setting-name d)))))
-        (let ((sname (setting-name s)))
-          (format out "(setf (setting-value ~S :by :config) ~S)~%"
-                  sname (setting-value sname))))
       (let* ((session (and (boundp 'generix.session:*active-session*) generix.session:*active-session*))
-             (eng (and session (generix.session:session-engine session))))
-        (when eng
-          (format out "(when *active-session* (generix.tier1::apply-activity-config (session-engine *active-session*) '~S))~%"
-                  (generix.tier1::activity-config-records eng))))
-      (format out "~%;;; --- Active Workspace Layout ---~%")
-      (format out "(when (and (boundp '*active-session*) *active-session*)~%")
-      (format out "  (let ((eng (session-engine *active-session*)))~%")
-      (format out "    (when eng~%")
-      (format out "      (invoke-command 'switch-layout-mode ~S))))~%"
-              (let ((sess-pkg (find-package :generix.session)))
-                (or (when sess-pkg
-                      (let* ((sym (find-symbol "*ACTIVE-SESSION*" sess-pkg))
-                             (sess (and sym (boundp sym) (symbol-value sym)))
-                             (efn (find-symbol "SESSION-ENGINE" sess-pkg))
-                             (eng (and sess efn (fboundp efn) (funcall efn sess))))
-                        (when eng (engine-layout-mode eng))))
-                    (setting-value :default-layout)
-                    :bsp)))
+             (engine (and session (generix.session:session-engine session))))
+        (dolist (s (sort (copy-list (list-settings)) #'string< :key (lambda (d) (symbol-name (setting-name d)))))
+          (let ((name (setting-name s)))
+            (if (and engine (eq name :default-layout))
+                (format out "(let ((generix.settings::*restoring-activity-layouts* t))~%  (setf (setting-value ~S :by :config) ~S))~%"
+                        name (setting-value name))
+                (format out "(setf (setting-value ~S :by :config) ~S)~%" name (setting-value name)))))
+        (when engine
+          (format out "~%;;; --- Activity names and layouts ---~%")
+          (format out "(when (and *active-session* (session-engine *active-session*))~%  (generix.tier1::apply-activity-config (session-engine *active-session*) '~S))~%"
+                  (generix.tier1::activity-config-records engine))))
       (format out "~%;;; --- Global WM Keymap Overrides (:global-wm delta vs defaults) ---~%")
       (let ((km (find-keymap :global-wm)))
         (when km

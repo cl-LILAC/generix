@@ -1311,15 +1311,19 @@ Checks floating windows in descending Z-order first, then tiled windows."
         collect (list (activity-key a) (activity-name a) (activity-layout a))))
 
 (defun apply-activity-config (engine records)
-  "Merge saved names by stable key. Keep live residents, focus, and extra Activities."
+  "Restore saved names and layouts by stable key, retaining descriptors and focus."
   (let* ((existing (%activity-descriptors engine))
-         (entries (loop for (key name layout) in records
+         ;; Validate every layout before changing the first resident or descriptor.
+         (modes (loop for (nil nil mode) in records collect (normalize-layout-mode mode)))
+         (entries (loop for (key name) in records for mode in modes
                         collect (or (find key existing :key #'activity-key :test #'equal)
-                                    (make-instance 'activity-descriptor :config-key key :name name :layout (normalize-layout-mode layout)))))
+                                    (make-instance 'activity-descriptor :config-key key :name name :layout mode))))
          (registry (append existing (remove-if (lambda (a) (member a existing)) entries)))
          (changes (loop for a in entries for (nil name) in records
                         unless (eq name (activity-name a)) collect (cons (activity-name a) name)))
          (active (engine-active-activity engine)))
+    (unless (= (length records) (length (remove-duplicates records :key #'car :test #'equal)))
+      (error "Duplicate saved Activity key."))
     (when (or changes (/= (length existing) (length registry)))
       (let ((names (append (mapcar #'second records)
                            (loop for a in existing unless (member a entries) collect (activity-name a)))))
@@ -1331,7 +1335,17 @@ Checks floating windows in descending Z-order first, then tiled windows."
           (when change (setf (surface-entry-activity e) (cdr change)))))
       (loop for a in entries for (nil name) in records do (setf (slot-value a 'name) name))
       (setf (engine-active-activity engine) (or (cdr (assoc active changes)) active))
-      (%publish-activities engine registry))))
+      (%publish-activities engine registry))
+    ;; A settings reload must not switch Activities just to change hidden windows.
+    (loop for a in entries for mode in modes
+          for old = (activity-layout a)
+          unless (eq old mode)
+            do (if (eq (activity-name a) (engine-active-activity engine))
+                   (engine-set-layout-mode engine mode)
+                   (progn
+                     (setf (slot-value a 'layout) mode)
+                     (%apply-resident-layout engine (activity-name a) old mode))))
+    (engine-mark-dirty engine)))
 
 (defun engine-create-activity (engine name &key (layout (engine-layout-mode engine)))
   (check-type name keyword)
@@ -1596,6 +1610,20 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (setf (engine-layout-mode engine) mode)
     (update-guarded-hook (engine-layout-hook engine) hook)))
 
+(defun %apply-resident-layout (engine name previous mode)
+  "Apply a transition into or out of the floating layout to one Activity."
+  (when (or (eq mode :floating) (eq previous :floating))
+    (dolist (entry (engine-list-all-active-surfaces engine))
+      (when (eq (surface-entry-activity entry) name)
+        (cond ((eq mode :floating)
+               (unless (surface-entry-floating-p entry)
+                 (%spawn-floated-entry engine (surface-entry-id entry))))
+              ((and (surface-entry-floating-p entry)
+                    (not (%modal-app-id-p (surface-entry-app-id entry))))
+               (remf (surface-entry-ext entry) :before-maximize)
+               (remf (surface-entry-ext entry) :maximized)
+               (setf (surface-entry-floating-p entry) nil)))))))
+
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook among :BSP, :TABBED and :FLOATING.
 Explicitly reselecting BSP packs automatic tiles in surface order. Trees edited
@@ -1605,18 +1633,7 @@ with the BSP manipulation commands retain their splits across layout changes."
          (*repack-automatic-bsp* (and (eq prev :bsp) (eq mode :bsp))))
     (%install-layout-hook engine mode)
     (setf (slot-value (%ensure-activity engine (engine-active-activity engine)) 'layout) mode)
-    (cond
-      ((eq mode :floating)
-       (dolist (entry (engine-list-active-surfaces engine))
-         (unless (surface-entry-floating-p entry)
-           (%spawn-floated-entry engine (surface-entry-id entry)))))
-      ((and (eq prev :floating) (not (eq mode :floating)))
-       (dolist (entry (engine-list-active-surfaces engine))
-         (when (and (surface-entry-floating-p entry)
-                    (not (%modal-app-id-p (surface-entry-app-id entry))))
-           (remf (surface-entry-ext entry) :before-maximize)
-           (remf (surface-entry-ext entry) :maximized)
-           (setf (surface-entry-floating-p entry) nil)))))
+    (%apply-resident-layout engine (engine-active-activity engine) prev mode)
     (engine-reconfigure-surfaces engine)
     mode))
 
