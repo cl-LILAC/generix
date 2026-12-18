@@ -81,18 +81,28 @@
   (unless (stringp (json-field p "id")) (error "Provider has no ID"))
   (dolist (k '("quota_captured_at" "captured_at"))
     (let ((v (json-field p k))) (unless (or (null v) (realp v)) (error "Invalid ~A" k))))
-  (loop for b across (generix.json:json-records p "items") do
-    (unless (and (stringp (json-field b "key")) (stringp (json-field b "label"))
+  ;; Mirror the provider-local bucket cache before any live records change.
+  (loop with keys = (make-hash-table :test #'equal)
+        for b across (generix.json:json-records p "items")
+        for key = (json-field b "key") do
+    (unless (and (stringp key) (stringp (json-field b "label"))
                  (or (null (json-field b "display_value")) (stringp (json-field b "display_value")))
                  (member (json-field b "kind") '("percent" "credits") :test #'equal))
       (error "Invalid quota item"))
+    (when (gethash key keys) (error "Duplicate quota item key"))
+    (setf (gethash key keys) t)
     (dolist (k '("raw_remaining_pct" "remaining_pct" "resets_at"))
       (let ((v (json-field b k))) (unless (or (null v) (realp v)) (error "Invalid ~A" k))))))
 
 (defun install-snapshot (snapshot)
   (unless (eql 1 (json-field snapshot "schema_version")) (error "Unsupported quota schema"))
   (let ((entries (generix.json:json-records snapshot "providers")))
-    (map nil #'validate-provider entries)
+    (loop with ids = (make-hash-table :test #'equal)
+          for entry across entries
+          for id = (json-field entry "id") do
+      (validate-provider entry)
+      (when (gethash id ids) (error "Duplicate quota provider ID"))
+      (setf (gethash id ids) t))
     (dolist (p *providers*)
       (let ((data (find (quota-id p) entries :test #'equal :key (lambda (e) (json-field e "id")))))
         (setf (captured p) (or (json-field data "quota_captured_at") (json-field data "captured_at"))
