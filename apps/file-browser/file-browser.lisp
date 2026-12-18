@@ -131,13 +131,13 @@
                 (list (ui-lbl "Press Enter to open in CHROMA Studio"
                               :font :mono-small :color-role :muted :shrink-p t)))))))
 
-(defun copy-path-to-clipboard (path)
-  (let ((s generix.session:*active-session*))
-    (when (and s path)
-      (ignore-errors
-        (generix.hal:backend-clipboard-set (generix.session:session-backend s)
-                                           (sb-ext:native-namestring path)))
-      t)))
+(defun copy-path-to-clipboard (path &optional status)
+  (let* ((s generix.session:*active-session*)
+         (text (and path (ignore-errors (sb-ext:native-namestring path))))
+         (copied (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
+    (when status
+      (setf (ui-label-text status) (if copied (format nil "Copied ~A" text) "Path copy failed")))
+    copied))
 
 (defun send-entry-to-agent (entry status-lbl)
   (when entry
@@ -678,10 +678,8 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                             (entry-btn "Copy Path"
                                        (lambda (n)
                                          (declare (ignore n))
-                                         (copy-path-to-clipboard (entry-path entry))
-                                         (ui-play-sound :click)
-                                         (setf (ui-label-text (status-label app))
-                                               (format nil "Copied ~A" (sb-ext:native-namestring (entry-path entry)))))
+                                         (copy-path-to-clipboard (entry-path entry) (status-label app))
+                                         (ui-play-sound :click))
                                        entry :hint "Copy full path to clipboard (y)")
                             (entry-btn "Agent"
                                        (lambda (n)
@@ -1045,7 +1043,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (#x72 (refresh-directory app) (ui-play-sound :click) (return-from generix.windows:app-handle-key t))
           (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
           (#x79 (when (browser-selection app)
-                  (copy-path-to-clipboard (entry-path (browser-selection app)))
+                  (copy-path-to-clipboard (entry-path (browser-selection app)) (status-label app))
                   (ui-play-sound :click))
            (return-from generix.windows:app-handle-key t))
           (#x69 (when (browser-selection app)

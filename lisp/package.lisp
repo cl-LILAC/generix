@@ -245,6 +245,7 @@
    #:backend-commit-count
    #:backend-fbuf-off-ops
    #:backend-clipboard-set
+   #:copy-clipboard-text
    #:backend-clipboard-get
    #:backend-clipboard-set-data
    #:backend-clipboard-get-data

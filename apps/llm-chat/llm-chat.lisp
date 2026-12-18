@@ -79,10 +79,8 @@
     obj))
 
 (defun %copy-text-to-clipboard (text)
-  (when (and (stringp text) session:*active-session* (session:session-backend session:*active-session*))
-    (ignore-errors
-      (generix.hal:backend-clipboard-set (session:session-backend session:*active-session*) text))
-    t))
+  (let ((s session:*active-session*))
+    (generix.hal:copy-clipboard-text (and s (session:session-backend s)) text)))
 
 (defun %paint-card-surface (canvas theme x y w h bg border)
   "Paint a Motif bevel or Chroma Lithograph crisp card surface (0 B)."
@@ -1184,8 +1182,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                   (llm-app-eval-code-block app code)))))
     (:code-workbench (llm-app-open-code-block app payload))
     (:code-copy
-     (%copy-text-to-clipboard (code-block-code payload))
-     (%llm-set-status app "Copied code block to clipboard")
+     (%llm-set-status app (if (%copy-text-to-clipboard (code-block-code payload))
+                              "Copied code block to clipboard"
+                              "Code block copy failed"))
      (ui-play-sound :click))
     (:turn-fork (llm-app-fork-conversation app msg-index))
     (:turn-speak (llm-app-speak-message app payload))

@@ -2414,10 +2414,10 @@ worker has taken it."
 
 (defun %yank-text (app eng text &optional (label "selection"))
   (setf (editor-yank-register app) text)
-  (when (and eng (engine-backend eng))
-    (backend-clipboard-set (engine-backend eng) text))
-  (setf (editor-status-message app)
-        (format nil "Yanked ~D chars (~A) -> Wayland clipboard" (length text) label))
+  (let ((copied (copy-clipboard-text (and eng (engine-backend eng)) text)))
+    (setf (editor-status-message app)
+          (format nil "Yanked ~D chars (~A) ~A" (length text) label
+                  (if copied "-> clipboard" "to register only — clipboard copy failed"))))
   text)
 
 (defun %paste-text (app eng &key before-p insert-p)

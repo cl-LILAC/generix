@@ -129,11 +129,8 @@
 (defun copy-action (reader text &optional (label "Copy example"))
   (ui-btn label
           (lambda ()
-            (let* ((s generix.session:*active-session*)
-                   (backend (and s (generix.tier1:engine-backend (generix.session:session-engine s))))
-                   (result (and backend (ignore-errors (generix.hal:backend-clipboard-set backend text)))))
-              (if (or (eq result t) (equal result text)
-                      (eql result (length (sb-ext:string-to-octets text :external-format :utf-8))))
+            (let ((s generix.session:*active-session*))
+              (if (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)
                   (message reader "Copied to the clipboard" :ok)
                   (message reader "Clipboard copy failed. The example is still here." :warn))))
           :id :reader-copy :hint "Copy the original text without running it"))

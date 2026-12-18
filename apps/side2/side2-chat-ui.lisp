@@ -228,10 +228,7 @@
                          (symbol-value 'generix.session:*active-session*)))
            (eng (and session (fboundp 'generix.session:session-engine)
                      (ignore-errors (funcall 'generix.session:session-engine session)))))
-      (when (and eng (generix.tier1:engine-backend eng))
-        (ignore-errors
-          (generix.hal:backend-clipboard-set (generix.tier1:engine-backend eng) text))
-        t))))
+      (generix.hal:copy-clipboard-text (and eng (generix.tier1:engine-backend eng)) text))))
 
 (defun %chat-open-file (path line col)
   (when *side2-open-file-fn*
@@ -893,8 +890,8 @@ fetches it asynchronously from DAEMON and updates the widget in place."
             (make-instance 'ui-button :label "COPY" :font :ui-small
                            :action (lambda (node)
                                      (declare (ignore node))
-                                     (%chat-copy-to-clipboard raw-str)
-                                     (set-text copy-btn "COPIED"))))
+                                     (set-text copy-btn (if (%chat-copy-to-clipboard raw-str)
+                                                            "COPIED" "COPY FAILED")))))
       (make-instance 'chat-code-block
                      :lang lang :raw-code raw-str
                      :children
@@ -3145,8 +3142,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          t)
         ;; Ctrl+X -> cut selection
         ((and ctrl (member ks '(#x78 #x58)))
-         (when (/= pos anc)
-           (%chat-copy-to-clipboard (subseq s (min pos anc) (max pos anc)))
+         (when (and (/= pos anc) (%chat-copy-to-clipboard (subseq s (min pos anc) (max pos anc))))
            (generix.ui::text-replace n ""))
          t)
         ;; Ctrl+V -> paste (preserving newlines!)

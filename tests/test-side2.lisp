@@ -482,6 +482,12 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
               (aref buf (+ off 3)) a)))))
 
 (defun chat-rendering-tests ()
+  (let ((input (make-instance 'mc:chat-composer-input :value "Draft"))
+        (*active-session* nil))
+    (ui-text-set-caret input 5 t)
+    (ui-handle-key input 0 #x78 4 1)
+    (check "Cut without a clipboard preserves the selected draft"
+      (equal "Draft" (ui-value input))))
   (let* ((small-png (generix.image:encode-rgba-png (%make-test-rgba 24 16 40 200 120 255) 24 16))
          (small-b64 (cl-side2:base64-encode small-png))
          (wide-png (generix.image:encode-rgba-png (%make-test-rgba 880 440 20 120 240 200) 880 440))
