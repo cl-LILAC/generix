@@ -49,6 +49,47 @@
              (progn (table-move-selection nav-tbl 1) (eq :three (ui-value nav-tbl)))
              (progn (table-move-selection nav-tbl -1) (eq :two (ui-value nav-tbl))))))))
 
+(defun cpu-interval-tests ()
+  ;; Supply the same rows as parse-proc-stat without touching procfs or sleeping.
+  (let ((tel (am:make-host-telemetry)))
+    (flet ((sample (total idle &optional ticks (start 1))
+             (let ((rows (when total
+                           (cons (list "cpu" total idle 0)
+                                 (loop for i below 4
+                                       collect (list (format nil "cpu~D" i)
+                                                     (floor total 4) (floor idle 4) 0)))))
+                   (proc (when ticks
+                           (make-instance 'am:os-process :pid 41 :start start
+                                          :total-ticks ticks :delta-cpu 999d0))))
+               (am::sample-cpu-telemetry tel rows (when proc (list proc)))
+               (when proc (am:process-delta-cpu proc)))))
+      (check "First process survey has no delta"
+        (null (sample 1000 500 10)))
+      (let ((baseline (am::telemetry-prev-proc-ticks tel)))
+        (sample 1200 600)
+        (sample 1300 680)
+        (check "Host-only samples update CPU without replacing the process table"
+          (and (eq baseline (am::telemetry-prev-proc-ticks tel))
+               (= 20 (am:telemetry-cpu-pct tel)))))
+      ;; 4 cores x 50 ticks / 400 total = 50%. Using the last 100 gives 200%.
+      (check "Returning to Processes uses the entire survey interval"
+        (and (= 50d0 (sample 1400 720 60))
+             (= 60 (am:telemetry-cpu-pct tel))))
+      (check "Next survey advances the pair and allows multithreaded CPU"
+        (= 200d0 (sample 1500 760 110)))
+      (check "PID reuse starts a new baseline"
+        (and (null (sample 1600 800 120 2))
+             (= 40d0 (sample 1700 840 130 2))))
+      (sample 20 4)
+      (check "A host-only counter reset invalidates the old interval even after catch-up"
+        (and (null (sample 1800 900 140 2))
+             (= 80d0 (sample 1900 950 160 2))))
+      (check "Missing aggregate and zero elapsed ticks suppress stale percentages"
+        (and (null (sample nil nil 170 2))
+             (null (sample 2000 1000 180 2))
+             (null (sample 2000 1000 180 2))
+             (= 40d0 (sample 2100 1050 190 2)))))))
+
 (defun telemetry-and-filter-tests ()
   (let* ((self-pid (sb-posix:getpid))
          (self (am:read-process self-pid)))
@@ -199,6 +240,7 @@
 (ensure-directories-exist "build/")
 (with-checks ("Activity Monitor v2")
   (toolkit-widget-tests)
+  (cpu-interval-tests)
   (telemetry-and-filter-tests)
   (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
     (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
