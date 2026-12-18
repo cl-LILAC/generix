@@ -3,12 +3,13 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system "generix/core")
+(asdf:load-system "generix/epoch")
 (load "tests/test-helpers.lisp")
 
 (defpackage #:generix.world-workbench-tests
   (:use #:cl #:generix.test-helpers #:generix.protocol #:generix.session #:generix.ui)
   (:local-nicknames (#:wb #:generix.workbench) (#:ed #:generix.editor)
-                    (#:world #:generix.world) (#:settings #:generix.settings)))
+                    (#:world #:generix.world) (#:ep #:generix.epoch) (#:settings #:generix.settings)))
 (in-package #:generix.world-workbench-tests)
 
 (defvar *startup-count* 0)
@@ -26,17 +27,25 @@
 (defun pump (&optional (count 1))
   (dotimes (i count) (session-step *session* :timeout-ms (if *capture* 16 0))))
 
+(defun epoch-app ()
+  (and ep::*epoch-window* (generix.windows:native-window-app ep::*epoch-window*)))
+
+(defun epoch-widget (id)
+  (or (ui-find-node (ui-app-root (epoch-app)) id)
+      (error "Missing Epoch control ~A. ~A" id (ep::message (epoch-app)))))
+
 (defun wait-for-job ()
   (loop with deadline = (+ (get-internal-real-time) (* 8 internal-time-units-per-second))
         do (pump)
-        until (and (not world::*pending-job*) (not (wb::active-job *app*)))
+        until (and (not world::*pending-job*) (not (wb::active-job *app*))
+                   (not (and (epoch-app) (or (ep::loading (epoch-app)) (ep::pending-local (epoch-app))))))
         when (> (get-internal-real-time) deadline)
           do (error "Operation timed out. ~A" world::*world-message*)
         do (sleep 0.005))
   (pump 2))
 
 (defun activate (name)
-  (generix.ui::activate (wb::widget *app* name))
+  (generix.ui::activate (epoch-widget name))
   (wait-for-job))
 
 (defun buffer () (wb:code-buffer (wb:workbench-code *app*)))
@@ -76,16 +85,18 @@
   (run-check "The editor refuses to write an original, even if writable in this fixture"
     (handler-case (progn (ed:buffer-save (buffer)) nil) (error () t)))
   (world:open-workbench-world *app*)
-  (pump 2)
-  (run-check "A packaged desktop has a working World pane"
-    (and (eq :world (wb:workbench-mode *app*))
-         (plusp (ui-w (wb::widget *app* :world-record)))
+  (wait-for-job)
+  (run-check "Workbench hands management off to an independent Epoch window"
+    (and (not (eq :world (wb:workbench-mode *app*)))
+         (eq :map (ep:epoch-view (epoch-app)))
+         (plusp (ui-w (epoch-widget :world-fork)))
          (not (wb::extension-error-p *app*))))
   (let ((alias (world::world-directory)))
     (ensure-directories-exist (uiop:pathname-parent-directory-pathname alias))
     (sb-posix:symlink (namestring work) (string-right-trim "/" (namestring alias))))
   (unless (zerop (sb-posix:geteuid))
     (activate :world-fork)
+    (activate :apply)
     (run-check "Fork uses a literal current-generation argument"
       (search "world fork --id gen-001" (uiop:read-file-string (merge-pathnames "calls" dir)))))
   (run-check "The same M-. target becomes editable without restarting"
@@ -138,10 +149,11 @@
     (wait-for-job)
     (world:open-workbench-world *app*)
     (pump 2)
+    (activate :map-fork)
     (activate :world-review)
     (run-check "A LIVE REPL definition has a visible review and remains off disk"
       (and world::*pending-review* (not (probe-file journal))
-           (ui-visible-p (wb::widget *app* :world-preview))))
+           (ui-visible-p (epoch-widget :world-preview))))
     (when *capture*
       (generix.notifications:dismiss-notification :all)
       (pump 8)
@@ -181,17 +193,21 @@
         (run-check "Save As can create and revisit a new file in the working tree"
           (equal "updated" (uiop:read-file-string file))))))
   (world:open-workbench-world *app*)
+  (activate :map-fork)
   (activate :world-save)
+  (activate :apply)
   (run-check "Save completes asynchronously and supplies an explicit trial ID"
     (and (equal world::*saved-id* "gen-002")
-         (equal "gen-002" (ui-value (wb::widget *app* :world-id)))))
+         (equal "gen-002" (ep::shown (epoch-app)))))
   (activate :world-trial)
   (run-check "First trial action only requests confirmation"
     (not (search "world trial" (uiop:read-file-string (merge-pathnames "calls" dir)))))
-  (activate :world-trial)
+  (activate :apply)
   (activate :world-confirm)
+  (activate :apply)
+  (ep::show-page (epoch-app) :local :desktop "gen-001")
   (activate :world-rollback)
-  (activate :world-rollback)
+  (activate :apply)
   (run-check "Trial, confirmation and rollback have distinct literal argv"
     (let ((calls (uiop:read-file-string (merge-pathnames "calls" dir))))
       (and (search "world trial gen-002" calls)
@@ -200,11 +216,11 @@
   (run-check "Option-like, traversal and shell arguments cannot become generation IDs"
     (every (lambda (id) (not (world:world-trial id))) '("--help" "../../bad" ";touch BAD")))
   (generix.notifications:dismiss-notification :all)
-  (pump 5)
+  (pump 16)
   (let ((before (sb-ext:get-bytes-consed)))
     (dotimes (i 4096)
       (world:poll-world-jobs *session*)
-      (world::poll-world-view *app*))
+      (ep:poll-epoch *session*))
     (run-check "Idle World and job polls are allocation-free" (= before (sb-ext:get-bytes-consed)))))
 
 (with-checks ("World Workbench and reload")
@@ -230,12 +246,28 @@
       (sb-posix:setenv "XDG_CONFIG_HOME" (namestring dir) 1)
       (sb-posix:setenv "XDG_DATA_HOME" (namestring dir) 1)
       (setf world::*ctl-program* (namestring (merge-pathnames "test-ctl" dir)))
+      (put (merge-pathnames "offline.sock" dir) "")
       (put world::*ctl-program* "#!/bin/sh
-printf '%s\\n' \"$*\" >> \"$XDG_DATA_HOME/calls\"
+cd \"$XDG_DATA_HOME\" || exit 1
+printf '%s\\n' \"$*\" >> calls
+if [ \"$1\" = gen ]; then echo '()'; exit; fi
+status='(:running \"gen-001\" :active \"gen-001\" :known-good \"gen-001\")'
+if [ -e trial ]; then status='(:running \"gen-002\" :active \"gen-002\" :trial \"gen-002\" :known-good \"gen-001\" :ready-p t)'; fi
+if [ -e confirmed ]; then status='(:running \"gen-002\" :active \"gen-002\" :known-good \"gen-002\" :previous-good \"gen-001\")'; fi
 case \"$2\" in
-  fork) echo \"$XDG_DATA_HOME/fork/\" ;;
-  save) echo gen-002 ;;
-  *) echo OK ;;
+  inventory)
+    forks=
+    child=
+    if [ -e forked ]; then forks=\"(:id \\\"gen-001\\\" :path \\\"$PWD/fork/\\\")\"; fi
+    if [ -e saved ]; then child='(:id \"gen-002\" :metadata (:parent \"gen-001\"))'; fi
+    echo \"(:status $status :desktops ((:id \\\"gen-001\\\") $child) :forks ($forks))\" ;;
+  status) echo \"$status\" ;;
+  fork) touch forked; echo \"(:id \\\"gen-001\\\" :path \\\"$PWD/fork/\\\")\" ;;
+  save) touch saved; echo '(:id \"gen-002\")' ;;
+  trial) touch trial; echo '(:trial \"gen-002\")' ;;
+  confirm) touch confirmed; echo '(:confirmed t)' ;;
+  rollback) echo '(:active \"gen-001\")' ;;
+  *) exit 64 ;;
 esac
 ")
       (sb-posix:chmod world::*ctl-program* #o700)

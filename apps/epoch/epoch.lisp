@@ -1,0 +1,161 @@
+;;;; The lifetime of a window is shorter than the lifetime of a job. Session
+;;;; pollers own completions and readiness checks even while Epoch is closed.
+(in-package #:generix.epoch)
+
+(defun trial-banner (app)
+  (let ((trial (ledger app :trial)) (os (os-selection app :trial-p)))
+    (when (or trial os)
+      (ui-row :padding 1 :gap 6
+        (when trial
+          (action app :trial-banner
+                  (format nil "Desktop trial   ~A    •    Fallback   ~A" trial (or (ledger app :known-good) "—"))
+                  (lambda () (show-page app :local :desktop trial)) :weight 1))
+        (when os
+          (action app :os-banner
+                  (format nil "OS trial   ~A    •    Fallback   ~A" os (or (os-selection app :known-good-p) "—"))
+                  (lambda () (show-page app :os :boot os)) :weight 1))))))
+
+(defun browser (app)
+  (ecase (epoch-view app)
+    (:map (map-page app))
+    (:local (local-page app))
+    (:herbarium (registry-page app))
+    (:os (os-page app))
+    (:transfer (transfer-page app))
+    (:activity (history-page app))))
+
+(defun refresh-view (app)
+  (if (eq :herbarium (epoch-view app))
+      (fetch-index app :reload t)
+      (epoch-refresh app))
+  (rebuild app))
+
+(defun footer (app)
+  (let ((text (message app)))
+    (ui-status-bar :padding 3 :gap 6
+      (ui-lbl (cond (world::*pending-job* "WORKING") ((loading app) "READING")
+                    ((problem-p app) "ERROR") (t "EPOCH"))
+              :color-role (if (problem-p app) :err :accent) :font :mono-small)
+      (ui-lbl text :tooltip text :font :mono-small :color-role (when (problem-p app) :err)
+              :shrink-p t :weight 1)
+      (action app :refresh "Refresh" (lambda () (refresh-view app))
+              :enabled (not (or world::*pending-job* (loading app))))
+      (action app :details "Details" (lambda () (show-page app :activity)))
+      (action app :help "?" (lambda () (toggle-guide app)) :hint "Keyboard shortcuts and guide"
+              :enabled (not (or *active-approval* (pending-plan app)))))))
+
+(defun rebuild (app)
+  (unless (closed-p app)
+    (let* ((root (ui-app-root app))
+           (page (epoch-view app)) (focus (ui-focused-node root))
+           (same (eq (last-browser app) page))
+           (selected (list page (selection app) (pending-plan app) *active-approval*))
+           (same-detail (equal (last-inspector app) selected))
+           (browser (ui-scroll (browser app) :id :browser :shrink-p t :auto-hide-p t))
+           (details (ui-scroll (inspector app) :id :inspector :shrink-p t :auto-hide-p t)))
+      (flet ((keep-offset (scroll)
+               (let ((old (ui-find-node root (ui-id scroll))))
+                 (when old (setf (ui-scroll-y scroll) (ui-scroll-y old))))))
+        (when same (keep-offset browser))
+        (when same-detail (keep-offset details)))
+      (setf (last-browser app) page (last-inspector app) selected)
+      (ui-rebuild-children root
+        (list
+         (ui-col :padding 6 :gap 5 :weight 1
+           (status-row app)
+           (tabs app)
+           (trial-banner app)
+           (make-instance 'columns
+             :children
+             (list
+               (ui-col :gap 3 :padding 0
+                 (ui-row :padding 0
+                   (ui-lbl (cdr (assoc page +pages+)) :font '(:ui-bold . 17) :shrink-p t :weight 1)
+                   (ui-lbl (case page (:map "Select an object to inspect") (:herbarium "Signed releases")
+                                       (:transfer "Choose what travels") (:os "System-wide") (t ""))
+                           :font :ui :color-role :muted :align :right :shrink-p t :weight 1))
+                 browser)
+               (ui-col :gap 3 :padding 0
+                 (ui-row :padding 0
+                   (ui-lbl "Inspector" :font '(:ui-bold . 17) :shrink-p t :weight 1)
+                   (ui-lbl (cond ((pending-plan app) "Review") (*active-approval* "System approval")
+                                 (t "Selected object")) :font :ui :color-role :muted :align :right))
+                 details)))
+           (footer app))))
+      (ui-repair-root root)
+      (when (and same focus (ui-id focus) (typep focus 'ui-text-input))
+        (let ((new (ui-find-node root (ui-id focus))))
+          (when new (ui-focus root new))))
+      (ui-invalidate root :layout t)))
+  app)
+
+(defmethod initialize-instance :after ((app epoch-app) &key)
+  (setf (seen app) world::*world-revision* (seen-entry app) world::*latest-definition*)
+  (when (snapshot app)
+    (install-inventory app (snapshot app))
+    (feedback app (or (data app :notice) "Select an object to inspect it.")))
+  (when world::*pending-job* (feedback app world::*world-message*))
+  (world:install-world-tools)
+  (session:register-session-poller :epoch 'poll-epoch)
+  (rebuild app)
+  (pushnew app *apps*)
+  (epoch-refresh app))
+
+(defmethod win:app-window-closing :after ((app epoch-app) window)
+  (setf (closed-p app) t *apps* (remove app *apps*))
+  (when (eq window *epoch-window*) (setf *epoch-window* nil)))
+
+(defmethod win:app-handle-key ((app epoch-app) window engine code sym mods state)
+  (let* ((root (ui-app-root app)) (text (typep (ui-focused-node root) 'ui-text-input)))
+    (when (and (= state 1) (zerop (logand mods #x4c)))
+      (cond ((= sym #xff1b)
+             (cond ((pending-plan app) (setf (pending-plan app) nil) (rebuild app))
+                   ((eq (first (selection app)) :help) (toggle-guide app))
+                   (text (ui-focus root nil))
+                   (t (return-from win:app-handle-key (call-next-method))))
+             (return-from win:app-handle-key t))
+            (text (return-from win:app-handle-key (call-next-method)))
+            ((= sym #x3f) (toggle-guide app) (return-from win:app-handle-key t))
+            ((<= #x31 sym #x36)
+             (guarded app (lambda () (show-page app (car (nth (- sym #x31) +pages+)))))
+             (return-from win:app-handle-key t))
+            ((member sym '(#x72 #x52))
+             (guarded app (lambda () (refresh-view app)))
+             (return-from win:app-handle-key t))))
+    (call-next-method)))
+
+(define-application epoch (:title "Generix Epoch" :default-activity :ops)
+  "Inspect, save and try desktop generations, browse signed releases and manage OS recovery."
+  (make-instance 'epoch-app))
+
+(defun open-epoch (&key (view :map) backend service)
+  "Open or focus Generix Epoch on VIEW. Retain SERVICE as the diagnostic context."
+  (let ((s (and (boundp 'session:*active-session*) session:*active-session*)))
+    (when s
+      (let ((win *epoch-window*))
+        (unless (and win (win:native-window-live-p win)
+                     (member win (session:session-native-windows s)))
+          (let ((*initial-backend* backend))
+            (setf win (win:launch-application 'epoch (session:session-engine s))
+                  *epoch-window* win)
+            (push win (session:session-native-windows s))))
+        (let ((app (win:native-window-app win)))
+          (setf (service-context app) service)
+          (when (and backend (not (eq backend (provider app))))
+            (setf (provider app) backend (snapshot app) nil (loading app) nil)
+            (epoch-refresh app))
+          (if (eq view :review)
+              (show-page app :map :review)
+              (show-page app view))
+          (when (and service (snapshot app))
+            (install-inventory app (snapshot app))
+            (rebuild app)))
+        (invoke-command 'focus-window (win:window-entry win))
+        win))))
+
+(setf world::*epoch-opener* #'open-epoch)
+
+(define-command generix.front-panel::open-epoch ((object presentation-object)) ()
+  "Open Generix Epoch to manage desktops, OS recovery and transfers."
+  (declare (ignore object))
+  (open-epoch))

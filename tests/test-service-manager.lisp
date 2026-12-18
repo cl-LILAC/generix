@@ -11,7 +11,7 @@
 (defpackage #:generix.service-manager-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
         #:generix.tier1 #:generix.hal #:generix.test-helpers)
-  (:local-nicknames (#:sm #:generix.service-manager)
+  (:local-nicknames (#:sm #:generix.service-manager) (#:ep #:generix.epoch)
                     (#:ag #:generix.agentic)
                     (#:async #:generix.async)
                     (#:icons #:generix.icons)
@@ -376,7 +376,7 @@
          (win (sm:open-service-manager :backend mock :backend-choice :mock))
          (app (and win (native-window-app win))))
     (pump s 6)
-    (check "Service Manager window opens live with Core Desktop services, failed syncthing, logs, fault & generations"
+    (check "Service Manager window opens live with Core Desktop services, failed syncthing, logs, fault and Epoch handoff"
       (and win (native-window-live-p win)
            (typep app 'sm:service-manager-app)
            (eq :services (sm:svc-app-tab app))
@@ -385,7 +385,7 @@
            (find "syncthing" (sm:svc-app-filtered-services app) :key #'sm:service-name :test #'string=)
            (not (find "sshd" (sm:svc-app-filtered-services app) :key #'sm:service-name :test #'string=))
            (= 1 (length (sm:svc-app-faults app)))
-           (= 3 (length (sm:svc-app-generations app)))))
+           (ui-find-node (ui-app-root app) :svc-epoch)))
 
     ;; Select lisp-de (or syncthing) for rich demo screenshot with logs
     (let ((st (find "syncthing" (sm:svc-app-filtered-services app) :key #'sm:service-name :test #'string=)))
@@ -449,21 +449,34 @@
         (and (null (sm:svc-app-faults app))
              st-now (eq :running (sm:service-state st-now)))))
 
-    ;; Tab 3: Generations -> Rollback then Confirm Healthy
-    (app-handle-key app win eng 0 #x33 0 1) ; '3'
-    (pump s 2)
-    (check "Key '3' switches to Generations tab showing 3 lilac-init generations"
-      (and (eq :generations (sm:svc-app-tab app))
-           (= 3 (length (sm:svc-app-generations app)))))
-    (sm:svc-app-generation-action app :rollback)
-    (pump s 2)
-    (let ((g2 (find "gen-2026-12-14-02" (sm:svc-app-generations app) :key #'sm:generation-id :test #'string=))
-          (g3 (find "gen-2026-12-16-03" (sm:svc-app-generations app) :key #'sm:generation-id :test #'string=)))
-      (sm:svc-app-generation-action app :activate g3)
-      (sm:svc-app-generation-action app :confirm g3)
-      (pump s 2)
-      (check "Generation Rollback, Activate Trial, and Confirm Healthy update slot state cleanly"
-        (and g2 (sm:generation-active-p g3) (sm:generation-known-good-p g3))))
+    ;; The old shortcut is a one-way handoff. The diagnostic context stays put.
+    (let ((tab (sm:svc-app-tab app)))
+      (app-handle-key app win eng 0 #x33 0 1)
+      (let* ((ew ep::*epoch-window*) (ep (native-window-app ew)))
+        (labels ((rows () (ep::data ep :slots))
+                 (settle ()
+                   (loop repeat 200 do (pump s 2)
+                         until (not (or generix.world::*pending-job* (ep::loading ep) (ep::pending-local ep)))
+                         finally (assert (null (ep::loading ep))))
+                   (when (ep::problem-p ep) (error "~A" (ep::message ep))))
+                 (action (op row)
+                   (ep::slot-action ep row op)
+                   (ep::accept-plan ep (ep::pending-plan ep))
+                   (settle))
+                 (third-gen () (ep::by-id "gen-2026-12-16-03" (rows))))
+          (settle)
+          (check "Key 3 opens the independent Epoch Local view with all three service generations"
+            (and (eq tab (sm:svc-app-tab app)) (eq :local (ep:epoch-view ep)) (= 3 (length (rows)))))
+          (action :rollback (find-if (lambda (row) (getf row :active-p)) (rows)))
+          (action :activate (third-gen))
+          (check "Generation trial updates the selected supervisor slot" (getf (third-gen) :trial-p))
+          (action :confirm (third-gen))
+          (check "Confirm Healthy marks the trial as known good"
+            (and (getf (third-gen) :active-p) (getf (third-gen) :known-good-p)
+                 (not (getf (third-gen) :trial-p))))
+          (invoke-command 'close-window (window-entry ew))
+          (generix.notifications:dismiss-notification :all)
+          (pump s 3))))
 
     ;; 2-Step Safe Power Confirmation Guard (NEVER invokes real reboot!)
     (sm:svc-app-arm-power-action app :reboot)
@@ -511,7 +524,7 @@
           (ping (list :online-p t :kind :mock :pid 1 :version 0 :status-text "ASYNC OK"))
           (svcs (list (sm:make-managed-service :name "async-svc" :state :running :pid 4242 :core-p t
                                                :description "Delivered via async mailbox"))))
-      (async:channel-post (sm::%svc-inbox app) (list :snapshot seq ping svcs nil nil))
+      (async:channel-post (sm::%svc-inbox app) (list :snapshot seq ping svcs nil))
       (pump s 2)
       (check "Session poller poll-service-manager drains async worker mailbox on compositor thread"
         (and (= 1 (length (sm:svc-app-services app)))

@@ -204,7 +204,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
     :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus
     :llm-chat :llm-studio :diffusion-studio :darkroom
-    :service-manager :services
+    :epoch :service-manager :services
     :layout :workspaces :theme :reload :quit
     :terminal :lisp-shell :file-browser :display-arranger :switchyard-desk)
   "The names of the bundled icons. Push the name of an icon you add.")
@@ -372,6 +372,7 @@ names, or a list of those of which the first registered one is used.")
     (:llm-studio        . :llm-chat)
     (:diffusion-studio  . :diffusion-studio)
     (:darkroom          . :diffusion-studio)
+    (:epoch             . :epoch)
     (:service-manager   . :service-manager)
     (:services          . :service-manager)
     (:notes             . :notes))
@@ -564,6 +565,7 @@ Returns true when there was something to run."
                            (item :lispcalc "LispCalc" :command "OPEN-LISPCALC")
                            (item :lispamp "LispAmp" :command "OPEN-LISPAMP")
                            (item :hardware-rack "Hardware Rack" :command "OPEN-HARDWARE-RACK")
+                           (item :epoch "Generix Epoch" :command "OPEN-EPOCH")
                            (item :service-manager "Service Manager"
                                  :command "OPEN-SERVICE-MANAGER")
                            (item :process-inspector "Process Inspector"

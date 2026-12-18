@@ -14,6 +14,7 @@
            #:resolve-hostd-socket-path
            #:hostd-available-p
            #:hostd-rpc
+           #:request-approval #:cancel-approval
            #:hostd-power-status
            #:hostd-set-backlight
            #:hostd-set-power-profile))
@@ -199,3 +200,44 @@ Never signals unhandled errors on transport or daemon failures."
       (return-from hostd-set-power-profile
         (values nil nil (format nil "Unsupported power profile ~S" profile) :invalid-args)))
     (hostd-rpc :power-set-profile :args (list :profile target) :socket-path socket-path)))
+
+;;; Worker-only. The application never accepts a password or obtains a reusable
+;;; ticket. The daemon presents its own canonical description and consumes the
+;;; approved request exactly once. Querying a result cannot repeat a mutation.
+(defun approval-call (op args)
+  ;; Reconnect only to query the existing request. A transport error on
+  ;; submission cannot establish whether hostd already accepted the plan.
+  (loop for attempt from 0
+        do (multiple-value-bind (result ok message kind) (hostd-rpc op :args args :timeout 30)
+             (cond (ok (return result))
+                   ((eq kind :permission-denied)
+                    (error "The host policy denies this operation for this session."))
+                   ((member kind '(:unavailable :transport-error))
+                    (unless (and (eq op :epoch-result) (< attempt 3))
+                      (error "Lost contact with hostd. Inspect the state before retrying."))
+                    (sleep (* 0.25 (ash 1 attempt))))
+                   (t (error "~A" message))))))
+
+(defun cancel-approval (request)
+  "Ask hostd to cancel an outstanding approval belonging to this client process."
+  (approval-call :epoch-cancel (list :request request)))
+
+(defun request-approval (operation arguments expected session progress)
+  "Submit a typed, single-operation plan from SESSION on a worker. Call PROGRESS
+with the request and approval console, then return the daemon's terminal outcome."
+  (let* ((info (approval-call :epoch-request
+                 (list :operation operation :parameters arguments :expected expected :session session)))
+         (request (getf info :request)))
+    (unless (and (stringp request) (eq (getf info :state) :pending))
+      (error "Unexpected authorization response."))
+    (funcall progress info)
+    (loop repeat 14400
+          do (sleep 0.25)
+             (let ((result (approval-call :epoch-result (list :request request))))
+               (case (getf result :state)
+                 (:pending nil)
+                 (:running (unless (eq :running (getf info :state))
+                             (setf info result) (funcall progress info)))
+                 (:done (return (or (getf result :message) "Operation complete.")))
+                 (otherwise (error "~A" (or (getf result :message) "Approval was not granted.")))))
+          finally (error "No final result. Inspect the machine state before retrying."))))

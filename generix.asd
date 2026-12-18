@@ -58,6 +58,7 @@
      (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
      (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
+     (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
      (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-primitives"))
      (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
@@ -78,7 +79,7 @@
      (:file "workbench-tour"     :pathname "apps/workbench/workbench-tour"     :depends-on ("apps" "editor" "settings" "workbench-eval"))
      (:file "workbench-handbook" :pathname "apps/workbench/workbench-handbook" :depends-on ("ui-widgets"))
      (:file "workbench"          :pathname "apps/workbench/workbench"          :depends-on ("sound" "motion" "shell" "workbench-tour" "workbench-handbook"))
-     (:file "workbench-world"    :pathname "apps/workbench/workbench-world"    :depends-on ("workbench" "notifications" "async-jobs" "hostd-client"))
+     (:file "world-session"      :pathname "lisp/world-session"    :depends-on ("workbench" "notifications" "async-jobs" "hostd-client"))
      (:file "side2-ui"           :pathname "apps/side2/side2-ui"               :depends-on ("json" "ui-widgets" "side2-actions" "notifications" "workbench-eval"))
      (:file "side2-ui-ext"       :pathname "apps/side2/side2-ui-ext"           :depends-on ("side2-ui"))
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
@@ -87,7 +88,7 @@
      ;; Plugins, Litho overlays & desktop session
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "workbench-world" "litho-overlays" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))
@@ -374,17 +375,31 @@
                  (:file "backends")
                  (:file "diffusion-studio")))))
 
-(asdf:defsystem "generix/service-manager"
-  :description "Native Common Lisp Pluggable Service & System Manager GUI supporting lilac-init (/run/cl-init/control.sock), systemd (user/system), interactive faults, generations, logs, and safe 2-step power controls"
-  :version "0.1.0"
+(asdf:defsystem "generix/service-protocol"
+  :description "Shared service and generation providers for Service Manager and Epoch"
   :depends-on ("generix/base" "generix/agentic")
+  :serial t
+  :components ((:file "apps/service-manager/protocol")
+               (:file "apps/service-manager/backends")))
+
+(asdf:defsystem "generix/epoch"
+  :description "Generix Epoch • desktop generations, Herbarium, OS snapshots and recovery"
+  :depends-on ("generix/service-protocol")
   :components
-  ((:module "apps/service-manager"
+  ((:module "apps/epoch"
     :serial t
-    :components ((:file "protocol")
-                 (:file "backends")
+    :components ((:file "model")
                  (:file "herbarium")
-                 (:file "service-manager")))))
+                 (:file "operations")
+                 (:file "widgets")
+                 (:file "views")
+                 (:file "epoch")))))
+
+(asdf:defsystem "generix/service-manager"
+  :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
+  :version "0.1.0"
+  :depends-on ("generix/epoch")
+  :components ((:file "apps/service-manager/service-manager")))
 
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
@@ -409,4 +424,5 @@
                "generix/hacker-news"
                "generix/llm-chat"
                "generix/diffusion-studio"
+               "generix/epoch"
                "generix/service-manager"))

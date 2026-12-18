@@ -5,7 +5,7 @@
 # ///
 """Generate the Chroma Lithograph Pass 4 unified icon set for Generix.
 
-Renders all 40 icons (10 core, 6 Workbench modes, 24 built-in apps & stock
+Renders all 44 icons (10 core, 6 Workbench modes, 28 built-in apps & stock
 menu entries) at 4x supersampling using pure deterministic vector geometry,
 downscales with LANCZOS + subtle alpha cleanup, writes non-interlaced 8-bit
 RGBA PNGs, validates every PNG header, and renders an inspection contact sheet
@@ -928,6 +928,22 @@ def icon_app_llm_chat() -> Image.Image:
     return finalize(im, 32)
 
 
+def icon_app_epoch() -> Image.Image:
+    """Stack the saved Lisp desktop over the separate OS restore point."""
+    im, d = new_canvas(32)
+    for cy, top, edge in [(76, COBALT_LT, COBALT), (57, STONE, AMBER), (38, LILAC_LT, LILAC)]:
+        rim = [(8, cy), (64, cy + 25), (119, cy)]
+        d.polygon(rim + [(119, cy + 15), (64, cy + 40), (8, cy + 15)],
+                  fill=edge, outline=INK, width=5)
+        d.line([(64, cy + 25), (64, cy + 38)], fill=INK, width=5)
+        d.line([(78, cy + 26), (101, cy + 15)], fill=PAPER_HI, width=4)
+        d.polygon(rim + [(64, cy - 28)], fill=top, outline=INK, width=6)
+    # Lambda projected onto the top plane.
+    d.line([(46, 30), (57, 26), (81, 46)], fill=LILAC, width=8, joint="curve")
+    d.line([(66, 33), (42, 44)], fill=LILAC, width=8)
+    return finalize(im, 32)
+
+
 def icon_app_service_manager() -> Image.Image:
     im, d = new_canvas(32)
     plate(d, (8, 8, 116, 116), radius=12, fill=PAPER, outline=INK, width=8, shadow_offset=4)
@@ -1049,7 +1065,7 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("workbench", "assets/icons/workbench/docs.png", 32, icon_wb_docs),
     ("workbench", "assets/icons/workbench/logs.png", 32, icon_wb_logs),
     ("workbench", "assets/icons/workbench/pin.png", 32, icon_wb_pin),
-    # Built-In Apps & Stock Menu 24 (assets/icons/apps/*.png)
+    # Built-In Apps & Stock Menu 28 (assets/icons/apps/*.png)
     ("apps", "assets/icons/apps/listener.png", 32, icon_app_listener),
     ("apps", "assets/icons/apps/inspector.png", 32, icon_app_inspector),
     ("apps", "assets/icons/apps/docs-examiner.png", 32, icon_app_docs_examiner),
@@ -1071,6 +1087,7 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("apps", "assets/icons/apps/diffusion-studio.png", 32, icon_app_diffusion_studio),
     ("apps", "assets/icons/apps/agent-bus.png", 32, icon_app_agent_bus),
     ("apps", "assets/icons/apps/llm-chat.png", 32, icon_app_llm_chat),
+    ("apps", "assets/icons/apps/epoch.png", 32, icon_app_epoch),
     ("apps", "assets/icons/apps/service-manager.png", 32, icon_app_service_manager),
     ("apps", "assets/icons/apps/layout.png", 32, icon_app_layout),
     ("apps", "assets/icons/apps/workspaces.png", 32, icon_app_workspaces),

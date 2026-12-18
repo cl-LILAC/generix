@@ -580,6 +580,7 @@
     (:theme                 . "assets/icons/apps/theme.png")
     (:reload                . "assets/icons/apps/reload.png")
     (:quit                  . "assets/icons/apps/quit.png")
+    (:epoch                 . "assets/icons/apps/epoch.png")
     (:service-manager       . "assets/icons/apps/service-manager.png")
     (:services              . "assets/icons/apps/service-manager.png")
     (:switchyard-desk       . "assets/icons/fleet.png")

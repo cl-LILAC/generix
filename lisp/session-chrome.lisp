@@ -1361,8 +1361,10 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
              t)))))))
 
 (defun drawer-height (drawer)
-  ;; Reserve room for all seven 25px rows in the expanded Apps drawer.
-  (if (and (eq drawer :tools) *hardware-rack-open-fn*) 210 140))
+  (if (eq drawer :tools)
+      (+ 185 (if *hardware-rack-open-fn* 25 0)
+         (if (find-command 'generix.front-panel::open-epoch) 25 0))
+      140))
 
 (defun panel-reveal-height (session fp left bottom width height)
   (let* ((eng (session-engine session)) (auto (setting-value :front-panel-auto-hide))

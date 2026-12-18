@@ -2434,6 +2434,8 @@ optional Genera Mouse-Documentation Strip into CANVAS."
      (append
       (when *hardware-rack-open-fn*
         (list (list "Hardware Rack" (lambda () (funcall *hardware-rack-open-fn* :audio)))))
+      (when (find-command 'open-epoch)
+        (list (list "Generix Epoch" (lambda () (invoke-command 'open-epoch nil)))))
       (list (list "Settings & Keys"        (lambda () (invoke-command 'open-settings nil)))
            (list "Lisp Listener (Sup+l)"  (lambda () (invoke-command 'open-listener nil)))
            (list "Object Inspector (Sup+i)" (lambda () (invoke-command 'open-inspector nil)))

@@ -1,8 +1,10 @@
 # Save World in Generix
 
-Open **Workbench → World** on a LILAC desktop. The header identifies the running
-generation. **Status** asks LILAC which desktop is selected and whether a trial
-is in progress. Changing the selection takes effect at the next login.
+Open **Generix Epoch** from the desktop menu or run `OPEN-EPOCH`. The
+four fields across the top identify the running desktop, the next login,
+the running OS and the next boot. Choose **Refresh** to reread the local
+selection. A trial banner shows the fallback. See [the Epoch guide](EPOCH.md)
+for transfers, approval, storage and recovery.
 
 Save World builds a new generation from the saved files of a private working
 tree. The next session starts with fresh compositor, client and device state.
@@ -20,7 +22,7 @@ personal settings and plugins remain independent of the generation.
    use the same working tree. Before a fork, they use the installed generation.
 3. In the keysym case, immediately above `(#xFF0D "Return")`, insert
    `(#xFFBE "F1")`. Save the file with **Ctrl+S**.
-4. Press **Super+Shift+R** or **World → Reload**. Wait for the completion
+4. Press **Super+Shift+R** or **Reload** in the working copy. Wait for the completion
    message. In the Workbench REPL, evaluate
    `(generix.protocol:format-key-chord 0 #xffbe)` and check for `"F1"`.
 
@@ -39,11 +41,11 @@ a separate build and deployment. Reload leaves running system services alone.
 1. Submit one `DEFUN` or `DEFMACRO` in the Workbench REPL, or evaluate one
    form in the Editor with **LIVE** selected. For example, try
    `(defun world-answer () 42)` in the REPL.
-2. Open **World → Review**. Check the package and complete source. Keep secrets
+2. Choose **EPOCH** in Workbench to open the review. Check the package and complete source. Keep secrets
    and session-specific references out of the definition. Review and record
    each definition before submitting another one.
 3. Choose **Record** to append the reviewed form to `.lilac/changes.lisp`, or
-   **Discard review** to leave the file unchanged. **Open journal** shows the
+   **Keep transient** to leave the file unchanged. **Open journal** shows the
    ordered Lisp source. Resolve any unsaved edits or newer versions first.
 
 Unrecorded evaluations, results, scratch buffers and sandbox jobs are excluded.
@@ -55,16 +57,18 @@ multiple forms, new packages and anything needed while compiling callers.
 
 ## Build, try and restore
 
-1. Save any modified source buffers, then choose **Save World**. The build runs
-   in the background. On success the new generation appears in **Trial ID**.
-2. Choose **Trial** twice within 15 seconds. Log out and back in. Check **World**
-   for the new ID and try the F1 expression again. The REPL example should also
-   return 42 from `(generix.session::world-answer)`.
-3. Choose **Confirm running trial** when ready, or wait for LILAC's stability
-   check. To return to the known-good desktop or parent generation, choose
-   **Roll back** twice within 15 seconds and log in again. A returned parent
-   starts with its installed code. Its previous working tree is still available
-   for editing or an explicit reload.
+1. Save modified buffers. In **Epoch → Local** open the working copy and
+   choose **Save World**. Check the base and path, then choose **Build saved
+   desktop**. Closing either window leaves the session job running.
+2. Inspect the child in Epoch. Choose **Try at next login**, review the
+   fallback and select **Schedule trial**. After logging out and back in,
+   check the running ID and repeat the F1 evaluation. The REPL example
+   should also return 42 from `(generix.session::world-answer)`.
+3. **Confirm running trial** is available after the first frame. The normal
+   stability check also confirms automatically. To return to the previous
+   known-good desktop, select it in **Local** and choose **Return at next
+   login**. A returned parent starts with the installed code. The previous
+   working tree stays available for editing or an explicit reload.
 
 The same operations are available to the desktop user in a terminal.
 

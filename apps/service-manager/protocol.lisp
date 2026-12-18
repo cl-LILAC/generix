@@ -57,16 +57,14 @@
    #:svc-app-filter #:svc-app-search-query
    #:svc-app-services #:svc-app-filtered-services #:svc-app-selected-service
    #:svc-app-logs #:svc-app-faults #:svc-app-selected-fault
-   #:svc-app-generations #:svc-app-selected-generation
    #:svc-app-pending-power-action
    #:svc-app-switch-backend #:svc-app-select-tab #:svc-app-select-filter
    #:svc-app-set-search #:svc-app-refresh #:svc-app-select-service
    #:svc-app-service-action #:svc-app-invoke-fault-restart
-   #:svc-app-generation-action
    #:svc-app-arm-power-action #:svc-app-confirm-power-action
    #:svc-app-cancel-power-action
    #:svc-app-inspect #:svc-app-send-to-agent #:svc-app-open-workbench-logs
-   #:svc-list-view #:svc-log-view #:svc-fault-list-view #:svc-generation-list-view))
+   #:svc-list-view #:svc-log-view #:svc-fault-list-view))
 
 (in-package #:generix.service-manager)
 
