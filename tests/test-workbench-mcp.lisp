@@ -149,6 +149,39 @@
       (remhash buffer (wb::note-buffers notes))
       (setf (wb::documents app) old (wb::notes-model app) saved-notes))))
 
+(defun check-local-note-targets ()
+  "Exercise ambiguous reads and literal writes inside the temporary notebook."
+  (flet ((put (id text)
+           (tool-payload (tool-call 83 "wb_write_note" :args (jobj "id" id "content" text))))
+         (fetch (id)
+           (tool-call 84 "wb_read_note" :args (jobj "id" id))))
+    (let* ((old (format nil "# Lamp~%One~%"))
+           (new (format nil "# Lamp~%Two~%"))
+           (first (put "Bench/Run..1" old))
+           (path (jget first "path")))
+      (run-check "Repeated dots inside a segment round-trip through the local note tools"
+        (and path (equal old (jget (tool-payload (fetch "Bench/Run..1.md")) "content"))))
+      (put "Bench/run..1" "# Lamp")
+      (dolist (id '("Lamp" "lamp" "Bench/RUN..1.md"))
+        (let ((reply (fetch id)))
+          (run-check "Ambiguous note title or folded ID requires a specific destination"
+            (and (eql -32602 (jget reply "error" "code"))
+                 (search "wb_list_notes" (jget reply "error" "message"))))))
+      (run-check "A literal write creates a new page whose exact path wins over duplicate titles"
+        (and (equal "Lamp" (jget (put "Lamp" "# Hold") "id"))
+             (equal "Hold" (jget (tool-payload (fetch "Lamp")) "title"))
+             (equal old (jget (tool-payload (fetch "Bench/Run..1")) "content"))
+             (equal "# Lamp" (jget (tool-payload (fetch "Bench/run..1")) "content"))))
+      (sb-posix:chmod path #o640)
+      (let ((base (wb::file-version (sb-posix:stat path) old)))
+        (run-check "Replacement preserves ordinary file permissions"
+          (and (eq t (jget (put "Bench/Run..1" new) "ok"))
+               (= #o640 (logand #o777 (sb-posix:stat-mode (sb-posix:stat path))))))
+        (run-check "A stale Notes save following an MCP replacement cannot silently undo it"
+          (and (handler-case (progn (wb::atomic-note-save (pathname path) old base) nil)
+                 (error (e) (search "changed on disk" (princ-to-string e))))
+               (equal new (jget (tool-payload (fetch "Bench/Run..1")) "content"))))))))
+
 (defun check-association (live)
   (let ((closed (make-instance 'wb:workbench-app)))
     (generix.windows:app-window-closing closed nil)
@@ -276,6 +309,8 @@
                (run-check "wb_read_note reads note by relative id and by title"
                  (and (search "Hello from Workbench MCP." (or (jget rn-id-body "content") ""))
                       (search "Hello from Workbench MCP." (or (jget rn-title-body "content") "")))))
+
+             (check-local-note-targets)
 
              ;; Path traversal rejection on both read and write
              (let ((bad-w1 (tool-call 16 "wb_write_note" :args (jobj "id" "../escape" "content" "bad")))

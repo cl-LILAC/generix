@@ -691,14 +691,14 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "query" (%wb-jobj "type" "string" "description" "Optional case-insensitive substring filter over note id and title."))))
            (%wb-jobj "name" "wb_read_note"
-                     "description" "Read a local Markdown note page under *notes-dir* by relative id or title (rejects path traversal)."
+                     "description" "Read a local Markdown page by exact relative path, then by unique case-insensitive id or title. Use the returned local path to verify the destination before writing."
                      "inputSchema" (%wb-schema-obj
                                     (%wb-jobj "id" (%wb-jobj "type" "string" "description" "Relative note id (e.g. 'Projects/plan') or page title."))
                                     :required '("id")))
            (%wb-jobj "name" "wb_write_note"
-                     "description" "Atomically write or create a local Markdown note page under *notes-dir* (strictly rejects path traversal)."
+                     "description" "Create or fully replace a local Markdown page under *notes-dir* by literal relative id only. No title lookup or revision check against earlier reads."
                      "inputSchema" (%wb-schema-obj
-                                    (%wb-jobj "id" (%wb-jobj "type" "string" "description" "Relative note id inside *notes-dir* (e.g. 'Projects/plan' or 'Projects/plan.md').")
+                                    (%wb-jobj "id" (%wb-jobj "type" "string" "description" "Literal relative id (e.g. 'Projects/plan' or 'Projects/plan.md'), never a title.")
                                               "content" (%wb-jobj "type" "string" "description" "Full UTF-8 Markdown content to write."))
                                     :required '("id" "content")))
            (%wb-jobj "name" "wb_list_pins"
@@ -994,36 +994,42 @@ in vector LINES with REPLACEMENT."
                                        "path" (and (page-path p) (namestring (page-path p)))))
                'vector))))
 
+(defun %wb-unique-note-match (pages value key)
+  "Return the sole local page matching VALUE under KEY, or NIL for no match."
+  (let ((match nil))
+    (dolist (page pages match)
+      (when (string-equal value (funcall key page))
+        (when match
+          (%wb-invalid-params "Ambiguous note ~S. Use wb_list_notes and supply the exact local relative id." value))
+        (setf match page)))))
+
 (defun %tool-wb-read-note (app args)
   (declare (ignore app))
   (let* ((raw-id (%wb-require-string args "id"))
+         (trimmed (string-trim '(#\Space #\Tab) raw-id))
          (root (uiop:ensure-directory-pathname *notes-dir*))
          (real-root (probe-file root)))
-    ;; Reject obvious path traversal / absolute / hidden attempts up front.
-    (when (or (find #\Nul raw-id)
-              (find #\\ raw-id)
-              (char= (char (string-trim '(#\Space #\Tab) raw-id) 0) #\/)
-              (search ".." raw-id))
-      (%wb-invalid-params "Invalid note id ~S: path traversal is forbidden" raw-id))
+    ;; A title need not be a legal pathname. Reject traversal before trying
+    ;; either interpretation, but allow repeated dots inside a segment.
+    (when (or (zerop (length trimmed)) (find #\Nul trimmed)
+              (find #\\ trimmed) (char= (char trimmed 0) #\/)
+              (member ".." (uiop:split-string trimmed :separator "/") :test #'string=))
+      (%wb-invalid-params "Invalid note id ~S" raw-id))
     (unless real-root
       (%wb-invalid-params "Notes directory does not exist: ~A" (namestring root)))
-    ;; Try direct relative path first (strictly validated), then fall back to matching scanned page id/title.
-    (let* ((candidate-path
-             (let ((clean (handler-case (%wb-validate-note-relative-id raw-id)
-                            (%wb-mcp-invalid-params () nil))))
-               (when clean
-                 (let ((p (merge-pathnames (concatenate 'string clean ".md") real-root)))
-                   (when (and (not (%wb-path-has-symlink-ancestor-p real-root p))
-                              (probe-file p))
-                     p)))))
+    (let* ((clean (handler-case (%wb-validate-note-relative-id trimmed)
+                    (%wb-mcp-invalid-params () nil)))
+           (candidate-path
+             (when clean
+               (let ((p (merge-pathnames (concatenate 'string clean ".md") real-root)))
+                 (when (and (not (%wb-path-has-symlink-ancestor-p real-root p))
+                            (probe-file p))
+                   p))))
            (matched-page
              (unless candidate-path
-               (let ((pages (scan-pages))
-                     (trimmed (string-trim '(#\Space #\Tab) raw-id)))
-                 (or (find trimmed pages :key #'page-id :test #'string=)
-                     (find trimmed pages :key #'page-id :test #'string-equal)
-                     (find trimmed pages :key #'page-title :test #'string=)
-                     (find trimmed pages :key #'page-title :test #'string-equal)))))
+               (let ((pages (scan-pages)))
+                 (or (and clean (%wb-unique-note-match pages clean #'page-id))
+                     (%wb-unique-note-match pages trimmed #'page-title)))))
            (final-path (or candidate-path (and matched-page (page-path matched-page)))))
       (unless final-path
         (%wb-invalid-params "Note not found: ~A" raw-id))
@@ -1042,6 +1048,12 @@ in vector LINES with REPLACEMENT."
                     "path" (namestring real-path)
                     "content" content))))))
 
+(defun %wb-note-lstat (target)
+  "Inspect TARGET without following a final symlink. Only ENOENT means absent."
+  (handler-case (sb-posix:lstat (sb-ext:native-namestring target))
+    (sb-posix:syscall-error (e)
+      (unless (= sb-posix:enoent (sb-posix:syscall-errno e)) (error e)))))
+
 (defun %tool-wb-write-note (app args)
   (let* ((raw-id (%wb-require-string args "id"))
          (content (gethash "content" args)))
@@ -1054,12 +1066,23 @@ in vector LINES with REPLACEMENT."
              (target (merge-pathnames (concatenate 'string clean-id ".md") real-root)))
         (when (%wb-path-has-symlink-ancestor-p real-root target)
           (%wb-invalid-params "Refused to write note through symlink outside *notes-dir*: ~A" raw-id))
-        (let ((existing-st (ignore-errors (sb-posix:lstat (sb-ext:native-namestring target)))))
-          (when existing-st
-            (let ((mode (sb-posix:stat-mode existing-st)))
-              (unless (and (sb-posix:s-isreg mode) (note-path-under-root-p target))
-                (%wb-invalid-params "Refused to overwrite non-regular or out-of-root note: ~A" raw-id)))))
-        (write-note-atomically target content)
+        ;; The base belongs to this request only. As in the Notes editor,
+        ;; a last check before rename is advisory, not a cross-process lock.
+        (let ((existing-st (%wb-note-lstat target)))
+          (cond (existing-st
+                 (unless (and (sb-posix:s-isreg (sb-posix:stat-mode existing-st))
+                              (note-path-under-root-p target))
+                   (%wb-invalid-params "Refused to overwrite non-regular or out-of-root note: ~A" raw-id))
+                 (atomic-note-save target content
+                                   (file-version existing-st
+                                                 (uiop:read-file-string target :external-format :utf-8))))
+                (t
+                 (write-note-atomically
+                  target content
+                  :before-rename (lambda ()
+                                   (when (or (%wb-path-has-symlink-ancestor-p real-root target)
+                                             (%wb-note-lstat target))
+                                     (error "Note appeared during creation. Read it before replacing it.")))))))
         (let ((real-target (truename target)))
           (unless (and (uiop:subpathp real-target real-root)
                        (note-path-under-root-p real-target))
