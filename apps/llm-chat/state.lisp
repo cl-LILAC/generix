@@ -413,14 +413,14 @@ Returns a fresh LLM-CONVERSATION whose CONVERSATION-PARENT-ID links back to CONV
     (values path md)))
 
 ;;; ---------------------------------------------------------------------------
-;;; 5. Cross-App Generix Hooks (Workbench, Files/Vision, Sandbox, Diffusion)
+;;; 5. Cross-App Generix Hooks (Workbench, Files/Vision, Live Lisp, Diffusion)
 ;;; ---------------------------------------------------------------------------
 
 (defvar *llm-open-workbench-fn* nil
   "Optional test override (LANG CODE) invoked by LLM-OPEN-CODE-BLOCK-IN-WORKBENCH.")
 
 (defvar *llm-illustrate-fn* nil
-  "Optional test override (PROMPT) invoked by LLM-ILLUSTRATE-TURN.")
+  "Optional receiver taking PROMPT. Return true only after accepting it.")
 
 (defun %resolve-active-workbench ()
   (let ((wb-pkg (find-package :generix.workbench)))
@@ -495,8 +495,8 @@ Returns a (:buffer NAME TEXT) attachment triple or NIL."
              (llm-attach-file newest))))))))
 
 (defun llm-eval-code-block-in-sandbox (code-or-block)
-  "Evaluate Common Lisp CODE-OR-BLOCK inside GENERIX.ISOLATION:WITH-BOUNDED-INTERACTIVE-EVALUATION
-with *READ-EVAL* NIL and bounded printing. Returns (VALUES OK-P RESULT-STRING)."
+  "Evaluate trusted CODE-OR-BLOCK in the desktop process, returning OK-P and result text.
+The legacy name refers to time and printing limits. Side effects persist."
   (let ((code (if (typep code-or-block 'llm-code-block)
                   (code-block-code code-or-block)
                   (or code-or-block ""))))
@@ -559,24 +559,22 @@ with *READ-EVAL* NIL and bounded printing. Returns (VALUES OK-P RESULT-STRING)."
       (values nil "Workbench unavailable"))))
 
 (defun llm-illustrate-turn (message-or-text)
-  "Send MESSAGE-OR-TEXT as a visual prompt to Diffusion Studio if loaded, else copy to clipboard."
+  "Offer up to 360 characters to an open Diffusion Studio for review.
+Return delivery status, prompt and display message. Never launch or submit."
   (let* ((raw (if (typep message-or-text 'llm-message)
                   (message-content message-or-text)
                   (or message-or-text "")))
          (trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) raw))
-         (prompt (subseq trimmed 0 (min 360 (length trimmed)))))
-    (when *llm-illustrate-fn*
-      (funcall *llm-illustrate-fn* prompt)
-      (return-from llm-illustrate-turn (values t prompt "Sent to Diffusion Studio")))
-    (let* ((ds-pkg (find-package :generix.diffusion-studio))
-           (send-fn (and ds-pkg (or (find-symbol "DIFFUSION-SET-PROMPT" ds-pkg)
-                                    (find-symbol "OPEN-DIFFUSION-STUDIO" ds-pkg)))))
-      (if (and send-fn (fboundp send-fn))
-          (progn
-            (ignore-errors (funcall send-fn prompt))
-            (values t prompt "Sent prompt to Diffusion Studio"))
-          (progn
-            (when (and session:*active-session* (session:session-backend session:*active-session*))
-              (ignore-errors
-                (generix.hal:backend-clipboard-set (session:session-backend session:*active-session*) prompt)))
-            (values nil prompt "Diffusion Studio not loaded — prompt copied to clipboard"))))))
+         (prompt (subseq trimmed 0 (min 360 (length trimmed))))
+         (pkg (find-package :generix.diffusion-studio))
+         (setter (and pkg (find-symbol "DIFFUSION-SET-PROMPT" pkg)))
+         (receiver (or *llm-illustrate-fn* (and setter (fboundp setter) setter))))
+    (cond
+      ((zerop (length prompt)) (values nil prompt "Empty message. No prompt sent."))
+      ((null receiver) (values nil prompt "Diffusion Studio unavailable. No prompt sent."))
+      (t
+       (handler-case
+           (if (funcall receiver prompt)
+               (values t prompt "Diffusion Studio prompt updated. Review before rendering.")
+               (values nil prompt "Open one Diffusion Studio window and retry. No prompt sent."))
+         (error () (values nil prompt "Prompt handoff failed. Check Diffusion Studio.")))))))

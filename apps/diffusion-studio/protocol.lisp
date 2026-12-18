@@ -60,7 +60,7 @@
    #:diffusion-batch-sweep
    ;; Desktop application & cross-app handoff
    #:diffusion-studio #:diffusion-studio-app
-   #:open-diffusion-studio #:poll-diffusion-studio
+   #:open-diffusion-studio #:diffusion-set-prompt #:poll-diffusion-studio
    #:send-image-to-diffusion-img2img
    #:diff-app-backend #:diff-app-endpoint #:diff-app-mode
    #:diff-app-info #:diff-app-queue #:diff-app-history #:diff-app-gallery
@@ -497,7 +497,7 @@
   (:generic diff-submit-job (backend params &key batch-count)
    "Submit a render job from PARAMS plist with BATCH-COUNT (1..12); return list of submitted DIFFUSION-JOBs.")
   (:generic diff-cancel-queued (backend &optional job-id)
-   "Cancel queued render jobs (or specific JOB-ID); return boolean success.")
+   "Request backend cancellation. Scope varies from a queue clear to a server interrupt.")
   (:generic diff-delete-job (backend job-id)
    "Delete render JOB-ID from server/local history; return boolean success.")
   (:generic diff-fetch-image-file (backend job cache-dir)

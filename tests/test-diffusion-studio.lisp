@@ -308,6 +308,36 @@
              (not (null (ds:gen-image-thumb (ds:diff-app-selected-image app))))
              (= 3 (length (getf (ds:diff-app-info app) :loras)))))
 
+      (let ((generix.llm-chat:*llm-illustrate-fn* nil)
+            (old-prompt (ds:diff-app-prompt app))
+            (seq (ds::%diff-poll-seq app)))
+        (check "An empty message leaves the prompt alone"
+          (and (not (generix.llm-chat:llm-illustrate-turn "   "))
+               (equal old-prompt (ds:diff-app-prompt app))))
+        (let ((text (make-string 400 :initial-element #\a)))
+          (check "Illustrate updates the open prompt without a probe or job"
+            (and (generix.llm-chat:llm-illustrate-turn text)
+                 (equal (subseq text 0 360) (ds:diff-app-prompt app))
+                 (equal (ds:diff-app-prompt app) (ui-value (ds::%diff-prompt-input app)))
+                 (= seq (ds::%diff-poll-seq app))
+                 (null (ds:mock-backend-queue backend))
+                 (= 3 (length (ds:mock-backend-history backend)))))))
+
+      ;; Only exercise the label mapping. Never connect or submit a request.
+      (unwind-protect
+           (dolist (spec '((ds:sd-a1111-backend "Interrupt server" "current render")
+                           (ds:comfyui-workflow-backend "Clear server queue" "all waiting")
+                           (ds:bc250-playground-backend "Clear server queue" "all waiting")))
+             (setf (ds:diff-app-backend app) (make-instance (first spec) :base-url "mock://unused"))
+             (ds::%sync-cancel-buttons app)
+             (dolist (id '(:diff-btn-cancel :diff-strip-cancel))
+               (let ((button (ui-find-node (ui-app-root app) id)))
+                 (check "Both cancellation controls describe the active backend's scope"
+                   (and (equal (second spec) (ui-label-text button))
+                        (search (third spec) (ui-button-hint button)))))))
+        (setf (ds:diff-app-backend app) backend)
+        (ds::%sync-cancel-buttons app))
+
       ;; 2. Apply style chip, LoRA chip, size preset & swap
       (setf (ds:diff-app-prompt app) "ancient coastal observatory"
             (ui-value (ds::%diff-prompt-input app)) "ancient coastal observatory")

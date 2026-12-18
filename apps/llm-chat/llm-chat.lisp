@@ -8,7 +8,7 @@
 ;;;;              + spliced Attachments chip strip
 ;;;;       Right: Zero-allocation Transcript Viewport with user/assistant cards,
 ;;;;              collapsible [Thinking ...] drawers, syntax-tinted fenced code blocks
-;;;;              with clickable [Eval] [Workbench] [Copy] pills, per-turn metadata
+;;;;              with clickable [Eval...] [Workbench] [Copy] pills, per-turn metadata
 ;;;;              and [Fork] [Speak] [Illustrate] [Inspect] pills, and multi-line Composer
 ;;;;              with [+ Buffer] [+ Screenshot] [Clip Notes] [Present to Agent] [Send] [Stop]
 ;;;;   - Async mailbox drained by POLL-LLM-CHAT with strictly 0 B idle allocation.
@@ -353,7 +353,7 @@
    (on-action :initarg :on-action :initform nil :accessor tv-on-action))
   (:default-initargs :focusable-p t :min-w 320 :min-h 140)
   (:documentation "Zero-allocation transcript viewport with message cards, collapsible <think>,
-syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn actions."))
+code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp in the desktop process."))
 
 (defun %pill-width (label)
   (+ 12 (measure-text label :font :mono-small)))
@@ -442,7 +442,7 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                       (px-right (+ card-x 12 inner-w -6))
                       (pill-specs (list (list "Copy" :code-copy :normal)
                                         (list "Workbench" :code-workbench :normal)
-                                        (list "Eval" :code-eval :eval)))
+                                        (list "Eval..." :code-eval :eval)))
                       (pills nil))
                  (incf code-idx)
                  (dolist (ps pill-specs)
@@ -639,7 +639,7 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                   (canvas-draw-text c (pill-label p) (+ px 6) (+ py 3) pfg :font :mono-small))))))))))
 
 (defmethod ui-pointer-action ((w llm-transcript-view) (button (eql 272)))
-  (values :select "Toggle thinking or click code/turn action pill"))
+  (values :select "Eval asks before running trusted Lisp in the desktop process"))
 (defmethod ui-pointer-action ((w llm-transcript-view) (button (eql 273)))
   (values :inspect "Inspect LLM-MESSAGE presentation"))
 
@@ -716,6 +716,8 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
    (chat-sub-lbl :accessor %llm-chat-sub-lbl)
    (transcript :accessor %llm-transcript)
    (transcript-scroll :accessor %llm-transcript-scroll)
+   (confirmation :initform (make-instance 'ui-confirm-banner :id :llm-confirm)
+                 :reader %llm-confirmation)
    (eval-lbl :accessor %llm-eval-lbl)
    (status-lbl :accessor %llm-status-lbl)
    (composer :accessor %llm-composer)
@@ -779,6 +781,9 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                                    :filter filter)))
 
 (defun %llm-refresh-transcript (app &key scroll-bottom)
+  ;; Never carry approval for a block or turn into a different transcript.
+  (when (ui-visible-p (%llm-confirmation app))
+    (banner-close (%llm-confirmation app)))
   (let ((c (llm-app-conversation app)))
     (llm-transcript-set-messages (%llm-transcript app)
                                  (and c (conversation-messages c))
@@ -1112,12 +1117,13 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
       asst-msg)))
 
 (defun llm-app-eval-code-block (app code-block)
+  "Evaluate trusted Lisp in the desktop process. UI callers must confirm first."
   (multiple-value-bind (ok res) (llm-eval-code-block-in-sandbox code-block)
-    (let ((line (format nil "Sandbox [~A]: ~A" (if ok "OK" "ERR") res)))
+    (let ((line (format nil "Live Lisp [~A]  ~A" (if ok "OK" "ERR") res)))
       (setf (llm-app-last-eval-result app) res
             (ui-label-text (%llm-eval-lbl app))
             (substitute #\Space #\Newline (subseq line 0 (min 140 (length line)))))
-      (%llm-set-status app (if ok "Evaluated snippet in sandbox" "Sandbox evaluation error"))
+      (%llm-set-status app (if ok "Ran Lisp in the desktop process" "Desktop Lisp evaluation error"))
       (ui-play-sound (if ok :eval :click))
       (values ok res))))
 
@@ -1135,6 +1141,7 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                     :on-error (lambda (err) (async:channel-post inbox (list :status err))))))
 
 (defun llm-app-illustrate-message (app msg)
+  "Replace the prompt in an open Diffusion Studio without rendering."
   (multiple-value-bind (ok prompt info) (llm-illustrate-turn msg)
     (declare (ignore prompt))
     (%llm-set-status app info)
@@ -1167,7 +1174,14 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
 
 (defun %llm-handle-transcript-action (app kind msg-index payload)
   (case kind
-    (:code-eval (llm-app-eval-code-block app payload))
+    (:code-eval
+     (let ((code (copy-seq (code-block-code payload))))
+       (banner-open (%llm-confirmation app)
+                    "Run this trusted Lisp block in the desktop process?"
+                    :confirm-label "Trust and run"
+                    :on-confirm (lambda (text)
+                                  (declare (ignore text))
+                                  (llm-app-eval-code-block app code)))))
     (:code-workbench (llm-app-open-code-block app payload))
     (:code-copy
      (%copy-text-to-clipboard (code-block-code payload))
@@ -1175,7 +1189,13 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
      (ui-play-sound :click))
     (:turn-fork (llm-app-fork-conversation app msg-index))
     (:turn-speak (llm-app-speak-message app payload))
-    (:turn-illustrate (llm-app-illustrate-message app payload))
+    (:turn-illustrate
+     (banner-open (%llm-confirmation app)
+                  "Replace the open Diffusion Studio prompt with up to 360 characters?"
+                  :confirm-label "Replace prompt"
+                  :on-confirm (lambda (text)
+                                (declare (ignore text))
+                                (llm-app-illustrate-message app payload))))
     (:turn-inspect (%inspect-llm-object payload))))
 
 ;;; ---------------------------------------------------------------------------
@@ -1388,7 +1408,7 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                               :id :llm-transcript-scroll :well-p t :shrink-p t :weight 1
                               :children (list transcript)))
          (eval-lbl (make-instance 'ui-label :id :llm-eval-lbl :font :mono-small :color-role :well
-                     :text "Sandbox ready — click [Eval] on any Lisp code block" :weight 1))
+                     :text "Eval runs trusted Lisp in this desktop process. Review each block first." :weight 1))
          (eval-strip (make-instance 'ui-readout-strip :padding 3 :gap 4
                        :children (list eval-lbl)))
          (status-lbl (make-instance 'ui-label :id :llm-status-lbl :font :mono-small :color-role :well
@@ -1436,7 +1456,7 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
                   :ratio 0.25f0 :preserve-ratio-p t :weight 1
                   :children (list left-pane right-pane)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
-                       :children (list header-strip split))))
+                       :children (list header-strip (%llm-confirmation app) split))))
     (setf (%llm-endpoint-btn app) endpoint-btn
           (%llm-model-btn app) model-btn
           (%llm-preset-btn app) preset-btn
@@ -1468,6 +1488,9 @@ syntax-tinted code blocks with clickable Eval/Workbench/Copy pills, and per-turn
   (let ((ctrl (logbitp 2 mods)))
     (when (= state 1)
       (cond
+        ((and (= ks #xff1b) (zerop (logand mods #x4c)) (ui-visible-p (%llm-confirmation app)))
+         (banner-close (%llm-confirmation app))
+         (return-from win:app-handle-key t))
         ;; Escape cancels active stream
         ((and (= ks #xff1b) (zerop (logand mods #x4c)))
          (when (llm-app-streaming-p app)

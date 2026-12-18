@@ -819,7 +819,7 @@ fenced Common Lisp code blocks, vision attachment handling, and mid-stream cance
      "Checking zero-allocation layout constraints and constructing a runnable Common Lisp snippet."
      "</think>"
      (format nil "Here is a concise Generix-native response from **~A**.~A~A~%~%" model vision-note buf-note)
-     (format nil "You can run this fenced snippet directly in the Generix sandbox via **Eval** or open it in **Workbench**:~%~%")
+     (format nil "Review this snippet in **Workbench**. **Eval** runs trusted Lisp in your desktop process.~%~%")
      "```lisp" (string #\Newline)
      "(let ((samples '(168 171 174 171)))" (string #\Newline)
      "  (list :mean (/ (reduce #'+ samples) (length samples))" (string #\Newline)
