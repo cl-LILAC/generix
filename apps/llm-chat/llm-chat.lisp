@@ -1553,20 +1553,12 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 
 (defun open-llm-chat (&key backend endpoints)
   "Open or focus the native Generix LLM Studio window."
-  (let ((s session:*active-session*))
-    (when s
-      (let ((eng (session:session-engine s))
-            (win *llm-chat-window*))
-        (unless (and win (win:native-window-live-p win)
-                     (member win (session:session-native-windows s)))
-          (let ((*initial-llm-backend* backend)
-                (*initial-llm-endpoints* endpoints))
-            (setf win (win:launch-application 'llm-chat eng)
-                  *llm-chat-window* win)
-            (push win (session:session-native-windows s))))
-        (when (and win (win:native-window-live-p win))
-          (invoke-command 'focus-window (win:window-entry win))
-          win)))))
+  (let* ((*initial-llm-backend* backend)
+         (*initial-llm-endpoints* endpoints)
+         (win (session:open-session-tool 'llm-chat :existing *llm-chat-window*)))
+    (when (win:native-window-live-p win)
+      (setf *llm-chat-window* win)
+      win)))
 
 (define-command generix.front-panel::open-llm-chat ((object presentation-object)) ()
   "Open or focus the native Generix LLM Studio."

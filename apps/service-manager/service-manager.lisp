@@ -1271,23 +1271,17 @@
 
 (defun open-service-manager (&key backend (backend-choice :auto))
   "Open or focus the native Service & System Manager window."
-  (let ((s (and (boundp 'session:*active-session*) session:*active-session*)))
-    (when s
-      (let ((eng (session:session-engine s))
-            (win *service-manager-window*))
-        (unless (and win (win:native-window-live-p win)
-                     (member win (session:session-native-windows s)))
-          (let ((*initial-service-backend* backend)
-                (*initial-backend-choice* (or backend-choice (if (typep backend 'mock-service-backend) :mock :auto))))
-            (setf win (win:launch-application 'service-manager eng)
-                  *service-manager-window* win)
-            (push win (session:session-native-windows s))))
-        (when (and win (win:native-window-live-p win))
-          (let ((app (win:native-window-app win)))
-            (when (and backend (not (eq backend (svc-app-backend app))))
-              (svc-app-switch-backend app (or backend-choice :mock) :backend backend)))
-          (invoke-command 'focus-window (win:window-entry win))
-          win)))))
+  (unless (boundp 'session:*active-session*) (return-from open-service-manager nil))
+  (let* ((*initial-service-backend* backend)
+         (*initial-backend-choice* (or backend-choice
+                                       (if (typep backend 'mock-service-backend) :mock :auto)))
+         (win (session:open-session-tool 'service-manager :existing *service-manager-window*)))
+    (when (win:native-window-live-p win)
+      (setf *service-manager-window* win)
+      (let ((app (win:native-window-app win)))
+        (when (and backend (not (eq backend (svc-app-backend app))))
+          (svc-app-switch-backend app (or backend-choice :mock) :backend backend)))
+      win)))
 
 (define-command generix.front-panel::open-service-manager ((object presentation-object)) ()
   "Open or focus the native Service & System Manager."

@@ -1265,23 +1265,15 @@ Return true on delivery. Do not create a window, probe an endpoint or queue work
 
 (defun open-diffusion-studio (&key backend endpoint)
   "Open or focus the native Generix Diffusion Studio window."
-  (let ((s session:*active-session*))
-    (when s
-      (let ((eng (session:session-engine s))
-            (win *diffusion-window*))
-        (unless (and win (win:native-window-live-p win)
-                     (member win (session:session-native-windows s)))
-          (let ((*initial-diffusion-backend* backend)
-                (*initial-diffusion-endpoint* endpoint))
-            (setf win (win:launch-application 'diffusion-studio eng)
-                  *diffusion-window* win)
-            (push win (session:session-native-windows s))))
-        (when (and win (win:native-window-live-p win))
-          (let ((app (win:native-window-app win)))
-            (when (and backend (not (eq backend (diff-app-backend app))))
-              (diff-app-select-endpoint app (or endpoint (backend-endpoint backend)) :backend backend)))
-          (invoke-command 'focus-window (win:window-entry win))
-          win)))))
+  (let* ((*initial-diffusion-backend* backend)
+         (*initial-diffusion-endpoint* endpoint)
+         (win (session:open-session-tool 'diffusion-studio :existing *diffusion-window*)))
+    (when (win:native-window-live-p win)
+      (setf *diffusion-window* win)
+      (let ((app (win:native-window-app win)))
+        (when (and backend (not (eq backend (diff-app-backend app))))
+          (diff-app-select-endpoint app (or endpoint (backend-endpoint backend)) :backend backend)))
+      win)))
 
 (defun send-image-to-diffusion-img2img (path-or-image &key backend endpoint)
   "Open or focus Diffusion Studio and load PATH-OR-IMAGE as the active img2img source."
