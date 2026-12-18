@@ -270,8 +270,8 @@
 
 (defmethod present-object ((sym gbc-symbol))
   (values 'gbc-symbol
-          (format nil "#<SYM ~A ~:[~;~2,'0X:~]$~4,'0X>"
-                  (sym-name sym) (>= (sym-bank sym) 0) (sym-bank sym) (sym-address sym))))
+          (format nil "#<SYM ~A ~@[~2,'0X:~]$~4,'0X>"
+                  (sym-name sym) (%specified-bank (sym-bank sym)) (sym-address sym))))
 
 (defmethod present-object ((ev gbc-stop-event))
   (values 'gbc-stop-event
@@ -400,16 +400,18 @@
     (list (format nil "~A #~D   State ~:[DISABLED~;ENABLED~]"
                   (if (eq (bp-kind bp) :watch) "Watchpoint" "Breakpoint")
                   (bp-id bp) (bp-enabled-p bp))
-          (format nil "Address $~4,'0X   Bank ~:[ANY~;~2,'0X~]   Length ~D"
-                  (bp-address bp) (>= (bp-bank bp) 0) (bp-bank bp) (bp-length bp))
+          (format nil "Address $~4,'0X   Bank ~A   Length ~D"
+                  (bp-address bp)
+                  (if (minusp (bp-bank bp)) "ANY" (format nil "~2,'0X" (bp-bank bp)))
+                  (bp-length bp))
           (format nil "Flags ~S   Symbol ~A"
                   (bp-flags bp) (or (bp-symbol-name bp) "(none)")))))
 
 (defmethod inspect-object ((sym gbc-symbol) (body generix.apps::item-list))
   (generix.apps::show-rows body
     (list (format nil "Symbol  ~A" (sym-name sym))
-          (format nil "Address ~:[~;~2,'0X:~]$~4,'0X   Kind ~(~A~)"
-                  (>= (sym-bank sym) 0) (sym-bank sym) (sym-address sym) (sym-kind sym))
+          (format nil "Address ~@[~2,'0X:~]$~4,'0X   Kind ~(~A~)"
+                  (%specified-bank (sym-bank sym)) (sym-address sym) (sym-kind sym))
           (format nil "Source  ~A~@[:~D~]"
                   (or (sym-source-file sym) "(unknown)") (sym-source-line sym)))))
 
@@ -2024,7 +2026,10 @@ When SELECT is true (default), selects the hit live object on APP."
                                               (format nil "$~2,'0X" (sym-bank sym))
                                               "--")
                                           (format nil "$~4,'0X" (sym-address sym))))
-                      (list (list m "(no symbols loaded — enter $ADDR to jump)" "--"
+                      (list (list m (cond ((null symtab) "(no symbols loaded — enter $ADDR to jump)")
+                                        ((zerop (symbol-table-count symtab)) "(empty symbol table)")
+                                        (t "(no matches — clear filter)"))
+                                  "--"
                                   (format nil "$~4,'0X" (%studio-memory-base app))))))))
         (setf (%studio-synced-syms-key app) key)))))
 

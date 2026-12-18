@@ -323,9 +323,9 @@ Returns (VALUES PATH WIDTH HEIGHT PIXEL-HASH-U32)."
 (defun %format-stop-event-text (ev)
   (if (null ev)
       "none"
-      (format nil "~(~A~)~:[~; (bp #~D)~] @ PC=$~4,'0X addr=$~4,'0X bank=~D cycles=~D"
+      (format nil "~(~A~)~@[ (bp #~D)~] @ PC=$~4,'0X addr=$~4,'0X bank=~D cycles=~D"
               (stop-reason ev)
-              (>= (stop-bp-id ev) 0) (stop-bp-id ev)
+              (unless (minusp (stop-bp-id ev)) (stop-bp-id ev))
               (stop-pc ev) (stop-addr ev) (stop-bank ev) (stop-cycles-run ev))))
 
 (defun %format-pc-with-symbol (machine pc &optional bank)
@@ -392,9 +392,9 @@ when Track 2 is loaded, or a raw-byte fallback otherwise."
         (loop for bp in bps
               for i from 0
               do (when (plusp i) (terpri out))
-                 (format out "BP #~D ~:[disabled~;enabled~] $~4,'0X~:[~; (bank ~D)~]~@[ ~A~]"
+                 (format out "BP #~D ~:[disabled~;enabled~] $~4,'0X~@[ (bank ~D)~]~@[ ~A~]"
                          (bp-id bp) (bp-enabled-p bp) (bp-address bp)
-                         (>= (bp-bank bp) 0) (bp-bank bp) (bp-symbol-name bp)))
+                         (%specified-bank (bp-bank bp)) (bp-symbol-name bp)))
         (loop for wp in wps
               for i from (length bps)
               do (when (plusp i) (terpri out))

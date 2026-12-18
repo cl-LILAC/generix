@@ -117,6 +117,59 @@
 ;;; 1. Presentations, Inspector & Application Registration Tests
 ;;; ---------------------------------------------------------------------------
 
+(defun bank-display-tests ()
+  (flet ((address-line (obj)
+           (let ((body (make-instance 'generix.apps::item-list)))
+             (inspect-object obj body)
+             (second (generix.apps::list-model body)))))
+    (dolist (case '((-1 "$4120"    "ANY" "$4120 target")
+                    (0  "00:$4120" "00"  "$4120 (bank 0) target")
+                    (10 "0A:$4120" "0A"  "$4120 (bank 10) target")))
+      (destructuring-bind (bank addr bank-label agent-text) case
+        (let* ((sym (make-instance 'gbc:gbc-symbol :name "target" :bank bank :address #x4120))
+               (bp (make-instance 'gbc:gbc-breakpoint :address #x4120 :bank bank :length 3))
+               (m (gbc:make-mock-gbc-machine)))
+          (check (format nil "Symbol chip and printer preserve address with bank ~D" bank)
+                 (and (equal (nth-value 1 (present-object sym)) (format nil "#<SYM target ~A>" addr))
+                      (search (format nil "target ~A>" addr) (princ-to-string sym))))
+          (check (format nil "Inspector preserves address, kind and length with bank ~D" bank)
+                 (and (equal (address-line sym) (format nil "Address ~A   Kind label" addr))
+                      (equal (address-line bp) (format nil "Address $4120   Bank ~A   Length 3" bank-label))))
+          (gbc:gbc-add-breakpoint m #x4120 :bank bank :symbol-name "target")
+          (check (format nil "Agent retains breakpoint name with bank ~D" bank)
+                 (search agent-text (gbc::%format-breakpoints-lines m)))))))
+  (dolist (id '(-1 0 3))
+    (let ((ev (gbc::make-gbc-stop-event :reason :frame :bp-id id :pc #x1234
+                                        :addr #xC001 :bank 2 :cycles-run 57)))
+      (check (format nil "Stop fields stay aligned with breakpoint ID ~D" id)
+             (equal (gbc::%format-stop-event-text ev)
+                    (format nil "frame~A @ PC=$1234 addr=$C001 bank=2 cycles=57"
+                            (if (minusp id) "" (format nil " (bp #~D)" id))))))))
+
+(defun symbol-filter-tests (app)
+  (let* ((m (gbc:studio-machine app))
+         (old-table (gbc:gbc-symbol-table m))
+         (old-query (gbc::%studio-symbol-filter app))
+         (widget (gbc::%studio-widget app :symbol-table)))
+    (flet ((first-name (query)
+             (gbc::%studio-apply-symbol-filter app query)
+             (second (first (ui-rows widget)))))
+      (unwind-protect
+           (progn
+             (setf (gbc:gbc-symbol-table m) nil)
+             (check "Absent symbols prompt for an address"
+                    (search "no symbols loaded" (first-name "missing")))
+             (setf (gbc:gbc-symbol-table m) (gbc:make-symbol-table))
+             (check "Loaded empty table has its own message"
+                    (search "empty symbol table" (first-name "missing")))
+             (setf (gbc:gbc-symbol-table m)
+                   (gbc:make-symbol-table (list (make-instance 'gbc:gbc-symbol :name "target"))))
+             (check "A filter miss leaves the loaded symbol available"
+                    (and (search "no matches" (first-name "missing"))
+                         (equal "target" (first-name "")))))
+        (setf (gbc:gbc-symbol-table m) old-table)
+        (gbc::%studio-apply-symbol-filter app old-query)))))
+
 (defun presentation-tests ()
   (let* ((m (gbc:make-mock-gbc-machine))
          (cpu (gbc:gbc-snapshot-cpu m))
@@ -172,6 +225,7 @@
            (screen (gbc::%studio-widget app :screen))
            (tabs (gbc::%studio-widget app :inspector-tabs)))
       (pump s 6)
+      (symbol-filter-tests app)
       (check "CHROMA Studio window opens with mock machine and laid-out widgets"
              (and (typep app 'gbc:gbc-studio-app)
                   (typep m 'gbc:mock-gbc-machine)
@@ -610,6 +664,7 @@
 (ensure-directories-exist "build/")
 (with-checks ("CHROMA Studio UI")
   (presentation-tests)
+  (bank-display-tests)
   (let ((capture (let ((v (uiop:getenv "GENERIX_GBC_CAPTURE")))
                    (and v (plusp (length v)) (not (string= v "0"))))))
     (call-with-gbc-session capture
