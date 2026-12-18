@@ -676,7 +676,9 @@ Stop formatting once the packet budget is exhausted, even for a very large gener
     (or (sensitive-name-p name)
         ;; XDG_CONFIG_HOME can be anywhere. Protect the generated snapshot
         ;; and its temporary replacement without hiding lisp/settings.lisp.
-        (and slash (member name '("settings.lisp" "settings.tmp.lisp") :test #'equal)
+        (and slash
+             (or (member name '("settings.lisp" "settings.tmp.lisp" "config.lisp") :test #'equal)
+                 (uiop:string-prefix-p "settings.lisp." name))
              (string= "generix" native :end2 slash
                       :start2 (1+ (or (position #\/ native :end slash :from-end t) -1))))
         (member name '(".env" ".netrc" ".npmrc" ".pgpass" "id_rsa" "id_ed25519" "id_ecdsa" "id_dsa")

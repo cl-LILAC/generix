@@ -107,6 +107,8 @@
                         (null (packet-body packet)))))
     (check "Protect the temporary settings export without withholding the Lisp implementation"
       (and (ag::sensitive-file-p "generix/settings.tmp.lisp")
+           (ag::sensitive-file-p "generix/settings.lisp.AbCd12")
+           (ag::sensitive-file-p "generix/config.lisp")
            (not (ag::sensitive-file-p "generix/lisp/settings.lisp"))))))
 
 (defun serialization-tests (dir)
