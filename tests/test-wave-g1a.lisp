@@ -10,7 +10,7 @@
 (defparameter *script* *load-truename*)
 (defparameter *root* (asdf:system-source-directory :generix))
 (defparameter *symbols*
-  "▸▾◂▴▶▼◀▲×÷±•·…—–λ≡⊞⊟●○◆◇■□✓✔✗✕←→↑↓↔↕↩⇒⌘⌥⇧⌃⊕⊗⊢⊣─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬«»‹›°∞≠≤≥≈★☆☀☾🔊🔇�")
+  "▸▾◂▴▶▼◀▲×÷±•·…—–λ≡⊞⊟●○◆◇■□✓✔✗✕←→↑↓↔↕↩⇒⌘⌥⇧⌃⊕⊗⊢⊣─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬«»‹›°∞≠≤≥≈★☆☀☾🔊🔇½éΔ‘’“”Ⅱ↗↳↻−▌▪◈◦☐☑♫✦✳⟳⬇－�")
 
 (defun tap-tests (library)
   (load-hal-library (merge-pathnames library *root*))
