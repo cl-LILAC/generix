@@ -349,10 +349,11 @@
 (defmethod render-inspection ((obj protocol-descriptor) (body item-list))
   (show-rows body
     (list* (format nil "Protocol   ~A" (protocol-name obj))
-           (format nil "Source   ~A" (protocol-source-location obj)) (edit-source-item obj)
-           (format nil "Operations (~D)" (length (protocol-operations obj)))
-           (loop for op in (protocol-operations obj)
-                 collect (format nil "~A ~S" (getf op :name) (getf op :lambda-list))))))
+           (format nil "Source   ~A" (protocol-source-location obj))
+           (append (descriptor-actions obj)
+                   (cons (format nil "Operations (~D)" (length (protocol-operations obj)))
+                         (loop for op in (protocol-operations obj)
+                               collect (format nil "~A ~S" (getf op :name) (getf op :lambda-list))))))))
 
 (defun launch-inspected-app (node)
   (let* ((host (generix.ui::root-host (ui-root-of node)))

@@ -270,13 +270,24 @@
 
 ;;;; A reference can point to a live descriptor, a recorded file and line,
 ;;;; or just the edition text. Never invoke the command being described.
-(defun live-descriptor (kind name)
-  (cond ((member kind '("key" "cmd") :test #'equal)
-         (find (subseq name 0 (position #\Space name)) (list-commands)
-               :key #'command-name :test #'string-equal))
-        ((equal kind "app") (find name (list-applications) :key #'application-name :test #'string-equal))
-        ((equal kind "protocol") (find name (list-protocols) :key #'protocol-name :test #'string-equal))
-        ((equal kind "setting") (find name (list-settings) :key #'setting-name :test #'string-equal))))
+(defun live-descriptor (kind name &optional owner)
+  ;; A plugin can register another symbol with the same print name. Respect
+  ;; the recorded package and decline unqualified, ambiguous lookups.
+  (flet ((unique (target items key)
+           (let ((found nil))
+             (dolist (item items found)
+               (let ((id (funcall key item)))
+                 (when (and (string-equal target id)
+                            (or (null owner)
+                                (and (symbolp id) (symbol-package id)
+                                     (string-equal owner (package-name (symbol-package id))))))
+                   (when found (return nil))
+                   (setf found item)))))))
+    (cond ((member kind '("key" "cmd") :test #'equal)
+           (unique (subseq name 0 (position #\Space name)) (list-commands) #'command-name))
+          ((equal kind "app") (unique name (list-applications) #'application-name))
+          ((equal kind "protocol") (unique name (list-protocols) #'protocol-name))
+          ((equal kind "setting") (unique name (list-settings) #'setting-name)))))
 
 (defun local-source (ref)
   (let ((source (json-field ref "source")))
@@ -328,7 +339,7 @@
          (kind (item-kind ref)) (name (item-target ref))
          (key (equal kind "key")) (command (equal kind "cmd"))
          (owner (json-field ref "owner"))
-         (live (live-descriptor kind name))
+         (live (live-descriptor kind name owner))
          (source (or live (local-source ref)))
          (file (json-field ref "source"))
          (location (and file (format nil "~A~@[:~D~]" file (json-field ref "source-line")))))
@@ -687,6 +698,16 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
   "Read the Handbook, search live shortcuts and look up stock declarations across the system."
   (make-instance 'handbook-app))
 
+(defun show-declaration (reader kind name &key qualified)
+  ;; Resolve descriptors by registry identity. Pre-index editions and
+  ;; live definitions outside the edition can still use full-text search.
+  (let* ((package (and qualified (symbolp name) (symbol-package name)))
+         (address (format nil "~A:~@[~A:~]~A" kind (when package (package-name package)) name))
+         (entry (catalog-lookup (book reader) address)))
+    (if entry
+        (visit reader :reference entry)
+        (visit reader :search (string-downcase name)))))
+
 (defun show-target (reader target)
   (typecase target
     (string
@@ -696,15 +717,20 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
                  (problem (message reader "Ambiguous reference. Include the server or package." :warn))
                  (t (message reader (format nil "Unknown reference – ~A" target) :warn))))
          (visit-page reader target)))
-    (command-descriptor (visit reader :search (string-downcase (command-name target))))
-    (setting-descriptor (visit reader :search (string-downcase (setting-name target))))
-    (application-descriptor (visit reader :search (string-downcase (application-name target))))
-    (t (when (current reader)
-         (save-position reader)
-         (show-place reader (current reader))))))
+    (command-descriptor (show-declaration reader "cmd" (command-name target) :qualified t))
+    (setting-descriptor (show-declaration reader "setting" (setting-name target)))
+    (application-descriptor (show-declaration reader "app" (application-name target)))
+    (protocol-descriptor (show-declaration reader "protocol" (protocol-name target) :qualified t))
+    (t (let ((type (and target (ignore-errors (present-object target)))))
+         ;; Never copy the live object's label or contents into the search.
+         (cond ((and type (symbolp type))
+                (show-declaration reader "presentation" type :qualified t))
+               ((current reader)
+                (save-position reader)
+                (show-place reader (current reader))))))))
 
 (define-command open-handbook ((target presentation-object)) ()
-  "Open Handbook at a page ID, page#anchor, kind:name or a desktop descriptor. NIL resumes."
+  "Open Handbook at a page ID, page#anchor, kind:name, desktop descriptor or presented object's type. NIL resumes."
   (let ((session generix.session:*active-session*))
     (when session
       (let* ((existing (find-if (lambda (win)

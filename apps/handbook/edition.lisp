@@ -227,7 +227,7 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
 
 (defun chord-summary (chords)
   (if (plusp (length chords))
-      (format nil "~{~A~^ / ~}" (coerce chords 'list))
+      (format nil "~{~A~^ / ~}" (sort (coerce (copy-seq chords) 'list) #'string<))
       "Unbound"))
 
 (defun part-text (part &optional keys)

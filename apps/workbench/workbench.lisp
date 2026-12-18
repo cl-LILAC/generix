@@ -1842,10 +1842,20 @@ One column stays free for the cursor after the last character of a row."
 (defmethod ui-pointer-action ((row docs-row) (button (eql 273)))
   (values :inspect "Inspect in Workbench"))
 
-(defun select-doc (app object)
+(defun set-doc-selection (app object)
   (setf (ui-value (widget app :doc-source)) object
         (ui-enabled-p (widget app :doc-source))
-        (or (generix.world:packaged-p) (not (null (tour::doc-definition object)))))
+        (and object (or (generix.world:packaged-p) (not (null (tour::doc-definition object))))))
+  ;; A Workbench that predates the button can remain live during reload.
+  (let ((button (widget app :doc-handbook)))
+    (when button
+      (setf (ui-enabled-p button)
+            (and *handbook-reader*
+                 (typep object '(or application-descriptor protocol-descriptor
+                                    command-descriptor setting-descriptor)))))))
+
+(defun select-doc (app object)
+  (set-doc-selection app object)
   (inspect-value app object)
   (let ((description (typecase object
                        (protocol-descriptor (protocol-documentation object))
@@ -1901,7 +1911,7 @@ One column stays free for the cursor after the last character of a row."
                          "No matching entries."))
                     (t (string-capitalize section))))
         (unless (or (assoc (ui-value source) rows) (assoc (ui-value source) local))
-          (setf (ui-value source) nil (ui-enabled-p source) nil))
+          (set-doc-selection app nil))
         (setf (docs-change-test app) changed)))))
 
 (defclass docs-filter (ui-text-input) ((app :initarg :app :reader doc-app)))
@@ -1973,11 +1983,17 @@ One column stays free for the cursor after the last character of a row."
           (source (control app 'ui-button :doc-source :label "OPEN SOURCE" :enabled-p nil
                            :hint "Visit the selected definition in Editor"
                            :on-click (lambda () (open-doc-source app))))
+          (book (control app 'ui-button :doc-handbook :label "HANDBOOK" :enabled-p nil
+                         :hint "Find this command, setting, app or protocol in the Handbook"
+                         :on-click (lambda ()
+                                     (let ((item (ui-value (widget app :doc-source))))
+                                       (when (and *handbook-reader* item)
+                                         (display-docs app :handbook :chapter item))))))
           (help (rows :shortcuts '("Workbench" "Action")))
           (items (rows :docs-items)))
       (column (apply #'strip sections)
               (strip (label "Filter") filter)
-              (strip (control app 'ui-label :docs-context :weight 1) source)
+              (strip (control app 'ui-label :docs-context :weight 1) book source)
               (control app 'ui-scroll-view :docs-scroll :weight 1 :children (list (column help items)))))))
 
 (defun tour-pane (app)

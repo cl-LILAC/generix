@@ -213,6 +213,38 @@
       (let ((index (ui-find-node reader :reader-index)))
         (and (ui-visible-p index) (plusp (ui-w index)) (<= (+ (ui-x index) (ui-w index)) 260))))))
 
+(defun examiner-checks (path)
+  ;; A host with an explicit fixture also works in a checkout with no
+  ;; sibling book. Drive the same selection and filter used by the table.
+  (let* ((app (make-instance 'wb:workbench-app))
+         (cmd (hb::live-descriptor "cmd" "open-meta-run"))
+         (filter (wb::widget app :docs-filter))
+         (open (wb::widget app :doc-handbook)))
+    (wb::display-docs app :handbook)
+    (let ((reader (first (ui-children (wb::widget app :reader-host)))))
+      (assert (hb:reload-handbook reader path))
+      (wb::display-docs app :commands)
+      (setf (ui-value filter) "open-meta-run")
+      (wb::select-doc app cmd)
+      (assert (ui-enabled-p open))
+      (generix.ui::activate open)
+      (run-check "Examiner opens a declaration in its own Handbook with the live command"
+        (and (= 3 (ui-selected-index (wb::widget app :docs-deck)))
+             (eq :reference (hb::place-kind (hb::current reader)))
+             (equal "open-meta-run" (hb::item-target (hb::place-value (hb::current reader))))
+             (eq cmd (ui-object (ui-find-node reader :reader-inspect)))))
+      (wb::display-docs app :commands)
+      (setf (ui-value filter) "no-such-command-in-this-exercise")
+      (run-check "Filtering out a selected row clears both destinations"
+        (and (not (ui-enabled-p open))
+             (not (ui-enabled-p (wb::widget app :doc-source)))
+             (null (ui-value (wb::widget app :doc-source)))))
+      (let ((wb::*handbook-reader* nil))
+        (wb::select-doc app cmd)
+        (run-check "Base Workbench can still visit source without the reader"
+          (and (not (ui-enabled-p open)) (ui-enabled-p (wb::widget app :doc-source))))))
+    (w:app-window-closing app nil)))
+
 (defun index-checks (s win dir)
   (let* ((panel (hb::app-panel (w:native-window-app win)))
          (path "tests/fixtures/handbook/indexed.json")
@@ -276,9 +308,25 @@
              (equal "sample" (generix.json:json-field (here) "owner"))))
       (click :reader-index)
       (click '(:category "cmd"))
-      (click '(:entry "cmd" "open-meta-run" "generix.protocol"))
+      (click '(:entry "cmd" "open-meta-run" "generix.palette"))
       (run-check "A command entry also offers the live key list and Settings"
         (and (node '(:key "open-meta-run")) (node :reader-settings)))
+      (let* ((command (ui-object (node :reader-inspect)))
+             (generix.protocol::*commands* (make-hash-table :test 'eq))
+             (other-name (make-symbol "OPEN-META-RUN")))
+        (setf (gethash (command-name command) generix.protocol::*commands*) command)
+        (generix.protocol::%register-command other-name "Other package" nil nil #'identity nil)
+        (run-check "The live descriptor respects a package and rejects ambiguous bare names"
+          (and (null (hb::live-descriptor "cmd" "open-meta-run"))
+               (eq command (hb::live-descriptor "cmd" "open-meta-run" "generix.palette")))))
+      (hb::show-target panel (find-setting :window-gap))
+      (run-check "A setting jumps to the declaration when present in this edition"
+        (and (eq :reference (kind)) (equal "window-gap" (hb::item-target (here)))))
+      (hb::show-target panel (generix.hacker-news:make-hn-story :title "unpublished story text"))
+      (run-check "A presented object opens its type without looking up private text"
+        (and (eq :reference (kind)) (equal "hn-story" (hb::item-target (here)))
+             (not (search "unpublished" (ui-value (node :reader-query))))))
+      (examiner-checks path)
       (let* ((text (uiop:read-file-string path :external-format :utf-8))
              (offset (search "[\"front\"]" text)) (old (hb::book panel)) (position (here)))
         (with-open-file (out invalid :direction :output :if-exists :supersede)

@@ -5,10 +5,11 @@
   "shortcuts":[{"kind":"key","target":"open-meta-run","label":"open-meta-run","chords":["Super+Space"],"doc":"Open Meta-Run."}],
   "files":[],
   "catalog":[
-    {"kind":"cmd","owner":"generix.protocol","target":"open-meta-run","label":"open-meta-run","doc":"Open Meta-Run.",
+    {"kind":"cmd","owner":"generix.palette","target":"open-meta-run","label":"open-meta-run","doc":"Open Meta-Run.",
      "detail":"Accepts presentation-object","chords":["Super+Space"],"chapters":["front"],"guide":"keys"},
     {"kind":"setting","target":"window-gap","label":"window-gap","doc":"Distance between adjacent windows.",
      "detail":"(integer 0 100) · Default 12","chords":[],"chapters":["keys"],"guide":"front"},
+    {"kind":"presentation","owner":"generix.hacker-news","target":"hn-story","label":"hn-story","chapters":[]},
     {"kind":"mcp","owner":"other","target":"opaque","label":"opaque","doc":"Another server","chapters":[]},
     {"kind":"mcp","owner":"sample","target":"opaque","label":"opaque","doc":"#.(error \"Treat descriptions as text\")",
      "detail":"Unique-index-only-text","chords":[],"chapters":[]}
