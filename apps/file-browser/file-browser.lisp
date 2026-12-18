@@ -73,29 +73,64 @@
               (member ext '("gbc" "gb" "sgb" "cgb") :test #'string-equal)
               t))))
 
+(defun studio-surface-available-p (engine surface)
+  ;; Revealing a window does not unshade it or dismiss another fullscreen app.
+  (let ((full (generix.tier1::%find-surface-entry
+               engine (generix.tier1:engine-fullscreen-surface-id engine))))
+    (and (not (generix.tier1:surface-shaded-p surface))
+         (or (null full) (eq full surface)
+             (not (eq (generix.tier1:surface-entry-activity full)
+                      (generix.tier1:surface-entry-activity surface)))
+             (/= (generix.tier1:surface-entry-output-id full)
+                 (generix.tier1:surface-entry-output-id surface))))))
+
+(defun reveal-studio-window (session win app)
+  "Reveal WIN, then recheck ownership after Activity and focus callbacks."
+  (let* ((engine (generix.session:session-engine session))
+         (surface (generix.windows:window-entry win))
+         (id (generix.tier1:surface-entry-id surface)))
+    (and (studio-surface-available-p engine surface)
+         (generix.session:reveal-window win)
+         (eq session generix.session:*active-session*)
+         (eq engine (generix.session:session-engine session))
+         (member win (generix.session:session-native-windows session))
+         (generix.windows:native-window-live-p win)
+         (eq app (generix.windows:native-window-app win))
+         (eq surface (generix.windows:window-entry win))
+         (eq surface (generix.tier1::%find-surface-entry engine id))
+         (= id (generix.tier1:engine-focused-surface-id engine))
+         (eq (generix.tier1:engine-active-activity engine)
+             (generix.tier1:surface-entry-activity surface))
+         (studio-surface-available-p engine surface))))
+
 (defun open-rom-entry (entry)
-  "Open or load a .gb/.gbc ROM entry in CHROMA Studio (reusing an open Studio when live)."
+  "Open a .gb/.gbc entry in CHROMA Studio. Reuse a desktop Studio only
+after revealing its live window. A lost target during reveal cancels the load."
   (let* ((pkg (find-package :generix.gbc-studio))
          (launch-fn (and pkg (find-symbol "LAUNCH-GBC-STUDIO-WITH-ROM" pkg)))
          (load-fn (and pkg (find-symbol "GBC-STUDIO-LOAD-ROM" pkg)))
          (active-sym (and pkg (find-symbol "*ACTIVE-GBC-STUDIO*" pkg)))
          (active (and active-sym (boundp active-sym) (symbol-value active-sym)))
+         (session generix.session:*active-session*)
+         (reuse (and active load-fn (fboundp load-fn)))
+         (win (and reuse session
+                   (find active (generix.session:session-native-windows session)
+                         :key #'generix.windows:native-window-app)))
          (path (entry-path entry)))
     (cond
-      ((and active load-fn (fboundp load-fn))
+      ((and reuse (null session))
+       ;; Standalone callers have an app but no desktop window.
        (funcall load-fn active path)
-       (let ((s generix.session:*active-session*))
-         (when s
-           (let ((win (find active (generix.session:session-native-windows s)
-                            :key #'generix.windows:native-window-app)))
-             (when (and win (generix.windows:native-window-live-p win))
-               (setf (generix.windows:native-window-dirty-p win) t)
-               (invoke-command 'focus-window (generix.windows:window-entry win))
-               (return-from open-rom-entry win)))))
        active)
+      ((generix.windows:native-window-live-p win)
+       (when (and (reveal-studio-window session win active)
+                  (boundp active-sym)
+                  (eq active (symbol-value active-sym)))
+         (funcall load-fn active path)
+         (setf (generix.windows:native-window-dirty-p win) t)
+         win))
       ((and launch-fn (fboundp launch-fn))
-       (funcall launch-fn path))
-      (t nil))))
+       (funcall launch-fn path)))))
 
 (define-command open-in-gbc-studio ((entry fs-entry)) ()
   "Open in CHROMA Studio to play this Game Boy or Game Boy Color ROM."

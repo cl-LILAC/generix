@@ -19,6 +19,7 @@
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system "generix/gbc-studio")
+(asdf:load-system "generix/file-browser")
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
 (defpackage #:generix.gbc-ui-tests
@@ -217,6 +218,89 @@
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Full Headless Desktop UI, Hit-Test, Joypad, Slots & 0-B Idle Tests
 ;;; ---------------------------------------------------------------------------
+
+(defun file-browser-rom-tests (s win app rom-b)
+  (let* ((eng (session-engine s))
+         (surface (window-entry win))
+         (id (surface-entry-id surface))
+         (home (surface-entry-activity surface))
+         (away (find-if (lambda (a) (not (eq a home))) (engine-activities eng)))
+         (original (gbc:studio-rom-path app))
+         (entry (generix.file-browser:intern-fs-entry rom-b))
+         (path (namestring (generix.file-browser:entry-path entry)))
+         (gbc:*gbc-studio-recent-roms* nil))
+    (check "File Browser recognizes the synthetic .gb ROM"
+           (generix.file-browser::rom-file-entry-p entry))
+    (invoke-command 'switch-activity away)
+    (check "Studio is on a different Activity" (not (eq home (engine-active-activity eng))))
+    ;; Exercise the fresh-window fallback without opening an :auto backend.
+    (let ((windows (session-native-windows s))
+          (launcher (symbol-function 'gbc:launch-gbc-studio-with-rom)))
+      (unwind-protect
+           (progn
+             (setf (session-native-windows s) (remove win windows)
+                   (symbol-function 'gbc:launch-gbc-studio-with-rom)
+                   (lambda (requested &rest options)
+                     (declare (ignore options))
+                     (values :fresh requested)))
+             (multiple-value-bind (result requested) (generix.file-browser::open-rom-entry entry)
+               (check "Studio outside this session is untouched and a fresh launch receives the ROM"
+                      (and (eq result :fresh) (equal requested (generix.file-browser:entry-path entry))
+                           (eq away (engine-active-activity eng))
+                           (equal original (gbc:studio-rom-path app))
+                           (null gbc:*gbc-studio-recent-roms*)))))
+        (setf (symbol-function 'gbc:launch-gbc-studio-with-rom) launcher
+              (session-native-windows s) windows)))
+    (let ((ext (surface-entry-ext surface)))
+      (unwind-protect
+           (progn
+             (setf (surface-entry-ext surface) (list* :shade-height 24 ext))
+             (check "Shaded Studio stays on its Activity without replacing the game"
+                    (and (null (generix.file-browser::open-rom-entry entry))
+                         (eq away (engine-active-activity eng))
+                         (equal original (gbc:studio-rom-path app))
+                         (null gbc:*gbc-studio-recent-roms*))))
+        (setf (surface-entry-ext surface) ext)))
+    ;; Private command callbacks model an Activity hook closing a window
+    ;; and a focus hook detaching it from the current session.
+    (let ((generix.protocol::*commands* (make-hash-table :test #'eq))
+          (windows (session-native-windows s))
+          (old-focus (engine-focused-surface-id eng))
+          (focused nil))
+      (flet ((stub (name fn)
+               (setf (gethash name generix.protocol::*commands*)
+                     (make-instance 'command-descriptor :name (gensym) :function fn)))
+             (unchanged-p ()
+               (and (equal original (gbc:studio-rom-path app))
+                    (null gbc:*gbc-studio-recent-roms*))))
+        (unwind-protect
+             (progn
+               (stub 'switch-activity (lambda (activity)
+                                        (setf (engine-active-activity eng) activity
+                                              (surface-entry-id surface) (1+ id))))
+               (stub 'focus-window (lambda (target)
+                                     (setf focused target
+                                           (engine-focused-surface-id eng) id
+                                           (session-native-windows s) (remove win windows))))
+               (check "Recycled Studio id during switch cancels focus and ROM load"
+                      (and (null (generix.file-browser::open-rom-entry entry))
+                           (not focused) (unchanged-p)))
+               (setf (surface-entry-id surface) id)
+               (check "Session detachment during focus cancels ROM load"
+                      (and (null (generix.file-browser::open-rom-entry entry))
+                           (eq focused surface) (unchanged-p))))
+          (setf (session-native-windows s) windows
+                (surface-entry-id surface) id
+                (engine-focused-surface-id eng) old-focus
+                (engine-active-activity eng) away))))
+    (check "File Browser reveals the original Activity and focuses Studio before loading"
+           (and (eq win (generix.file-browser::open-rom-entry entry))
+                (eq home (engine-active-activity eng))
+                (= id (engine-focused-surface-id eng))
+                (equal path (gbc:studio-rom-path app))))
+    (let ((*active-session* nil))
+      (check "A standalone caller still receives its active Studio app"
+             (eq app (generix.file-browser::open-rom-entry entry))))))
 
 (defun studio-desktop-tests (s capture)
   (multiple-value-bind (win app) (gbc:launch-gbc-studio-with-rom nil :backend :mock)
@@ -502,18 +586,7 @@
           (check "Escape closes ROM picker cleanly"
                  (not (gbc:gbc-studio-picker-open-p app)))
 
-          ;; File Browser v2 open-in-gbc-studio handoff loads subgame.gb into active CHROMA Studio
-          (let ((fb-pkg (find-package :generix.file-browser)))
-            (when fb-pkg
-              (let* ((intern-fn (find-symbol "INTERN-FS-ENTRY" fb-pkg))
-                     (rom-p-fn (find-symbol "ROM-FILE-ENTRY-P" fb-pkg))
-                     (open-fn (find-symbol "OPEN-ROM-ENTRY" fb-pkg))
-                     (entry (and intern-fn (funcall intern-fn rom-b))))
-                (check "File Browser v2 recognizes .gb ROM and loads it into active CHROMA Studio"
-                       (and entry
-                            (funcall rom-p-fn entry)
-                            (progn (funcall open-fn entry) t)
-                            (search "subgame.gb" (or (gbc:studio-rom-path app) "")))))))))
+          (file-browser-rom-tests s win app rom-b)))
 
       ;; Play Mode (:play), Blinkenlights Mode (:blinkenlights), 60 Hz hook & 0-byte ROM badge
       (let* ((split (gbc::%studio-widget app :main-split))
