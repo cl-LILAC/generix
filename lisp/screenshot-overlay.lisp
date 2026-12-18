@@ -162,24 +162,73 @@
          (and buf (integerp bw) (integerp bh) (plusp bw) (plusp bh)
               (= (length buf) (* 4 bw bh))))))
 
-(defun capture-compositor-rgba (session backend engine &key width height)
-  "Capture current compositor output RGBA via generix.image-studio hook or HAL readback,
-with a clean theme-aware fallback for headless/mock backends."
-  (let* ((out-id (and engine (engine-output-id engine)))
-         (out-w (max 64 (or width (and engine (engine-output-width engine)) 1280)))
-         (out-h (max 64 (or height (and engine (engine-output-height engine)) 720)))
+(defvar *capture-output-id* nil
+  "Physical output requested by the current one-argument screenshot hook.")
+
+(defun %capture-output (engine &optional entry)
+  (when engine
+    (or (engine-find-output engine (if entry (surface-entry-output-id entry)
+                                       (engine-focused-output-id engine)))
+        (engine-find-output engine (engine-output-id engine))
+        (first (engine-list-outputs engine)))))
+
+(defun %orient-capture (pixels width height transform)
+  "Map physical scanout to upright pixels before applying logical coordinates.
+TRANSFORM is the wl_output transform, including its optional horizontal flip."
+  (declare (type (simple-array (unsigned-byte 8) (*)) pixels)
+           (type fixnum width height))
+  (when (zerop transform)
+    (return-from %orient-capture (values (copy-seq pixels) width height)))
+  (let* ((w (if (oddp transform) height width))
+         (h (if (oddp transform) width height))
+         (dst (make-array (length pixels) :element-type '(unsigned-byte 8))))
+    (declare (type fixnum w h))
+    (dotimes (y h)
+      (dotimes (x w)
+        (let* ((u (if (>= transform 4) (- w x 1) x))
+               (source (case (mod transform 4)
+                         (0 (+ u (* y width)))
+                         (1 (+ y (* (- height u 1) width)))
+                         (2 (+ (- width u 1) (* (- height y 1) width)))
+                         (3 (+ (- width y 1) (* u width)))))
+               (from (* 4 source)) (to (* 4 (+ x (* y w)))))
+          (dotimes (k 4) (setf (aref dst (+ to k)) (aref pixels (+ from k)))))))
+    (values dst w h)))
+
+(defun capture-compositor-rgba (session backend engine &key width height output (fallback-p t))
+  "Read OUTPUT (defaulting to the focused display) in upright pixel coordinates.
+Pass :FALLBACK-P NIL to require a real frame instead of the headless test grid."
+  (let* ((out (or output (%capture-output engine)))
+         (*capture-output-id* (if out (output-entry-id out) (and engine (engine-output-id engine))))
          (hook-sym (%studio-symbol "*SCREENSHOT-CAPTURE-FN*"))
          (hook-fn (and hook-sym (boundp hook-sym) (symbol-value hook-sym)))
-         (from-hook (when (and session hook-fn (functionp hook-fn))
-                      (ignore-errors (multiple-value-list (funcall hook-fn session)))))
-         (res (cond
-                ((%valid-capture-list-p from-hook) from-hook)
-                ((and backend out-id (/= out-id +hal-handle-null+))
-                 (let ((direct (ignore-errors (multiple-value-list (backend-capture-rgba backend out-id)))))
-                   (when (%valid-capture-list-p direct) direct))))))
-    (if res
-        (values (copy-seq (first res)) (second res) (third res))
-        (%synthesize-fallback-rgba out-w out-h))))
+         (hook (when (and session hook-fn (functionp hook-fn))
+                 (ignore-errors (multiple-value-list (funcall hook-fn session)))))
+         (raw (if (%valid-capture-list-p hook) hook
+                  (when (and backend *capture-output-id* (/= *capture-output-id* +hal-handle-null+))
+                    (ignore-errors (multiple-value-list
+                                    (backend-capture-rgba backend *capture-output-id*)))))))
+    (cond ((%valid-capture-list-p raw)
+           (let ((head (and backend out
+                            (find *capture-output-id* (ignore-errors (backend-probe-outputs backend))
+                                  :key (lambda (h) (getf h :id))))))
+             (%orient-capture (first raw) (second raw) (third raw) (or (getf head :transform) 0))))
+          (fallback-p
+           (%synthesize-fallback-rgba
+            (or width (and out (output-entry-width out)) (and engine (engine-output-width engine)) 1280)
+            (or height (and out (output-entry-height out)) (and engine (engine-output-height engine)) 720)))
+          (t (error "No complete RGBA frame from output ~A." *capture-output-id*)))))
+
+(defun screenshot-pixel-rect (x y width height logical-w logical-h pixel-w pixel-h)
+  "Map an output-local logical rectangle to a clipped pixel X, Y, WIDTH, HEIGHT.
+Scale both edges so partially off-screen windows never pull in extra desktop."
+  (flet ((axis (origin extent logical pixels)
+           (let ((lo (max 0 (min (1- pixels) (floor (* origin pixels) (max 1 logical)))))
+                 (hi (min pixels (ceiling (* (+ origin extent) pixels) (max 1 logical)))))
+             (values lo (max 1 (- hi lo))))))
+    (multiple-value-bind (px w) (axis x width logical-w pixel-w)
+      (multiple-value-bind (py h) (axis y height logical-h pixel-h)
+        (values px py w h)))))
 
 (defun build-screenshot-object (rgba width height &key (mode :region) (source-title "Region") name)
   "Construct a GENERIX-SCREENSHOT when generix.image-studio is loaded, else a GENERIX-IMAGE."
@@ -369,10 +418,7 @@ The first value remains available for saving or retrying after a failed copy."
 
 (defun screenshot-overlay-open (state session backend engine &key output-x output-y output-w output-h)
   "Capture the current compositor framebuffer and enter interactive region selection mode."
-  (let* ((out (and engine
-                   (or (engine-find-output engine (engine-focused-output-id engine))
-                       (engine-find-output engine (engine-output-id engine))
-                       (first (engine-list-outputs engine)))))
+  (let* ((out (%capture-output engine))
          (ox (or output-x (if out (output-entry-x out) 0)))
          (oy (or output-y (if out (output-entry-y out) 0)))
          (ow (max 64 (or output-w (if out (output-entry-width out) (engine-output-width engine)))))
@@ -380,7 +426,7 @@ The first value remains available for saving or retrying after a failed copy."
          (px (if engine (%clamp-fix (- (truncate (engine-pointer-x engine)) ox) 0 (1- ow)) (floor ow 2)))
          (py (if engine (%clamp-fix (- (truncate (engine-pointer-y engine)) oy) 0 (1- oh)) (floor oh 2))))
     (multiple-value-bind (rgba bw bh)
-        (capture-compositor-rgba session backend engine :width ow :height oh)
+        (capture-compositor-rgba session backend engine :width ow :height oh :output out)
       (setf (screenshot-overlay-phase state) :ready
             (screenshot-overlay-dirty-p state) t
             (%ov-output-x state) ox
@@ -750,13 +796,9 @@ and open the floating Motif mini-action pill."
          (bw (%ov-backdrop-w state))
          (bh (%ov-backdrop-h state))
          (rgba (%ov-backdrop-rgba state))
-         ;; Map logical selection onto captured framebuffer pixels (1:1 in standard scale)
-         (cx (if (= bw ow) sx (floor (* sx bw) (max 1 ow))))
-         (cy (if (= bh oh) sy (floor (* sy bh) (max 1 oh))))
-         (cw (max 1 (if (= bw ow) sw (round (* sw bw) (max 1 ow)))))
-         (ch (max 1 (if (= bh oh) sh (round (* sh bh) (max 1 oh)))))
          (full-img (generix.image:make-generix-image bw bh rgba :format :png :name "Frozen Output"))
-         (cropped (generix.image:image-crop full-img cx cy cw ch :name (format nil "Region (~Dx~D)" cw ch)))
+         (cropped (multiple-value-bind (x y w h) (screenshot-pixel-rect sx sy sw sh ow oh bw bh)
+                    (generix.image:image-crop full-img x y w h)))
          (shot (build-screenshot-object (generix.image:image-rgba cropped)
                                         (generix.image:image-width cropped)
                                         (generix.image:image-height cropped)
@@ -913,39 +955,34 @@ and open the floating Motif mini-action pill."
 ;;; ---------------------------------------------------------------------------
 
 (defun capture-full-screen-direct (session backend engine)
-  "Capture the active compositor output directly, copy PNG to Wayland clipboard,
-and return (VALUES SELECTION SCREENSHOT PNG-BYTES)."
-  (multiple-value-bind (rgba w h) (capture-compositor-rgba session backend engine)
-    (%capture-selection backend (build-screenshot-object rgba w h :mode :output :source-title "Primary Output")
-                        :output 0 0)))
+  "Capture the focused output. Return the selection, screenshot and PNG bytes."
+  (let ((out (%capture-output engine)))
+    (multiple-value-bind (rgba w h) (capture-compositor-rgba session backend engine :output out)
+      (%capture-selection backend (build-screenshot-object rgba w h :mode :output :source-title "Full Screen")
+                          :output (if out (output-entry-x out) 0) (if out (output-entry-y out) 0)))))
 
-(defun capture-active-window-direct (session backend engine surface-entry)
-  "Capture the active window (or full output if SURFACE-ENTRY is NIL), copy PNG to
-Wayland clipboard, and return (VALUES SELECTION SCREENSHOT PNG-BYTES)."
-  (if (null surface-entry)
-      (capture-full-screen-direct session backend engine)
-      (multiple-value-bind (rgba bw bh) (capture-compositor-rgba session backend engine)
-        (let* ((out (and engine
-                         (or (engine-find-output engine (surface-entry-output-id surface-entry))
-                             (engine-find-output engine (engine-output-id engine))
-                             (first (engine-list-outputs engine)))))
-               (ox (if out (output-entry-x out) 0))
-               (oy (if out (output-entry-y out) 0))
-               (wx (max 0 (- (surface-entry-x surface-entry) ox)))
-               (wy (max 0 (- (surface-entry-y surface-entry) oy)))
-               (ww (max 1 (surface-entry-width surface-entry)))
-               (wh (max 1 (surface-entry-height surface-entry)))
-               (title (or (and (plusp (length (surface-entry-title surface-entry)))
-                               (surface-entry-title surface-entry))
-                          (and (plusp (length (surface-entry-app-id surface-entry)))
-                               (surface-entry-app-id surface-entry))
+(defun capture-window-screenshot (session backend engine entry &key (fallback-p t))
+  "Crop ENTRY from its own output at physical resolution, without touching the clipboard."
+  (let ((out (%capture-output engine entry)))
+    (multiple-value-bind (rgba bw bh)
+        (capture-compositor-rgba session backend engine :output out :fallback-p fallback-p)
+      (multiple-value-bind (x y w h)
+          (screenshot-pixel-rect (- (surface-entry-x entry) (if out (output-entry-x out) 0))
+                                 (- (surface-entry-y entry) (if out (output-entry-y out) 0))
+                                 (surface-entry-width entry) (surface-entry-height entry)
+                                 (if out (output-entry-width out) bw) (if out (output-entry-height out) bh)
+                                 bw bh)
+        (let* ((title (or (and (plusp (length (surface-entry-title entry))) (surface-entry-title entry))
+                          (and (plusp (length (surface-entry-app-id entry))) (surface-entry-app-id entry))
                           "Window"))
                (full (generix.image:make-generix-image bw bh rgba :format :png :name title))
-               (cropped (generix.image:image-crop full wx wy ww wh :name title))
-               (shot (build-screenshot-object (generix.image:image-rgba cropped)
-                                              (generix.image:image-width cropped)
-                                              (generix.image:image-height cropped)
-                                              :mode :window
-                                              :source-title title)))
-          (%capture-selection backend shot :window
-                              (surface-entry-x surface-entry) (surface-entry-y surface-entry))))))
+               (crop (generix.image:image-crop full x y w h)))
+          (build-screenshot-object (generix.image:image-rgba crop) w h :mode :window :source-title title))))))
+
+(defun capture-active-window-direct (session backend engine surface-entry)
+  "Capture the active window or the focused output and offer its PNG to the clipboard.
+Return the selection, screenshot and PNG bytes."
+  (if surface-entry
+      (%capture-selection backend (capture-window-screenshot session backend engine surface-entry)
+                          :window (surface-entry-x surface-entry) (surface-entry-y surface-entry))
+      (capture-full-screen-direct session backend engine)))

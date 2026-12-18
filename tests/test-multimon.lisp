@@ -6,7 +6,8 @@
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (defpackage #:generix.multimon-test
   (:use #:cl #:generix.hal #:generix.protocol #:generix.tier1 #:generix.session #:generix.windows #:generix.test-helpers)
-  (:local-nicknames (#:d #:generix.displays)))
+  (:local-nicknames (#:d #:generix.displays) (#:image #:generix.image)
+                    (#:shot #:generix.screenshot-overlay) (#:studio #:generix.image-studio)))
 (in-package #:generix.multimon-test)
 
 (defparameter *mock* (uiop:getenvp "GENERIX_MULTIMON_MOCK"))
@@ -35,6 +36,66 @@
                          (= (aref pixels dst) (sb-sys:sap-ref-8 sap (+ src 2)))
                          (= (aref pixels (+ dst 1)) (sb-sys:sap-ref-8 sap (+ src 1)))
                          (= (aref pixels (+ dst 2)) (sb-sys:sap-ref-8 sap src))))))))
+
+(defun window-pixels (s entry)
+  (let* ((backend (session-backend s))
+         (engine (session-engine s))
+         (selection (shot:capture-active-window-direct s backend engine entry))
+         (direct (shot:selection-screenshot selection))
+         (studio (studio:capture-window-image s entry)))
+    (check "Direct and Studio window captures agree on the pixel rectangle"
+      (and (= (image:image-width studio) (image:image-width direct))
+           (= (image:image-height studio) (image:image-height direct))
+           (equalp (image:image-rgba studio) (image:image-rgba direct))))
+    direct))
+
+(defun check-negative-output (s entry)
+  (let* ((be (session-backend s))
+         (eng (session-engine s))
+         (id (surface-entry-output-id entry))
+         (output (engine-find-output eng id))
+         (x (surface-entry-x entry)) (y (surface-entry-y entry))
+         (w (surface-entry-width entry)) (h (surface-entry-height entry))
+         (old (engine-focused-output-id eng))
+         (ov (shot:make-screenshot-overlay-state)))
+    (multiple-value-bind (pixels width height) (backend-capture-rgba be id)
+      ;; Independent readback by physical ID. Getting the dimensions right
+      ;; alone won't catch accidentally reading the other 800x600 monitor.
+      (let* ((expected (image:image-crop (image:make-generix-image width height pixels)
+                                         (- x (output-entry-x output)) (- y (output-entry-y output)) w h))
+             (actual (window-pixels s entry)))
+        (check "The crop on the negative monitor is the Inspector, pixel for pixel"
+          (and (minusp x) (minusp y) (equalp (image:image-rgba expected) (image:image-rgba actual))))
+        (unwind-protect
+             (progn
+               (setf (engine-focused-output-id eng) id)
+               (shot:screenshot-overlay-open ov s be eng)
+               (shot:screenshot-overlay-handle-pointer-button ov x y 272 1)
+               (shot:screenshot-overlay-handle-pointer-button ov (+ x w) (+ y h) 272 0)
+               (check "The overlay and full-output Studio use the focused monitor"
+                 (and (equalp pixels (image:image-rgba (studio:capture-output-image s)))
+                      (equalp (image:image-rgba expected)
+                              (image:image-rgba (shot:selection-screenshot
+                                                 (shot:screenshot-overlay-selection ov)))))))
+          (setf (engine-focused-output-id eng) old)
+          (shot:screenshot-overlay-close ov))))))
+
+(defun check-transforms (s entry config head)
+  ;; Maintain an identical 480x320 logical desktop with 2x backing. The window
+  ;; must remain upright at pixel resolution under each wl_output transform.
+  (let (reference)
+    (dotimes (transform 8)
+      (setf (getf head :transform) transform
+            (getf head :width) (if (oddp transform) 640 960)
+            (getf head :height) (if (oddp transform) 960 640))
+      (assert (backend-apply-output-config (session-backend s) config))
+      (pump s) (pump s)
+      (let ((img (window-pixels s entry)))
+        (unless reference (setf reference (image:image-rgba img)))
+        (check (format nil "2x capture remains upright and identical under transform ~D" transform)
+          (and (= (image:image-width img) (* 2 (surface-entry-width entry)))
+               (= (image:image-height img) (* 2 (surface-entry-height entry)))
+               (equalp reference (image:image-rgba img))))))))
 
 (defun run-test (s)
   (let* ((eng (session-engine s)) (be (session-backend s))
@@ -71,6 +132,7 @@
                (and (> on-host 300) (> on-host (* 2 on-primary))))))
     (invoke-command 'move-window-to-next-output two)
     (pump s)
+    (unless *mock* (pump s) (check-negative-output s two))
     (engine-set-layout-mode eng :tiled)
     (let ((gap (truncate (engine-window-gap eng))))
       (check "Each output tiles its own windows and reserves only its own panel"
@@ -133,6 +195,7 @@
       (unless *mock*
         (multiple-value-bind (pixels w h) (backend-capture-rgba be second-id)
           (check "Readback selects the requested physical output" (and pixels (= w 960) (= h 640)))))
+      (unless *mock* (check-transforms s two custom head))
       (setf (getf head :enabled) nil)
       (check "Disabling an output succeeds" (backend-apply-output-config be custom))
       (pump s)

@@ -23,42 +23,30 @@
 (defun default-capture-rgba (session)
   (let* ((backend (generix.session:session-backend session))
          (engine (generix.session:session-engine session))
-         (out-id (generix.tier1:engine-output-id engine)))
+         (out-id (or generix.screenshot-overlay:*capture-output-id*
+                     (generix.tier1:engine-output-id engine))))
     (generix.hal:backend-capture-rgba backend out-id)))
 
 (defvar *screenshot-capture-fn* #'default-capture-rgba
-  "Hook (session) -> (values rgba width height) for compositor framebuffer readback.")
+  "Hook (session) -> (values rgba width height) for raw framebuffer readback.
+GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.")
 
 (defvar *switchyard-publish-fn* nil
   "Optional override (path title) -> result-string for publishing Switchyard artifacts in tests.")
 
-(defun capture-output-image (session &key (mode :output) (source-title "Primary Output"))
-  "Capture the active compositor output into a typed GENERIX-SCREENSHOT."
-  (multiple-value-bind (rgba w h) (funcall *screenshot-capture-fn* session)
-    (unless (and rgba (plusp w) (plusp h) (= (length rgba) (* 4 w h)))
-      (error "Compositor returned no complete RGBA frame (~Sx~S)" w h))
-    (make-instance 'generix-screenshot
-      :width w :height h :rgba (copy-seq rgba)
-      :format :png :mode mode :source-title source-title
-      :name (format nil "~A (~Dx~D)" source-title w h))))
+(defun capture-output-image (session &key (mode :output) (source-title "Full Screen"))
+  "Capture the focused output into a typed GENERIX-SCREENSHOT."
+  (multiple-value-bind (rgba w h)
+      (generix.screenshot-overlay:capture-compositor-rgba
+       session (generix.session:session-backend session) (generix.session:session-engine session)
+       :fallback-p nil)
+    (generix.screenshot-overlay:build-screenshot-object rgba w h :mode mode :source-title source-title)))
 
 (defun capture-window-image (session surface-entry)
-  "Capture the output and crop to SURFACE-ENTRY's compositor geometry."
-  (let* ((full (capture-output-image session :mode :window
-                                     :source-title (or (generix.tier1:surface-entry-title surface-entry) "Window")))
-         (cropped (image-crop full
-                              (generix.tier1:surface-entry-x surface-entry)
-                              (generix.tier1:surface-entry-y surface-entry)
-                              (generix.tier1:surface-entry-width surface-entry)
-                              (generix.tier1:surface-entry-height surface-entry))))
-    (make-instance 'generix-screenshot
-      :width (image-width cropped) :height (image-height cropped)
-      :rgba (image-rgba cropped) :format :png
-      :mode :window
-      :source-title (or (generix.tier1:surface-entry-title surface-entry) "Window")
-      :name (format nil "~A (~Dx~D)"
-                    (or (generix.tier1:surface-entry-title surface-entry) "Window")
-                    (image-width cropped) (image-height cropped)))))
+  "Capture SURFACE-ENTRY's visible pixels from the output containing it."
+  (generix.screenshot-overlay:capture-window-screenshot
+   session (generix.session:session-backend session) (generix.session:session-engine session)
+   surface-entry :fallback-p nil))
 
 (defun save-screenshot-png (shot &key path annotations)
   "Bake ANNOTATIONS onto SHOT, encode as PNG to PATH (or timestamped default), and return PATH."

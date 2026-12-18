@@ -706,7 +706,7 @@
    #:screenshot-overlay-handle-key
    #:screenshot-overlay-pill-button-rect
    ;; Capture & action helpers
-   #:capture-compositor-rgba
+   #:capture-compositor-rgba #:*capture-output-id* #:capture-window-screenshot #:screenshot-pixel-rect
    #:build-screenshot-object
    #:copy-png-to-clipboard
    #:copy-image-png-to-clipboard

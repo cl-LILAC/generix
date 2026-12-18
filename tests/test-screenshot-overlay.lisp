@@ -152,6 +152,8 @@
                (equalp png (generix.image::read-file-octets file))))))))
 
 (defun run-overlay-suite (s dir)
+  (check "Clip both edges before rounding a partially off-screen fractional-scale rectangle"
+    (equal '(0 3 11 11) (multiple-value-list (so:screenshot-pixel-rect -3 2 10 7 80 60 120 90))))
   (clipboard-failure-tests (session-engine s) dir)
   (let* ((is:*screenshots-dir* (merge-pathnames "shots/" dir))
          (published nil)

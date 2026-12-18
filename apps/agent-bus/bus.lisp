@@ -643,22 +643,6 @@ exact case-insensitive live title first, then exact base title/app-id, then subs
             (sb-ext:atomic-incf (car *%screenshot-seq*)))
     (uiop:temporary-directory))))
 
-(defun %capture-output-pixels (session backend engine target-out)
-  "Capture output RGBA on the desktop main thread, honoring TARGET-OUT when multi-monitor."
-  (let* ((out-id (if target-out (tier:output-entry-id target-out) (tier:engine-output-id engine)))
-         (ow (max 64 (if target-out (tier:output-entry-width target-out) (tier:engine-output-width engine))))
-         (oh (max 64 (if target-out (tier:output-entry-height target-out) (tier:engine-output-height engine))))
-         (primary-id (tier:engine-output-id engine)))
-    (if (and target-out backend out-id (/= out-id hal:+hal-handle-null+) (/= out-id primary-id))
-        (let ((direct (ignore-errors (multiple-value-list (hal:backend-capture-rgba backend out-id)))))
-          (if (and (consp direct) (first direct)
-                   (integerp (second direct)) (integerp (third direct))
-                   (plusp (second direct)) (plusp (third direct))
-                   (= (length (first direct)) (* 4 (second direct) (third direct))))
-              (values (copy-seq (first direct)) (second direct) (third direct))
-              (shot:capture-compositor-rgba session backend engine :width ow :height oh)))
-        (shot:capture-compositor-rgba session backend engine :width ow :height oh))))
-
 (defun take-screenshot (args)
   "Capture the live Generix desktop (screen, active/specific window, or region) as PNG.
 Grabs the framebuffer quickly on the desktop main thread and runs cropping, PNG
@@ -753,31 +737,19 @@ encoding, file I/O, and optional base64 encoding off the compositor thread."
                           (oh (max 1 (if out (tier:output-entry-height out) (tier:engine-output-height engine))))
                           (out-id (if out (tier:output-entry-id out) (tier:engine-output-id engine)))
                           (out-scale (if out (/ (tier:output-entry-scale-fp out) 65536.0) 1.0)))
-                     (multiple-value-bind (rgba bw bh) (%capture-output-pixels s backend engine out)
-                       (let* ((sx (/ (float bw 1.0d0) (float ow 1.0d0)))
-                              (sy (/ (float bh 1.0d0) (float oh 1.0d0))))
-                         (multiple-value-bind (lx ly lw lh px py pw ph)
-                             (ecase mode-kw
-                               (:screen
-                                (values 0 0 ow oh 0 0 bw bh))
-                               (:window
-                                (let* ((wlx (max 0 (- (tier:surface-entry-x entry) ox)))
-                                       (wly (max 0 (- (tier:surface-entry-y entry) oy)))
-                                       (wlw (max 1 (tier:surface-entry-width entry)))
-                                       (wlh (max 1 (tier:surface-entry-height entry)))
-                                       (cpx (max 0 (min (1- bw) (round (* wlx sx)))))
-                                       (cpy (max 0 (min (1- bh) (round (* wly sy)))))
-                                       (cpw (max 1 (min (- bw cpx) (round (* wlw sx)))))
-                                       (cph (max 1 (min (- bh cpy) (round (* wlh sy))))))
-                                  (values wlx wly wlw wlh cpx cpy cpw cph)))
-                               (:region
-                                (let* ((rlx (max 0 (or req-x 0)))
-                                       (rly (max 0 (or req-y 0)))
-                                       (cpx (max 0 (min (1- bw) (round (* rlx sx)))))
-                                       (cpy (max 0 (min (1- bh) (round (* rly sy)))))
-                                       (cpw (max 1 (min (- bw cpx) (round (* req-w sx)))))
-                                       (cph (max 1 (min (- bh cpy) (round (* req-h sy))))))
-                                  (values rlx rly req-w req-h cpx cpy cpw cph))))
+                     (multiple-value-bind (rgba bw bh)
+                         (shot:capture-compositor-rgba s backend engine :output out :width ow :height oh)
+                       (multiple-value-bind (lx ly lw lh)
+                           (ecase mode-kw
+                             (:screen (values 0 0 ow oh))
+                             (:window
+                              (values (- (tier:surface-entry-x entry) ox)
+                                      (- (tier:surface-entry-y entry) oy)
+                                      (max 1 (tier:surface-entry-width entry))
+                                      (max 1 (tier:surface-entry-height entry))))
+                             (:region (values (max 0 (or req-x 0)) (max 0 (or req-y 0)) req-w req-h)))
+                         (multiple-value-bind (px py pw ph)
+                             (shot:screenshot-pixel-rect lx ly lw lh ow oh bw bh)
                            (let ((cap-sid (and entry (tier:surface-entry-id entry))))
                              (list rgba bw bh px py pw ph lx ly lw lh
                                    (and cap-sid (mcp-window-id cap-sid))
