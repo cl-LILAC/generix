@@ -47,25 +47,19 @@
        (if light (values #xE4DCF7FF #x4C248FFF) (values #x33244DFF #xD5B8FFFF))))))
 
 (defun %splice-object-to-repl (obj)
-  "Splice OBJ as a readable presentation hint into Workbench Shell if available."
-  (let* ((pkg (find-package :generix.workbench))
+  "Insert the numeric item ID in Workbench without assuming a global backend."
+  (let* ((id (typecase obj (hn-story (story-id obj)) (hn-comment (comment-id obj))))
+         (pkg (find-package :generix.workbench))
          (open-sym (and pkg (find-symbol "OPEN-WORKBENCH-SHELL" pkg))))
-    (when (and open-sym (find-command open-sym))
+    (when (and (typep id '(integer 1 *)) open-sym (find-command open-sym))
       (let ((w (ignore-errors (invoke-command open-sym nil))))
         (when w
           (let* ((wapp (win:native-window-app w))
                  (shell-fn (find-symbol "SHELL-MODEL" pkg))
                  (model (and shell-fn (fboundp shell-fn) (funcall shell-fn wapp)))
-                 (field (and model (generix.shell::shell-field model)))
-                 (snippet (cond
-                            ((typep obj 'hn-story)
-                             (format nil "(generix.hacker-news:hn-fetch-item generix.hacker-news:*hn-backend* ~A)"
-                                     (story-id obj)))
-                            ((typep obj 'hn-comment)
-                             (format nil "~A" (comment-id obj)))
-                            (t (nth-value 1 (present-object obj))))))
+                 (field (and model (generix.shell::shell-field model))))
             (when field
-              (ui-text-insert field snippet)
+              (ui-text-insert field (format nil "~D" id))
               (setf (generix.shell:shell-app-input-buffer model) (ui-value field))
               (ui-focus (ui-app-root wapp) field)
               w)))))))
@@ -271,7 +265,7 @@
 (defmethod ui-pointer-action ((w hn-story-list) (button (eql 272)))
   (values :select "Select story (double-click to open)"))
 (defmethod ui-pointer-action ((w hn-story-list) (button (eql 274)))
-  (values :splice "Splice story into Workbench REPL"))
+  (values :splice "Splice story ID into Workbench REPL"))
 (defmethod ui-pointer-action ((w hn-story-list) (button (eql 273)))
   (values :inspect "Inspect HN-STORY presentation"))
 

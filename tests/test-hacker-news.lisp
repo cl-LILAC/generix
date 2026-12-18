@@ -515,7 +515,30 @@
         (let ((bytes (- (sb-ext:get-bytes-consed) bytes-before)))
           (format t "~&4096 idle session-step calls allocated ~D B~%" bytes)
           (check "4096 idle session-step calls allocate 0 B with 0 repaints"
-            (and (zerop bytes) (= paints-before (ui-paint-count root)))))))))
+            (and (zerop bytes) (= paints-before (ui-paint-count root))))))
+
+      ;; Splicing uses the displayed object even when the app supplied its
+      ;; own backend. Exercise both pointer handlers and the real REPL field.
+      (let* ((stories (hn::%hn-story-list app))
+             (tree (hn::%hn-comment-tree app))
+             (story (hn::srow-story (svref (hn::s-list-rows stories) 0)))
+             (block (svref (hn::ctree-blocks tree) 0))
+             (id (hn:comment-id (hn::cblk-comment block)))
+             (w (invoke-command 'generix.workbench:open-workbench-shell nil))
+             (model (generix.workbench::shell-model (native-window-app w)))
+             (field (generix.shell::shell-field model))
+             (hn:*hn-backend* nil))
+        (setf (generix.shell:shell-app-input-buffer model) "")
+        (ui-handle-pointer stories :press (ui-x stories) (ui-y stories) 274 0)
+        (check "Middle-clicking a story splices only its ID into the Workbench REPL"
+          (and (string= (format nil "~D" (hn:story-id story)) (ui-value field))
+               (string= (ui-value field) (generix.shell:shell-app-input-buffer model))))
+        (setf (generix.shell:shell-app-input-buffer model) "")
+        (ui-handle-pointer tree :press (ui-x tree) (+ (ui-y tree) (hn::cblk-y-offset block)) 274 0)
+        (check "Comment IDs use the same splice path and a malformed ID leaves the input alone"
+          (and (string= (format nil "~D" id) (ui-value field))
+               (null (hn::%splice-object-to-repl (hn:make-hn-story :id "unexpected")))
+               (string= (format nil "~D" id) (generix.shell:shell-app-input-buffer model))))))))
 
 (ensure-directories-exist "build/")
 (with-checks ("Hacker News Desktop Reader (generix/hacker-news)")
