@@ -383,17 +383,15 @@
   "Stable widget IDs and readable display labels for bundled Generix themes.")
 
 (defun %theme-setting-choices ()
-  "Discover every registered desktop theme dynamically from :ACTIVE-THEME and LIST-THEMES."
-  (let* ((desc (find-setting :active-theme))
-         (vtype (and desc (setting-value-type desc)))
-         (from-setting (when (and (consp vtype) (eq (car vtype) 'member))
-                         (copy-list (cdr vtype))))
-         (choices (copy-list from-setting)))
-    (dolist (th (generix.theme:list-themes))
-      (let ((k (generix.theme:theme-name th)))
-        (unless (member k choices :test #'eq)
-          (setf choices (nconc choices (list k))))))
-    choices))
+  "Return registered themes accepted by :ACTIVE-THEME, in declared order when available."
+  (let ((desc (find-setting :active-theme)))
+    (when desc
+      (let ((type (setting-value-type desc)))
+        (if (and (consp type) (eq (car type) 'member))
+            (remove-if-not #'generix.theme:find-theme (cdr type))
+            (loop for theme in (generix.theme:list-themes)
+                  for key = (generix.theme:theme-name theme)
+                  when (typep key type) collect key))))))
 
 (defun %theme-button-spec (theme-key)
   "Return (VALUES WIDGET-ID READABLE-LABEL) for THEME-KEY."
@@ -419,7 +417,11 @@
            (hint (if (and (stringp doc) (plusp (length doc))) doc label)))
       (%choice-btn app id label
                    (lambda () (eq (setting-value :active-theme) key))
-                   (lambda () (generix.theme:switch-theme key))
+                   ;; A retained button can outlive the declaration that allowed it.
+                   (lambda ()
+                     (if (member key (%theme-setting-choices))
+                         (generix.theme:switch-theme key)
+                         (status app (format nil "Theme ~A is no longer available." label))))
                    hint))))
 
 (defun %backdrop-shader-display-label ()
@@ -432,7 +434,7 @@
       (t "Classic (Off)"))))
 
 (defun %build-theme-choice-rows (app)
-  "Build grouped, overflow-free theme selector rows covering all registered themes."
+  "Group selectable themes by family, preserving order within each row."
   (let ((motif nil) (litho nil) (other nil))
     (dolist (key (%theme-setting-choices))
       (cond ((%theme-motif-key-p key) (push key motif))
