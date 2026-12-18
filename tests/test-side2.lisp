@@ -908,6 +908,115 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
       (check "TO can explicitly select the remaining peer"
         (and (eq (side2-find-agent da 41) (mc::review-target app)) (ui-enabled-p send))))))
 
+(defun completion-tests ()
+  "Drive the real reducer, poll and desktop queue with deterministic monotonic time."
+  (let* ((now 0)
+         (generix.side2::*poll-clock* (lambda () now))
+         (generix.side2::*next-completion-ms* nil)
+         (mc::*attention-queue* nil)
+         (idle-ms generix.side2::+completion-idle-ms+)
+         (tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :transport tr)))
+    (labels ((tick (&optional (ms 0))
+               (incf now ms)
+               (when (side2-poll) (mc:side2-flush-attention)))
+             (inject (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg)))
+             (session (state)
+               (cl-side2:jhash "session_id" "41" "alive" :true "harness" "codex" "state" state))
+             (welcome (state)
+               (inject (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "turns"
+                                      "epoch" "1" "daemon_id" "490" "terminals" (vector (session state))))
+               (tick))
+             (status (&rest states)
+               (dolist (state states)
+                 (inject (cl-side2:jhash "type" "event" "event" "terminal.status"
+                                        "payload" (session state))))
+               (tick))
+             (only-toast (word)
+               (let ((all (list-notifications)))
+                 (and (= 1 (length all)) (search word (notification-summary (first all)))))))
+      (unwind-protect
+           (progn
+             (dismiss-notification :all)
+             (welcome "idle")
+             (let ((term (side2-find-terminal (endpoint-daemon ep) 41)))
+               (status "working")
+               (status "idle")
+               (tick (1- idle-ms))
+               ;; Even transitions within a single socket drain interrupt the timer.
+               (status "working" "idle")
+               (tick 1)
+               (status "unknown")
+               (tick idle-ms)
+               (status "working")
+               (check "Pauses and unknown status between tools do not finish the turn"
+                 (and (not (notifications-present-p)) (eq :working (mc:side2-node-status-dot term))))
+               (status "idle")
+               (tick (1- idle-ms))
+               (status "idle")
+               (check "Repeated idle samples neither notify early nor set the local unread dot"
+                 (and (not (notifications-present-p)) (eq :idle (mc:side2-node-status-dot term))))
+               (tick 1)
+               (check "A silent socket still delivers one completion at sustained idle"
+                 (and (only-toast "finished") (eq :done-unread (mc:side2-node-status-dot term))))
+               (status "idle" "unknown" "idle")
+               (mc:side2-workbench-poll)
+               (mc:side2-flush-attention)
+               (tick idle-ms)
+               (check "Repeated views and status samples do not repeat completion"
+                 (only-toast "finished"))
+               (dismiss-notification :all)
+               (status "working" "idle")
+               (tick idle-ms)
+               (check "New work in the same session can complete independently"
+                 (only-toast "finished"))
+               (dismiss-notification :all)
+               (status "working" "idle")
+               (mc::side2-mark-terminal-viewed term)
+               (tick idle-ms)
+               (check "Viewing the pending result consumes both the toast and the badge"
+                 (and (not (notifications-present-p)) (eq :idle (mc:side2-node-status-dot term))))
+               (status "working" "idle")
+               (welcome "idle")
+               (tick idle-ms)
+               (status "working")
+               (welcome "idle")
+               (welcome "blocked")
+               (tick idle-ms)
+               (check "Reconnect snapshots reusing the same terminal never replay idle or blocked"
+                 (and (eq term (side2-find-terminal (endpoint-daemon ep) 41))
+                      (not (notifications-present-p))))
+               (status "working" "idle")
+               (status "blocked")
+               (status "unknown" "blocked")
+               (tick idle-ms)
+               (check "Blocked alerts once, immediately, and supersedes pending completion"
+                 (and (only-toast "blocked") (eq :blocked (mc:side2-node-status-dot term))))
+               (dismiss-notification :all)
+               (inject (cl-side2:jhash "type" "event" "event" "prompt.created"
+                                      "payload" (cl-side2:jhash "session_id" "41" "prompt_id" "7"
+                                                               "prompt_epoch" "2" "question" "Run?"
+                                                               "options" #("Yes" "No"))))
+               (status "working" "blocked")
+               (status "working" "idle")
+               (tick idle-ms)
+               (check "An open prompt gets only its own question toast"
+                 (and (only-toast "asks") (not (side2-terminal-done-unread-p term))))
+               (dismiss-notification :all)
+               (welcome "idle")
+               (let ((mc:*side2-notify-on-idle-p* nil))
+                 (status "working" "idle")
+                 (tick idle-ms)
+                 (check "Disabling toasts keeps the confirmed unread badge"
+                   (and (not (notifications-present-p)) (eq :done-unread (mc:side2-node-status-dot term)))))
+               (status "working" "idle")
+               (status "exited")
+               (tick idle-ms)
+               (check "Exit cancels pending completion" (not (notifications-present-p)))))
+        (side2-disconnect ep)
+        (dismiss-notification :all)))))
+
 (defun peer-prompt-tests ()
   "Two synthetic daemons deliberately reuse the session, prompt ID and epoch."
   (let* ((left (cl-side2:make-mock-transport :auto-open-p t))
@@ -1208,6 +1317,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                 (progn
                   (side2-grid-cabi-tests)
                   (chat-rendering-tests)
+                  (completion-tests)
                   (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.

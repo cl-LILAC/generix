@@ -36,6 +36,7 @@
           side2-send-to-agent
           ;; Terminals
           side2-terminals-available-p side2-terminal-serial
+          side2-terminal-done-unread-p side2-acknowledge-completion
           side2-terminal-attached-p side2-attach-terminal side2-detach-terminal
           side2-send-terminal-key side2-send-terminal-text side2-paste-to-terminal
           side2-claim-terminal-size side2-scroll-terminal
@@ -340,6 +341,9 @@ belongs to the editor the user is actually typing in."
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
    (attention :initform nil :accessor side2-terminal-attention-p)
    (unread :initform nil :accessor side2-terminal-unread-p)
+   ;; A turn belongs to one interned daemon/session, shared by all its views.
+   (turn :initform nil :accessor %terminal-turn)
+   (idle-deadline :initform nil :accessor %terminal-idle-deadline)
    ;; True while the grid adapter keeps this terminal's screen (section 5b).
    (attached :initform nil :accessor side2-terminal-attached-p)
    ;; side2.v2 lifecycle state: :active, :exited, :detached, or :removed.
@@ -428,7 +432,7 @@ columns count characters, as side2d reports them."))
 (defvar *model-generation* 0 "Bumped whenever the object model changes.")
 (defvar *side2-event-hook* nil
   "Function designator called on the compositor thread as (KIND OBJECT) for
-:agent-blocked, :prompt-opened, :prompt-resolved and :link.")
+:agent-blocked, :agent-finished, :prompt-opened, :prompt-resolved and :link.")
 (defvar *side2-pane-name-hook* nil
   "Optional function designator called on the compositor thread as
 (TERMINAL OLD-NAME NEW-NAME) when a workspace snapshot changes a terminal's
@@ -493,6 +497,18 @@ Returns the forgotten instances."
   (side2-find-terminal (side2-object-daemon agent) (side2-object-id agent)))
 (defun side2-terminal-agent (terminal)
   (side2-find-agent (side2-object-daemon terminal) (side2-object-id terminal)))
+(defun side2-terminal-done-unread-p (terminal)
+  "True when TERMINAL has a confirmed, locally unread completion."
+  (eq :finished (%terminal-turn terminal)))
+
+(defun side2-acknowledge-completion (terminal)
+  "Consume a pending or unread completion when TERMINAL is viewed locally or remotely.
+Return true if a confirmed unread badge was cleared."
+  (let ((done (side2-terminal-done-unread-p terminal)))
+    (when (or done (%terminal-idle-deadline terminal))
+      (setf (%terminal-turn terminal) nil
+            (%terminal-idle-deadline terminal) nil))
+    done))
 (defun side2-prompt-agent (prompt)
   (side2-find-agent (side2-object-daemon prompt) (side2-prompt-session-id prompt)))
 (defun side2-prompt-open-p (prompt) (member (side2-prompt-status prompt) '(:open :answering)))

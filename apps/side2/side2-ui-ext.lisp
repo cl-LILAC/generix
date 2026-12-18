@@ -870,10 +870,6 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
 (defvar *status-glyph-advance-font-size* -1
   "UI font size at which *STATUS-GLYPH-ADVANCE-PX* was measured.")
 
-(defvar *terminal-last-agent-state* (make-hash-table :test #'eq)
-  "Maps live SIDE2-TERMINAL -> last observed agent state keyword.")
-(defvar *terminal-done-unread* (make-hash-table :test #'eq)
-  "Maps live SIDE2-TERMINAL -> T when it transitioned :WORKING -> :IDLE while not visible.")
 (defvar *terminal-unread-cleared* (make-hash-table :test #'eq)
   "Maps live SIDE2-TERMINAL -> T when the user viewed it while side2d's unread flag was set.")
 (declaim (type fixnum *status-dot-generation*))
@@ -903,7 +899,7 @@ send TerminalClearFlags to side2d when remote unread/attention flags are set so
 other clients (e.g. cadrlet) clear their badge live.
 Returns true if a done-unread or remote flag was cleared."
   (when terminal
-    (let ((cleared (remhash terminal *terminal-done-unread*))
+    (let ((cleared (side2-acknowledge-completion terminal))
           (has-remote-flag (or (side2-terminal-unread-p terminal)
                                (side2-terminal-attention-p terminal))))
       (when has-remote-flag
@@ -920,7 +916,7 @@ Returns true if a done-unread or remote flag was cleared."
   "Clear local :DONE-UNREAD state when side2d broadcasts TerminalStatusUpdate
 clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
   (when terminal
-    (remhash terminal *terminal-done-unread*)
+    (side2-acknowledge-completion terminal)
     (remhash terminal *terminal-unread-cleared*)
     (setf *status-dot-generation* -1)))
 
@@ -928,13 +924,13 @@ clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
 
 (defun %prune-status-dot-tables ()
   "Drop dead terminals from status-dot tables when they grow large."
-  (when (> (hash-table-count *terminal-last-agent-state*) 64)
+  (when (or (> (hash-table-count *terminal-unread-cleared*) 64)
+            (> (hash-table-count *unread-entry-cache*) 64))
     (let ((live (make-hash-table :test #'eq)))
       (dolist (daemon (side2-daemons))
         (dolist (term (side2-daemon-terminals daemon))
           (setf (gethash term live) t)))
-      (dolist (tbl (list *terminal-last-agent-state* *terminal-done-unread*
-                         *terminal-unread-cleared* *unread-entry-cache*))
+      (dolist (tbl (list *terminal-unread-cleared* *unread-entry-cache*))
         (let ((dead nil))
           (maphash (lambda (k v)
                      (declare (ignore v))
@@ -943,17 +939,7 @@ clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
           (dolist (k dead) (remhash k tbl)))))))
 
 (defvar *side2-notify-on-idle-p* t
-  "When T, emit a desktop notification when a non-visible Side2 agent transitions :WORKING -> :IDLE.")
-
-(defun %enqueue-agent-finished (terminal)
-  "Enqueue (:AGENT-FINISHED . TERMINAL) onto *ATTENTION-QUEUE* without duplicating pending entries."
-  (when (and *side2-notify-on-idle-p* terminal)
-    (unless (find-if (lambda (ev)
-                       (and (consp ev)
-                            (eq (car ev) :agent-finished)
-                            (eq (cdr ev) terminal)))
-                     *attention-queue*)
-      (push (cons :agent-finished terminal) *attention-queue*))))
+  "When T, notify once after an unseen Side2 agent has remained idle following work.")
 
 (defun %focus-terminal-in-app (app terminal &key force-pty)
   "Switch APP to TERMINAL (forcing raw :PTY terminal view when FORCE-PTY is true) and focus it."
@@ -1002,6 +988,8 @@ Clicking the notification jumps straight to AGENT's terminal in PTY mode.
 Uses :CRITICAL urgency and \"~A asks\" summary for screen:question / Question details."
   (when (and (typep agent 'side2-agent)
              (eq (side2-agent-state agent) :blocked)
+             (side2-daemon-live-p (side2-object-daemon agent))
+             (eq agent (side2-find-agent (side2-object-daemon agent) (side2-object-id agent)))
              (not (open-session-prompt agent)))
     (let* ((question-p (side2-agent-question-p agent))
            (name (side2-agent-name agent))
@@ -1085,6 +1073,9 @@ with a Jump to Terminal button that focuses the agent's live PTY."
   "Emit a desktop notification when TERMINAL's agent finished working while not viewed."
   (when (and *side2-notify-on-idle-p*
              (typep terminal 'side2-terminal)
+             (side2-object-current-p terminal)
+             (side2-terminal-done-unread-p terminal)
+             (not (open-session-prompt terminal))
              (not (%terminal-currently-viewed-p terminal)))
     (let ((daemon (side2-object-daemon terminal)))
       (when (and daemon (side2-daemon-live-p daemon))
@@ -1115,53 +1106,26 @@ with a Jump to Terminal button that focuses the agent's live PTY."
            :action-fn (lambda () (%focus-terminal-in-mission-control terminal))))))))
 
 (defun side2-update-agent-unread-state ()
-  "Scan live agents whenever the Side2 model generation advances, tracking
-:WORKING -> :IDLE transitions on non-visible terminals as :DONE-UNREAD, queueing
-:AGENT-FINISHED notifications when *SIDE2-NOTIFY-ON-IDLE-P* is true, and caching
-whether any live agent is currently :WORKING.
-Allocates 0 B when the model generation is unchanged."
+  "Acknowledge visible completions and cache spinner activity once per model change.
+Turn tracking runs in the client independently of how many views poll or render."
   (let ((gen (side2-model-generation)))
     (unless (= gen *status-dot-generation*)
       (setf *status-dot-generation* gen)
       (let ((any-working nil))
         (dolist (daemon (side2-daemons))
-          (cond
-            ((side2-daemon-live-p daemon)
-             (dolist (terminal (side2-daemon-terminals daemon))
-               (unless (or (side2-terminal-unread-p terminal)
-                           (side2-terminal-attention-p terminal))
-                 (remhash terminal *terminal-unread-cleared*))
-               (let* ((viewed (%terminal-currently-viewed-p terminal))
-                      (agent (side2-terminal-agent terminal)))
-                 (when agent
-                   (let ((prev (gethash terminal *terminal-last-agent-state*))
-                         (cur (side2-agent-state agent)))
-                     (when (eq cur :working)
-                       (setf any-working t))
-                     (cond
-                       ((and (eq prev :working) (eq cur :idle) (not viewed))
-                        (setf (gethash terminal *terminal-done-unread*) t)
-                        (%enqueue-agent-finished terminal))
-                       ((eq cur :working)
-                        (remhash terminal *terminal-done-unread*)))
-                     (setf (gethash terminal *terminal-last-agent-state*) cur)))
-                 (when viewed
-                   (side2-mark-terminal-viewed terminal)))))
-            (t
-             ;; Drop cached state for offline daemons so reconnect snapshots
-             ;; never fire a spurious :working -> :idle finished notification
-             ;; or leave stale unread entries across daemon restarts.
-             (dolist (tbl (list *terminal-last-agent-state*
-                                *terminal-done-unread*
-                                *terminal-unread-cleared*))
-               (let ((drop nil))
-                 (maphash (lambda (term val)
-                            (declare (ignore val))
-                            (when (eq daemon (side2-object-daemon term))
-                              (push term drop)))
-                          tbl)
-                 (dolist (term drop)
-                   (remhash term tbl)))))))
+          (let ((live (side2-daemon-live-p daemon)))
+            (dolist (terminal (side2-daemon-terminals daemon))
+              (unless (and live (or (side2-terminal-unread-p terminal)
+                                    (side2-terminal-attention-p terminal)))
+                (remhash terminal *terminal-unread-cleared*))
+              (when live
+                (let ((agent (side2-terminal-agent terminal)))
+                  (when (and agent (eq (side2-agent-state agent) :working))
+                    (setf any-working t)))
+                (cond ((%terminal-currently-viewed-p terminal)
+                       (side2-mark-terminal-viewed terminal))
+                      ((open-session-prompt terminal)
+                       (side2-acknowledge-completion terminal)))))))
         (setf *any-agent-working-p* any-working))
       (%prune-status-dot-tables)
       t)))
@@ -1217,7 +1181,7 @@ Allocates 0 B on steady frames."
        (cond
          ((or (%terminal-has-open-prompt-p object) (eq astate :blocked)) :blocked)
          ((eq astate :working) :working)
-         ((or (gethash object *terminal-done-unread*)
+         ((or (side2-terminal-done-unread-p object)
               (and (side2-terminal-unread-p object)
                    (not (gethash object *terminal-unread-cleared*))
                    (or (null agent) (member astate '(:idle :unknown :exited)))))

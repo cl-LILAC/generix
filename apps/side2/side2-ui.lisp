@@ -77,8 +77,8 @@ the default side2d socket.")
 
 (defun note-side2-event (kind object)
   "Hook for GENERIX.SIDE2: remember events that may deserve a toast."
-  (when (member kind '(:agent-blocked :prompt-opened :link))
-    (push (cons kind object) *attention-queue*)))
+  (when (member kind '(:agent-blocked :agent-finished :prompt-opened :link))
+    (pushnew (cons kind object) *attention-queue* :test #'equal)))
 (setf *side2-event-hook* 'note-side2-event)
 
 (defun open-mission-control ()
