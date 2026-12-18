@@ -19,20 +19,27 @@
 (defvar *sounds*)
 (defvar *machined*)
 (defvar *sunken*)
-(defun fixture-bevel (c x y w h base hi lo &key bevel sunken-p)
+(defun fixture-bevel (c x y w h base hi lo &key bevel sunken-p &allow-other-keys)
   (incf *machined*)
   (setf *sunken* sunken-p)
   (canvas-fill-bevel-rect c x y w h base hi lo :bevel bevel :sunken-p sunken-p))
 (defun fixture-icon (c id x y &key size)
   (push (list id size) *icons*)
   (canvas-fill-rect c x y 2 2 #xE710DDFF))
-(defun fixture-services (pkg name)
-  (cond ((and (eq pkg :generix.theme) (string= name "THEME-CHROME-FINISH"))
-         (lambda () *finish*))
-        ((and (eq pkg :generix.canvas) (string= name "CANVAS-FILL-MACHINED-BEVEL"))
-         #'fixture-bevel)
-        ((eq pkg :generix.icons) #'fixture-icon)
-        ((eq pkg :generix.sound) (lambda (kind) (push kind *sounds*)))))
+
+(defun call-with-fixtures (thunk)
+  ;; RESOLVE-CHROME-FN caches a symbol per call site. Theme painting
+  ;; calls the canvas directly. Replace the actual functions for both.
+  (let* ((hooks (list (cons 'theme-chrome-finish (lambda () *finish*))
+                      (cons 'canvas-fill-machined-bevel #'fixture-bevel)
+                      (cons 'generix.icons:canvas-draw-icon #'fixture-icon)
+                      (cons 'generix.sound:play-ui-sound (lambda (kind) (push kind *sounds*)))))
+         (saved (loop for (name) in hooks collect (cons name (symbol-function name)))))
+    (unwind-protect
+         (progn
+           (loop for (name . fn) in hooks do (setf (symbol-function name) fn))
+           (funcall thunk))
+      (loop for (name . fn) in saved do (setf (symbol-function name) fn)))))
 
 (defun control-tree (node)
   (let ((root (make-instance 'ui:ui-root :children (list node))))
@@ -140,7 +147,7 @@
     (and (member '(:workbench 24) *icons* :test #'equal) (member '(:sun 16) *icons* :test #'equal)))
   (dolist (activity '(:dev :web))
     (let* ((box (find activity (fp:front-panel-hit-boxes fp) :key #'presentation-box-object))
-           (color (if (eq activity :dev) #x52D17AFF (adjust-rgba-luma #x64B5F6FF -0.5))))
+           (color (if (eq activity :dev) #xD94A64FF (adjust-rgba-luma #x4B9CF5FF -0.5))))
       (run-check (format nil "~A rocker has a solid, correctly lit 5x5 jewel" activity)
         (and box (let ((x (+ 4 (presentation-box-x box)))
                        (y (+ (presentation-box-y box) (floor (- (presentation-box-h box) 5) 2))))
@@ -154,9 +161,12 @@
   (let ((*sounds* nil))
     (fp:front-panel-toggle-drawer fp :editor 10)
     (fp:render-front-panel-subpanel drawer fp 0 0)
-    (run-check "Raised drawer has an opaque face and two translucent shadow layers"
-      (and (= 255 (ldb (byte 8 24) (pixel drawer 189 10)))
-           (= 112 (ldb (byte 8 24) (pixel drawer 191 10))) (= 60 (ldb (byte 8 24) (pixel drawer 194 10)))))
+    ;; Inner shadow over the far one gives 112 + round(60 * 143 / 255).
+    ;; Each shadow also has a skirt at one third of its nominal opacity.
+    (run-check "Raised drawer composites both shadows beyond its opaque face"
+      (equal '(255 146 88 60 20)
+             (loop for x in '(189 191 192 193 194)
+                   collect (ldb (byte 8 24) (pixel drawer x 10)))))
     (fp:front-panel-close-drawers fp)
     (fp:front-panel-close-drawers fp)
     (run-check "Drawer open and close sound only on transitions" (equal *sounds* '(:close :open))))
@@ -185,17 +195,14 @@
          (fp (fp:make-front-panel-state)) (theme (active-theme))
          (c (make-rgba-canvas 104 24)) (front (make-rgba-canvas 900 94))
          (drawer (make-rgba-canvas 196 140))
-         (setting (generix.protocol:setting-value :front-panel-widgets))
-         (original (symbol-function 'ui::chrome-function)))
+         (setting (generix.protocol:setting-value :front-panel-widgets)))
     (unwind-protect
          (progn
            (let ((*finish* :jewel-hybrid) (*icons* nil) (*sounds* nil) (*machined* 0) (*sunken* nil))
-             (unwind-protect
-                  (progn
-                    (setf (symbol-function 'ui::chrome-function) #'fixture-services)
-                    (widget-tests c theme)
-                    (panel-tests front drawer engine fp theme))
-               (setf (symbol-function 'ui::chrome-function) original)))
+             (call-with-fixtures
+              (lambda ()
+                (widget-tests c theme)
+                (panel-tests front drawer engine fp theme))))
            (check-steady-render front c engine fp theme))
       (setf (generix.protocol:setting-value :front-panel-widgets) setting)
       (destroy-rgba-canvas drawer) (destroy-rgba-canvas front) (destroy-rgba-canvas c)
