@@ -1722,7 +1722,9 @@ It does not press Enter: the user submits it in side2."
 
 (defun sync-side2-agents (&optional (agents (side2:side2-all-agents)) (prompts (side2:side2-open-prompts)))
   "Make the registry match AGENTS and the queue match PROMPTS. Sessions that
-exited lose their target; a question answered elsewhere leaves the queue."
+exited lose their target. Retire mirrors missing from the open prompt list
+as :NO-LONGER-LISTED. Disconnection, replacement and a remote decision all
+look alike here. Only the answering service can confirm a choice."
   (with-batched-changes
     (let* ((live (remove :exited agents :key #'side2:side2-agent-state))
            (live-set (make-hash-table :test #'eq))
@@ -1757,7 +1759,7 @@ exited lose their target; a question answered elsewhere leaves the queue."
       (dolist (item pending)
         (let ((prompt (attention-item-payload-object item)))
           (when (and (typep prompt 'side2:side2-prompt) (not (gethash prompt prompt-set)))
-            (mark-resolved item :answered-elsewhere))))
+            (mark-resolved item :no-longer-listed))))
       (dolist (prompt prompts)
         (unless (gethash prompt pending-prompts)
           (mirror-side2-prompt prompt))))))

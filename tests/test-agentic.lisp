@@ -628,9 +628,10 @@
                (multiple-value-bind (done problem) (resolve-attention-item item :option-1)
                  (and (null done) (has problem "not connected") (eq :pending (attention-item-status item)))))
         (sync-side2-agents (list agent) nil)
-        (check "A prompt answered elsewhere leaves the queue and the agent's state follows side2"
+        (check "A missing prompt leaves the queue without claiming a remote answer"
                (and (eq :resolved (attention-item-status item))
-                    (eq :answered-elsewhere (attention-item-resolution item))
+                    (eq :no-longer-listed (attention-item-resolution item))
+                    (eq :open (generix.side2:side2-prompt-status prompt))
                     (zerop (pending-attention-count)) (eq :working (agent-target-state target)))))
       (dolist (kind '(:ack :error :disconnected))
         (let ((callback nil))
