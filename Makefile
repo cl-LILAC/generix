@@ -322,12 +322,15 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
 .PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp
-.PHONY: test-world test-world-workbench
+.PHONY: test-world test-world-workbench test-workbench-splits
 test-world:
 	$(TEST_SBCL) --load tests/test-world.lisp
 
-test-world-workbench: mock font
+test-world-workbench: mock font $(if $(GENERIX_WORLD_CAPTURE),wlroots)
 	$(TEST_SBCL) --load tests/test-world-workbench.lisp
+
+test-workbench-splits: mock font pty term
+	$(TEST_SBCL) --load tests/test-workbench-splits.lisp
 
 test-workbench-core:
 	$(TEST_SBCL) --load tests/test-workbench-core.lisp
