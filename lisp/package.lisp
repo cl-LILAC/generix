@@ -1207,6 +1207,7 @@
    #:notifications-dirty-p
    #:mark-notifications-clean
    #:push-notification
+   #:copy-text-or-notify
    #:dismiss-notification
    #:expire-notifications
    #:toast-hit-test

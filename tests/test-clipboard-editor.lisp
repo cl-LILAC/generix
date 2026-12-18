@@ -8,7 +8,8 @@
 (defpackage #:generix.clipboard-editor-test
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.canvas #:generix.windows
-        #:generix.apps #:generix.editor #:generix.shell #:generix.session))
+        #:generix.apps #:generix.editor #:generix.shell #:generix.session)
+  (:local-nicknames (#:notes #:generix.notifications) (#:term #:generix.terminal)))
 
 (in-package #:generix.clipboard-editor-test)
 
@@ -145,6 +146,68 @@ open(sys.argv[2], 'wb').write(png)"
           (backend-clipboard-set backend before)
           (pump session 2))))))
 
+(defun check-rejected-copies (session)
+  (let* ((engine (session-engine session))
+         (backend (session-backend session))
+         (long (make-string 32768 :initial-element #\λ))
+         (old "previous clipboard text")
+         (app (make-instance 'lisp-editor-app))
+         (buf (make-editor-buffer :name "long" :text long :syntax :plain)))
+    (assert (copy-clipboard-text backend old))
+    (setf (editor-current-buffer app) buf (editor-mode app) :insert
+          (editor-yank-register app) "previous register")
+    (editor-pointer-press app 0 0)
+    (editor-pointer-drag app 0 (length long))
+    (editor-pointer-release app)
+    (assert (equal long (buffer-selection-text buf)))
+    (editor-handle-key app nil engine #x78 4)
+    (check "Rejected Ctrl+X keeps the selection, document and previous register"
+           (and (equal old (backend-clipboard-get backend))
+                (equal long (buffer-text buf)) (equal long (buffer-selection-text buf))
+                (not (buffer-modified-p buf)) (equal "previous register" (editor-yank-register app))
+                (search "Cut canceled" (editor-status-message app))))
+    (setf (editor-current-buffer app) (make-editor-buffer :name "line" :text long :syntax :plain)
+          (editor-mode app) :visual-line)
+    (check "Rejected linewise Cut leaves Visual Line active"
+           (and (not (editor-cut app engine)) (eq :visual-line (editor-mode app))
+                (equal long (buffer-text (editor-current-buffer app)))))
+    (setf (editor-current-buffer app) buf (editor-mode app) :insert)
+    (editor-copy app engine)
+    (check "Copy retains the text locally and explains when only the register changed"
+           (and (equal long (editor-yank-register app))
+                (search "register only" (editor-status-message app))
+                (equal old (backend-clipboard-get backend))))
+    (setf (editor-current-buffer app) (make-editor-buffer :name "destination" :text "" :syntax :plain))
+    (editor-handle-key app nil engine #x79 4)
+    (check "Insert Ctrl+Y uses the register even while older text remains on the clipboard"
+           (equal long (buffer-text (editor-current-buffer app))))
+    (term:load-terminal-library)
+    (let ((term (make-instance 'term:ui-terminal-view :cols 300 :rows 250))
+          (generix.ui::*input-engine* engine)
+          (notes::*notifications* nil))
+      (flet ((warned ()
+               (let ((n (first (notes:list-notifications))))
+                 (and n (equal "Copy failed" (notes:notification-summary n))
+                      (search "older text" (notes:notification-body n))
+                      (equal old (backend-clipboard-get backend))))))
+        (unwind-protect
+             (progn
+               (term:terminal-feed term (make-string 72000 :initial-element #\a))
+               (setf (term::%term-sel-active term) t (term::%term-sel-r1 term) 249
+                     (term::%term-sel-c1 term) 299)
+               (assert (> (length (term:terminal-screen-text term)) 65535))
+               (generix.ui:ui-handle-key term 0 #x63 5 1)
+               (check "Terminal Ctrl+Shift+C reports a rejected copy" (warned))
+               (notes:dismiss-notification :all)
+               (generix.side2-ui::%side2-copy-text long engine)
+               (check "SIDE2 warns the clipboard may contain older text" (warned))
+               (notes:dismiss-notification :all)
+               (check "A short copy succeeds without a warning"
+                      (and (equal "okay" (generix.side2-ui::%side2-copy-text "okay" engine))
+                           (equal "okay" (backend-clipboard-get backend))
+                           (not (notes:list-notifications)))))
+          (term:terminal-destroy term))))))
+
 (defun run-clipboard-editor-tests ()
   (format t "~%=== Wayland Clipboard + Editor QoL Suite ===~%")
 
@@ -168,6 +231,7 @@ open(sys.argv[2], 'wb').write(png)"
                            "hello from generix wlr_data_device!"))
 
            (check-external-text session)
+           (check-rejected-copies session)
 
            ;; 2) Launch Lisp Editor and open a structured multi-line Lisp buffer
            (invoke-command 'open-editor nil)

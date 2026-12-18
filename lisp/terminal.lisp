@@ -571,12 +571,11 @@ Returns T when the terminal changed."
 
 (defun terminal-copy-selection (view &optional engine)
   "Copy selected terminal text to Wayland clipboard and return it (or NIL)."
-  (when (and (terminal-handle view) (%term-sel-active view))
-    (let ((text (terminal-extract-text view (%term-sel-r0 view) (%term-sel-c0 view)
-                                       (%term-sel-r1 view) (%term-sel-c1 view))))
-      (let ((eng (or engine generix.ui::*input-engine*)))
-        (when (copy-clipboard-text (and eng (engine-backend eng)) text)
-          text)))))
+  (let ((eng (or engine generix.ui::*input-engine*))
+        (text (when (and (terminal-handle view) (%term-sel-active view))
+                (terminal-extract-text view (%term-sel-r0 view) (%term-sel-c0 view)
+                                       (%term-sel-r1 view) (%term-sel-c1 view)))))
+    (generix.notifications:copy-text-or-notify (and eng (engine-backend eng)) text "Terminal")))
 
 (defun terminal-paste-text (view text)
   "Send TEXT into VIEW's PTY, honoring bracketed paste mode (?2004)."

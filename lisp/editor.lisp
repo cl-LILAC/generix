@@ -2817,24 +2817,26 @@ system clipboard and the yank register."
       t)))
 
 (defun editor-cut (core eng)
-  "Move the selection to the system clipboard and the yank register."
+  "Move the selection only after the system clipboard accepts all its text.
+An explicit Cut is different from a modal delete into the local register."
   (let ((buf (editor-current-buffer core)))
     (multiple-value-bind (sl sc el ec linewise) (editor-selection-range core)
-      (cond ((null sl)
-             (setf (editor-status-message core) "Nothing selected to cut.")
-             nil)
-            (linewise
-             (%yank-text core eng (%extract-range-text buf sl 0 el 0 t) "cut lines")
-             (%delete-range buf sl 0 el 0 t)
-             (setf (editor-mode core) :normal)
-             t)
-            (t
-             (%yank-text core eng (%region-text buf sl sc el ec) "cut selection")
-             (%delete-region buf sl sc el ec)
-             (when (member (editor-mode core) '(:visual :visual-line))
-               (setf (editor-mode core) :normal)
-               (%clamp-cursor buf nil))
-             t)))))
+      (unless sl
+        (setf (editor-status-message core) "Nothing selected to cut.")
+        (return-from editor-cut nil))
+      (let ((text (if linewise (%extract-range-text buf sl 0 el 0 t)
+                      (%region-text buf sl sc el ec))))
+        (unless (copy-clipboard-text (and eng (engine-backend eng)) text)
+          (setf (editor-status-message core) "Cut canceled. Clipboard copy failed. Selection kept.")
+          (return-from editor-cut nil))
+        (setf (editor-yank-register core) text
+              (editor-status-message core) (format nil "Cut ~D chars to clipboard." (length text)))
+        (if linewise (%delete-range buf sl 0 el 0 t)
+            (%delete-region buf sl sc el ec))
+        (when (member (editor-mode core) '(:visual :visual-line))
+          (setf (editor-mode core) :normal)
+          (%clamp-cursor buf nil))
+        t))))
 
 (defun editor-paste (core eng)
   "Insert the system clipboard at the cursor, in place of the selection if there is one."

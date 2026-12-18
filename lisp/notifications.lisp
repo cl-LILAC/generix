@@ -65,6 +65,17 @@
     (setf *notifications-dirty-p* t)
     n))
 
+(defun copy-text-or-notify (backend text app-name)
+  "Return TEXT on success. A failed copy can leave a previous command ready
+to paste. Tell the user without disclosing either text in the toast."
+  (if (copy-clipboard-text backend text)
+      text
+      (progn
+        (push-notification :app-name app-name :summary "Copy failed"
+                           :body (if (plusp (length text)) "Clipboard may hold older text."
+                                     "Select some text first."))
+        nil)))
+
 (defun dismiss-notification (id)
   "Dismiss notification with numeric ID (or :ALL to clear all)."
   (let ((before (length *notifications*)))

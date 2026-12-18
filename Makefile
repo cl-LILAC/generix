@@ -293,7 +293,7 @@ test-clipboard-selection: $(WLROOTS_OBJ)
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) -Ic -o $(BUILD_DIR)/test-clipboard-selection tests/test-clipboard-selection.c $(WLROOTS_OBJ) $(WLR_LIBS) $(EGL_LIBS) -lm
 	$(BUILD_DIR)/test-clipboard-selection
 
-test-clipboard-editor: wlroots font pty
+test-clipboard-editor: wlroots font pty term
 	$(TEST_SBCL) --load tests/test-clipboard-editor.lisp
 
 test-motif-theme: wlroots font pty

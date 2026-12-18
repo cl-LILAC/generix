@@ -64,7 +64,7 @@
      (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
      (:file "shell"              :pathname "lisp/shell"              :depends-on ("ui-widgets"))
-     (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core"))
+     (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core" "notifications"))
      (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-widgets" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications

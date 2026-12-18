@@ -2036,15 +2036,16 @@ terminal has a grid to paint."
 
 (defun %side2-copy-text (text &optional engine)
   (let ((eng (%side2-resolve-engine engine)))
-    (when (generix.hal:copy-clipboard-text (and eng (generix.tier1:engine-backend eng)) text)
-      text)))
+    (copy-text-or-notify (and eng (generix.tier1:engine-backend eng)) text "SIDE2")))
 
 (defun side2-terminal-copy-selection (node &optional engine)
   "Return the active selection only if the clipboard accepted it."
   (let ((terminal (term-terminal node)))
-    (when (and terminal (term-sel-active node))
-      (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
-        (%side2-copy-text (side2-terminal-extract-text terminal sr sc er ec) engine)))))
+    (%side2-copy-text
+     (when (and terminal (term-sel-active node))
+       (multiple-value-bind (sr sc er ec) (%side2-term-normalize-selection node)
+         (side2-terminal-extract-text terminal sr sc er ec)))
+     engine)))
 
 (defun side2-terminal-paste-clipboard (node &optional engine)
   "Paste Wayland clipboard text into NODE's attached terminal."
