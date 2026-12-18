@@ -229,6 +229,31 @@
     (allocation-gate "Forced engine-tick" (lambda () (engine-tick eng :force-commit t)) eng 4096)
     (allocation-gate "Full idle session-step" (lambda () (pump s)) eng 0)))
 
+(defun check-hidden-cascade ()
+  (let* ((*window-mapped-hook* nil)
+         (engine (make-tier1-engine (generix.fb-backend:make-lisp-framebuffer-backend))))
+    (unwind-protect
+         (progn
+           (generix.tier1::%upsert-output engine 1 0 0 1000 700 65536)
+           (setf (engine-output-id engine) 1 (engine-output-width engine) 1000 (engine-output-height engine) 700)
+           (let* ((other (generix.tier1::%upsert-output engine 2 1000 0 1000 700 65536))
+                  (dev (engine-register-native-window engine "DEV"))
+                  (a (engine-register-native-window engine "First" :activity :web))
+                  (b (engine-register-native-window engine "Other display" :activity :web))
+                  (c (engine-register-native-window engine "Second" :activity :web)))
+             (engine-move-to-output engine b other)
+             (engine-set-floating engine (surface-entry-id dev) t :x 30 :y 40)
+             (generix.tier1::apply-activity-config engine '((:web :web :floating)))
+             (check "Restoring WEB leaves DEV active and its floater in place"
+                    (and (eq :dev (engine-active-activity engine))
+                         (= 30 (surface-entry-x dev)) (= 40 (surface-entry-y dev))))
+             (engine-set-activity engine :web)
+             (check "Hidden floating residents cascade independently per Activity and output"
+                    (and (every #'surface-entry-floating-p (list a b c))
+                         (equal '(210 1210 236) (mapcar #'surface-entry-x (list a b c)))
+                         (equal '(119 119 145) (mapcar #'surface-entry-y (list a b c)))))))
+      (destroy-tier1-engine engine))))
+
 (defun check-layout-config ()
   (with-temp-dir (dir "activity-layout-")
     (let ((path (merge-pathnames "settings.lisp" dir)))
@@ -293,6 +318,7 @@
   (let ((generix.side2-ui:*side2-auto-connect* nil)
         (generix.session::*window-rules* nil))
     (uiop:with-temporary-file (:pathname snapshot :type "sexp")
+      (check-hidden-cascade)
       (check-layout-config)
       (uiop:with-temporary-file (:stream out :pathname source :type "lisp")
         (write-line "(in-package :cl-user)" out)
