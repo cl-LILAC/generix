@@ -62,7 +62,7 @@
    #:overview-handle-pointer-motion
    #:overview-handle-pointer-button
    #:overview-handle-key
-   #:overview-check-hot-corner
+   #:overview-check-hot-corner #:overview-hot-corner-pending-p
    #:*overview-now-fn*
    ;; Reading the layout
    #:overview-window-card
@@ -2138,6 +2138,13 @@ OVERVIEW-HANDLE-POINTER-BUTTON."
   "A function of no arguments that returns the current time in whole
 milliseconds, used to time the hot corner. It follows the motion clock unless
 bound to something else.")
+
+(defun overview-hot-corner-pending-p (ov sx sy)
+  "Would dwelling at this pointer position still open Mission Control?"
+  (declare (type overview-state ov))
+  (and (<= 0 (px sx) +corner-size+) (<= 0 (px sy) +corner-size+)
+       (ov-corner-armed-p ov) (not (overview-active-p ov))
+       (setting-value :hot-corner-mission-control)))
 
 (defun overview-check-hot-corner (ov sx sy &optional now-ms)
   "Feed the pointer position SX SY to the hot corner and return :TRIGGER at the

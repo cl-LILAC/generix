@@ -237,7 +237,18 @@
       (move-pointer s 300 300) ;; move away first so corner is armed
       (incf fake-ms 50)
       (pump s 2)
+      (let ((generix.settings:*auto-save-config-p* nil))
+        (unwind-protect
+             (progn
+               (setf (setting-value :hot-corner-mission-control) nil)
+               (move-pointer s 2 2)
+               (check "A disabled corner does not shorten the idle wait"
+                      (not (generix.session::%hot-corner-dwelling-p s))))
+          (setf (setting-value :hot-corner-mission-control) t)
+          (move-pointer s 300 300)))
       (move-pointer s 2 2) ;; enter top-left 5x5 corner
+      (check "Waiting for an armed hot corner shortens the idle wait"
+             (generix.session::%hot-corner-dwelling-p s))
       (incf fake-ms 60)
       (pump s 2)
       (check "Top-left corner does not trigger before 120ms dwell"
@@ -246,6 +257,10 @@
       (pump s 3)
       (check "Top-left corner triggers Mission Control after >= 120ms dwell"
              (and (overview-active-p ov) (overview-visible-p ov)))
+      (check "A triggered corner stays disarmed until the pointer leaves the rearm area"
+             (and (not (overview-hot-corner-pending-p ov 2 2))
+                  (null (overview-check-hot-corner ov 32 32 fake-ms))
+                  (not (generix.overview::ov-corner-armed-p ov))))
       (incf fake-ms 300)
       (pump s 3)
       ;; 4) Click second window card -> focuses that window & closes Mission Control!

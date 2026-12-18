@@ -2505,14 +2505,13 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
         t))))
 
 (defun %hot-corner-dwelling-p (session)
-  "True when the pointer has moved into the top-left 5x5 hot corner and overview is closed (0 B GC)."
+  "Shorten the idle wait only while the hot corner can still fire."
   (and (%session-pointer-moved-p session)
        (eq (session-workspace-mode session) :workspace)
        (let ((eng (session-engine session)))
          (and eng (not (engine-locked-p eng))
-              (<= 0 (the fixnum (truncate (engine-pointer-x eng))) 4)
-              (<= 0 (the fixnum (truncate (engine-pointer-y eng))) 4)
-              (not (generix.overview:overview-active-p (session-overview session)))))))
+              (generix.overview:overview-hot-corner-pending-p
+               (session-overview session) (engine-pointer-x eng) (engine-pointer-y eng))))))
 
 (defun %step-overview (session)
   "Check the top-left Mission Control hot corner and advance overview animations (0 B GC when idle)."
