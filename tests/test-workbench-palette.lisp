@@ -347,7 +347,7 @@
   (let ((orig-endpoints s2::*endpoints*)
         (orig-gen s2::*model-generation*))
     (unwind-protect
-         (let* ((ep (make-instance 's2:side2-endpoint :name "mock-host" :socket-path "/tmp/mock-s2.sock"))
+         (let* ((ep (make-instance 's2:side2-cl-endpoint :name "mock-host" :socket-path "/tmp/mock-s2.sock"))
                 (daemon (make-instance 's2:side2-daemon :id 99 :endpoint ep))
                 (space (s2::%intern daemon 's2:side2-space 1))
                 (tab (s2::%intern daemon 's2:side2-tab 10))
