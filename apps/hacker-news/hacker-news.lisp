@@ -899,7 +899,10 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
         (hn-story-list-rebuild-cache (%hn-story-list app) (hn-app-stories app)
                                      :keep-story-id (story-id story)))
       (%hn-update-header-card app story)
-      (unless (and same-p (%hn-thread-current-p app))
+      ;; Both clicks of a double-click select the row. Reuse its in-flight
+      ;; request, but let another click retry after a reported failure.
+      (unless (and same-p (or (eq :comments (%hn-loading-p app))
+                              (%hn-thread-current-p app)))
         (let ((seq (incf (%hn-comments-seq app)))
               (backend (hn-app-backend app)))
           (setf (%hn-comments-story-id app) nil)

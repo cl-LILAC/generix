@@ -168,6 +168,36 @@
     (write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
+(defun fixture-backend (reader)
+  "Supply a per-instance JSON reader for both services. Never start curl."
+  (make-instance 'hn:firebase-hn-backend :json-reader reader
+                 :algolia-base "fixture:tree" :firebase-base "fixture:item"))
+
+(defun comment-delivery-tests ()
+  (flet ((fetch (responses &optional kids)
+           (hn:hn-fetch-comments
+            (fixture-backend
+             (lambda (url)
+               (let ((line (cdr (assoc url responses :test #'equal))))
+                 (unless line (error "Fixture unavailable"))
+                 (generix.json:parse-json line))))
+            (hn:make-hn-story :id 7 :kids kids))))
+    (check "An empty Algolia discussion is complete even without Firebase"
+      (null (fetch '(("fixture:tree/items/7" . "{\"id\":7,\"children\":[]}")))))
+    (check "Firebase can establish an empty thread if Algolia is unavailable"
+      (null (fetch '(("fixture:item/item/7.json" . "{\"type\":\"story\",\"id\":7}")))))
+    (check "Deleted or absent Firebase child records leave no visible rows"
+      (null (fetch '(("fixture:item/item/8.json" . "{\"type\":\"comment\",\"id\":8,\"deleted\":true}")
+                     ("fixture:item/item/9.json" . "null")) '(8 9))))
+    (check "A failed child fetch cannot establish an empty discussion"
+      (handler-case (progn (fetch nil '(8)) nil)
+        (error (e) (search "Fixture unavailable" (princ-to-string e)))))
+    (check "A failed child fetch preserves usable siblings from the fallback"
+      (equal '(9)
+             (mapcar #'hn:comment-id
+                     (fetch '(("fixture:item/item/9.json" . "{\"type\":\"comment\",\"id\":9,\"text\":\"OK\"}"))
+                            '(8 9)))))))
+
 ;; Queue real worker closures locally. Each completion runs on demand against
 ;; the mock dataset, including the normal error-posting and mailbox paths.
 (defclass delayed-backend (hn:mock-hn-backend) ())
@@ -209,6 +239,8 @@
              (check "Initial replies belong to the first story"
                (= 42001001 (hn:comment-story-id (hn:hn-app-selected-comment app))))
              (select b)
+             (select b)
+             (check "A second click shares the pending request" (= 1 (length jobs)))
              (check "Pending story clears the prior tree and refuses comment handoffs and clipping"
                (and (eq b (hn:hn-app-selected-story app)) (blocked)))
              (select a)
@@ -223,11 +255,17 @@
                       (error () t))
                     (handler-case (progn (hn:hn-format-story-markdown b :comments (list foreign)) nil)
                       (error () t))))
+             (select a)
+             (select b)
              (hn:hn-app-refresh app)
              (check "Refreshing clears stale rows and restores selection by ID"
                (and (null (hn:hn-app-selected-story app)) (finish)
                     (= 42001002 (hn:story-id (hn:hn-app-selected-story app)))))
+             (check "Explicit refresh requests fresh comments even with an earlier fetch pending"
+               (= 3 (length jobs)))
              (finish (list foreign))
+             (check "Stale results cannot repair the new thread"
+               (and (not (finish)) (not (finish))))
              (check "A malformed current reply cannot enable a handoff" (blocked))
              (select b)
              (hn:hn-app-search app "Game Boy")
@@ -261,7 +299,25 @@
                    (and (null (hn::%hn-drain-inbox app)) (equal searching (status)))))
                (finish)
                (check "Late feed cannot repopulate empty search results"
-                 (and (not (finish)) (null (hn:hn-app-selected-story app)) (null jobs)))))
+                 (and (not (finish)) (null (hn:hn-app-selected-story app)) (null jobs))))
+             (let ((online nil)
+                   (story (hn:make-hn-story :id 7)))
+               (setf (hn:hn-app-backend app)
+                     (fixture-backend
+                      (lambda (url)
+                        (declare (ignore url))
+                        (unless online (error "Fixture offline"))
+                        (generix.json:parse-json "{\"id\":7,\"children\":[]}"))))
+               (hn::hn-app-set-focus-pane app :comments)
+               (select story)
+               (finish)
+               (check "Failure of both transports reports an error and prevents clipping"
+                 (and (search "Fixture offline" (status)) (blocked)))
+               (setf online t)
+               (select story)
+               (finish)
+               (check "A successful retry can deliver a genuinely empty thread"
+                 (and (hn::%hn-thread-current-p app) (null (hn:hn-app-comments app)) (null jobs)))))
         (setf (hn:hn-app-backend app) original)))))
 
 (defun compositor-tests (s dir)
@@ -465,6 +521,7 @@
 (with-checks ("Hacker News Desktop Reader (generix/hacker-news)")
   (with-temp-dir (dir "hacker-news-" :in "build/")
     (hn-unit-tests dir)
+    (comment-delivery-tests)
     (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
       (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
