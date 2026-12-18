@@ -151,7 +151,26 @@
           (and (zerop (sb-ext:process-exit-code process))
                (equalp png (generix.image::read-file-octets file))))))))
 
+(defun save-burst-tests (dir)
+  (let ((is:*screenshots-dir* (merge-pathnames "burst/" dir)))
+    (labels ((pixel (i) (make-array 4 :element-type '(unsigned-byte 8) :initial-element i))
+             (shot (i) (so:build-screenshot-object (pixel i) 1 1))
+             (save (image) (so:save-selection-png (so:make-screenshot-selection :screenshot image)))
+             (saved-p (file i) (equalp (pixel i) (image-rgba (load-image-file file)))))
+      (let ((files (loop for i from 1 to 6 collect (if (oddp i) (save (shot i))
+                                                       (is:save-screenshot-png (shot i))))))
+        (check "Successive default saves from the overlay and Studio keep all versions"
+          (and (= 6 (length (remove-duplicates files :test #'equal)))
+               (loop for file in files for i from 1 always (saved-p file i))))
+        (check "An explicit path still replaces the requested screenshot"
+          (and (equal (first files) (is:save-screenshot-png (shot 9) :path (first files)))
+               (saved-p (first files) 9))))
+      (let ((files (loop for i from 11 to 13 collect (save (make-generix-image 1 1 (pixel i))))))
+        (check "The plain image path also preserves each version"
+          (loop for file in files for i from 11 always (saved-p file i)))))))
+
 (defun run-overlay-suite (s dir)
+  (save-burst-tests dir)
   (check "Clip both edges before rounding a partially off-screen fractional-scale rectangle"
     (equal '(0 3 11 11) (multiple-value-list (so:screenshot-pixel-rect -3 2 10 7 80 60 120 90))))
   (clipboard-failure-tests (session-engine s) dir)

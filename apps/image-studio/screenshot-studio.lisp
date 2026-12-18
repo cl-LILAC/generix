@@ -9,17 +9,6 @@
 (defvar *screenshots-dir* nil
   "Optional override directory for saved screenshots; defaults to ~/Pictures/Screenshots/.")
 
-(defun default-screenshots-dir ()
-  (or *screenshots-dir*
-      (merge-pathnames #P"Pictures/Screenshots/" (user-homedir-pathname))))
-
-(defun timestamped-screenshot-path (&optional (prefix "generix"))
-  (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
-    (let ((dir (uiop:ensure-directory-pathname (default-screenshots-dir))))
-      (merge-pathnames (format nil "~A-~4,'0D~2,'0D~2,'0D-~2,'0D~2,'0D~2,'0D.png"
-                               prefix yr mon day hr min sec)
-                       dir))))
-
 (defun default-capture-rgba (session)
   (let* ((backend (generix.session:session-backend session))
          (engine (generix.session:session-engine session))
@@ -51,8 +40,7 @@ GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.
 (defun save-screenshot-png (shot &key path annotations)
   "Bake ANNOTATIONS onto SHOT, encode as PNG to PATH (or timestamped default), and return PATH."
   (let* ((baked (bake-image-annotations shot annotations))
-         (dest (or path (timestamped-screenshot-path "generix-shot"))))
-    (write-rgba-png dest (image-rgba baked) (image-width baked) (image-height baked))
+         (dest (generix.screenshot-overlay:write-screenshot-png baked :path path)))
     (setf (screenshot-saved-path shot) dest
           (image-path shot) dest)
     dest))

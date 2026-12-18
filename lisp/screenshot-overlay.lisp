@@ -278,6 +278,25 @@ The first value remains available for saving or retrying after a failed copy."
                                prefix yr mon day hr min sec)
                        dir))))
 
+(defun write-screenshot-png (image &key path (prefix "generix-shot"))
+  "Save IMAGE to an explicit PATH or a new timestamped PNG. Return its actual pathname.
+Default names are never reused, even for captures made within the same second."
+  (let* ((base (or path (%default-screenshot-path prefix)))
+         (bytes (generix.image:encode-rgba-png (generix.image:image-rgba image)
+                                               (generix.image:image-width image)
+                                               (generix.image:image-height image))))
+    (ensure-directories-exist base)
+    ;; Let OPEN choose the winner across simultaneous savers. Do not probe
+    ;; first or re-encode the image when retrying an occupied name.
+    (loop for n from 0
+          for file = (if (zerop n) base
+                         (make-pathname :name (format nil "~A-~D" (pathname-name base) n)
+                                        :defaults base))
+          when (with-open-file (out file :direction :output :element-type '(unsigned-byte 8)
+                                         :if-does-not-exist :create :if-exists (and path :supersede))
+                 (when out (write-sequence bytes out)))
+            return file)))
+
 (defun save-selection-png (sel &key path)
   "Write SEL's screenshot as a PNG to ~/Pictures/Screenshots/ (or *SCREENSHOTS-DIR* / PATH)."
   (when (and sel (selection-screenshot sel))
@@ -287,12 +306,8 @@ The first value remains available for saving or retrying after a failed copy."
                           (let ((cls (%studio-symbol "GENERIX-SCREENSHOT")))
                             (and cls (typep shot cls))))
                      (funcall save-fn shot :path path)
-                     (let ((p (or path (%default-screenshot-path "generix-region"))))
-                       (generix.image:write-rgba-png p (generix.image:image-rgba shot)
-                                                     (generix.image:image-width shot)
-                                                     (generix.image:image-height shot))
-                       (setf (generix.image:image-path shot) p)
-                       p))))
+                     (setf (generix.image:image-path shot)
+                           (write-screenshot-png shot :path path :prefix "generix-region")))))
       (setf (selection-saved-path sel) dest)
       dest)))
 

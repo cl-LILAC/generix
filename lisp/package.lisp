@@ -711,6 +711,7 @@
    #:build-screenshot-object
    #:copy-png-to-clipboard
    #:copy-image-png-to-clipboard
+   #:write-screenshot-png
    #:save-selection-png
    #:open-selection-in-studio
    #:publish-selection-switchyard
