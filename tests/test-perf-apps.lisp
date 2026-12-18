@@ -444,15 +444,15 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun test-side2 ()
-  ;; 8a. wrapped-label caches lines across repeated ui-measure / wrapped-label-lines calls
-  (let* ((lbl (make-instance 's2ui::wrapped-label
-                :text "Should the agent proceed with refactoring the compositor and running the verification suite?"))
-         (lines1 (s2ui::wrapped-label-lines lbl 220 :ui))
-         (lines2 (s2ui::wrapped-label-lines lbl 220 :ui))
-         (lines-narrow (s2ui::wrapped-label-lines lbl 120 :ui)))
-    (check "Side2 wrapped-label memoizes line wrapping by (text, width, font) and invalidates on resize"
-      (and (eq lines1 lines2)
-           (> (length lines-narrow) (length lines1)))))
+  ;; 8a. SIDE2 uses the shared widget for wrapped text.
+  (let ((label (make-instance 'ui-wrapped-label
+                 :text "Should the agent proceed with refactoring the compositor and running the verification suite?")))
+    (flet ((lines (width)
+             (ui-measure label width 400)
+             (generix.ui::wrapped-cached-lines label)))
+      (let ((wide (lines 220)))
+        (check "The SIDE2 label reuses measured lines and wraps again after a resize"
+          (and wide (eq wide (lines 220)) (> (length (lines 120)) (length wide)))))))
 
   ;; 8b. prune-stale-checks removes closed hunks from (checks app)
   (let ((s2ui::*side2-auto-connect* nil))
@@ -535,29 +535,36 @@
           (sb-posix:setenv "WLR_BACKENDS" prev-wlr 1)
           (sb-posix:unsetenv "WLR_BACKENDS"))))
 
-  ;; 9c. AI Quota headless default-absent guard skips 5s timer allocation
-  (let* ((prev-wlr (sb-posix:getenv "WLR_BACKENDS"))
-         (q::*quota-windows* nil)
-         (q::*snapshot-stamp* nil)
-         (q::*headless-default-absent-p* t)
-         (q::*next-check* 0)
-         (q:*ai-quota-state-dir* q::*default-ai-quota-state-dir*)
-         (fp-state (fp:make-front-panel-state)))
-    (unwind-protect
-         (progn
-           (sb-posix:setenv "WLR_BACKENDS" "headless" 1)
-           (let ((now (get-internal-real-time)))
-             (q::poll-quota fp-state now)
-             (let ((before (sb-ext:get-bytes-consed)))
-               (dotimes (i 128)
-                 (setf q::*next-check* 0)
-                 (q::poll-quota fp-state now))
-               (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-                 (check "AI Quota poll-quota allocates 0 B in headless mode when default status.json is absent"
-                   (zerop bytes))))))
-      (if prev-wlr
-          (sb-posix:setenv "WLR_BACKENDS" prev-wlr 1)
-          (sb-posix:unsetenv "WLR_BACKENDS")))))
+  ;; 9c. Force the actual five-second quota poll, including its file check.
+  ;; These are regular polls, even if a prior read found no collector.
+  (let* ((q::*quota-windows* nil) (q::*snapshot-stamp* nil)
+         (q::*next-check* 0) (q:*ai-quota-state-dir* dir)
+         (fp-state (fp:make-front-panel-state))
+         (path (merge-pathnames "status.json" dir)))
+    (flet ((poll-bytes ()
+             (q::poll-quota fp-state q::*next-check*)
+             (let ((before (settled-heap-bytes)))
+               (dotimes (i 128) (q::poll-quota fp-state q::*next-check*))
+               (- (settled-heap-bytes) before))))
+      (let ((bytes (poll-bytes)))
+        (check (format nil "128 missing quota file polls allocate ~D B" bytes)
+          (and (equal q::*snapshot-message* "Awaiting status.json") (zerop bytes))))
+      (with-open-file (out path :direction :output :if-exists :error)
+        ;; Leave most of a minute until the next visible clock change.
+        (format out "{\"schema_version\":1,\"providers\":[{\"id\":\"claude\",\"items\":[
+          {\"key\":\"lamp\",\"label\":\"Lamp\",\"kind\":\"percent\",\"available\":true,
+           \"remaining_pct\":42,\"resets_at\":~D}]}]}" (+ (q::unix-now) 3655)))
+      (q::poll-quota fp-state q::*next-check*)
+      (check "AI Quota notices a late collector even with its window closed"
+        (and (equal q::*snapshot-message* "Collector snapshot")
+             (= 42 (q:remaining-percent (first (q:quota-providers))))))
+      (let ((bytes (poll-bytes)))
+        (check (format nil "128 unchanged quota file polls allocate ~D B" bytes)
+          (zerop bytes)))
+      (delete-file path)
+      (q::poll-quota fp-state q::*next-check*)
+      (check "AI Quota notices collector removal"
+        (equal q::*snapshot-message* "Awaiting status.json")))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Runner

@@ -54,7 +54,11 @@
       (check "Staleness uses quota_captured_at including equality" (eq :stale (q:quota-state p)))
       (q:refresh-quota 119)
       (check "Pre-reset percentage is retained" (= 38 (q:remaining-percent b)))
+      (check "The countdown keeps its last minute before reset"
+        (equal "Resets in 0h 01m" (q::countdown b)))
       (q:refresh-quota 120)
+      (check "The reset replaces the cached minute"
+        (equal "Reset passed" (q::countdown b)))
       (check "At the reset second the window rolls over and the limiting stale window signals reset"
         (and (= 100 (q:remaining-percent b)) (= 82 (q:remaining-percent p))
              (eq :stale-reset (q:quota-state b)) (eq :stale-reset (q:quota-state p))))
