@@ -3961,7 +3961,10 @@ user turned pairing on."
        :continuation
        (lambda (result problem)
          (unless (closed-p app)
-           (cond ((typep result 'side2-tab)
+           (cond ((eq result :committed)
+                  (setf (layout-note app) problem)
+                  (refresh-layout app))
+                 ((typep result 'side2-tab)
                   (let ((new-pane (side2-tab-active-pane result)))
                     (if new-pane
                         (%activate-shell-in-app app new-pane :notify-daemon nil)
@@ -4060,7 +4063,8 @@ user turned pairing on."
     (labels ((after (verb choose)
                (lambda (result problem)
                  (unless (closed-p app)
-                   (cond (result
+                   (cond ((eq result :committed) (setf (layout-note app) problem))
+                         (result
                           (setf (layout-note app) "")
                           (let ((next (funcall choose result)))
                             (when next

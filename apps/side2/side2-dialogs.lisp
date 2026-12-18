@@ -605,7 +605,9 @@
               :continuation
               (lambda (new-space problem)
                 (unless (closed-p app)
-                  (if (not (typep new-space 'side2-space))
+                  (if (eq new-space :committed)
+                      (done problem)
+                      (if (not (typep new-space 'side2-space))
                       (fail (or problem "Could not create Space."))
                       (progn
                         (side2-select-space new-space)
@@ -614,13 +616,12 @@
                            new-space :title tab-title :cwd cwd :template tpl
                            :continuation
                            (lambda (new-tab tab-prob)
-                             (declare (ignore tab-prob))
                              (unless (closed-p app)
                                (if (typep new-tab 'side2-tab)
                                    (%focus-created-tab-terminal app new-tab)
                                    (setf (layout-target app) new-space))
-                               (done (format nil "Created Space ~A (~A)"
-                                             (side2-space-name new-space) tpl))))))))))))
+                               (done (or tab-prob (format nil "Created Space ~A (~A)"
+                                                         (side2-space-name new-space) tpl))))))))))))))
             ((eq kind :tab)
              (when (null sp)
                (return-from side2-commit-add-dialog (fail "Create a Space on this host first.")))
@@ -633,7 +634,7 @@
                 (lambda (new-tab problem)
                   (unless (closed-p app)
                     (if (not (typep new-tab 'side2-tab))
-                        (fail (or problem "Could not create Tab."))
+                        (if (eq new-tab :committed) (done problem) (fail (or problem "Could not create Tab.")))
                         (progn
                           (%focus-created-tab-terminal app new-tab)
                           (done (format nil "Created Tab ~A (~A)"
@@ -656,7 +657,7 @@
                     (lambda (updated-tab problem)
                       (unless (closed-p app)
                         (if (not (typep updated-tab 'side2-tab))
-                            (fail (or problem "Could not add shell to tab."))
+                            (if (eq updated-tab :committed) (done problem) (fail (or problem "Could not add shell to tab.")))
                             (progn
                               (%focus-created-tab-terminal app updated-tab name)
                               (done (format nil "Added ~A shell in ~A"
@@ -668,7 +669,7 @@
                       (lambda (new-tab problem)
                         (unless (closed-p app)
                           (if (not (typep new-tab 'side2-tab))
-                              (fail (or problem "Could not create terminal tab."))
+                              (if (eq new-tab :committed) (done problem) (fail (or problem "Could not create terminal tab.")))
                               (progn
                                 (%focus-created-tab-terminal app new-tab name)
                                 (done (format nil "Added ~A tab in ~A"

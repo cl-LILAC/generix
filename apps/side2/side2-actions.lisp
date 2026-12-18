@@ -31,20 +31,75 @@
                         ((consp value) value)
                         (t (list :kind :ack)))))))
 
+(defun %edit-identity (daemon result op)
+  ;; Never retain a command, title or other edit arguments in a receipt.
+  (let ((key (when (hash-table-p result)
+               (find-if (lambda (field) (cl-side2:jget result field))
+                        '("session_id" "tab_id" "space_id")))))
+    (list (side2-daemon-id daemon) key (and key (ignore-errors (%id result key))) op)))
+
+(defun %reconcile-edits (ep)
+  ;; Only call after projecting an authoritative workspace.get for this link.
+  (let ((daemon (endpoint-daemon ep)))
+    (when (and daemon (saved-edits ep))
+      (setf (endpoint-message ep)
+            (if (every
+                 (lambda (receipt)
+                   (destructuring-bind (owner key id op) receipt
+                     (declare (ignore op))
+                     (and (= owner (side2-daemon-id daemon))
+                          (cond ((not id) t)
+                                ((equal key "space_id") (side2-find-space daemon id))
+                                ((equal key "tab_id") (side2-find-tab daemon id))
+                                ((equal key "session_id") (side2-find-terminal daemon id))))))
+                 (saved-edits ep))
+                "Saved. Workspace refreshed."
+                "Saved earlier. The workspace has changed since then.")
+            (saved-edits ep) nil)
+      (%touch))))
+
 (defun %workspace-edit (daemon continuation op args &optional lookup)
-  ;; A reply may arrive before the workspace notification. Read back the
-  ;; authoritative layout before returning interned objects to callers.
-  (let ((ep (side2-daemon-endpoint daemon)))
-    (%request ep
-              (lambda (ok problem)
-                (if ok
-                    (%request ep continuation #'cl-side2:get-workspace nil
-                              (lambda (snapshot)
-                                (declare (ignore snapshot))
-                                (%cl-project-workspace daemon (cl-side2:client-fleet (cl-endpoint-client ep)))
-                                (if lookup (funcall lookup ok) t)))
-                    (when continuation (funcall continuation nil problem))))
-              op args #'identity)))
+  ;; The mutation and its readback have independent outcomes. A committed
+  ;; result is never reported as a rejected create, even across reconnects.
+  (let* ((ep (side2-daemon-endpoint daemon))
+         (client (cl-endpoint-client ep))
+         (previous (find op (saved-edits ep) :key #'fourth)))
+    (labels ((finish (value problem)
+               (when continuation (funcall continuation value problem)))
+             (saved (identity)
+               (pushnew identity (saved-edits ep) :test #'equal)
+               (setf (endpoint-message ep) "Saved. Refresh pending.")
+               (%touch)
+               (finish :committed (endpoint-message ep)))
+             (readback (result receipt)
+               (%request ep
+                         (lambda (value problem)
+                           (declare (ignore problem))
+                           (if value
+                               (finish value (when (eq value :committed) (endpoint-message ep)))
+                               (saved receipt)))
+                         #'cl-side2:get-workspace nil
+                         (lambda (snapshot)
+                           (unless (and (eq client (cl-endpoint-client ep))
+                                        (eq daemon (endpoint-daemon ep))
+                                        (hash-table-p snapshot)
+                                        (vectorp (cl-side2:jget snapshot "tabs"))
+                                        (vectorp (cl-side2:jget snapshot "spaces")))
+                             (error "Workspace refresh incomplete"))
+                           (%cl-project-workspace daemon (cl-side2:client-fleet client))
+                           (%reconcile-edits ep)
+                           (cond ((not result) :committed)
+                                 (lookup (funcall lookup result))
+                                 (t t))))))
+      (if previous
+          ;; The first repeat after a failed refresh only reconciles. Use the
+          ;; exact owner and ID even if another item has the same name.
+          (readback nil previous)
+          (%request ep (lambda (result problem)
+                         (if result
+                             (readback result (%edit-identity daemon result op))
+                             (finish nil problem)))
+                    op args #'identity)))))
 
 (defun side2-create-space (endpoint name &key (cwd "") continuation)
   "Create a Space on ENDPOINT and return it through CONTINUATION."
@@ -191,7 +246,7 @@
     (%workspace-edit
      (side2-object-daemon tab)
      (lambda (ok error)
-       (if (and ok select-tab (not (eq tab (side2-space-active-tab (side2-tab-space tab)))))
+       (if (and ok (not (eq ok :committed)) select-tab (not (eq tab (side2-space-active-tab (side2-tab-space tab)))))
            (side2-select-tab tab continuation)
            (when continuation (funcall continuation ok error))))
      #'cl-side2:select-shell
@@ -373,7 +428,11 @@
         (labels ((refresh (fn &rest args)
                    (incf count)
                    (%request ep (lambda (ok problem)
-                                  (declare (ignore ok))
+                                  (when (and ok (eq fn #'cl-side2:get-workspace)
+                                             (eq client (cl-endpoint-client ep)) (saved-edits ep))
+                                    (%cl-project-workspace (endpoint-daemon ep)
+                                                           (cl-side2:client-fleet client))
+                                    (%reconcile-edits ep))
                                   (when problem (setf (endpoint-message ep) problem))
                                   (when (zerop (decf count))
                                     (setf (refreshing ep) nil)
@@ -383,7 +442,7 @@
                                       (%touch))))
                              fn args)))
           (setf (refreshing ep) t)
-          (when (or (not initial) (typep ep 'side2-fleet-endpoint))
+          (when (or (not initial) (saved-edits ep) (typep ep 'side2-fleet-endpoint))
             (refresh #'cl-side2:get-workspace)
             (refresh #'cl-side2:list-terminals))
           (refresh #'cl-side2:list-prompts)

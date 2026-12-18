@@ -2055,6 +2055,10 @@ with its current custom or display name."
             (lambda (result problem)
               (unless (closed-p app)
                 (cond
+                  ((eq result :committed)
+                   (when bar (setf (ui-visible-p bar) nil))
+                   (setf (layout-note app) problem)
+                   (refresh app))
                   (result
                    (when bar
                      (setf (add-space-bar-endpoint bar) nil

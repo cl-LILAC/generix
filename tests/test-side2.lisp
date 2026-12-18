@@ -636,6 +636,59 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
       (and (null (side2-buffer-octets buffer)) (eq :too-large (side2-buffer-text-state buffer))))
     (side2-unwatch-buffer buffer)))
 
+(defun committed-edit-tests ()
+  (let* ((tr (cl-side2:make-mock-transport))
+         (ep (side2-connect :name "edits" :transport tr))
+         (outcomes nil))
+    (labels ((deliver (obj)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify obj))
+               (side2-poll))
+             (next-request ()
+               (cl-side2:json-parse (cdr (cl-side2:mock-transport-pop-sent tr))))
+             (create ()
+               (side2-create-space ep "same name"
+                 :continuation (lambda (result problem) (push (list result problem) outcomes)))))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
+                                      "peer_id" "edits" "epoch" "1" "daemon_id" "909"))
+             (cl-side2:mock-transport-clear-sent tr)
+             (create)
+             (let ((req (next-request)))
+               (check "A workspace edit starts with one mutation" (equal "space.create" (cl-side2:jget req "type")))
+               (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id") "ok" :true
+                                        "payload" (cl-side2:jhash "space_id" "72"))))
+             (let ((readback (next-request)))
+               (check "Only the authoritative read remains" (equal "workspace.get" (cl-side2:jget readback "type")))
+               (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget readback "id") "ok" :false
+                                        "error" (cl-side2:jhash "code" "io" "message" "lost refresh"))))
+             (check "A failed refresh preserves the commit and its stable identity"
+               (and (equal outcomes '((:committed "Saved. Refresh pending.")))
+                    (= 72 (third (first (generix.side2::saved-edits ep))))))
+             (create)
+             (let ((retry (next-request)))
+               (check "Retry only reads the workspace" (equal "workspace.get" (cl-side2:jget retry "type")))
+               (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget retry "id") "ok" :true
+                                        "payload" (cl-side2:jhash "spaces"
+                                                   (vector (cl-side2:jhash "space_id" "72" "name" "same name")
+                                                           (cl-side2:jhash "space_id" "73" "name" "same name"))
+                                                   "tabs" #()))))
+             (check "Receipt is reconciled without another create"
+               (and (null (generix.side2::saved-edits ep))
+                    (side2-find-space (endpoint-daemon ep) 72)
+                    (= 2 (length outcomes))
+                    (null (cl-side2:mock-transport-pop-sent tr))))
+             (create)
+             (let ((req (next-request)))
+               (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id") "ok" :true
+                                        "payload" (cl-side2:jhash "space_id" "74"))))
+             (cl-side2:mock-transport-inject-close tr)
+             (side2-poll)
+             (check "Disconnect after acknowledgement never asks to repeat the edit"
+               (and (= 3 (length outcomes)) (eq (caar outcomes) :committed)
+                    (= 74 (third (first (generix.side2::saved-edits ep)))))))
+        (side2-disconnect ep)))))
+
 (defun lifecycle-tests ()
   (check "Workbench starts with the shared client"
     (and (eq (side2-active-backend) :cl-side2) (side2-cl-backend-available-p)))
@@ -844,7 +897,9 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                 (progn
                   (side2-grid-cabi-tests)
                   (chat-rendering-tests)
-                  (lifecycle-tests))
+                  (lifecycle-tests)
+                  ;; Keep forced-disconnect teardown outside the idle measurement.
+                  (committed-edit-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
     (side2-disconnect-all)
