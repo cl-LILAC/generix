@@ -1002,9 +1002,7 @@ Clicking the notification jumps straight to AGENT's terminal in PTY mode.
 Uses :CRITICAL urgency and \"~A asks\" summary for screen:question / Question details."
   (when (and (typep agent 'side2-agent)
              (eq (side2-agent-state agent) :blocked)
-             (notany (lambda (prompt)
-                       (= (side2-prompt-session-id prompt) (side2-object-id agent)))
-                     (side2-open-prompts)))
+             (not (open-session-prompt agent)))
     (let* ((question-p (side2-agent-question-p agent))
            (name (side2-agent-name agent))
            (detail (or (side2-agent-detail agent) ""))
