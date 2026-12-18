@@ -1672,55 +1672,42 @@ presentation pills into scrollback."
   (when *active-session*
     (open-screenshot-overlay *active-session*)))
 
+(defun %notify-capture (session selection)
+  (let ((copied (generix.screenshot-overlay:selection-copied-p selection))
+        (window-p (eq :window (generix.screenshot-overlay:selection-mode selection))))
+    (push-notification
+     :app-name "screenshot"
+     :summary (if copied
+                  (if window-p "Window Copied to Clipboard" "Screenshot Copied to Clipboard")
+                  "Clipboard copy failed")
+     :body (format nil "~Dx~D · Click to annotate or save"
+                   (generix.screenshot-overlay:selection-width selection)
+                   (generix.screenshot-overlay:selection-height selection))
+     :timeout-ms 5000
+     :action-fn (lambda ()
+                  (let ((*active-session* session))
+                    (generix.screenshot-overlay:open-selection-in-studio selection session))))
+    (engine-mark-dirty (session-engine session))
+    selection))
+
 (define-command screenshot-active-window ((ignored presentation-object))
     (:keybinding "Super-Print")
-  "Capture the active window directly, copy PNG to Wayland clipboard, and post a clickable toast."
+  "Capture the active window and offer its PNG to the clipboard. Click the toast to save."
   (declare (ignore ignored))
-  (when *active-session*
-    (let* ((s *active-session*)
-           (eng (session-engine s))
-           (backend (session-backend s))
-           (entry (focused-entry eng)))
-      (multiple-value-bind (sel shot png)
-          (generix.screenshot-overlay:capture-active-window-direct s backend eng entry)
-        (declare (ignore png))
-        (push-notification
-         :app-name "screenshot"
-         :summary "Window Copied to Clipboard"
-         :body (format nil "~A (~Dx~D) · Click to Annotate"
-                       (generix.image:image-name shot)
-                       (generix.image:image-width shot)
-                       (generix.image:image-height shot))
-         :timeout-ms 5000
-         :action-fn (lambda ()
-                      (let ((*active-session* s))
-                        (generix.screenshot-overlay:open-selection-in-studio sel s))))
-        (engine-mark-dirty eng)
-        sel))))
+  (let ((s *active-session*))
+    (when s
+      (let ((engine (session-engine s)))
+        (%notify-capture s (generix.screenshot-overlay:capture-active-window-direct
+                            s (session-backend s) engine (focused-entry engine)))))))
 
 (define-command screenshot-full-screen ((ignored presentation-object))
     (:keybinding "Shift-Print")
-  "Capture the full compositor output directly, copy PNG to Wayland clipboard, and post a clickable toast."
+  "Capture the compositor output and offer its PNG to the clipboard. Click the toast to save."
   (declare (ignore ignored))
-  (when *active-session*
-    (let* ((s *active-session*)
-           (eng (session-engine s))
-           (backend (session-backend s)))
-      (multiple-value-bind (sel shot png)
-          (generix.screenshot-overlay:capture-full-screen-direct s backend eng)
-        (declare (ignore png))
-        (push-notification
-         :app-name "screenshot"
-         :summary "Screenshot Copied to Clipboard"
-         :body (format nil "Full Screen (~Dx~D) · Click to Annotate"
-                       (generix.image:image-width shot)
-                       (generix.image:image-height shot))
-         :timeout-ms 5000
-         :action-fn (lambda ()
-                      (let ((*active-session* s))
-                        (generix.screenshot-overlay:open-selection-in-studio sel s))))
-        (engine-mark-dirty eng)
-        sel))))
+  (let ((s *active-session*))
+    (when s
+      (%notify-capture s (generix.screenshot-overlay:capture-full-screen-direct
+                          s (session-backend s) (session-engine s))))))
 
 (define-command toggle-front-panel-reveal ((object presentation-object)) ()
   "Toggle the bottom panel's manual reveal or hide override."

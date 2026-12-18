@@ -67,7 +67,92 @@
     (generix.test-helpers:write-rgba-png path rgba w h))
   (format t "~&Captured ~A~%" path))
 
+(defclass clipboard-fixture ()
+  ((result :initform :reject :accessor clip-result)
+   (last-png :initform nil :accessor clip-bytes)))
+
+(defmethod backend-clipboard-set-data ((backend clipboard-fixture) mime bytes)
+  (assert (string= mime "image/png"))
+  (setf (clip-bytes backend) bytes)
+  (ecase (clip-result backend)
+    (:reject -1) (:short (1- (length bytes))) (:error (error "Unavailable"))
+    (:accept (length bytes))))
+
+(defun clipboard-failure-tests (engine dir)
+  (let* ((backend (make-instance 'clipboard-fixture))
+         (*active-session* (make-instance 'desktop-session :backend backend :engine engine))
+         (pixels (make-array (* 4 800 180) :element-type '(unsigned-byte 8) :initial-element 137))
+         (is:*screenshot-capture-fn* (lambda (s) (declare (ignore s)) (values pixels 800 180)))
+         (ov (so:make-screenshot-overlay-state))
+         (copies 0))
+    (so:screenshot-overlay-open ov *active-session* backend nil :output-w 800 :output-h 180)
+    (so:screenshot-overlay-handle-pointer-button ov 30 10 272 1 :backend backend)
+    (so:screenshot-overlay-handle-pointer-button ov 160 100 272 0 :backend backend)
+    (let* ((sel (so:screenshot-overlay-selection ov))
+           (png (so:selection-png-bytes sel))
+           (shot (so:selection-screenshot sel)))
+      (flet ((click-copy (result)
+               (setf (clip-result backend) result)
+               (multiple-value-bind (x y w h) (so:screenshot-overlay-pill-button-rect ov :copied)
+                 (so:screenshot-overlay-handle-pointer-button
+                  ov (+ x (floor w 2)) (+ y (floor h 2)) 272 1 :backend backend
+                  :on-copy (lambda (selected) (assert (eq sel selected)) (incf copies)))))
+             (badge () (sixth (assoc :copied (so:screenshot-overlay-pill-buttons ov)))))
+        (check "Failed drag copy keeps the exact PNG for saving and offers a retry"
+          (and (not (so:selection-copied-p sel)) (search "Retry" (badge))
+               (eq png (clip-bytes backend)) (= 130 (image-width (decode-png-octets png)))
+               (equalp png (generix.image::read-file-octets
+                            (so:save-selection-png sel :path (merge-pathnames "rejected.png" dir))))))
+        (click-copy :accept)
+        (check "The badge updates its hit target and calls the copy hook on success"
+          (and (so:selection-copied-p sel) (search "Copied" (badge)) (= 1 copies)))
+        (dolist (failure '(:short :error :reject))
+          (click-copy failure)
+          (check "Short, signalled and negative results clear any prior success without losing bytes"
+            (and (not (so:selection-copied-p sel)) (search "Retry" (badge))
+                 (eq png (clip-bytes backend)) (= 1 copies))))
+        (dolist (result '(:reject :short :error :accept))
+          (setf (clip-result backend) result)
+          (multiple-value-bind (bytes copied) (is:copy-screenshot-png-to-clipboard shot)
+            (check "Studio returns encoded bytes and a separate delivery result"
+              (and (equalp png bytes) (eq copied (eq result :accept))))))))
+    (setf (clip-result backend) :reject)
+    (dolist (cmd '(screenshot-full-screen screenshot-active-window))
+      (generix.notifications:dismiss-notification :all)
+      (let* ((sel (invoke-command cmd nil))
+             (toast (first (generix.notifications:list-notifications))))
+        (check "Direct capture shows a failure toast with working save/annotate action"
+          (and (not (so:selection-copied-p sel)) (so:selection-png-bytes sel)
+               (search "failed" (generix.notifications:notification-summary toast))
+               (functionp (generix.notifications::notification-action-fn toast))))))
+    (generix.notifications:dismiss-notification :all)))
+
+(defun check-foreign-clipboard (session png dir)
+  ;; Run against this private headless display. Use a file so a pipe buffer
+  ;; cannot block the compositor while the reader drains a full-size PNG.
+  (let ((display (backend-display-name (session-backend session))))
+    (when (and display (probe-file "/usr/bin/wl-paste"))
+      (let* ((file (merge-pathnames "wayland.png" dir))
+             (process (sb-ext:run-program
+                       "/usr/bin/timeout" '("5" "/usr/bin/wl-paste" "-n" "--type" "image/png")
+                       :environment (list (format nil "WAYLAND_DISPLAY=~A" display)
+                                          (format nil "XDG_RUNTIME_DIR=~A" (uiop:getenv "XDG_RUNTIME_DIR")))
+                       :output file :if-output-exists :supersede :error *error-output* :wait nil)))
+        ;; wl-paste maps a temporary surface to acquire the selection.
+        ;; Give that client keyboard focus on our otherwise native-only display.
+        (loop while (sb-ext:process-alive-p process)
+              do (pump session 1)
+                 (let ((win (find :foreign (engine-list-active-surfaces (session-engine session))
+                                  :key #'surface-entry-kind)))
+                   (when (and win (/= (engine-focused-surface-id (session-engine session)) (surface-entry-id win)))
+                     (invoke-command 'focus-window win))))
+        (sb-ext:process-wait process)
+        (check "A separate Wayland client receives the complete PNG byte for byte"
+          (and (zerop (sb-ext:process-exit-code process))
+               (equalp png (generix.image::read-file-octets file))))))))
+
 (defun run-overlay-suite (s dir)
+  (clipboard-failure-tests (session-engine s) dir)
   (let* ((is:*screenshots-dir* (merge-pathnames "shots/" dir))
          (published nil)
          (is:*switchyard-publish-fn*
@@ -254,7 +339,8 @@
       (check "Shift+Print captures full screen directly to Wayland clipboard + toast"
         (and (not (so:screenshot-overlay-active-p ov))
              dec (= 1400 (image-width dec)) (= 800 (image-height dec))
-             (generix.notifications:notifications-present-p))))
+             (generix.notifications:notifications-present-p)))
+      (check-foreign-clipboard s png dir))
 
     ;; 10. Strict 0 B idle allocation gate over 4096 session-step calls
     (generix.notifications:dismiss-notification :all)

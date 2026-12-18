@@ -1030,7 +1030,7 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   "Fallback binary MIME clipboard map for backends/DSOs without hal_clipboard_set_data.")
 
 (defgeneric backend-clipboard-set-data (backend mime-type octets)
-  (:documentation "Publish binary OCTETS with MIME-TYPE (e.g. \"image/png\") onto the Wayland clipboard."))
+  (:documentation "Publish OCTETS with MIME-TYPE. Return the accepted byte count, or a negative value on rejection."))
 
 (defgeneric backend-clipboard-get-data (backend mime-type)
   (:documentation "Return binary octets for MIME-TYPE from the Wayland clipboard, or NIL if absent."))

@@ -70,13 +70,9 @@
     dest))
 
 (defun copy-screenshot-png-to-clipboard (shot &optional (session generix.session:*active-session*))
-  "Encode SHOT to PNG octets and copy to SESSION's Wayland clipboard as image/png.
-Returns the encoded PNG octet vector."
-  (let ((png (encode-rgba-png (image-rgba shot) (image-width shot) (image-height shot))))
-    (when (and session (generix.session:session-backend session))
-      (generix.hal:backend-clipboard-set-data
-       (generix.session:session-backend session) "image/png" png))
-    png))
+  "Return SHOT's PNG bytes and whether SESSION's clipboard accepted them."
+  (generix.screenshot-overlay:copy-image-png-to-clipboard
+   (and session (generix.session:session-backend session)) shot))
 
 (defun publish-screenshot-switchyard (shot &key path annotations)
   "Save SHOT if needed and publish it via *SWITCHYARD-PUBLISH-FN* or switchyard CLI."

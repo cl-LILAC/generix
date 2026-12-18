@@ -196,10 +196,28 @@ with a clean theme-aware fallback for headless/mock backends."
         (generix.image:make-generix-image width height buf :format :png :name lbl))))
 
 (defun copy-png-to-clipboard (backend png-bytes)
-  "Copy encoded PNG-BYTES onto BACKEND's Wayland clipboard as MIME image/png."
-  (when (and backend png-bytes (plusp (length png-bytes)))
-    (backend-clipboard-set-data backend "image/png" png-bytes)
-    t))
+  "True only if BACKEND accepted the complete nonempty PNG as image/png."
+  (and backend png-bytes (plusp (length png-bytes))
+       (handler-case
+           (eql (length png-bytes) (backend-clipboard-set-data backend "image/png" png-bytes))
+         (error () nil))))
+
+(defun copy-image-png-to-clipboard (backend image)
+  "Return encoded PNG bytes and whether BACKEND accepted the complete image.
+The first value remains available for saving or retrying after a failed copy."
+  (let ((png (generix.image:encode-rgba-png (generix.image:image-rgba image)
+                                             (generix.image:image-width image)
+                                             (generix.image:image-height image))))
+    (values png (copy-png-to-clipboard backend png))))
+
+(defun %capture-selection (backend shot mode x y)
+  (multiple-value-bind (png copied) (copy-image-png-to-clipboard backend shot)
+    (let ((sel (make-screenshot-selection :x x :y y :mode mode
+                                         :width (generix.image:image-width shot)
+                                         :height (generix.image:image-height shot)
+                                         :screenshot shot :png-bytes png :copied-p copied)))
+      (ignore-errors (generix.sound:play-ui-sound :eval))
+      (values sel shot png))))
 
 (defun %default-screenshot-path (prefix)
   (let* ((dir-sym (%studio-symbol "*SCREENSHOTS-DIR*"))
@@ -576,7 +594,7 @@ Each segment is (TEXT . COLOR-ROLE) resolved via THEME-SEMANTIC-FG for guarantee
       (loop for (act bx by bw bh label) in (screenshot-overlay-pill-buttons state)
             for hovered-p = (eq act hov) do
               (cond
-                ;; [Copied ✓] status badge: contrast-checked :ok ink strictly inside sunken well
+                ;; Keep the failure and retry affordance in the same sunken well.
                 ((eq act :copied)
                  (theme-paint-bevel canvas bx by bw bh
                                     (theme-well-base theme)
@@ -586,7 +604,10 @@ Each segment is (TEXT . COLOR-ROLE) resolved via THEME-SEMANTIC-FG for guarantee
                         (tx (+ bx (max 4 (floor (- bw tw) 2))))
                         (ty (+ by 5)))
                    (canvas-draw-text canvas label tx ty
-                                     (theme-semantic-fg theme :ok :surface :well)
+                                     (theme-semantic-fg
+                                      theme (if (selection-copied-p (screenshot-overlay-selection state))
+                                                :ok :warn)
+                                      :surface :well)
                                      :font :mono-bold))
                  ;; Etched vertical Motif groove separating status badge from action buttons
                  (canvas-draw-groove canvas (+ bx bw 6) (+ py 5) (- ph 10)
@@ -711,6 +732,12 @@ Each segment is (TEXT . COLOR-ROLE) resolved via THEME-SEMANTIC-FG for guarantee
   (and (<= (%ov-sel-x state) lx) (< lx (+ (%ov-sel-x state) (%ov-sel-w state)))
        (<= (%ov-sel-y state) ly) (< ly (+ (%ov-sel-y state) (%ov-sel-h state)))))
 
+(defun %refresh-copy-badge (state sel)
+  (setf (%ov-status-label state) (if (selection-copied-p sel) "Copied ✓" "Copy failed · Retry")
+        (screenshot-overlay-dirty-p state) t)
+  ;; Hit testing and rendering both use the cached label and its measured width.
+  (%compute-pill-layout state))
+
 (defun %finalize-region-selection (state backend)
   "Crop frozen backdrop to current selection, encode PNG, copy image/png immediately,
 and open the floating Motif mini-action pill."
@@ -740,25 +767,12 @@ and open the floating Motif mini-action pill."
                                         :name (format nil "Region (~Dx~D)"
                                                       (generix.image:image-width cropped)
                                                       (generix.image:image-height cropped))))
-         (png (generix.image:encode-rgba-png (generix.image:image-rgba shot)
-                                             (generix.image:image-width shot)
-                                             (generix.image:image-height shot)))
-         (copied (and (copy-png-to-clipboard backend png) t))
-         (sel (make-screenshot-selection :x (+ (%ov-output-x state) sx)
-                                         :y (+ (%ov-output-y state) sy)
-                                         :width (generix.image:image-width shot)
-                                         :height (generix.image:image-height shot)
-                                         :mode :region
-                                         :screenshot shot
-                                         :png-bytes png
-                                         :copied-p copied)))
+         (sel (%capture-selection backend shot :region
+                                  (+ (%ov-output-x state) sx) (+ (%ov-output-y state) sy))))
     (setf (screenshot-overlay-selection state) sel
-          (%ov-status-label state) (if copied "Copied ✓" "Ready")
           (screenshot-overlay-phase state) :pill
           (screenshot-overlay-hovered-button state) nil)
-    (%compute-pill-layout state)
-    (setf (screenshot-overlay-dirty-p state) t)
-    (ignore-errors (generix.sound:play-ui-sound :eval))
+    (%refresh-copy-badge state sel)
     sel))
 
 (defun screenshot-overlay-handle-pointer-motion (state abs-x abs-y)
@@ -834,12 +848,11 @@ and open the floating Motif mini-action pill."
               (case act
                 (:copied
                  (when (and sel (selection-png-bytes sel))
-                   (copy-png-to-clipboard backend (selection-png-bytes sel))
-                   (setf (selection-copied-p sel) t
-                         (%ov-status-label state) "Copied ✓"
-                         (screenshot-overlay-dirty-p state) t)
-                   (ignore-errors (generix.sound:play-ui-sound :click))
-                   (when on-copy (funcall on-copy sel))))
+                   (setf (selection-copied-p sel) (copy-png-to-clipboard backend (selection-png-bytes sel)))
+                   (%refresh-copy-badge state sel)
+                   (when (selection-copied-p sel)
+                     (ignore-errors (generix.sound:play-ui-sound :click))
+                     (when on-copy (funcall on-copy sel)))))
                 (:save
                  (when sel
                    (let ((dest (if on-save (funcall on-save sel) (save-selection-png sel))))
@@ -903,14 +916,8 @@ and open the floating Motif mini-action pill."
   "Capture the active compositor output directly, copy PNG to Wayland clipboard,
 and return (VALUES SELECTION SCREENSHOT PNG-BYTES)."
   (multiple-value-bind (rgba w h) (capture-compositor-rgba session backend engine)
-    (let* ((shot (build-screenshot-object rgba w h :mode :output :source-title "Primary Output"))
-           (png (generix.image:encode-rgba-png (generix.image:image-rgba shot) w h))
-           (copied (and (copy-png-to-clipboard backend png) t))
-           (sel (make-screenshot-selection :x 0 :y 0 :width w :height h
-                                           :mode :output :screenshot shot
-                                           :png-bytes png :copied-p copied)))
-      (ignore-errors (generix.sound:play-ui-sound :eval))
-      (values sel shot png))))
+    (%capture-selection backend (build-screenshot-object rgba w h :mode :output :source-title "Primary Output")
+                        :output 0 0)))
 
 (defun capture-active-window-direct (session backend engine surface-entry)
   "Capture the active window (or full output if SURFACE-ENTRY is NIL), copy PNG to
@@ -939,18 +946,6 @@ Wayland clipboard, and return (VALUES SELECTION SCREENSHOT PNG-BYTES)."
                                               (generix.image:image-width cropped)
                                               (generix.image:image-height cropped)
                                               :mode :window
-                                              :source-title title))
-               (png (generix.image:encode-rgba-png (generix.image:image-rgba shot)
-                                                   (generix.image:image-width shot)
-                                                   (generix.image:image-height shot)))
-               (copied (and (copy-png-to-clipboard backend png) t))
-               (sel (make-screenshot-selection :x (surface-entry-x surface-entry)
-                                               :y (surface-entry-y surface-entry)
-                                               :width (generix.image:image-width shot)
-                                               :height (generix.image:image-height shot)
-                                               :mode :window
-                                               :screenshot shot
-                                               :png-bytes png
-                                               :copied-p copied)))
-          (ignore-errors (generix.sound:play-ui-sound :eval))
-          (values sel shot png)))))
+                                              :source-title title)))
+          (%capture-selection backend shot :window
+                              (surface-entry-x surface-entry) (surface-entry-y surface-entry))))))

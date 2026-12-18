@@ -15,6 +15,7 @@
 
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/backend/session.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
@@ -375,6 +376,16 @@ static void *wlr_thread_main(void *arg) {
 
     hal_priv_init_seat(ctx);
 
+    /* The headless backend has no physical keyboard. Give the injected
+     * input seat a keymap and keyboard focus so a regular Wayland client
+     * can receive the selection through wl_data_device. */
+    struct wlr_keyboard headless_keyboard;
+    if (ctx->cfg.headless_p) {
+        static const struct wlr_keyboard_impl impl = { .name = "generix-headless" };
+        wlr_keyboard_init(&headless_keyboard, &impl, "Generix headless keyboard");
+        wl_signal_emit_mutable(&ctx->backend->events.new_input, &headless_keyboard.base);
+    }
+
     ctx->new_output.notify = hal_priv_on_new_output;
     wl_signal_add(&ctx->backend->events.new_output, &ctx->new_output);
 
@@ -463,6 +474,7 @@ cleanup_full:
     wl_list_remove(&ctx->cursor_axis.link);
 
     wl_display_destroy_clients(ctx->wl_display);
+    if (ctx->cfg.headless_p) wlr_keyboard_finish(&headless_keyboard);
     if (ctx->xdg_output_global) {
         wl_global_destroy(ctx->xdg_output_global);
         ctx->xdg_output_global = NULL;
