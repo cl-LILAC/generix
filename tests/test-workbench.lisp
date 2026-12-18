@@ -622,6 +622,46 @@
     (with-open-file (s path :direction :output :if-exists :supersede)
       (write-string text s))))
 
+(defun file-write-tests ()
+  (let ((old (buffer))
+        (a (merge-pathnames "original.txt" wb:*notes-dir*))
+        (b (merge-pathnames "second draft.txt" wb:*notes-dir*))
+        (c (merge-pathnames "scratch.txt" wb:*notes-dir*)))
+    (flet ((ex (raw) (ed::%execute-ex-command (view) nil nil raw) (pump)))
+      (write-fixture "original.txt" "first")
+      (wb::open-document *app* a)
+      (replace-code "second")
+      (ex (format nil "w ~A" b))
+      (check ":w <new path> creates and visits the new file, preserving the old one"
+        (and (equal "first" (uiop:read-file-string a)) (equal "second" (uiop:read-file-string b))
+             (equal (ed:buffer-pathname (buffer)) (truename b))
+             (not (ed:buffer-modified-p (buffer)))
+             (search "second draft.txt" (ui-label-text (find-id :document-name)))))
+      (replace-code "third")
+      (ex (format nil "write ~A" a))
+      (check "An existing Save As target leaves both files and the dirty buffer intact"
+        (and (equal "first" (uiop:read-file-string a)) (equal "second" (uiop:read-file-string b))
+             (equal (ed:buffer-pathname (buffer)) (truename b))
+             (ed:buffer-modified-p (buffer))))
+      (ex "w")
+      (check "Plain :w continues at the new destination"
+        (and (equal "third" (uiop:read-file-string b)) (not (ed:buffer-modified-p (buffer)))))
+      (write-fixture "second draft.txt" "other")
+      (replace-code "edits")
+      (ex "w")
+      (check "An ordinary write catches a same-size edit on disk"
+        (and (equal "other" (uiop:read-file-string b)) (ed:buffer-modified-p (buffer))))
+      (ui-handle-key (view) 0 #x53 5 1)
+      (check "Explicit Ctrl+Shift+S advances the saved version"
+        (and (equal "edits" (uiop:read-file-string b))
+             (not (ed:buffer-modified-p (buffer))) (wb::save-document *app* (buffer))))
+      (wb::select-buffer *app* (ed:make-editor-buffer :text "scratch"))
+      (ex (format nil "write ~A" c))
+      (check "An unnamed buffer can acquire a file with :write"
+        (and (equal "scratch" (uiop:read-file-string c))
+             (equal (truename c) (ed:buffer-pathname (buffer)))))
+      (wb::select-buffer *app* old))))
+
 (defun wait-for-notes ()
   "Let the background worker finish and the UI thread read its replies."
   (loop repeat 4000 do (pump)
@@ -672,6 +712,11 @@
     (let* ((path (ed:buffer-pathname (note-buffer))) (inode (sb-posix:stat-ino (sb-posix:stat path))))
       (ed:buffer-replace-text (note-buffer) "# A changed guide")
       (wb::edited (note-view)) (pump)
+      (let ((other (merge-pathnames "not-a-note.txt" wb:*notes-dir*)))
+        (ed::%execute-ex-command (note-view) nil nil (format nil "w ~A" other))
+        (check "A file argument in Notes cannot retarget the page or save through its identity"
+          (and (not (probe-file other)) (ed:buffer-modified-p (note-buffer))
+               (equal path (ed:buffer-pathname (note-buffer))) (equal "# Guide" (uiop:read-file-string path)))))
       (key #x73 #x04)
       (check "Ctrl+S atomically replaces the fixture page with the edited text"
         (and (equal "# A changed guide" (uiop:read-file-string path))
@@ -1056,7 +1101,7 @@ Edited here, in the Workbench. Nothing was sent while I typed.
                  (progn (allocation-test) (studio-tests) (navigation-tests) (code-tests)
                         (debugger-timeout-test) (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
                         (docs-tests) (new-tour-tests) (lifecycle-tests) (repl-tests)
-                        (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
+                        (file-write-tests) (notebook-tests) (sync-tests) (outbox-tests) (overlay-tests)))
              (let ((job (wb::active-job *app*)))
                (if capture
                    (window-close-request *win* (session-engine *session*))

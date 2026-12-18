@@ -49,10 +49,15 @@
   (generix.ui:ui-invalidate view))
 
 (defmethod editor-ex-command ((view ui-editor-view) cmd arg win eng)
-  (declare (ignore arg win eng))
+  (declare (ignore win eng))
   (let ((trimmed (string-trim '(#\Space #\Tab) (or cmd ""))))
     (cond
       ((or (string= trimmed "w") (string= trimmed "write") (string= trimmed "wq"))
+       ;; The host owns the pathname and the post-save callback. An alternate
+       ;; filename must never fall through to a write on the visited file.
+       (when (plusp (length arg))
+         (setf (editor-status-message view) "Save As is unavailable in this embedded editor.")
+         (return-from editor-ex-command t))
        (if (editor-view-read-only-p view)
            (setf (editor-status-message view) (editor-view-read-only-message view))
            (handler-case (buffer-save (editor-view-buffer view))
