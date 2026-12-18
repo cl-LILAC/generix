@@ -16,6 +16,84 @@
 
 (defmacro check (label &body body) `(run-check ,label ,@body))
 
+(defclass swatch-clipboard ()
+  ((reply :initform -1 :accessor swatch-reply)
+   (writes :initform nil :accessor swatch-writes)))
+
+(defmethod backend-clipboard-set ((b swatch-clipboard) text)
+  (push text (swatch-writes b))
+  (if (eq (swatch-reply b) :error) (error "Synthetic refusal") (swatch-reply b)))
+
+(defun swatch-button (node text)
+  (cond ((and (typep node 'ui-button) (equal text (ui-label-text node))) node)
+        ((typep node 'ui-container)
+         (some (lambda (child) (swatch-button child text)) (ui-children node)))))
+
+(defun pixel-pick-tests ()
+  "Exercise image picks and clipboard failures without a compositor, files or real clipboard."
+  (let* ((generix.sound:*sound-player-command* nil)
+         (b (make-instance 'swatch-clipboard))
+         (*active-session* (make-instance 'desktop-session :backend b))
+         (img (make-generix-image 2 2 '(32 192 192 128  32 192 192 128
+                                        32 192 192 128  32 192 192 128)))
+         (app (make-instance 'is:image-viewer-app :image img))
+         (vp (is::viewer-viewport app))
+         (status nil))
+    (flet ((prepare (v)
+             (ui-layout v 0 0 160 160)
+             (viewport-actual-size v)
+             (viewport-zoom-step v 8.0f0)
+             (setf (viewport-mode v) :eyedropper))
+           (press (v x y &optional (button 272))
+             (ui-handle-pointer v :press x y button 0)
+             (ui-handle-pointer v :release x y button 0))
+           (copy-key ()
+             (app-handle-key app nil nil 0 #x63 0 1)
+             (ui-label-text (is::viewer-status-label app))))
+      (prepare vp)
+      (press vp 72 72)
+      (dolist (p '((71 80) (88 80) (80 71) (80 88)))
+        (press vp (first p) (second p))
+        (press vp (first p) (second p) 273))
+      (press vp 87 87 273)
+      (check "Only actual corner cells enter history, including after a stale valid hover"
+        (and (equal '(1 0) (mapcar #'is:swatch-x (is::viewer-swatches app)))
+             (equal '(1 0) (mapcar #'is:swatch-y (is::viewer-swatches app)))
+             (null (swatch-writes b))))
+      (check "Copy key rejects errors, missing, truncated and different clipboard results"
+        (every (lambda (reply)
+                 (setf (swatch-reply b) reply)
+                 (equal "Copy failed — #20C0C0" (copy-key)))
+               '(:error nil 0 6 -1 "wrong")))
+      (setf (swatch-reply b) 7)
+      (check "The full byte count and the Lisp framebuffer string both indicate acceptance"
+        (and (equal "Copied #20C0C0" (copy-key))
+             (progn (setf (swatch-reply b) "#20C0C0") (equal "Copied #20C0C0" (copy-key)))
+             (every (lambda (text) (equal "#20C0C0" text)) (swatch-writes b))))
+      (let ((*active-session* nil))
+        (ui-handle-key (swatch-button (ui-app-root app) "Copy #HEX") 0 #xff0d 0 1)
+        (check "Copy button reports an absent session"
+          (equal "Copy failed — #20C0C0" (ui-label-text (is::viewer-status-label app)))))
+      (setf (swatch-writes b) nil (swatch-reply b) -1)
+      (multiple-value-bind (panel embedded)
+          (is:make-image-viewer-panel img :on-status (lambda (text) (setf status text)))
+        (declare (ignore panel))
+        (prepare embedded)
+        (press embedded 71 80)
+        (check "Embedded margin press leaves clipboard and status untouched"
+          (and (null (swatch-writes b)) (null status)))
+        (press embedded 72 80)
+        (check "Embedded pick reports a rejected copy to its caller"
+          (and (equal '("#20C0C0") (swatch-writes b))
+               (equal "Copy failed — #20C0C0 (#x8020C0C0)" status))))
+      (let* ((studio (make-instance 'is:screenshot-studio-app))
+             (view (is::studio-viewport studio)))
+        (setf (viewport-image view) img)
+        (prepare view)
+        (press view 72 80)
+        (check "Screenshot Studio reports the same swatch copy failure"
+          (search "Copy failed" (ui-label-text (is::studio-status-label studio))))))))
+
 (defun make-pixel-art-sprite (&optional (w 32) (h 32))
   "Generate a crisp colorful 32x32 pixel-art test emblem with transparency."
   (let ((rgba (make-array (* 4 w h) :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -229,6 +307,7 @@
 
 (ensure-directories-exist "build/")
 (with-checks ("Image Studio (Viewer + Screenshot)")
+  (pixel-pick-tests)
   (with-temp-dir (dir "image-studio-" :in "build/")
     (codec-and-viewport-tests dir)
     (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))

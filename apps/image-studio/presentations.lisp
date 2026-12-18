@@ -115,11 +115,18 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun copy-text-to-clipboard (text)
-  (let ((s generix.session:*active-session*))
-    (when (and s text)
-      (ignore-errors
-        (generix.hal:backend-clipboard-set (generix.session:session-backend s) text))
-      t)))
+  "Return true only if the backend accepted all of TEXT."
+  (let ((session generix.session:*active-session*))
+    (when (and session (stringp text))
+      (handler-case
+          (let ((accepted (generix.hal:backend-clipboard-set
+                           (generix.session:session-backend session) text)))
+            ;; The C HAL returns the UTF-8 byte count. The Lisp framebuffer
+            ;; returns the stored string. Neither promises a subsequent paste.
+            (typecase accepted
+              (integer (= accepted (length (sb-ext:string-to-octets text :external-format :utf-8))))
+              (string (string= accepted text))))
+        (error () nil)))))
 
 (defun inspect-target (obj)
   (when obj
@@ -139,10 +146,17 @@
               (ui-play-sound :eval))))))))
 
 (define-command copy-swatch-hex ((swatch color-swatch)) ()
-  "Copy this swatch's #RRGGBB hex string to the Wayland clipboard."
-  (copy-text-to-clipboard (swatch-hex swatch))
-  (ui-play-sound :click)
-  (swatch-hex swatch))
+  "Copy this swatch's #RRGGBB string. Return the string on acceptance or NIL on failure."
+  (let ((hex (swatch-hex swatch)))
+    (when (copy-text-to-clipboard hex)
+      (ui-play-sound :click)
+      hex)))
+
+(defun swatch-copy-message (swatch)
+  "Try the copy once and give every viewer a consistent status."
+  (if (copy-swatch-hex swatch)
+      (format nil "Copied ~A" (swatch-hex swatch))
+      (format nil "Copy failed — ~A" (swatch-hex swatch))))
 
 (define-command splice-swatch-color ((swatch color-swatch)) ()
   "Splice this swatch's #xAARRGGBB integer color into the Listener."
