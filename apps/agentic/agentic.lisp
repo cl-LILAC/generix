@@ -1068,13 +1068,32 @@ JUMP-FN, if set, receives the target and takes the user to it."))
     (prog1 (call-next-method)
       (unless (eq old value) (note-change)))))
 
+(defun agent-target-by-id (id)
+  (find id *agent-targets* :key #'agent-target-id :test #'equal))
+
+(defun side2-address-p (name)
+  ;; A missing daemon/session address must never resolve as somebody's display name.
+  (and (eql 0 (search "side2:" name :test #'char-equal))
+       (let ((colon (position #\: name :start 6)))
+         (and colon (< 6 colon (1- (length name)))
+              (loop for i from 6 below (length name)
+                    always (or (= i colon) (digit-char-p (char name i))))))))
+
 (defun find-agent-target (designator)
-  "DESIGNATOR is a target, a registered id, or a registered name."
+  "Resolve a target, exact registered ID or unique case-insensitive display name.
+An ambiguous name returns NIL and a reason. Side2 addresses resolve by ID only."
   (cond ((typep designator 'agent-target) designator)
         ((null designator) nil)
-        (t (or (find designator *agent-targets* :key #'agent-target-id :test #'equal)
-               (and (stringp designator)
-                    (find designator *agent-targets* :key #'agent-target-name :test #'string-equal))))))
+        ((agent-target-by-id designator))
+        ((stringp designator)
+         (when (side2-address-p designator)
+           (return-from find-agent-target (values nil "No agent at this Side2 address.")))
+         (let ((match nil))
+           (dolist (target *agent-targets* match)
+             (when (string-equal designator (agent-target-name target))
+               (when match
+                 (return (values nil "Ambiguous agent name. Specify the exact target ID.")))
+               (setf match target)))))))
 
 (defun list-agent-targets (&key harness state)
   (loop for target in *agent-targets*
@@ -1094,7 +1113,7 @@ other arguments."
   (let ((initargs (loop for (key value) on initargs by #'cddr
                         unless (and (null value) (member key '(:name :harness :state :format :detail)))
                           append (list key value)))
-        (target (find id *agent-targets* :key #'agent-target-id :test #'equal)))
+        (target (agent-target-by-id id)))
     (sb-vm:without-arena
       (cond (target (apply #'reinitialize-instance target initargs))
             (t (unless harness (error "The new agent target ~S needs a :HARNESS." id))
@@ -1115,13 +1134,14 @@ other arguments."
 (defun default-agent-target ()
   "The target chosen with (SETF DEFAULT-AGENT-TARGET), else the one used most
 recently, else the first registered."
-  (or (find *default-agent-target* *agent-targets* :key #'agent-target-id :test #'equal)
+  (or (agent-target-by-id *default-agent-target*)
       (let ((recent (first (sort (copy-list *agent-targets*) #'> :key #'agent-target-last-used-ms))))
         (and recent (plusp (agent-target-last-used-ms recent)) recent))
       (first *agent-targets*)))
 
 (defun (setf default-agent-target) (designator)
-  (let ((target (find-agent-target designator)))
+  (multiple-value-bind (target problem) (find-agent-target designator)
+    (when problem (error "~A" problem))
     (setf *default-agent-target* (and target (agent-target-id target)))
     (note-change)
     target))
@@ -1193,7 +1213,7 @@ RESOLUTION is the action that resolved it."))
   "Actions that leave an item pending.")
 
 (defun attention-item-agent (item)
-  (find-agent-target (attention-item-agent-id item)))
+  (agent-target-by-id (attention-item-agent-id item)))
 
 (defun list-pending-attention (&key agent kind)
   "Pending items, oldest first, optionally for one agent or kind."
@@ -1307,7 +1327,7 @@ the decision on an :APPROVAL, :DISMISS on other kinds, plus :INSPECT and :JUMP.
 ACTION-LABELS is a plist of button texts for the caller's own action keys.
 Called off the compositor thread, the item joins the queue at the next poll."
   (check-type kind attention-kind)
-  (let* ((target (find-agent-target (or agent agent-id)))
+  (let* ((target (if agent (find-agent-target agent) (agent-target-by-id agent-id)))
          (item (sb-vm:without-arena
                  (make-instance
                   'agent-attention-item
@@ -1449,6 +1469,9 @@ record and announced in the attention queue."
   (let* ((target (dispatch-target record))
          (transport (and target (agent-target-transport-fn target))))
     (cond ((null target) (finish-dispatch record :failed "No agent target is registered."))
+          ((and (typep (agent-target-source target) 'side2:side2-agent)
+                (not (eq target (agent-target-by-id (agent-target-id target)))))
+           (finish-dispatch record :failed "The Side2 target is no longer registered."))
           ((null transport)
            (finish-dispatch record :failed (format nil "~A has no transport." (agent-target-name target))))
           (t (multiple-value-bind (result detail)
@@ -1475,13 +1498,13 @@ record and announced in the attention queue."
             (incf kept-heavy)
             (setf (slot-value rec 'object) (dispatch-packet rec)))))))
 
-(defun publish-dispatch (record notify)
+(defun publish-dispatch (record notify &optional problem)
   (with-batched-changes
     (push record *dispatch-history*)
     (let ((tail (nthcdr (max 0 (1- *dispatch-history-limit*)) *dispatch-history*)))
       (when tail (setf (cdr tail) nil)))
     (%scrub-aged-heavy-dispatches)
-    (deliver record)
+    (if problem (finish-dispatch record :failed problem) (deliver record))
     (agentic-changed))
   (when notify
     (let ((failed (eq :failed (dispatch-status record))))
@@ -1496,24 +1519,26 @@ record and announced in the attention queue."
 
 (defun present-to-agent (object &key target prompt (detail-level :standard) format (notify t))
   "Describe OBJECT with SERIALIZE-FOR-AGENT and send it, after PROMPT if given,
-to TARGET: an AGENT-TARGET, its id or name, or by default DEFAULT-AGENT-TARGET.
+to TARGET, an AGENT-TARGET, its exact ID or unique name. NIL uses ACTIVE-AGENT-TARGET.
+Pass the designator directly so an unsuccessful lookup cannot select the default.
 Returns the AGENT-DISPATCH-RECORD, which is also added to LIST-DISPATCH-HISTORY. A missing target or a failed transport is recorded as a :FAILED
 dispatch, not signalled. FORMAT overrides the target's :MARKDOWN or :SEXP."
-  (let* ((target (if target (find-agent-target target) (active-agent-target)))
-         (packet (serialize-for-agent object :detail-level detail-level))
-         (prompt (and prompt (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
-                                                      (princ-to-string prompt))))
-                               (and (plusp (length text)) (clip text 4000)))))
-         (context (render-packet packet (or format (and target (agent-target-format target)) :markdown)))
-         (record (sb-vm:without-arena
-                   (make-instance 'agent-dispatch-record
-                                  :id (next-id) :target target
-                                  :target-name (if target (agent-target-name target) "no agent")
-                                  :object object :packet packet :prompt prompt
-                                  :message (if prompt (format nil "~A~2%~A" prompt context) context)
-                                  :created-ms (now-ms)))))
-    (call-on-desktop (lambda () (publish-dispatch record notify)))
-    record))
+  (multiple-value-bind (target problem)
+      (if target (find-agent-target target) (active-agent-target))
+    (let* ((packet (serialize-for-agent object :detail-level detail-level))
+           (prompt (and prompt (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                        (princ-to-string prompt))))
+                                 (and (plusp (length text)) (clip text 4000)))))
+           (context (render-packet packet (or format (and target (agent-target-format target)) :markdown)))
+           (record (sb-vm:without-arena
+                     (make-instance 'agent-dispatch-record
+                                    :id (next-id) :target target
+                                    :target-name (if target (agent-target-name target) "no agent")
+                                    :object object :packet packet :prompt prompt
+                                    :message (if prompt (format nil "~A~2%~A" prompt context) context)
+                                    :created-ms (now-ms)))))
+      (call-on-desktop (lambda () (publish-dispatch record notify problem)))
+      record)))
 
 ;; DEFINE-COMMAND takes positional arguments only, so the keyword API is registered by hand.
 (generix.protocol::%register-command
@@ -1682,15 +1707,17 @@ exited lose their target; a question answered elsewhere leaves the queue."
                    (not (gethash (agent-target-source target) live-set)))
           (unregister-agent-target target)))
       (dolist (agent live)
-        (let* ((id (side2-target-id agent)) (known (find-agent-target id))
+        (let* ((id (side2-target-id agent)) (known (agent-target-by-id id))
                (state (case (side2:side2-agent-state agent)
                         (:blocked :blocked) (:working :working) (t :idle))))
           (register-agent-target
            id :name (side2:side2-agent-name agent) :harness :side2 :source agent
            :detail (side2:side2-agent-detail agent) :jump-fn 'open-mission-control
-           :transport-fn (if known (agent-target-transport-fn known) (make-side2-transport agent)))
+           :transport-fn (if (and known (eq agent (agent-target-source known)))
+                             (agent-target-transport-fn known)
+                             (make-side2-transport agent)))
           (unless (gethash id pending-by-agent)
-            (setf (agent-target-state (find-agent-target id)) state))))
+            (setf (agent-target-state (agent-target-by-id id)) state))))
       (dolist (item pending)
         (let ((prompt (attention-item-payload-object item)))
           (when (and (typep prompt 'side2:side2-prompt) (not (gethash prompt prompt-set)))

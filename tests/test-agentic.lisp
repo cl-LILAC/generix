@@ -494,6 +494,54 @@
     (check "Agent objects describe themselves to an agent through the object protocol"
            (and (has (markdown claude) "**harness**: :CLAUDE") (has (markdown claude) "**Presentation type**: AGENT-TARGET")))))
 
+(defun side2-recipient-tests ()
+  (reset-agentic-state)
+  (let ((*sent* nil))
+    (flet ((agent (id)
+             (let* ((daemon (make-instance 'side2:side2-daemon :endpoint nil :id id))
+                    (agent (make-instance 'side2:side2-agent :daemon daemon :id 41)))
+               (setf (side2:side2-agent-harness agent) "codex")
+               agent)))
+      (let* ((left (agent 7)) (right (agent 8))
+             ;; A display name looks like the future peer's exact ID.
+             (decoy (register-agent-target :local :name "side2:8:41" :harness :local
+                                                   :transport-fn 'mock-transport)))
+        (sync-side2-agents (list left right) nil)
+        (let ((a (find-agent-target "side2:7:41"))
+              (b (find-agent-target "side2:8:41")))
+          (check "The bridge never borrows a transport by display name"
+                 (and (eq right (agent-target-source b))
+                      (eq :failed (dispatch-status
+                                   (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (null *sent*)))
+          (setf (agent-target-transport-fn a) 'mock-transport
+                (agent-target-transport-fn b) 'mock-transport
+                (default-agent-target) decoy)
+          (check "Ambiguous display names fail without selecting a peer or the default"
+                 (let* ((*agent-target* "codex #41")
+                        (explicit (present-to-agent 1 :target "CODEX #41" :notify nil))
+                        (dynamic (present-to-agent 2 :notify nil)))
+                   (and (null (find-agent-target "codex #41"))
+                        (eq :failed (dispatch-status explicit))
+                        (has (dispatch-detail explicit) "Ambiguous agent name")
+                        (eq :failed (dispatch-status dynamic))
+                        (has (dispatch-detail dynamic) "Ambiguous agent name")
+                        (handler-case (progn (setf (default-agent-target) "codex #41") nil)
+                          (error () t))
+                        (eq decoy (default-agent-target))
+                        (null *sent*))))
+          (check "An exact daemon and session sends once to that peer"
+                 (and (eq :delivered (dispatch-status
+                                      (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (equal '("side2:8:41") (mapcar #'car *sent*))))
+          (sync-side2-agents (list left) nil)
+          (check "The old target and missing ID cannot reach the remaining peer or the decoy"
+                 (and (eq a (find-agent-target "codex #41"))
+                      (eq :failed (dispatch-status (present-to-agent 1 :target b :notify nil)))
+                      (eq :failed (dispatch-status
+                                   (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (equal '("side2:8:41") (mapcar #'car *sent*)))))))))
+
 (defun side2-bridge-tests ()
   (reset-agentic-state)
   (let* ((daemon (make-instance 'side2:side2-daemon :id 7 :endpoint nil))
@@ -738,6 +786,7 @@
     (dispatch-tests dir)
     (attention-tests)
     (side2-bridge-tests)
+    (side2-recipient-tests)
     (assert (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so")))
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1400 :height 800)))
