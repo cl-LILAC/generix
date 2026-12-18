@@ -12,7 +12,13 @@
                       :reader editor-view-read-only-message)
    (on-save :initarg :on-save :initform nil :accessor editor-view-on-save)
    (on-status :initarg :on-status :initform nil :accessor editor-view-on-status))
-  (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal))
+  (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal)
+  (:documentation "An embedded editor with an optional read-only view and host callbacks."))
+
+(setf (documentation 'editor-view-buffer 'function) "Return the buffer displayed by this editor view."
+      (documentation 'editor-view-read-only-p 'function) "True when the view prevents edits and saves."
+      (documentation 'editor-view-on-save 'function) "Return the optional function called with the buffer after a successful save."
+      (documentation 'editor-view-on-status 'function) "Return the optional function receiving status messages from this view.")
 
 (defmethod editor-current-buffer ((view ui-editor-view))
   (editor-view-buffer view))

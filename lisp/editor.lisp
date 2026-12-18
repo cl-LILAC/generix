@@ -3666,6 +3666,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
       "Return the Lisp package name used to read forms from the buffer."
       (documentation 'buffer-sandbox-mode 'function)
       "Return the worker environment selected for this buffer."
+      (documentation 'editor-font-size 'function)
+      "Return the editor's explicit pixel size, or NIL to follow the default."
       (documentation 'editor-mode 'function)
       "Return the current Evil editing mode."
       (documentation 'editor-minibuffer-active-p 'function)
