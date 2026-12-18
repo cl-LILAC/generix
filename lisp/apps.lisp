@@ -262,7 +262,7 @@
           "Edit Command Source"))
 
 (defmethod describe-pointer-actions ((obj setting-descriptor))
-  (values (format nil "#<SETTING ~S = ~S>" (setting-name obj) (setting-value (setting-name obj)))
+  (values (format nil "#<SETTING ~S = ~S>" (setting-name obj) (setting-display-value obj))
           "Inspect / Adjust Setting"
           "Splice into Listener"
           "Reset / Edit Source"))
@@ -338,7 +338,7 @@
   (let ((name (setting-name obj)))
     (show-rows body
       (append (list (format nil "Setting   ~S" name)
-                    (format nil "Value ~S   Default ~S" (setting-value name) (setting-default-value obj))
+                    (format nil "Value ~S   Default ~S" (setting-display-value obj) (setting-display-value obj :default-p t))
                     (format nil "Type ~S   Modified by ~S" (setting-value-type obj) (setting-modified-by obj))
                     (setting-documentation obj))
               (when (eq name :window-gap)
@@ -590,7 +590,7 @@
              (item (format nil "~A   ~A   [~S]" (application-name app) (application-title app)
                            (application-default-activity app)) app 'desktop-application 'inspect-anything)))
     (:settings (loop for s in (list-settings) collect
-                 (item (format nil "~S = ~S   (by ~S)" (setting-name s) (setting-value (setting-name s))
+                 (item (format nil "~S = ~S   (by ~S)" (setting-name s) (setting-display-value s)
                                (setting-modified-by s)) s 'desktop-setting 'inspect-anything)))
     (:commands (loop for c in (list-commands) collect
                  (item (format nil "~A (~A)   ~A" (command-name c) (or (command-keybinding-hint c) "-")

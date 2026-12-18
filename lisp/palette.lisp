@@ -617,7 +617,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
                    (make-palette-item
                     :kind :setting
                     :label (format nil "~:[setting ~;~]~S" plain (setting-name sd))
-                    :detail (format nil "~:[~;setting ~]= ~S" plain (setting-value (setting-name sd)))
+                    :detail (format nil "~:[~;setting ~]= ~S" plain (setting-display-value sd))
                     :object sd
                     :action-fn (lambda () (invoke-command 'inspect-anything sd)))))
    (loop for km in (list-keymaps)

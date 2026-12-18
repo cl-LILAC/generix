@@ -441,7 +441,7 @@ using the active Motif/CDE theme tokens."
                (dolist (s (list-settings))
                  (when (< dy (- h 46))
                    (let* ((lbl (format nil "SETTING ~S = ~S (by ~S)"
-                                       (setting-name s) (setting-value (setting-name s))
+                                       (setting-name s) (setting-display-value s)
                                        (setting-modified-by s)))
                           (bw (min iw (+ (measure-text lbl :scale 1) 12))))
                      (canvas-fill-rect canvas ix dy bw 18 gutter-bg)
@@ -537,10 +537,10 @@ using the active Motif/CDE theme tokens."
             ((and hud (typep (hud-inspected-object hud) 'setting-descriptor))
              (let* ((s (hud-inspected-object hud))
                     (sname (setting-name s))
-                    (val (setting-value sname)))
+                    (val (setting-display-value s)))
                (canvas-draw-text canvas (format nil "SETTING INSPECTOR [~S]" sname) ix by kw-fg :scale 1)
                (canvas-draw-text canvas (format nil "VALUE: ~S  (DEFAULT: ~S, BY: ~S)"
-                                                val (setting-default-value s) (setting-modified-by s))
+                                                val (setting-display-value s :default-p t) (setting-modified-by s))
                                  ix (+ by 18) well-fg :scale 1)
                (canvas-draw-text canvas (truncate-text (setting-documentation s) (max 16 (truncate iw 8)))
                                  ix (+ by 36) muted-fg :scale 1)

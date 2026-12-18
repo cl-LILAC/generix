@@ -84,6 +84,22 @@
   "A saved Activity list supplies each layout. Changing the default first
 would briefly rearrange the current Activity and reset its floating windows.")
 
+(defun call-with-private-config (path writer)
+  ;; Autosave can include a passphrase even when changing an unrelated key.
+  ;; mkstemp creates the file owner-only before the first byte is written.
+  (let ((target (sb-ext:native-namestring (merge-pathnames path))))
+    (multiple-value-bind (fd temp)
+        (sb-posix:mkstemp (concatenate 'string target ".XXXXXX"))
+      (unwind-protect
+           (progn
+             (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8))
+               (setf fd nil) ; stream now owns the descriptor
+               (funcall writer out))
+             (sb-posix:rename temp target)
+             (setf temp nil))
+        (when fd (ignore-errors (sb-posix:close fd)))
+        (when temp (ignore-errors (sb-posix:unlink temp)))))))
+
 (defun export-user-config (&optional (path (settings-default-config-path)))
   "Atomically write live settings and :GLOBAL-WM keybind overrides as clean Common Lisp to PATH.
 Writes ONLY keybind deltas (unbinds/adds/rebinds vs defaults) so future Generix updates that add
@@ -91,10 +107,9 @@ new default keybinds are never wiped out by a saved config file.
 Refuse to overwrite a file that did not load completely."
   (when (config-write-blocked-p path)
     (error "Repair ~A and reload before saving. The file did not load completely." path))
-  (let* ((pn (pathname path))
-         (tmp (make-pathname :name (format nil "~A.tmp" (pathname-name pn)) :defaults pn)))
-    (ensure-directories-exist pn)
-    (with-open-file (out tmp :direction :output :if-exists :supersede :if-does-not-exist :create)
+  (ensure-directories-exist path)
+  (call-with-private-config path
+    (lambda (out)
       (format out ";;; generix live user configuration (auto-saved by Settings & Keybinding Studio)~%")
       (format out ";;; Replaced by Settings Studio. Put handwritten startup code in config.lisp.~%~%")
       (format out "(in-package #:generix.session)~%~%")
@@ -143,9 +158,8 @@ Refuse to overwrite a file that did not load completely."
                             ks
                             cmd
                             arg
-                            chord)))))))))
-    (rename-file tmp pn)
-    pn))
+                            chord))))))))))
+  (pathname path))
 
 (defun auto-save-user-config (&optional (path (settings-default-config-path)))
   "Return the saved path, or NIL when inactive, suppressed, or a previous load failed.
@@ -700,7 +714,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
 
 (defun write-studio-setting (app name value &optional (by :settings-ui))
   (setf (setting-value name :by by) value
-        (settings-app-status app) (format nil "~S = ~S" name value)))
+        (settings-app-status app) (format nil "~S = ~S" name (setting-display-value name))))
 
 (defclass studio-setting-row (ui-vstack)
   ((descriptor :initarg :descriptor :reader row-descriptor)
@@ -770,8 +784,8 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                         descs (ui-children rows)))
       (ui-rebuild-children rows (mapcar (lambda (desc) (make-setting-row app desc)) descs)))
     (dolist (row (ui-children rows))
-      (let* ((desc (row-descriptor row)) (name (setting-name desc)) (value (setting-value name))
-             (summary (format nil "~S   (default ~S, by ~S)" value (setting-default-value desc)
+      (let* ((desc (row-descriptor row)) (name (setting-name desc)) (value (setting-display-value desc))
+             (summary (format nil "~S   (default ~S, by ~S)" value (setting-display-value desc :default-p t)
                               (setting-modified-by desc)))
              (selection (if (eq name :xkb-options) (car (rassoc value *xkb-presets* :test #'equal)) value)))
         (unless (equal summary (ui-label-text (row-summary row)))

@@ -534,7 +534,7 @@ Strictly 0 B GC when SPEC is NIL (already hidden) or OWNER/SPEC are EQ to the la
          (let ((doc (%sanitize-single-line (setting-documentation obj))))
            (if (plusp (length doc))
                doc
-               (format nil "Setting ~S = ~S" (setting-name obj) (setting-value (setting-name obj))))))
+               (format nil "Setting ~S = ~S" (setting-name obj) (setting-display-value obj)))))
         (application-descriptor
          (let ((doc (%sanitize-single-line (application-documentation obj))))
            (if (plusp (length doc))

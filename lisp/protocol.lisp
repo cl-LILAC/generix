@@ -245,6 +245,19 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
                   (error "Unknown setting: ~S" name))))
     (%setting-value desc)))
 
+(defun sensitive-setting-p (setting)
+  "True when SETTING (a name or descriptor) must hide its value in public displays."
+  (eq :lock-passphrase (if (typep setting 'setting-descriptor) (setting-name setting) setting)))
+
+(defun setting-display-value (setting &key default-p)
+  "Return the live value of SETTING (a name or descriptor), or its default
+when DEFAULT-P is true. Always mask sensitive settings, even when empty."
+  (if (sensitive-setting-p setting)
+      "[redacted]"
+      (let ((desc (if (typep setting 'setting-descriptor) setting
+                      (or (find-setting setting) (error "Unknown setting: ~S" setting)))))
+        (if default-p (setting-default-value desc) (%setting-value desc)))))
+
 (defvar *setting-change-hook* nil
   "Optional global callback (FN NAME NEW-VAL BY) invoked after (SETF SETTING-VALUE) for auto-persistence.")
 
@@ -259,7 +272,7 @@ TYPED-ARGS is a list of (VAR PRESENTATION-TYPE)."
                   (error "Unknown setting: ~S" name))))
     (unless (typep new-val (setting-value-type desc))
       (error "Setting ~S expects type ~S, got ~S"
-             name (setting-value-type desc) new-val))
+             name (setting-value-type desc) (if (sensitive-setting-p desc) "[redacted]" new-val)))
     (setf (%setting-value desc) new-val
           (%setting-modified-by desc) by)
     (dolist (obs (%setting-observers desc))
@@ -536,7 +549,7 @@ Specialize this generic on any class to make it a live clickable presentation.")
 
 (defmethod present-object ((obj setting-descriptor))
   (values 'desktop-setting
-          (format nil "#<SETTING ~S=~S>" (setting-name obj) (setting-value (setting-name obj)))))
+          (format nil "#<SETTING ~S=~S>" (setting-name obj) (setting-display-value obj))))
 
 (defmethod present-object ((obj protocol-descriptor))
   (values 'desktop-protocol

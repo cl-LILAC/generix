@@ -85,6 +85,8 @@
    #:find-application
    #:list-applications
    #:setting-value
+   #:sensitive-setting-p
+   #:setting-display-value
    #:register-setting-observer
    #:presentation-subtypep
    #:find-commands-for-type
