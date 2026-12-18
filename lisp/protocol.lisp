@@ -600,8 +600,8 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 (define-setting :hud-height (integer 160 420) 240
   "Height in pixels of the bottom Presentation Listener & Inspector HUD.")
 
-(define-setting :default-layout (member :master-stack :tiled :tabbed :monocle :floating) :master-stack
-  "Active tiling layout mode for the workspace (:MASTER-STACK, :TILED, :TABBED, :MONOCLE, or :FLOATING).")
+(define-setting :default-layout (member :bsp :tabbed :floating) :bsp
+  "Tiling policy for the workspace.")
 
 (define-setting :auto-float-dialogs boolean t
   "Automatically float transient Wayland child dialogs (file pickers, popups).")

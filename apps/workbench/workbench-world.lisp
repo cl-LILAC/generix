@@ -282,7 +282,8 @@
                    :text "Trial and rollback take effect at the next login. Confirm a healthy trial now or let it pass the stability check.")
                  (ui-row :gap 6 :padding 0
                    (ui-lbl "Trial ID") target
-                   (ui-btn "Trial" (lambda () (world-trial (ui-value target))) :id :world-trial))
+                   (wb::control app 'ui-button :world-trial :label "Trial"
+                     :on-click (lambda () (world-trial (ui-value target)))))
                  (ui-row :gap 6 :padding 0
                    (button :world-confirm "Confirm running trial" 'world-confirm)
                    (button :world-rollback "Roll back" 'world-rollback)))))
