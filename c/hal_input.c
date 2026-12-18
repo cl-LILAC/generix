@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -604,28 +605,117 @@ struct hal_clip_source {
     struct wlr_data_source base;
     char                  *text;
     uint32_t               len;
+    hal_ctx_t             *ctx;
+    unsigned               refs; /* the seat and each paste already in progress */
 };
+
+/* A screenshot can be much larger than a pipe. A slow paste must not
+ * block the compositor, or change halfway through when the user copies
+ * something else. Only the Wayland thread handles published offers. */
+struct clip_write {
+    struct wl_list link;
+    struct hal_clip_source *source;
+    struct wl_event_source *ready, *timeout;
+    size_t offset;
+    int fd;
+};
+
+static void release_offer(struct hal_clip_source *source) {
+    if (--source->refs == 0) {
+        free(source->text);
+        free(source);
+    }
+}
+
+static int end_clip_write(void *data) {
+    struct clip_write *job = data;
+    if (job->ready) wl_event_source_remove(job->ready);
+    if (job->timeout) wl_event_source_remove(job->timeout);
+    wl_list_remove(&job->link);
+    release_offer(job->source);
+    close(job->fd);
+    free(job);
+    return 0;
+}
+
+void hal_priv_cancel_clip_writes(hal_ctx_t *ctx) {
+    struct clip_write *job, *tmp;
+    wl_list_for_each_safe(job, tmp, &ctx->clip_writes, link) end_clip_write(job);
+}
+
+/* A client can close its end at any point. Don't change the embedding
+ * Lisp's signal handlers or consume an already pending SIGPIPE. */
+static ssize_t clip_write_bytes(int fd, const char *data, size_t count) {
+    sigset_t block, before, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &block, &before)) {
+        errno = EIO;
+        return -1;
+    }
+    bool was_pending = sigpending(&pending) || sigismember(&pending, SIGPIPE);
+    ssize_t n;
+    do n = write(fd, data, count); while (n < 0 && errno == EINTR);
+    int saved = errno;
+    if (n < 0 && saved == EPIPE && !was_pending) {
+        const struct timespec now = {0};
+        while (sigtimedwait(&block, NULL, &now) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = saved;
+    return n;
+}
+
+static int flush_clip_write(int fd, uint32_t mask, void *data) {
+    struct clip_write *job = data;
+    struct hal_clip_source *src = job->source;
+    if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) return end_clip_write(job);
+    while (job->offset < src->len) {
+        ssize_t n = clip_write_bytes(fd, src->text + job->offset, src->len - job->offset);
+        if (n > 0) {
+            job->offset += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct wl_event_loop *loop = src->ctx->wl_event_loop;
+            if (!job->ready) {
+                job->ready = wl_event_loop_add_fd(loop, fd, WL_EVENT_WRITABLE, flush_clip_write, job);
+                job->timeout = wl_event_loop_add_timer(loop, end_clip_write, job);
+            }
+            if (job->ready && job->timeout && !wl_event_source_timer_update(job->timeout, 15000))
+                return 0;
+        }
+        break;
+    }
+    return end_clip_write(job);
+}
 
 static void hal_clip_source_send(struct wlr_data_source *wlr_src,
                                  const char *mime_type, int32_t fd) {
     (void)mime_type;
     struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
-    if (src->text && src->len > 0) {
-        size_t off = 0;
-        while (off < src->len) {
-            ssize_t w = write(fd, src->text + off, src->len - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) break;
-            off += (size_t)w;
-        }
+    int flags = fcntl(fd, F_GETFL);
+    /* Bound retained offers, including simultaneous stalled PNG transfers. */
+    if (!src->len || wl_list_length(&src->ctx->clip_writes) >= 4 ||
+        flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return;
     }
-    close(fd);
+    struct clip_write *job = calloc(1, sizeof(*job));
+    if (!job) {
+        close(fd);
+        return;
+    }
+    job->fd = fd;
+    job->source = src;
+    ++src->refs;
+    wl_list_insert(&src->ctx->clip_writes, &job->link);
+    flush_clip_write(fd, 0, job);
 }
 
 static void hal_clip_source_destroy(struct wlr_data_source *wlr_src) {
     struct hal_clip_source *src = wl_container_of(wlr_src, src, base);
-    free(src->text);
-    free(src);
+    release_offer(src);
 }
 
 static const struct wlr_data_source_impl hal_clip_source_impl = {
@@ -638,6 +728,7 @@ static const struct wlr_data_source_impl hal_clip_source_impl = {
 struct wlr_data_source *hal_priv_clip_source(const char *mime, const void *bytes, uint32_t len) {
     struct hal_clip_source *src = calloc(1, sizeof(*src));
     if (!src) return NULL;
+    src->refs = 1;
     wlr_data_source_init(&src->base, &hal_clip_source_impl);
     if (len) {
         src->text = malloc(len);
@@ -684,6 +775,8 @@ static void publish_clip(hal_ctx_t *ctx, uint64_t generation) {
         hal_priv_stop_watching_clip(ctx);
         struct wlr_data_source *source = ctx->clip_pending;
         ctx->clip_pending = NULL;
+        struct hal_clip_source *offer = wl_container_of(source, offer, base);
+        offer->ctx = ctx;
         wlr_seat_set_selection(ctx->seat, source, wl_display_next_serial(ctx->wl_display));
     }
     pthread_mutex_unlock(&ctx->clip_lock);
@@ -703,22 +796,25 @@ static void cancel_clip_reader(hal_ctx_t *ctx) {
 
 static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
     hal_ctx_t *ctx = data;
-    bool done = false;
-    while (ctx->clip_read_len < sizeof(ctx->clip_read_buf) - 1u) {
+    bool eof = false;
+    /* The last byte distinguishes a full, terminated 65535-byte offer
+     * from a longer one. Never expose a silently truncated program. */
+    while (ctx->clip_read_len < sizeof(ctx->clip_read_buf)) {
         ssize_t n = read(fd, ctx->clip_read_buf + ctx->clip_read_len,
-                         sizeof(ctx->clip_read_buf) - 1u - ctx->clip_read_len);
+                         sizeof(ctx->clip_read_buf) - ctx->clip_read_len);
         if (n > 0) {
             ctx->clip_read_len += (uint32_t)n;
         } else if (n == 0) {
-            done = true;
+            eof = true;
             break;
         } else {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) done = true;
+            if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+                !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) return 0;
             break;
         }
     }
-    if (done || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) ||
-        ctx->clip_read_len >= sizeof(ctx->clip_read_buf) - 1u) {
+    if (eof && !(mask & WL_EVENT_ERROR)) {
         pthread_mutex_lock(&ctx->clip_lock);
         /* A local write is visible immediately, before its control message runs. */
         if (ctx->clip_read_generation == ctx->clip_generation) {
@@ -728,8 +824,8 @@ static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
             ctx->clip_len = n;
         }
         pthread_mutex_unlock(&ctx->clip_lock);
-        cancel_clip_reader(ctx);
     }
+    cancel_clip_reader(ctx);
     return 0;
 }
 
@@ -786,6 +882,7 @@ static void on_request_set_selection(struct wl_listener *listener, void *data) {
 }
 
 void hal_priv_init_clipboard(hal_ctx_t *ctx) {
+    wl_list_init(&ctx->clip_writes);
     ctx->request_set_selection.notify = on_request_set_selection;
     wl_signal_add(&ctx->seat->events.request_set_selection, &ctx->request_set_selection);
 }

@@ -446,6 +446,7 @@ cleanup_full:
     pthread_cond_broadcast(&ctx->init_cond);
     pthread_mutex_unlock(&ctx->init_lock);
     hal_priv_stop_watching_clip(ctx);
+    hal_priv_cancel_clip_writes(ctx);
     if (ctx->headless_timer) wl_event_source_remove(ctx->headless_timer);
     if (ctx->ctrl_source) wl_event_source_remove(ctx->ctrl_source);
 

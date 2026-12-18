@@ -3,6 +3,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "hal_wlroots_priv.h"
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -61,6 +64,84 @@ static void expect(hal_ctx_t *ctx, const char *text, bool binary) {
     assert(!strcmp(buf, text));
     assert(hal_clipboard_get_data(ctx, "image/png", data, sizeof(data)) == (binary ? 3 : 0));
     if (binary) assert(!memcmp(data, sample, sizeof(sample)));
+}
+
+/* Keep the read end idle until the compositor handles a different copy.
+ * A blocking send here would stall the entire Wayland dispatch thread. */
+static void slow_reader(hal_ctx_t *ctx) {
+    enum { size = 2 * 1024 * 1024 };
+    uint8_t *payload = malloc(size);
+    assert(payload);
+    for (size_t i = 0; i < size; ++i) payload[i] = (uint8_t)(i + i / 251);
+    assert(hal_clipboard_set_data(ctx, "image/png", payload, size) == size);
+    dispatch_copy(ctx);
+    int fds[2];
+    assert(!pipe(fds));
+    assert(!fcntl(fds[0], F_SETFL, O_NONBLOCK));
+    alarm(5);
+    wlr_data_source_send(ctx->seat->selection_source, "image/png", fds[1]);
+    assert(hal_clipboard_set_text(ctx, "next", 4) == 4);
+    dispatch_copy(ctx);
+    expect(ctx, "next", false);
+    size_t got = 0;
+    for (;;) {
+        assert(!wl_event_loop_dispatch(ctx->wl_event_loop, 0));
+        uint8_t block[8192];
+        ssize_t n = read(fds[0], block, sizeof(block));
+        if (n < 0) {
+            assert(errno == EAGAIN);
+            continue;
+        }
+        if (!n) break;
+        assert(got + (size_t)n <= size && !memcmp(payload + got, block, n));
+        got += n;
+    }
+    assert(got == size);
+    close(fds[0]);
+    /* A client may also disappear before its first read. */
+    assert(!pipe(fds));
+    close(fds[0]);
+    assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    wlr_data_source_send(ctx->seat->selection_source, "text/plain", fds[1]);
+    assert(!wl_event_loop_dispatch(ctx->wl_event_loop, 0));
+    expect(ctx, "next", false);
+    /* A stalled client cannot retain unbounded pending requests. Shut
+     * the compositor down with all slots occupied and no client reads. */
+    assert(hal_clipboard_set_data(ctx, "image/png", payload, size) == size);
+    free(payload);
+    dispatch_copy(ctx);
+    int readers[5];
+    for (int i = 0; i < 5; ++i) {
+        assert(!pipe(fds));
+        readers[i] = fds[0];
+        wlr_data_source_send(ctx->seat->selection_source, "image/png", fds[1]);
+    }
+    assert(wl_list_length(&ctx->clip_writes) == 4);
+    char c;
+    assert(read(readers[4], &c, 1) == 0);
+    hal_priv_cancel_clip_writes(ctx);
+    for (int i = 0; i < 5; ++i) close(readers[i]);
+    alarm(0);
+}
+
+static void import_limit(hal_ctx_t *ctx, size_t count) {
+    char block[512];
+    memset(block, 'a', sizeof(block));
+    select_source(ctx, offer("text/plain"));
+    size_t remaining = count;
+    while (remaining) {
+        size_t n = remaining > sizeof(block) ? sizeof(block) : remaining;
+        assert(write(writer, block, n) == (ssize_t)n);
+        assert(!wl_event_loop_dispatch(ctx->wl_event_loop, 0));
+        expect(ctx, "", false); /* even the last byte alone does not imply EOF */
+        remaining -= n;
+    }
+    close(writer);
+    writer = -1;
+    assert(!wl_event_loop_dispatch(ctx->wl_event_loop, 0));
+    assert(ctx->clip_read_fd == -1);
+    char buf[65536];
+    assert(hal_clipboard_get_text(ctx, buf, sizeof(buf)) == (count == 65535 ? 65535 : 0));
 }
 
 int main(void) {
@@ -126,11 +207,20 @@ int main(void) {
     dispatch_copy(ctx); /* publication beats EOF */
     assert(ctx->clip_read_fd == -1);
     close(writer);
+    writer = -1;
     expect(ctx, "new", false);
+    import_limit(ctx, 65535);
+    import_limit(ctx, 65536);
+    slow_reader(ctx);
+    assert(wl_list_empty(&ctx->clip_writes));
     hal_priv_stop_watching_clip(ctx);
+    hal_priv_cancel_clip_writes(ctx);
     wl_list_remove(&ctx->request_set_selection.link);
     wl_display_destroy(ctx->wl_display);
     close(ctx->ctrl_fd);
+    pthread_mutex_lock(&ctx->clip_lock);
+    hal_priv_clear_clip_locked(ctx);
+    pthread_mutex_unlock(&ctx->clip_lock);
     pthread_mutex_destroy(&ctx->ctrl_lock);
     pthread_mutex_destroy(&ctx->clip_lock);
     free(ctx);

@@ -386,6 +386,7 @@ struct hal_ctx {
     pthread_mutex_t              clip_lock;
     uint64_t                     clip_generation;
     struct wlr_data_source      *clip_pending; /* private until handed to the seat */
+    struct wl_list               clip_writes;  /* Wayland thread only */
     struct wl_listener           clip_destroy; /* foreign text source only */
     uint64_t                     clip_read_generation;
     char                         clip_text[65536];
@@ -497,6 +498,7 @@ struct wlr_data_source *hal_priv_clip_source(const char *mime, const void *bytes
 void hal_priv_clear_clip_locked(hal_ctx_t *ctx);
 void hal_priv_init_clipboard(hal_ctx_t *ctx);
 void hal_priv_stop_watching_clip(hal_ctx_t *ctx);
+void hal_priv_cancel_clip_writes(hal_ctx_t *ctx);
 void hal_priv_update_touchpads(hal_ctx_t *ctx);
 void hal_priv_update_keyboard_repeat(hal_ctx_t *ctx);
 void hal_priv_init_seat(hal_ctx_t *ctx);
