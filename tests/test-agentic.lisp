@@ -94,6 +94,20 @@
   (check "A generic function lists its methods"
          (let ((text (markdown #'serialize-for-agent :full)))
            (and (has text "generic function") (has text "; (STRING);") (has text ":AROUND (T)"))))
+  (flet ((signatures (packet)
+           (loop for (key . value) in (packet-fields packet)
+                 when (eql 0 (search "Methods" key))
+                   append (ag::split-string value #\;))))
+    (check "The full serializer packet includes every loaded method across bounded fields"
+           (let* ((packet (serialize-for-agent #'serialize-for-agent :detail-level :full))
+                  (lines (signatures packet)))
+             (and (= (length lines) (length (sb-mop:generic-function-methods #'serialize-for-agent)))
+                  (notany (lambda (line) (has line "…")) lines))))
+    (check "The standard eight-method preview reports truncation and brief omits signatures"
+           (let ((packet (serialize-for-agent #'serialize-for-agent)))
+             (and (= 8 (length (signatures packet)))
+                  (packet-truncated-p packet)
+                  (null (signatures (serialize-for-agent #'serialize-for-agent :detail-level :brief)))))))
   (let ((text (markdown (make-condition 'simple-error :format-control "Disk ~A is full"
                                                       :format-arguments '("sda")))))
     (check "A condition reports its type, message and severity"
@@ -480,6 +494,54 @@
     (check "Agent objects describe themselves to an agent through the object protocol"
            (and (has (markdown claude) "**harness**: :CLAUDE") (has (markdown claude) "**Presentation type**: AGENT-TARGET")))))
 
+(defun side2-recipient-tests ()
+  (reset-agentic-state)
+  (let ((*sent* nil))
+    (flet ((agent (id)
+             (let* ((daemon (make-instance 'side2:side2-daemon :endpoint nil :id id))
+                    (agent (make-instance 'side2:side2-agent :daemon daemon :id 41)))
+               (setf (side2:side2-agent-harness agent) "codex")
+               agent)))
+      (let* ((left (agent 7)) (right (agent 8))
+             ;; A display name looks like the future peer's exact ID.
+             (decoy (register-agent-target :local :name "side2:8:41" :harness :local
+                                                   :transport-fn 'mock-transport)))
+        (sync-side2-agents (list left right) nil)
+        (let ((a (find-agent-target "side2:7:41"))
+              (b (find-agent-target "side2:8:41")))
+          (check "The bridge never borrows a transport by display name"
+                 (and (eq right (agent-target-source b))
+                      (eq :failed (dispatch-status
+                                   (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (null *sent*)))
+          (setf (agent-target-transport-fn a) 'mock-transport
+                (agent-target-transport-fn b) 'mock-transport
+                (default-agent-target) decoy)
+          (check "Ambiguous display names fail without selecting a peer or the default"
+                 (let* ((*agent-target* "codex #41")
+                        (explicit (present-to-agent 1 :target "CODEX #41" :notify nil))
+                        (dynamic (present-to-agent 2 :notify nil)))
+                   (and (null (find-agent-target "codex #41"))
+                        (eq :failed (dispatch-status explicit))
+                        (has (dispatch-detail explicit) "Ambiguous agent name")
+                        (eq :failed (dispatch-status dynamic))
+                        (has (dispatch-detail dynamic) "Ambiguous agent name")
+                        (handler-case (progn (setf (default-agent-target) "codex #41") nil)
+                          (error () t))
+                        (eq decoy (default-agent-target))
+                        (null *sent*))))
+          (check "An exact daemon and session sends once to that peer"
+                 (and (eq :delivered (dispatch-status
+                                      (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (equal '("side2:8:41") (mapcar #'car *sent*))))
+          (sync-side2-agents (list left) nil)
+          (check "The old target and missing ID cannot reach the remaining peer or the decoy"
+                 (and (eq a (find-agent-target "codex #41"))
+                      (eq :failed (dispatch-status (present-to-agent 1 :target b :notify nil)))
+                      (eq :failed (dispatch-status
+                                   (present-to-agent 1 :target "side2:8:41" :notify nil)))
+                      (equal '("side2:8:41") (mapcar #'car *sent*)))))))))
+
 (defun side2-bridge-tests ()
   (reset-agentic-state)
   (let* ((daemon (make-instance 'side2:side2-daemon :id 7 :endpoint nil))
@@ -496,9 +558,17 @@
              (and target (eq :side2 (agent-target-harness target)) (eq :working (agent-target-state target))
                   (equal "claude #3" (agent-target-name target)) (eq agent (agent-target-source target))
                   (equal "Editing lisp/session.lisp" (agent-target-detail target))))
-      (check "Without a daemon the Side2 transport reports why nothing was pasted"
+      (check "An agent with no terminal cannot receive a paste"
              (let ((record (present-to-agent 'car :target target :notify nil)))
-               (and (eq :failed (dispatch-status record)) (has (dispatch-detail record) "not connected"))))
+               (and (eq :failed (dispatch-status record))
+                    (equal "No terminal for this agent" (dispatch-detail record)))))
+      ;; Reach the transport's connection check with an interned, live terminal.
+      (let ((terminal (side2::%ensure-terminal daemon 3)))
+        (check "Without a daemon the Side2 transport reports why nothing was pasted"
+               (let ((record (present-to-agent 'car :target target :notify nil)))
+                 (and (eq terminal (side2:side2-agent-terminal agent))
+                      (eq :failed (dispatch-status record))
+                      (equal "side2d is not connected" (dispatch-detail record))))))
       (sync-side2-agents (list agent) (list prompt))
       (let ((item (first (list-pending-attention))))
         (check "An open Side2 prompt becomes a question with one action per option"
@@ -716,6 +786,7 @@
     (dispatch-tests dir)
     (attention-tests)
     (side2-bridge-tests)
+    (side2-recipient-tests)
     (assert (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so")))
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1400 :height 800)))

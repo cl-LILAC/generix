@@ -176,12 +176,15 @@ through; any other value is printed readably and bounded."
     (when (packet-truncated-p packet)
       (format out "_Truncated to the ~(~S~) context budget._~%" (packet-detail-level packet)))))
 
+(defun packet-field-limit (budget)
+  (max 80 (floor budget 5)))
+
 (defun finalize-packet (packet object level)
   "Cut PACKET to LEVEL's budget. Whole fields are dropped from the end, then
 the body is cut at a line break where one is close."
   (let* ((budget (detail-budget level))
          (title (one-line (packet-title packet) 100))
-         (value-cap (max 80 (floor budget 5)))
+         (value-cap (packet-field-limit budget))
          (used (+ 8 (length (symbol-name (packet-kind packet))) (length title) 48))
          (truncated (packet-truncated-p packet))
          (kept nil))
@@ -457,15 +460,39 @@ character names do not count."
           (if lambda-list (prin1-to-string lambda-list) "()")))
     (error () nil)))
 
-(defun method-lines (function limit)
-  (let ((methods (sb-mop:generic-function-methods function)))
-    (loop for method in methods repeat limit
-          collect (format nil "~{~A ~}~A"
-                          (mapcar #'safe-print (method-qualifiers method))
-                          (safe-print (loop for spec in (sb-mop:method-specializers method)
-                                            collect (if (typep spec 'class) (class-name spec)
-                                                        (list 'eql (sb-mop:eql-specializer-object spec))))
-                                      160)))))
+(defun method-signature (method)
+  (format nil "~{~A ~}~A"
+          (mapcar #'safe-print (method-qualifiers method))
+          (safe-print (loop for spec in (sb-mop:method-specializers method)
+                            collect (if (typep spec 'class) (class-name spec)
+                                        (list 'eql (sb-mop:eql-specializer-object spec))))
+                      160)))
+
+(defun method-fields (methods)
+  "Group complete signatures within the same per-field cap as FINALIZE-PACKET.
+Stop formatting once the packet budget is exhausted, even for a very large generic."
+  (let* ((budget (detail-budget))
+         (cap (packet-field-limit budget))
+         (lines nil) (width 0) (fields nil))
+    (flet ((flush-lines ()
+             (when lines
+               (push (cons (if fields (format nil "Methods ~D" (1+ (length fields))) "Methods")
+                           (format nil "~{~A~^; ~}" (nreverse lines)))
+                     fields)
+               (setf lines nil width 0))))
+      (loop repeat (by-detail 0 8 (length methods))
+            while methods
+            do (let* ((line (method-signature (first methods)))
+                      (size (length line)))
+                 (when (or (> size cap) (> size budget)) (return))
+                 (when (> (+ width 2 size) cap) (flush-lines))
+                 (when lines (incf width 2))
+                 (incf width size)
+                 (decf budget size)
+                 (push line lines)
+                 (pop methods)))
+      (flush-lines)
+      (values (nreverse fields) (and methods t)))))
 
 (defun doc-text (text)
   (and (stringp text) (plusp (length text)) (one-line text (by-detail 140 400 1200))))
@@ -529,23 +556,23 @@ character names do not count."
          (symbol (cond ((symbolp name) name)
                        ((and (consp name) (eq (first name) 'setf) (symbolp (second name))) (second name))))
          (package (and symbol (symbol-package symbol)))
-         (generic (typep object 'generic-function)))
+         (generic (typep object 'generic-function))
+         (methods (and generic (sb-mop:generic-function-methods object))))
     (multiple-value-bind (file line source)
         (source-location object (and symbol (symbol-name symbol)) :excerpt (by-detail nil 1400 6000))
-      (make-context-packet
-       :function (let ((*package* (find-package :keyword))) (safe-print name 100))
-       :fields (append
-                (context-fields
-                 "Kind" (cond (generic (format nil "generic function, ~D method~:P"
-                                               (length (sb-mop:generic-function-methods object))))
-                              ((sb-kernel::closurep object) "closure")
-                              (t "compiled function"))
-                 "Lambda list" (arglist object package)
-                 "Documentation" (doc-text (ignore-errors (documentation object t)))
-                 "Methods" (and generic (not (eq *detail-level* :brief))
-                                (format nil "~{~A~^; ~}" (method-lines object (by-detail 0 8 64)))))
-                (source-fields file line))
-       :body source :language "lisp"))))
+      (multiple-value-bind (fields more)
+          (when (and methods (not (eq *detail-level* :brief))) (method-fields methods))
+        (make-context-packet
+         :function (let ((*package* (find-package :keyword))) (safe-print name 100))
+         :fields (append
+                  (context-fields
+                   "Kind" (cond (generic (format nil "generic function, ~D method~:P" (length methods)))
+                                ((sb-kernel::closurep object) "closure")
+                                (t "compiled function"))
+                   "Lambda list" (arglist object package)
+                   "Documentation" (doc-text (ignore-errors (documentation object t))))
+                  fields (source-fields file line))
+         :truncated-p more :body source :language "lisp")))))
 
 (defmethod serialize-for-agent ((object condition) &key detail-level)
   (declare (ignore detail-level))
@@ -1041,13 +1068,32 @@ JUMP-FN, if set, receives the target and takes the user to it."))
     (prog1 (call-next-method)
       (unless (eq old value) (note-change)))))
 
+(defun agent-target-by-id (id)
+  (find id *agent-targets* :key #'agent-target-id :test #'equal))
+
+(defun side2-address-p (name)
+  ;; A missing daemon/session address must never resolve as somebody's display name.
+  (and (eql 0 (search "side2:" name :test #'char-equal))
+       (let ((colon (position #\: name :start 6)))
+         (and colon (< 6 colon (1- (length name)))
+              (loop for i from 6 below (length name)
+                    always (or (= i colon) (digit-char-p (char name i))))))))
+
 (defun find-agent-target (designator)
-  "DESIGNATOR is a target, a registered id, or a registered name."
+  "Resolve a target, exact registered ID or unique case-insensitive display name.
+An ambiguous name returns NIL and a reason. Side2 addresses resolve by ID only."
   (cond ((typep designator 'agent-target) designator)
         ((null designator) nil)
-        (t (or (find designator *agent-targets* :key #'agent-target-id :test #'equal)
-               (and (stringp designator)
-                    (find designator *agent-targets* :key #'agent-target-name :test #'string-equal))))))
+        ((agent-target-by-id designator))
+        ((stringp designator)
+         (when (side2-address-p designator)
+           (return-from find-agent-target (values nil "No agent at this Side2 address.")))
+         (let ((match nil))
+           (dolist (target *agent-targets* match)
+             (when (string-equal designator (agent-target-name target))
+               (when match
+                 (return (values nil "Ambiguous agent name. Specify the exact target ID.")))
+               (setf match target)))))))
 
 (defun list-agent-targets (&key harness state)
   (loop for target in *agent-targets*
@@ -1067,7 +1113,7 @@ other arguments."
   (let ((initargs (loop for (key value) on initargs by #'cddr
                         unless (and (null value) (member key '(:name :harness :state :format :detail)))
                           append (list key value)))
-        (target (find id *agent-targets* :key #'agent-target-id :test #'equal)))
+        (target (agent-target-by-id id)))
     (sb-vm:without-arena
       (cond (target (apply #'reinitialize-instance target initargs))
             (t (unless harness (error "The new agent target ~S needs a :HARNESS." id))
@@ -1088,13 +1134,14 @@ other arguments."
 (defun default-agent-target ()
   "The target chosen with (SETF DEFAULT-AGENT-TARGET), else the one used most
 recently, else the first registered."
-  (or (find *default-agent-target* *agent-targets* :key #'agent-target-id :test #'equal)
+  (or (agent-target-by-id *default-agent-target*)
       (let ((recent (first (sort (copy-list *agent-targets*) #'> :key #'agent-target-last-used-ms))))
         (and recent (plusp (agent-target-last-used-ms recent)) recent))
       (first *agent-targets*)))
 
 (defun (setf default-agent-target) (designator)
-  (let ((target (find-agent-target designator)))
+  (multiple-value-bind (target problem) (find-agent-target designator)
+    (when problem (error "~A" problem))
     (setf *default-agent-target* (and target (agent-target-id target)))
     (note-change)
     target))
@@ -1166,7 +1213,7 @@ RESOLUTION is the action that resolved it."))
   "Actions that leave an item pending.")
 
 (defun attention-item-agent (item)
-  (find-agent-target (attention-item-agent-id item)))
+  (agent-target-by-id (attention-item-agent-id item)))
 
 (defun list-pending-attention (&key agent kind)
   "Pending items, oldest first, optionally for one agent or kind."
@@ -1280,7 +1327,7 @@ the decision on an :APPROVAL, :DISMISS on other kinds, plus :INSPECT and :JUMP.
 ACTION-LABELS is a plist of button texts for the caller's own action keys.
 Called off the compositor thread, the item joins the queue at the next poll."
   (check-type kind attention-kind)
-  (let* ((target (find-agent-target (or agent agent-id)))
+  (let* ((target (if agent (find-agent-target agent) (agent-target-by-id agent-id)))
          (item (sb-vm:without-arena
                  (make-instance
                   'agent-attention-item
@@ -1422,6 +1469,9 @@ record and announced in the attention queue."
   (let* ((target (dispatch-target record))
          (transport (and target (agent-target-transport-fn target))))
     (cond ((null target) (finish-dispatch record :failed "No agent target is registered."))
+          ((and (typep (agent-target-source target) 'side2:side2-agent)
+                (not (eq target (agent-target-by-id (agent-target-id target)))))
+           (finish-dispatch record :failed "The Side2 target is no longer registered."))
           ((null transport)
            (finish-dispatch record :failed (format nil "~A has no transport." (agent-target-name target))))
           (t (multiple-value-bind (result detail)
@@ -1448,13 +1498,13 @@ record and announced in the attention queue."
             (incf kept-heavy)
             (setf (slot-value rec 'object) (dispatch-packet rec)))))))
 
-(defun publish-dispatch (record notify)
+(defun publish-dispatch (record notify &optional problem)
   (with-batched-changes
     (push record *dispatch-history*)
     (let ((tail (nthcdr (max 0 (1- *dispatch-history-limit*)) *dispatch-history*)))
       (when tail (setf (cdr tail) nil)))
     (%scrub-aged-heavy-dispatches)
-    (deliver record)
+    (if problem (finish-dispatch record :failed problem) (deliver record))
     (agentic-changed))
   (when notify
     (let ((failed (eq :failed (dispatch-status record))))
@@ -1469,24 +1519,26 @@ record and announced in the attention queue."
 
 (defun present-to-agent (object &key target prompt (detail-level :standard) format (notify t))
   "Describe OBJECT with SERIALIZE-FOR-AGENT and send it, after PROMPT if given,
-to TARGET: an AGENT-TARGET, its id or name, or by default DEFAULT-AGENT-TARGET.
+to TARGET, an AGENT-TARGET, its exact ID or unique name. NIL uses ACTIVE-AGENT-TARGET.
+Pass the designator directly so an unsuccessful lookup cannot select the default.
 Returns the AGENT-DISPATCH-RECORD, which is also added to LIST-DISPATCH-HISTORY. A missing target or a failed transport is recorded as a :FAILED
 dispatch, not signalled. FORMAT overrides the target's :MARKDOWN or :SEXP."
-  (let* ((target (if target (find-agent-target target) (active-agent-target)))
-         (packet (serialize-for-agent object :detail-level detail-level))
-         (prompt (and prompt (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
-                                                      (princ-to-string prompt))))
-                               (and (plusp (length text)) (clip text 4000)))))
-         (context (render-packet packet (or format (and target (agent-target-format target)) :markdown)))
-         (record (sb-vm:without-arena
-                   (make-instance 'agent-dispatch-record
-                                  :id (next-id) :target target
-                                  :target-name (if target (agent-target-name target) "no agent")
-                                  :object object :packet packet :prompt prompt
-                                  :message (if prompt (format nil "~A~2%~A" prompt context) context)
-                                  :created-ms (now-ms)))))
-    (call-on-desktop (lambda () (publish-dispatch record notify)))
-    record))
+  (multiple-value-bind (target problem)
+      (if target (find-agent-target target) (active-agent-target))
+    (let* ((packet (serialize-for-agent object :detail-level detail-level))
+           (prompt (and prompt (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                        (princ-to-string prompt))))
+                                 (and (plusp (length text)) (clip text 4000)))))
+           (context (render-packet packet (or format (and target (agent-target-format target)) :markdown)))
+           (record (sb-vm:without-arena
+                     (make-instance 'agent-dispatch-record
+                                    :id (next-id) :target target
+                                    :target-name (if target (agent-target-name target) "no agent")
+                                    :object object :packet packet :prompt prompt
+                                    :message (if prompt (format nil "~A~2%~A" prompt context) context)
+                                    :created-ms (now-ms)))))
+      (call-on-desktop (lambda () (publish-dispatch record notify problem)))
+      record)))
 
 ;; DEFINE-COMMAND takes positional arguments only, so the keyword API is registered by hand.
 (generix.protocol::%register-command
@@ -1655,15 +1707,17 @@ exited lose their target; a question answered elsewhere leaves the queue."
                    (not (gethash (agent-target-source target) live-set)))
           (unregister-agent-target target)))
       (dolist (agent live)
-        (let* ((id (side2-target-id agent)) (known (find-agent-target id))
+        (let* ((id (side2-target-id agent)) (known (agent-target-by-id id))
                (state (case (side2:side2-agent-state agent)
                         (:blocked :blocked) (:working :working) (t :idle))))
           (register-agent-target
            id :name (side2:side2-agent-name agent) :harness :side2 :source agent
            :detail (side2:side2-agent-detail agent) :jump-fn 'open-mission-control
-           :transport-fn (if known (agent-target-transport-fn known) (make-side2-transport agent)))
+           :transport-fn (if (and known (eq agent (agent-target-source known)))
+                             (agent-target-transport-fn known)
+                             (make-side2-transport agent)))
           (unless (gethash id pending-by-agent)
-            (setf (agent-target-state (find-agent-target id)) state))))
+            (setf (agent-target-state (agent-target-by-id id)) state))))
       (dolist (item pending)
         (let ((prompt (attention-item-payload-object item)))
           (when (and (typep prompt 'side2:side2-prompt) (not (gethash prompt prompt-set)))
