@@ -405,6 +405,11 @@ open(sys.argv[2], 'wb').write(png)"
   ;; Workbench, since GET-BYTES-CONSED counts its /proc scanner too.
   (setf (generix.session::next-widget-poll *session*) most-positive-fixnum)
   (generix.notifications:dismiss-notification :all)
+  ;; Warm the session *after* collecting. GET-BYTES-CONSED is process-wide.
+  ;; The finalizer thread can finish after RUN-PENDING-FINALIZERS returns,
+  ;; charging its last allocation to the first step after a full collection.
+  (sb-ext:gc :full t)
+  (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
   (pump 80 0)
   (let ((engine (session-engine *session*)))
     (engine-tick engine)
@@ -412,9 +417,6 @@ open(sys.argv[2], 'wb').write(png)"
            (zerop (loop repeat 60 sum (engine-tick engine)))))
   (let ((paints (ui-paint-count *root*)) (uploads (ui-upload-count *root*))
         (layouts (ui-layout-count *root*)))
-    (sb-ext:gc :full t)
-    ;; GET-BYTES-CONSED also counts SBCL's compiler and stream finalizers.
-    (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
     (let ((before (sb-ext:get-bytes-consed)))
       (pump 4096 0)
       (let ((bytes (- (sb-ext:get-bytes-consed) before)))

@@ -344,31 +344,39 @@
              (trigger-session-power :lock)
              (run-check "Built-in :lock action engages session lock screen"
                (engine-locked-p eng))
-             (flet ((key (sym &optional (mods 0))
+             ;; CTRL_INJECT_KEY is asynchronous. A frame can wake session-step
+             ;; before Tier 0 reaches the key behind the XKB configuration.
+             ;; Inject once, then await each visible transition with a bound.
+             (flet ((key (sym &optional (mods 0) ready)
                       (hal-inject-key backend 0 sym mods +hal-key-pressed+)
                       (hal-inject-key backend 0 sym mods +hal-key-released+)
-                      (pump session 2)))
-               (key #xff0d)
+                      (pump session 2)
+                      (when ready
+                        (loop repeat 30 until (funcall ready) do (pump session 1))))
+                    (locked () (engine-locked-p eng))
+                    (unlocked () (not (engine-locked-p eng))))
+               (key #xff0d 0 #'unlocked)
                (run-check "Return closes the stock lock prompt" (not (engine-locked-p eng)))
                (unwind-protect
                     (progn
                       (setf (setting-value :lock-passphrase) "éλ")
-                      (key #x6c #x44)
+                      (key #x6c #x44 #'locked)
                       (run-check "Super+Ctrl+l engages the lock" (engine-locked-p eng))
                       (key #xe9)
-                      (key #xff0d)
+                      (key #xff0d 0 (lambda () (plusp (length (generix.session::%session-lock-status session)))))
                       (run-check "An incomplete passphrase is rejected and cleared"
                         (and (engine-locked-p eng)
+                             (plusp (length (generix.session::%session-lock-status session)))
                              (zerop (length (generix.session::%session-lock-input session)))))
                       (key #xe9)
                       (key #x010003bb)
-                      (key #xff8d)
+                      (key #xff8d 0 #'unlocked)
                       (run-check "The lock accepts direct Latin-1 and Unicode followed by keypad Enter"
                         (not (engine-locked-p eng)))
                       (setf (setting-value :lock-passphrase) "")
-                      (key #x4c #x41)
+                      (key #x4c #x41 #'locked)
                       (run-check "Super+Shift+L also engages the lock" (engine-locked-p eng))
-                      (key #xff0d))
+                      (key #xff0d 0 #'unlocked))
                  (setf (setting-value :lock-passphrase) "")
                  (when (engine-locked-p eng) (invoke-command 'unlock-session nil)))))
 
