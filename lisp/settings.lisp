@@ -44,6 +44,13 @@
   "Return the handwritten startup file, also used by pre-split Generix configurations."
   (make-pathname :name "config" :defaults (settings-default-config-path)))
 
+(defvar *incomplete-configs* (make-hash-table :test #'equal)
+  "Paths whose last load failed. A partial registry cannot replace their unread forms.")
+
+(defun config-write-blocked-p (&optional (path (settings-default-config-path)))
+  "True if PATH failed to load. Repair or move the file aside and reload that path to resume saving."
+  (gethash (merge-pathnames path) *incomplete-configs*))
+
 (defun %sorted-keymap-entries (km)
   "Return a deterministic list of ((MODS . KEYSYM) . (CMD . ARG)) sorted by command name."
   (let ((entries '()))
@@ -68,7 +75,10 @@
 (defun export-user-config (&optional (path (settings-default-config-path)))
   "Atomically write live settings and :GLOBAL-WM keybind overrides as clean Common Lisp to PATH.
 Writes ONLY keybind deltas (unbinds/adds/rebinds vs defaults) so future Generix updates that add
-new default keybinds are never wiped out by a saved config file."
+new default keybinds are never wiped out by a saved config file.
+Refuse to overwrite a file that did not load completely."
+  (when (config-write-blocked-p path)
+    (error "Repair ~A and reload before saving. The file did not load completely." path))
   (let* ((pn (pathname path))
          (tmp (make-pathname :name (format nil "~A.tmp" (pathname-name pn)) :defaults pn)))
     (ensure-directories-exist pn)
@@ -137,9 +147,11 @@ new default keybinds are never wiped out by a saved config file."
     pn))
 
 (defun auto-save-user-config (&optional (path (settings-default-config-path)))
-  "Save user config automatically when interactive auto-save is active and not suppressed."
+  "Return the saved path, or NIL when inactive, suppressed, or a previous load failed.
+I/O errors return NIL and the condition as the second value."
   (when (and *auto-save-config-p* (not *suppress-config-autosave*))
-    (ignore-errors (export-user-config path))))
+    (unless (config-write-blocked-p path)
+      (ignore-errors (export-user-config path)))))
 
 (setf *setting-change-hook*
       (lambda (name new-val by)
@@ -156,11 +168,18 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
     (dolist (file (if path (list path)
                       (remove-duplicates (list (settings-startup-path) (settings-default-config-path))
                                          :test #'equal)))
-      (handler-case
-          (when (probe-file file)
-            (load file :verbose nil :print nil :external-format :utf-8)
-            (setf loaded t))
-        ((or error sb-c:compiler-error) (e) (push (format nil "~A: ~A" file e) failure))))
+      ;; Record failure per destination. Loading config.lisp, a plugin or
+      ;; an arbitrary file cannot release the guard on settings.lisp.
+      (let ((key (merge-pathnames file)))
+        (handler-case
+            (progn
+              (when (probe-file file)
+                (load file :verbose nil :print nil :external-format :utf-8)
+                (setf loaded t))
+              (remhash key *incomplete-configs*))
+          ((or error sb-c:compiler-error) (e)
+            (setf (gethash key *incomplete-configs*) t)
+            (push (format nil "~A: ~A" file e) failure)))))
     (when failure (error "~{~A~^ / ~}" (nreverse failure)))
     loaded))
 
@@ -195,6 +214,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
    (ip-widgets :initform nil :accessor studio-ip-widgets)
    (ip-cache :initform nil :accessor studio-ip-cache)
    (status-label :accessor studio-status-label)
+   (save-warning :initform nil :accessor studio-save-warning)
    (keymap-snapshot :initform nil :accessor studio-keymaps)
    (binding-snapshot :initform nil :accessor studio-bindings)
    (binding-map :initform nil :accessor studio-binding-map)
@@ -229,12 +249,12 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
       (let ((new-str (format-key-chord clean-mods new-ks)))
         (unbind-key km-name old-mods old-ks)
         (bind-key km-name clean-mods new-ks cmd arg)
-        (auto-save-user-config)
-        (setf (settings-capturing-p app) nil
-              (settings-capture-target app) nil
-              (settings-app-status app)
-              (format nil "REBOUND ~A in ~S: ~A -> ~A (live & saved!)"
-                      cmd km-name old-str new-str))))))
+        (let ((saved (and (eq km-name :global-wm) (auto-save-user-config))))
+          (setf (settings-capturing-p app) nil
+                (settings-capture-target app) nil
+                (settings-app-status app)
+                (format nil "REBOUND ~A in ~S: ~A -> ~A (~A)"
+                        cmd km-name old-str new-str (if saved "saved" "live only"))))))))
 
 (defun %ordered-keymaps ()
   (let* ((all (list-keymaps))
@@ -339,9 +359,10 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
               (studio-button "Unbind" pair
                 (lambda ()
                   (unbind-key map-name mods ks)
-                  (auto-save-user-config)
                   (setf (settings-app-status app)
-                        (format nil "Unbound ~A (~A) from ~S" chord cmd map-name)))
+                        (format nil "Unbound ~A (~A) from ~S (~A)" chord cmd map-name
+                                (if (and (eq map-name :global-wm) (auto-save-user-config))
+                                    "saved" "live only"))))
                 :id :unbind)
               (if desc (make-instance 'ui-presentation-chip :label label :object desc :weight 1)
                   (make-instance 'ui-label :label label)))))))
@@ -763,7 +784,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
 
 (defun ensure-studio-widgets (app)
   ;; Lazy installation also upgrades existing instances after class redefinition.
-  (unless (studio-tabs app)
+  (unless (and (studio-tabs app) (studio-save-warning app))
     (let* ((filter (make-instance 'studio-filter-input :app app :id :filter :weight 1
                                   :value (settings-app-filter app)))
            (prompt (make-instance 'ui-label :id :capture-prompt :visible-p nil))
@@ -775,6 +796,9 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                                     (make-instance 'ui-vstack :padding 1 :gap 4
                                       :children (list ip-panel settings-rows))))
            (status (make-instance 'ui-label :label (settings-app-status app)))
+           (warning (make-instance 'ui-wrapped-label :id :save-warning :color-role :warn
+                                   :visible-p nil
+                                   :text "Live changes only. Repair settings.lisp, then reload to resume saving."))
            (keys (make-instance 'ui-vstack :padding 0 :children
                     (list bar (make-instance 'ui-hstack :padding 0 :children
                                 (list (make-instance 'ui-label :label "Filter") filter)) prompt bindings)))
@@ -788,8 +812,14 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                                       (ui-scroll-y settings) 0
                                       (settings-app-status app) "Input & Power controls active.")))
                             (studio-button "Export config" :export
-                              (lambda () (setf (settings-app-status app)
-                                         (format nil "Exported config to ~A" (export-user-config)))))
+                              (lambda ()
+                                (setf (settings-app-status app)
+                                      (handler-case
+                                          (format nil "Exported config to ~A" (export-user-config))
+                                        (error (e)
+                                          (if (config-write-blocked-p)
+                                              "Export failed. Reload after repair."
+                                              (format nil "Export failed: ~A" e)))))))
                             (studio-button "Edit config" :edit-cfg
                               (lambda () (let ((path (settings-startup-path)))
                                            (ensure-directories-exist path)
@@ -800,15 +830,18 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
       (setf (studio-capture-prompt app) prompt (studio-filter app) filter
             (studio-keymap-bar app) bar (studio-key-scroll app) bindings
             (studio-settings-scroll app) settings (studio-settings-rows app) settings-rows
-            (studio-status-label app) status (studio-tabs app) tabs)
+            (studio-save-warning app) warning (studio-status-label app) status (studio-tabs app) tabs)
       (ui-rebuild-children (ui-app-root app)
-        (list (make-instance 'ui-vstack :children (list toolbar tabs))))
+        (list (make-instance 'ui-vstack :children (list warning toolbar tabs))))
       (sync-capture-prompt app)
       (ui-handle-key filter 0 #xff57 0 +hal-key-pressed+)
       (when (eq (settings-app-tab app) :keybinds) (ui-focus (ui-app-root app) filter)))))
 
 (defmethod app-render ((app wm-settings-app) context)
   (ensure-studio-widgets app)
+  (let ((visible (and (plusp (hash-table-count *incomplete-configs*)) (config-write-blocked-p))))
+    (unless (eq visible (ui-visible-p (studio-save-warning app)))
+      (setf (ui-visible-p (studio-save-warning app)) visible)))
   (if (eq (settings-app-tab app) :keybinds)
       (progn (refresh-keymaps app) (refresh-bindings app))
       (refresh-settings app))

@@ -2728,7 +2728,14 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
   "Load startup Lisp and generated settings, reporting errors without killing the desktop."
   (handler-case
       (when (load-user-config) (format t "  Loaded user configuration.~%"))
-    (error (c) (format *error-output* "~&[generix] Warning loading configuration: ~A~%" c))))
+    (error (c)
+      (format *error-output* "~&[generix] Warning loading configuration: ~A~%" c)
+      (push-notification
+       :app-name "generix-settings" :summary "Configuration did not fully load"
+       :body (if (config-write-blocked-p)
+                 "Saving paused. Repair settings.lisp and reload."
+                 "Check config.lisp and the launch log.")
+       :timeout-ms 12000))))
 
 (defun %load-user-plugins-safe ()
   "Discover and load external plugins from :plugin-search-paths safely."

@@ -1090,6 +1090,7 @@
    #:settings-app-status
    #:settings-default-config-path
    #:settings-startup-path
+   #:config-write-blocked-p
    #:*auto-save-config-p*
    #:*suppress-config-autosave*
    #:auto-save-user-config
