@@ -900,9 +900,10 @@ for desktop notifications, fetch cached PNGs, and update gallery + hero preview.
                                           (%btn "From File"
                                                 (lambda ()
                                                   (let ((browser (invoke-command 'generix.file-browser:open-file-browser nil)))
-                                                    (when browser
-                                                      (invoke-command 'focus-window (win:window-entry browser))
-                                                      (%diff-set-footer app "Select an image in File Browser and click Send to Diffusion"))))
+                                                    (%diff-set-footer app
+                                                      (if (and browser (session:reveal-window browser))
+                                                          "Select an image in File Browser and click Send to Diffusion"
+                                                          "File Browser did not open"))))
                                                 :id :diff-from-file
                                                 :hint "Pick an image via File Browser")
                                           (%btn "From Selected"

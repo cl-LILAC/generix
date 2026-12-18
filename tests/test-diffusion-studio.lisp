@@ -12,6 +12,7 @@
   (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
         #:generix.tier1 #:generix.hal #:generix.test-helpers)
   (:local-nicknames (#:ds #:generix.diffusion-studio)
+                    (#:fb #:generix.file-browser)
                     (#:ag #:generix.agentic)
                     (#:async #:generix.async)
                     (#:json #:generix.json)
@@ -416,15 +417,6 @@
                    (probe-file (ds:job-image-path latest-job)))))))
 
       ;; 6. Cross-app handoff: send-image-to-diffusion-img2img + Clip Notes ('n') + Agent ('a') + Viewer ('v') + Delete
-      ;; Exercise From File without starting a browser in the user's home.
-      (let ((opened nil)
-            (generix.protocol::*commands* (make-hash-table :test #'eq)))
-        (setf (gethash 'generix.file-browser:open-file-browser generix.protocol::*commands*)
-              (make-instance 'command-descriptor :name (gensym) :arg-specs nil
-                             :function (lambda (arg) (setf opened (null arg)) nil)))
-        (generix.ui::activate (ui-find-node (ui-app-root app) :diff-from-file))
-        (check "From File invokes the registered File Browser symbol" opened))
-
       (let* ((red (img:make-generix-image 1 1 '(255 0 0 255)))
              (blue (img:make-generix-image 1 1 '(0 0 255 255)))
              (a (ds:diff-app-set-source-image app red))
@@ -442,19 +434,45 @@
         (write-rgba-png extra-png (make-array (* 4 32 32) :element-type '(unsigned-byte 8)
                                                           :initial-element 200)
                         32 32)
-        (let* ((entry (generix.file-browser:intern-fs-entry extra-png))
-               (action (assoc "Send to Diffusion" (generix.file-browser::entry-commands entry)
-                              :test #'string=))
-               (queued (length (ds:diff-app-queue app)))
-               (before (length (ds:diff-app-gallery app))))
+        ;; Open a real Browser on the test folder, then move it away from
+        ;; the Studio. Follow the command installed on its actual preview.
+        (let ((queued (length (ds:diff-app-queue app)))
+              (gallery (length (ds:diff-app-gallery app)))
+              (activity (engine-active-activity eng)))
           (ds:diff-app-set-mode app :txt2img)
-          (when action
-            (generix.ui::activate (generix.file-browser::preview-action nil entry (first action) (second action))))
-          (check "File Browser preview sets the selected file on the existing Studio without a new render"
-            (and action (eq :img2img (ds:diff-app-mode app))
-                 (equal (namestring (generix.file-browser:entry-path entry)) (ds:diff-app-src-image-path app))
-                 (= queued (length (ds:diff-app-queue app)))
-                 (= before (length (ds:diff-app-gallery app))))))
+          (uiop:with-current-directory (dir)
+            (generix.ui::activate (ui-find-node (ui-app-root app) :diff-from-file)))
+          (pump s 3)
+          (let* ((browser (find-if (lambda (w) (typep (native-window-app w) 'fb:file-browser-app))
+                                   (session-native-windows s)))
+                 (view (native-window-app browser))
+                 (sid (surface-entry-id (window-entry browser)))
+                 (entry (find (truename extra-png) (fb:browser-entries view)
+                              :key #'fb:entry-path :test #'equal)))
+            (check "From File opens and focuses a real File Browser on the practice directory"
+              (and entry (eql sid (engine-focused-surface-id eng))))
+            (engine-move-surface-to-activity eng sid :web)
+            (invoke-command 'switch-activity :web)
+            (fb::select-entry view entry)
+            (pump s 2)
+            (labels ((send-button (node)
+                       (if (and (typep node 'ui-button)
+                                (equal (ui-label-text node) "Send to Diffusion"))
+                           node (some #'send-button (ui-active-children node)))))
+              (let ((button (send-button (ui-app-root view))))
+                (check "The image preview offers Send to Diffusion for that entry"
+                  (and button (eq (ui-object button) entry)))
+                (generix.ui::activate button)))
+            (pump s 3)
+            (check "Sending the selected image returns to the existing Studio without starting a render"
+              (and (eq activity (engine-active-activity eng))
+                   (eql (surface-entry-id (window-entry win)) (engine-focused-surface-id eng))
+                   (eq :img2img (ds:diff-app-mode app))
+                   (equal (namestring (fb:entry-path entry)) (ds:diff-app-src-image-path app))
+                   (= queued (length (ds:diff-app-queue app)))
+                   (= gallery (length (ds:diff-app-gallery app)))))
+            (invoke-command 'close-window (window-entry browser))
+            (pump s 3)))
         (ds:send-image-to-diffusion-img2img extra-png :backend backend)
         (pump s 2)
         (check "send-image-to-diffusion-img2img loads external image/screenshot into img2img source"
