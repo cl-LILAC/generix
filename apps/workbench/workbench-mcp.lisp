@@ -412,31 +412,29 @@ through the compositor main-loop eval mailbox."
   "Validate ID as a safe relative Markdown page identifier inside *NOTES-DIR*.
 Rejects empty strings, NULs, backslashes, absolute paths, '..'/'.' traversal,
 empty path segments, and hidden segments starting with '.' or '_'.
-Returns canonical relative ID without trailing '.md'."
-  (unless (and (stringp id) (plusp (length (string-trim '(#\Space #\Tab) id))))
+Preserve literal whitespace in names, removing only the optional Markdown suffix."
+  (unless (and (stringp id) (plusp (length id)))
     (%wb-invalid-params "Note 'id' must be a non-empty string"))
-  (let ((s (string-trim '(#\Space #\Tab) id)))
-    (when (or (find #\Nul s)
-              (find #\\ s)
-              (char= (char s 0) #\/)
-              (char= (char s (1- (length s))) #\/))
-      (%wb-invalid-params "Invalid note id ~S: absolute paths, backslashes, or trailing slashes are forbidden" id))
-    (let* ((no-ext (if (%wb-note-extension-p s)
-                       (subseq s 0 (- (length s) 3))
-                       s))
-           (segments (uiop:split-string no-ext :separator "/")))
-      (when (or (zerop (length no-ext)) (null segments))
-        (%wb-invalid-params "Invalid note id ~S" id))
-      (dolist (seg segments)
-        (when (or (zerop (length seg))
-                  (string= seg ".")
-                  (string= seg "..")
-                  (hidden-note-name-p seg))
-          (%wb-invalid-params "Invalid note id ~S: path traversal or hidden segment ~S is forbidden" id seg)))
-      no-ext)))
+  (when (or (find #\Nul id)
+            (find #\\ id)
+            (char= (char id 0) #\/)
+            (char= (char id (1- (length id))) #\/))
+    (%wb-invalid-params "Invalid note id ~S: absolute paths, backslashes, or trailing slashes are forbidden" id))
+  (let* ((stem (if (%wb-note-extension-p id) (subseq id 0 (- (length id) 3)) id))
+         (segments (uiop:split-string stem :separator "/")))
+    ;; Reject a blank stem without redirecting a spaced name to a sibling.
+    (when (or (zerop (length (string-trim '(#\Space #\Tab) stem))) (null segments))
+      (%wb-invalid-params "Invalid note id ~S" id))
+    (dolist (seg segments)
+      (when (or (zerop (length seg))
+                (string= seg ".")
+                (string= seg "..")
+                (hidden-note-name-p seg))
+        (%wb-invalid-params "Invalid note id ~S: path traversal or hidden segment ~S is forbidden" id seg)))
+    stem))
 
 (defun %wb-local-note-id (stem)
-  "Keep the .md suffix when resubmitting STEM would strip part of the name."
+  "Keep the .md suffix for repeated extensions and visible trailing whitespace."
   (if (or (%wb-note-extension-p stem)
           (member (char stem (1- (length stem))) '(#\Space #\Tab)))
       (concatenate 'string stem ".md")
@@ -1027,18 +1025,17 @@ in vector LINES with REPLACEMENT."
 (defun %tool-wb-read-note (app args)
   (declare (ignore app))
   (let* ((raw-id (%wb-require-string args "id"))
-         (trimmed (string-trim '(#\Space #\Tab) raw-id))
          (root (uiop:ensure-directory-pathname *notes-dir*))
          (real-root (probe-file root)))
     ;; A title need not be a legal pathname. Reject traversal before trying
     ;; either interpretation, but allow repeated dots inside a segment.
-    (when (or (zerop (length trimmed)) (find #\Nul trimmed)
-              (find #\\ trimmed) (char= (char trimmed 0) #\/)
-              (member ".." (uiop:split-string trimmed :separator "/") :test #'string=))
+    (when (or (zerop (length (string-trim '(#\Space #\Tab) raw-id))) (find #\Nul raw-id)
+              (find #\\ raw-id) (char= (char raw-id 0) #\/)
+              (member ".." (uiop:split-string raw-id :separator "/") :test #'string=))
       (%wb-invalid-params "Invalid note id ~S" raw-id))
     (unless real-root
       (%wb-invalid-params "Notes directory does not exist: ~A" (namestring root)))
-    (let* ((clean (handler-case (%wb-validate-note-relative-id trimmed)
+    (let* ((clean (handler-case (%wb-validate-note-relative-id raw-id)
                     (%wb-mcp-invalid-params () nil)))
            (candidate-path
              (when clean
@@ -1050,7 +1047,7 @@ in vector LINES with REPLACEMENT."
              (unless candidate-path
                (let ((pages (scan-pages)))
                  (or (and clean (%wb-unique-note-match pages clean #'page-id))
-                     (%wb-unique-note-match pages trimmed #'page-title)))))
+                     (%wb-unique-note-match pages raw-id #'page-title)))))
            (final-path (or candidate-path (and matched-page (page-path matched-page)))))
       (unless final-path
         (%wb-invalid-params "Note not found: ~A" raw-id))
