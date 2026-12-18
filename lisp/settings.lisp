@@ -1,15 +1,13 @@
 (in-package #:generix.settings)
 
 ;;; ---------------------------------------------------------------------------
-;;; 1. Lisp-Native User Config Export & Load (~/.config/generix/config.lisp)
+;;; 1. Handwritten config.lisp and generated settings.lisp
 ;;; ---------------------------------------------------------------------------
 
 (define-setting :front-panel-auto-hide boolean nil
   "Reclaim the dock's work area. Touch the bottom edge or hold Super to reveal it.")
 (define-setting :swipe-threshold (integer 8 1024) 80
   "Minimum accumulated touchpad swipe distance on the dominant axis.")
-(define-setting :default-layout (member :bsp :tabbed :floating) :bsp
-  "Tiling policy for the workspace.")
 (define-setting :hover-peek-mode (member :xray-only :always :off) :xray-only
   "When to show automatic live object-inspection Hover Peek cards (:xray-only, :always, or :off).")
 (define-setting :litho-show-wholine boolean nil
