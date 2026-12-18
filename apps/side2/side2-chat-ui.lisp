@@ -2883,6 +2883,9 @@ into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE st
 (defparameter *chat-input-max-lines* 6
   "Maximum visible lines CHAT-COMPOSER-INPUT grows to vertically before scrolling internally.")
 
+(defconstant +composer-pad-x+ 6)
+(defconstant +composer-pad-y+ 5)
+
 (defclass chat-composer-input (ui-text-input)
   ((placeholder   :initarg :placeholder :initform "Message agent… (Enter send · Shift+Enter newline)"
                   :reader composer-placeholder)
@@ -2957,7 +2960,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                  (the fixnum generix.canvas:*ui-font-size*)
                  13))
          (raw-w (or avail-w (and (plusp (ui-w n)) (ui-w n)) 360))
-         (inner-w (max 48 (- raw-w 14))))
+         (inner-w (max 48 (- raw-w (* 2 +composer-pad-x+) 2))))
     (when (or (not (eq val (composer-cache-text n)))
               (/= inner-w (composer-cache-w n))
               (/= sz (composer-cache-fs n)))
@@ -2996,7 +2999,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
             do (let* ((rel (max 0 (min (- pos st) (length sl))))
                       (px (if (zerop rel)
                               0
-                              (generix.canvas:measure-text-at-scale (subseq sl 0 rel) sfp :font font))))
+                              (measure-text-at-scale sl sfp :font font :end rel))))
                  (return-from %composer-cursor-line-and-x (values li st en px))))
     (let* ((last-idx (max 0 (1- total)))
            (entry (nth last-idx lines))
@@ -3017,8 +3020,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
       (loop while (< lo hi)
             for mid = (ash (+ lo hi) -1)
             for w0 = (if (zerop mid) 0
-                         (generix.canvas:measure-text-at-scale (subseq sl 0 mid) sfp :font font))
-            for w1 = (generix.canvas:measure-text-at-scale (subseq sl 0 (1+ mid)) sfp :font font)
+                         (measure-text-at-scale sl sfp :font font :end mid))
+            for w1 = (measure-text-at-scale sl sfp :font font :end (1+ mid))
             do (if (< two-px (+ w0 w1))
                    (setf hi mid)
                    (setf lo (1+ mid))))
@@ -3057,7 +3060,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (lines (%composer-ensure-wrap n avail))
          (vis (min *chat-input-max-lines* (max 1 (length lines))))
          (lh (composer-line-h n))
-         (pref-h (max 28 (+ (* vis lh) 10))))
+         (pref-h (max 28 (+ (* vis lh) (* 2 +composer-pad-y+)))))
     (setf (composer-last-vis-rows n) vis)
     (values (max (ui-min-w n) 64) pref-h)))
 
@@ -3078,19 +3081,26 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
           (ui-invalidate n)))
       t)))
 
+(defun %composer-first-row (n total visible)
+  (max 0 (min (composer-scroll-line n) (- total visible))))
+
 (defmethod ui-handle-pointer ((n chat-composer-input) phase x y button mods)
   (when (or (and (= button 272) (eq phase :press))
             (and (eq n generix.ui::*captured-target*) (eq phase :motion)))
     (let* ((lines (%composer-ensure-wrap n))
-           (lh (max 1 (composer-line-h n)))
-           (rel-y (max 0 (- y (ui-y n) 5)))
-           (row (+ (composer-scroll-line n) (floor rel-y lh)))
-           (clamped (max 0 (min (1- (length lines)) row)))
-           (entry (nth clamped lines))
-           (px (max 0 (- x (ui-x n) 6)))
+           (total (length lines))
+           (vis (min *chat-input-max-lines* total))
+           (first (%composer-first-row n total vis))
+           (rel-y (max 0 (- y (ui-y n) +composer-pad-y+)))
+           ;; Padding belongs to the nearest painted row. A captured drag
+           ;; outside the widget can still extend into the next hidden line.
+           (row (floor rel-y (composer-line-h n)))
+           (limit (if (< y (+ (ui-y n) (ui-h n))) (1- vis) (- total first 1)))
+           (entry (nth (+ first (min limit row)) lines))
+           (px (max 0 (- x (ui-x n) +composer-pad-x+)))
            (idx (if entry (%composer-index-in-line n entry px) 0)))
       (setf (composer-goal-x n) nil)
-      (generix.ui::text-move n idx (or (eq phase :motion) (logbitp 0 mods)))
+      (ui-text-set-caret n idx (or (eq phase :motion) (logbitp 0 mods)))
       (%composer-keep-cursor-visible n)
       (values t (when (eq phase :press) n)))))
 
@@ -3247,7 +3257,7 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (lines (%composer-ensure-wrap n w))
          (total (max 1 (length lines)))
          (vis (min *chat-input-max-lines* total))
-         (sl (max 0 (min (composer-scroll-line n) (max 0 (- total vis)))))
+         (sl (%composer-first-row n total vis))
          (lh (composer-line-h n))
          (focused (eq (ui-focused-node root) n))
          (val (ui-value n))
@@ -3255,8 +3265,8 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
          (anc (generix.ui::text-anchor n))
          (sel-lo (min pos anc))
          (sel-hi (max pos anc))
-         (pad-x 6)
-         (pad-y 5)
+         (pad-x +composer-pad-x+)
+         (pad-y +composer-pad-y+)
          (r (theme-chrome-ramp theme)))
     (canvas-fill-rect c x y w h (theme-well-base theme))
     (if (litho-theme-p theme)
@@ -3283,9 +3293,9 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
                       (let* ((a (max 0 (- sel-lo st)))
                              (b (min (length slice) (- sel-hi st)))
                              (x0 (if (zerop a) 0
-                                     (generix.canvas:measure-text-at-scale (subseq slice 0 a) sfp :font font)))
+                                     (measure-text-at-scale slice sfp :font font :end a)))
                              (x1 (if (zerop b) 0
-                                     (generix.canvas:measure-text-at-scale (subseq slice 0 b) sfp :font font))))
+                                     (measure-text-at-scale slice sfp :font font :end b))))
                         (canvas-fill-rect c (+ x pad-x x0) ly (max 2 (- x1 x0)) (max 12 (- lh 2))
                                           (theme-search-bg theme))))
                     (when (plusp (length slice))
