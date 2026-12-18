@@ -581,11 +581,7 @@ Returns (VALUES ADDRESS RESOLVED-SYMBOL-NAME-OR-NIL)."
            "rom_path" (gbc-rom-path m)
            "rom_crc32" (gbc-rom-crc32 m)
            "rom_crc32_hex" (format nil "$~8,'0X" (gbc-rom-crc32 m))
-           ;; The requested model and :auto choice don't identify what is running.
-           "backend" (typecase m
-                       (sameboy-machine "sameboy")
-                       (mock-gbc-machine "mock")
-                       (t "unknown"))
+           "backend" (string-downcase (symbol-name (gbc-backend m)))
            "model" (string-downcase (symbol-name (gbc-model m)))
            "cgb_mode" (%jbool (cpu-cgb-mode-p cpu))
            "double_speed" (%jbool (cpu-double-speed-p cpu))

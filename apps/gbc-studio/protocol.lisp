@@ -210,6 +210,7 @@
 (libsameboy shim, pure-CL backend, or headless mock) and CHROMA Studio."
   (:generic gbc-close (machine) "Release native resources held by MACHINE.")
   (:generic gbc-open-p (machine) "Return true when MACHINE is active and usable.")
+  (:generic gbc-backend (machine) "Identify the running backend as a keyword, independent of the hardware model.")
   (:generic gbc-load-rom (machine path) "Load a .gb/.gbc cartridge file from PATH.")
   (:generic gbc-load-rom-octets (machine octets &key title) "Load ROM bytes directly.")
   (:generic gbc-load-boot-rom (machine path) "Load an explicit boot ROM binary.")
@@ -266,6 +267,9 @@
    (save-slots   :initform (make-hash-table :test #'equal) :reader %machine-save-slots)
    (save-slot-lru :initform (make-hash-table :test #'equal) :reader %machine-save-slot-lru)
    (save-slot-clock :initform 0 :accessor %machine-save-slot-clock)))
+
+;; An unrecognized implementation should never pass for an emulator.
+(defmethod gbc-backend ((m gbc-machine)) :unknown)
 
 (defparameter *gbc-max-save-slots* 32
   "Maximum number of in-memory save slots retained on a GBC-MACHINE.")
@@ -578,6 +582,7 @@
     m))
 
 (defmethod gbc-open-p ((m mock-gbc-machine)) (%mock-open-p m))
+(defmethod gbc-backend ((m mock-gbc-machine)) :mock)
 (defmethod gbc-close ((m mock-gbc-machine)) (setf (%mock-open-p m) nil) (values))
 
 (defmethod gbc-load-rom ((m mock-gbc-machine) path)

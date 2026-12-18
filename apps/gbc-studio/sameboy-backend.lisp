@@ -730,6 +730,8 @@
 (defmethod gbc-open-p ((m sameboy-machine))
   (not (null (%sameboy-handle m))))
 
+(defmethod gbc-backend ((m sameboy-machine)) :sameboy)
+
 (defmethod gbc-close ((m sameboy-machine))
   (let* ((box (%sameboy-handle-box m))
          (h (car box)))

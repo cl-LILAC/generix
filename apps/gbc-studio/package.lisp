@@ -22,7 +22,7 @@
    #:sameboy-available-p #:*default-boot-rom-dir* #:*gbc-shim-library-path*
 
    ;; Machine lifecycle & state accessors
-   #:gbc-close #:gbc-open-p #:gbc-model #:gbc-rom-path #:gbc-rom-title #:gbc-rom-crc32
+   #:gbc-close #:gbc-open-p #:gbc-backend #:gbc-model #:gbc-rom-path #:gbc-rom-title #:gbc-rom-crc32
    #:gbc-sym-path #:gbc-symbol-table #:gbc-running-p #:gbc-last-stop
    #:gbc-load-rom #:gbc-load-rom-octets #:gbc-reload-rom #:gbc-reset
    #:gbc-load-boot-rom #:gbc-switch-model

@@ -224,9 +224,10 @@
     ;; 1. gbc_status
     (let* ((r (tool-call srv 10 "gbc_status"))
            (p (tool-payload r)))
-      (check "gbc_status returns ROM, model, CPU registers, flags, banks, and PPU state"
+      (check "gbc_status returns ROM, backend, model, CPU registers, flags, banks, and PPU state without SameBoy loaded"
              (and (eq (jget r "result" "isError") :false)
                   (string= (jget p "rom_title") "TOOL-TEST-ROM")
+                  (string= (jget p "backend") "mock")
                   (string= (jget p "model") "cgb-e")
                   (eq (jget p "cgb_mode") t)
                   (= (jget p "cpu" "pc") #x0100)
