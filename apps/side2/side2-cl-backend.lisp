@@ -1064,7 +1064,9 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
     (cond
       ((not (and client (cl-side2:client-connected-p client)))
        (values nil "side2d is not connected"))
-      ((not (eq (side2-prompt-status prompt) :open))
+      ((not (and (side2-daemon-live-p daemon)
+                 (member prompt (side2-daemon-prompts daemon))
+                 (eq (side2-prompt-status prompt) :open)))
        (values nil "prompt is no longer open"))
       ((not (and (integerp option-index)
                  (< -2 option-index (length (side2-prompt-options prompt)))))

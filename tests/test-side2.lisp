@@ -721,6 +721,88 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (zerop (hash-table-count
                        (mc::chat-stream-state-messages (mc::chat-stream-index app))))))))))
 
+(defun peer-prompt-tests ()
+  "Two synthetic daemons deliberately reuse the session, prompt ID and epoch."
+  (let* ((left (cl-side2:make-mock-transport :auto-open-p t))
+         (right (cl-side2:make-mock-transport :auto-open-p t))
+         (a (side2-connect :name "left" :transport left))
+         (b (side2-connect :name "right" :transport right)))
+    (labels ((deliver (tr msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (welcome (tr name id)
+               (deliver tr (cl-side2:jhash
+                            "type" "welcome" "protocol" "side2.v2" "peer_id" name
+                            "epoch" "1" "daemon_id" id
+                            "terminals" (vector (cl-side2:jhash
+                                                 "session_id" "41" "alive" :true "cols" 80 "rows" 24
+                                                 "harness" "codex" "state" "idle")))))
+             (question (tr text)
+               (deliver tr (cl-side2:jhash
+                            "type" "event" "event" "prompt.created"
+                            "payload" (cl-side2:jhash "session_id" "41" "prompt_id" "7"
+                                                       "prompt_epoch" "2" "question" text
+                                                       "options" #("Yes" "No"))))))
+      (unwind-protect
+           (progn
+             (welcome left "left" "301")
+             (welcome right "right" "302")
+             (question left "Left only?")
+             (let* ((app (make-instance 'mc:mission-control-app))
+                    (agents (mc::widget app :agents))
+                    (terminal (mc::widget app :terminal-view))
+                    (bar (mc::widget app :chat-prompt-bar))
+                    (da (endpoint-daemon a))
+                    (db (endpoint-daemon b))
+                    (pa (first (side2-daemon-prompts da))))
+               (flet ((select-right ()
+                        (setf (ui-value agents) (side2-find-agent db 41))
+                        (funcall (ui-action agents) agents)
+                        (setf (mc::term-terminal terminal) (side2-find-terminal db 41))
+                        (mc::refresh-chat-prompt-bar app)))
+                 (select-right)
+                 (check "A peer's approval cannot fill an empty agent card or chat"
+                   (and pa (side2-find-agent db 41) (null (mc::selected-prompt app))
+                        (not (ui-visible-p bar))))
+                 (question right "Right only?")
+                 (select-right)
+                 (let* ((pb (first (side2-daemon-prompts db)))
+                        (button (first (ui-children (second (ui-children bar))))))
+                   (check "Agent card and chat follow the selected daemon despite identical IDs"
+                     (and pb (not (eq pa pb)) (eq pb (mc::selected-prompt app))
+                          (ui-visible-p bar)
+                          (search "@right" (ui-label-text (first (ui-children bar))))
+                          (search "Right only?" (ui-label-text (first (ui-children bar))))))
+                   (setf (mc::term-terminal terminal) (side2-find-terminal da 41))
+                   (cl-side2:mock-transport-clear-sent left)
+                   (cl-side2:mock-transport-clear-sent right)
+                   (funcall (generix.ui::button-on-click button))
+                   (check "A retained chat button cannot answer after a host switch"
+                     (and (null (cl-side2:mock-transport-pop-sent left))
+                          (null (cl-side2:mock-transport-pop-sent right))))
+                   (select-right)
+                   (funcall (generix.ui::button-on-click button))
+                   (let ((reply (cl-side2:mock-transport-pop-sent right)))
+                     (check "Only the selected daemon receives the approval"
+                       (and reply (equal "prompt.answer" (cl-side2:jget (cl-side2:json-parse (cdr reply)) "type"))
+                            (eq :answering (side2-prompt-status pb))
+                            (eq :open (side2-prompt-status pa))
+                            (null (cl-side2:mock-transport-pop-sent left)))))
+                   (deliver right (cl-side2:jhash "type" "prompt.resolved" "prompt_id" "7" "prompt_epoch" "2"))
+                   (mc::refresh-card app)
+                   (check "Resolution cannot redirect the card to a peer"
+                     (null (mc::selected-prompt app)))
+                   (let ((prompts (mc::widget app :prompts)))
+                     (setf (ui-value prompts) pa)
+                     (funcall (ui-action prompts) prompts)
+                     (check "Explicit prompt selection can still choose another host"
+                       (eq pa (mc::selected-prompt app)))))
+                 (mc::close-terminal app)
+                 (mc::close-reviewer app))))
+        (side2-disconnect a)
+        (side2-disconnect b)
+        (dismiss-notification :all)))))
+
 (defun lifecycle-tests ()
   (check "Workbench starts with the shared client"
     (and (eq (side2-active-backend) :cl-side2) (side2-cl-backend-available-p)))
@@ -938,6 +1020,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                 (progn
                   (side2-grid-cabi-tests)
                   (chat-rendering-tests)
+                  (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
                   (committed-edit-tests)

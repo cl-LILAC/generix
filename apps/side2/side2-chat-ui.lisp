@@ -2628,11 +2628,7 @@ Returns the new expanded state (T or NIL)."
 (defun refresh-moshi-chat-prompt-bar (app)
   "Render the action-oriented proximity approval card above the composer when an agent has an open prompt."
   (let* ((bar (widget app :chat-prompt-bar))
-         (node (widget app :terminal-view))
-         (terminal (and node (term-terminal node)))
-         (prompt (and terminal
-                      (find (side2-object-id terminal) (side2-open-prompts)
-                            :key #'side2-prompt-session-id)))
+         (prompt (chat-current-prompt app))
          (key (if prompt (list prompt (side2-prompt-status prompt)) :none)))
     (when bar
       (unless (equal key (chat-prompt-key app))
@@ -2640,8 +2636,7 @@ Returns the new expanded state (T or NIL)."
         (cond
           (prompt
            (let* ((open (eq (side2-prompt-status prompt) :open))
-                  (agent (side2-prompt-agent prompt))
-                  (who (if agent (side2-agent-name agent) "Agent"))
+                  (who (prompt-agent-label prompt))
                   (q-lbl (make-instance 'ui-wrapped-label
                                         :text (display-text
                                                (format nil "APPROVAL · ~A: ~A"
@@ -2656,9 +2651,9 @@ Returns the new expanded state (T or NIL)."
                       (loop for opt in (side2-prompt-options prompt) for idx from 0
                             collect (let ((choice idx))
                                       (ui-btn (format nil "~D ~A" (1+ idx) (display-text opt 28))
-                                              (lambda () (funcall 'answer app prompt choice))
+                                              (lambda () (funcall 'answer app prompt choice t))
                                               :enabled-p open :primary (zerop idx))))
-                      (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1))
+                      (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1 t))
                                     :enabled-p open))))))
              (ui-rebuild-children bar (list q-lbl btn-row))
              (setf (ui-visible-p bar) t)))

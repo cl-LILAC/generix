@@ -126,6 +126,7 @@ opened a prompt gets the prompt toast only."
   ((widgets :initform (make-hash-table) :reader widgets)
    (generation :initform -1 :accessor seen-generation)
    (prompt :initform nil :accessor selected-prompt)
+   (prompt-target :initform nil :accessor prompt-target)
    (card-key :initform :unset :accessor card-key)
    (chips :initform (make-hash-table) :reader chip-table)
    (auto-expanded :initform (make-hash-table) :reader auto-expanded)
@@ -627,12 +628,30 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                                (format nil "rev ~D" (side2-buffer-revision buffer))
                                (if (side2-buffer-dirty-p buffer) "modified" "clean")))))
 
+(defun open-session-prompt (object)
+  "Find the first waiting prompt on this terminal or agent's own daemon."
+  (let ((daemon (and object (side2-object-daemon object))))
+    (when (and daemon (side2-daemon-live-p daemon))
+      (dolist (prompt (side2-daemon-prompts daemon))
+        (when (and (eq daemon (side2-object-daemon prompt))
+                   (= (side2-object-id object) (side2-prompt-session-id prompt))
+                   (side2-prompt-open-p prompt))
+          (return prompt))))))
+
+(defun prompt-agent-label (prompt)
+  "Keep approval ownership visible even when another peer connects after render."
+  (let* ((agent (side2-prompt-agent prompt))
+         (name (if agent (side2-agent-name agent) "Agent"))
+         (endpoint (side2-daemon-endpoint (side2-object-daemon prompt))))
+    (if endpoint
+        (format nil "~A  @~A" (display-text name 24) (display-text (endpoint-name endpoint) 16))
+        name)))
+
 (defun prompt-rows (&optional scope)
   (loop for prompt in (side2-open-prompts)
-        for agent = (side2-prompt-agent prompt)
         when (object-in-scope-p scope prompt)
           collect (list prompt (format nil "prompt #~D" (side2-object-id prompt))
-                        (if agent (side2-agent-name agent) "--")
+                        (prompt-agent-label prompt)
                         (display-text (side2-prompt-question prompt) 44))))
 
 ;;; ---------------------------------------------------------------------------
@@ -2990,16 +3009,16 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
          (root (and input (ui-root-of input))))
     (when root (ui-focus root input))))
 
+(defun chat-current-prompt (app)
+  (let ((node (widget app :terminal-view)))
+    (open-session-prompt (and node (term-terminal node)))))
+
 (defun refresh-chat-prompt-bar (app)
   "Show inline quick-answer buttons inside Chat mode when the active terminal has an open prompt."
   (when (fboundp 'refresh-moshi-chat-prompt-bar)
     (return-from refresh-chat-prompt-bar (funcall 'refresh-moshi-chat-prompt-bar app)))
   (let* ((bar (widget app :chat-prompt-bar))
-         (node (widget app :terminal-view))
-         (terminal (and node (term-terminal node)))
-         (prompt (and terminal
-                      (find (side2-object-id terminal) (side2-open-prompts)
-                            :key #'side2-prompt-session-id)))
+         (prompt (chat-current-prompt app))
          (key (if prompt (list prompt (side2-prompt-status prompt)) :none)))
     (when bar
       (unless (equal key (chat-prompt-key app))
@@ -3010,13 +3029,13 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
              (ui-rebuild-children
               bar
               (append
-               (list (ui-lbl (display-text (format nil "WAITING: ~A" (side2-prompt-question prompt)) 60)))
+               (list (ui-lbl (display-text (format nil "WAITING · ~A: ~A" (prompt-agent-label prompt) (side2-prompt-question prompt)) 60)))
                (loop for opt in (side2-prompt-options prompt) for idx from 0
                      collect (let ((choice idx))
                                (ui-btn (format nil "~D ~A" (1+ idx) (display-text opt 28))
-                                       (lambda () (funcall 'answer app prompt choice))
+                                       (lambda () (funcall 'answer app prompt choice t))
                                        :enabled-p open :primary (zerop idx))))
-               (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1))
+               (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1 t))
                              :enabled-p open))))
              (setf (ui-visible-p bar) t)))
           (t
@@ -4234,12 +4253,22 @@ collapses are theirs to keep."
       (ui-invalidate (widget app :chips) :layout t))))
 
 (defun current-prompt (app)
-  (let ((open (side2-open-prompts)))
-    (if (member (selected-prompt app) open)
-        (selected-prompt app)
-        (setf (selected-prompt app) (first open)))))
+  ;; A target can have no prompt. Never substitute a different session in that case.
+  (let ((target (prompt-target app))
+        (scope (effective-scope app)))
+    (setf (selected-prompt app)
+          (if target
+              (and (object-in-scope-p scope target) (open-session-prompt target))
+              (let ((open (side2-open-prompts)))
+                (if (and (member (selected-prompt app) open)
+                         (object-in-scope-p scope (selected-prompt app)))
+                    (selected-prompt app)
+                    (find-if (lambda (p) (object-in-scope-p scope p)) open)))))))
 
-(defun answer (app prompt index)
+(defun answer (app prompt index &optional chat-p)
+  ;; A retained button can outlive its selection while the view catches up.
+  (unless (eq prompt (if chat-p (chat-current-prompt app) (current-prompt app)))
+    (return-from answer nil))
   (multiple-value-bind (sent problem)
       (if (minusp index)
           (invoke-command 'side2-cancel-prompt prompt)
@@ -4249,9 +4278,16 @@ collapses are theirs to keep."
 
 (defun refresh-card (app)
   (let* ((prompt (current-prompt app))
+         (target (prompt-target app))
+         (scope (effective-scope app))
          (blocked (and (null prompt)
                        (fboundp 'side2-blocked-agents-for-card)
-                       (funcall 'side2-blocked-agents-for-card)))
+                       (loop for agent in (funcall 'side2-blocked-agents-for-card)
+                             when (and (object-in-scope-p scope agent)
+                                       (or (null target)
+                                           (eq agent target)
+                                           (eq (side2-agent-terminal agent) target)))
+                               collect agent)))
          (key (cond (prompt (list prompt (side2-prompt-status prompt)))
                     (blocked (loop for a in blocked
                                    collect (list a (side2-agent-source a) (side2-agent-detail a))))
@@ -4270,7 +4306,7 @@ collapses are theirs to keep."
                                 when object
                                   collect (make-instance 'ui-presentation-chip :object object
                                                          :ptype (present-object object))))
-                   (ui-lbl (format nil "~A asks:" (if agent (side2-agent-name agent) "An agent")))
+                   (ui-lbl (format nil "~A asks:" (prompt-agent-label prompt)))
                    (make-instance 'ui-wrapped-label
                                   :text (display-text (side2-prompt-question prompt) 400)))
              (loop for option in (side2-prompt-options prompt) for index from 0
@@ -4286,7 +4322,9 @@ collapses are theirs to keep."
          ((and blocked (fboundp 'side2-build-blocked-agent-card-widgets))
           (funcall 'side2-build-blocked-agent-card-widgets app blocked))
          (t
-          (list (ui-lbl "No agent is waiting on you.")
+          (list (ui-lbl (cond (target "No open prompt for this session.")
+                              (scope "No open prompt in this view.")
+                              (t "No agent is waiting on you.")))
                 (make-instance 'ui-wrapped-label :text (note app)))))))))
 
 (defun refresh (app)
@@ -4490,7 +4528,8 @@ In compact Master-Detail mode:
                     (side2-terminal object)
                     (side2-agent (side2-agent-terminal object))
                     (side2-pane (side2-pane-terminal object)))))
-    (when terminal (setf (term-choice app) terminal)))
+    (when terminal (setf (term-choice app) terminal))
+    (setf (prompt-target app) (if (typep object 'side2-agent) object terminal)))
   (setf (note app) (nth-value 1 (present-object object)))
   (setf (card-key app) :unset)
   (refresh-card app))
@@ -4502,11 +4541,7 @@ In compact Master-Detail mode:
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
                           :action (lambda (n)
-                                    (let* ((agent (ui-value n))
-                                           (prompt (find (side2-object-id agent) (side2-open-prompts)
-                                                         :key #'side2-prompt-session-id)))
-                                      (when prompt (setf (selected-prompt app) prompt))
-                                      (describe-selection app agent)))))
+                                    (describe-selection app (ui-value n)))))
          (status (ui-col
                   (control app 'ui-table :terminals :headers '("Terminal" "Size" "Status")
                            :action (lambda (n) (describe-selection app (ui-value n))))
@@ -4514,7 +4549,8 @@ In compact Master-Detail mode:
                            :action (lambda (n) (describe-selection app (ui-value n))))))
          (prompts (control app 'ui-table :prompts :headers '("Prompt" "Agent" "Question")
                            :action (lambda (n)
-                                     (setf (selected-prompt app) (ui-value n)
+                                     (setf (prompt-target app) nil
+                                           (selected-prompt app) (ui-value n)
                                            (card-key app) :unset)
                                      (refresh-card app))))
          (tabs (control app 'focusable-tab-view :tabs :weight 1 :min-w 120 :min-h 72
