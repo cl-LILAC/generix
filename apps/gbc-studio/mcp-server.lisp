@@ -581,6 +581,11 @@ Returns (VALUES ADDRESS RESOLVED-SYMBOL-NAME-OR-NIL)."
            "rom_path" (gbc-rom-path m)
            "rom_crc32" (gbc-rom-crc32 m)
            "rom_crc32_hex" (format nil "$~8,'0X" (gbc-rom-crc32 m))
+           ;; The requested model and :auto choice don't identify what is running.
+           "backend" (typecase m
+                       (sameboy-machine "sameboy")
+                       (mock-gbc-machine "mock")
+                       (t "unknown"))
            "model" (string-downcase (symbol-name (gbc-model m)))
            "cgb_mode" (%jbool (cpu-cgb-mode-p cpu))
            "double_speed" (%jbool (cpu-double-speed-p cpu))
@@ -645,7 +650,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
   (let ((base
           (list
            (%jobj "name" "gbc_status"
-          "description" "Get GBC machine status: ROM metadata, hardware model, CPU registers/flags, banks, PPU/interrupt registers, stop event, and CPU usage."
+          "description" "Get GBC machine status: server PID, transport, actual backend, ROM metadata, hardware model, CPU registers/flags, banks, PPU/interrupt registers, stop event, and CPU usage."
           "inputSchema" (%schema-obj (%jobj)))
    (%jobj "name" "gbc_load_rom"
           "description" "Load a .gb/.gbc ROM file, optionally selecting hardware model, boot ROM, and symbol file."

@@ -246,7 +246,21 @@ print('BRIDGE_OK')
                          (= (sb-posix:getpid) (jget st-live "server_pid") (jget st-hl "server_pid"))
                          (string= (jget st-live "mcp_transport") "live-studio")
                          (string= (jget st-hl "mcp_transport") "headless")
-                         (>= (jget st-live "tool_count") 44))))
+                         (>= (jget st-live "tool_count") 44)))
+             (check "gbc_status identifies a mock machine even when the hardware model is CGB"
+                    (and (string= "mock" (jget st-live "backend"))
+                         (string= "mock" (jget st-hl "backend"))
+                         (string= "cgb-e" (jget st-live "model"))))
+             (when (gbc:sameboy-available-p)
+               (let ((emulator (gbc:make-gbc-machine :backend :auto)))
+                 (unwind-protect
+                      (let* ((server (make-instance 'gbc:gbc-mcp-server
+                                                    :machine emulator :transport :headless))
+                             (status (tool-payload (call-tool server 40 "gbc_status"))))
+                        (check "gbc_status reports the resolved SameBoy backend for :auto"
+                               (and (string= "sameboy" (jget status "backend"))
+                                    (string= (jget st-live "model") (jget status "model")))))
+                   (gbc:gbc-close emulator)))))
 
            ;; 3b. MCP gbc_step auto-refreshes Studio revision + cached CPU + auto-feeds rewind ring
            (let ((rev-before (gbc::%studio-state-revision app))
