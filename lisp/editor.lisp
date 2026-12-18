@@ -3040,11 +3040,6 @@ system clipboard and the yank register."
       (otherwise (return-from editor-host-action nil)))
     t))
 
-(defun %keysym-char (ks)
-  "The character a key types: ASCII, Latin-1 or a Unicode keysym. NIL for a function key."
-  (cond ((or (<= #x20 ks #x7E) (<= #xA0 ks #xFF)) (code-char ks))
-        ((<= #x1000100 ks #x110FFFF) (code-char (- ks #x1000000)))))
-
 (defun %selecting-motion (ks clean-mods)
   "The motion that Shift with this key extends the selection by, in Insert mode."
   (when (= 1 (logand clean-mods #x09))
@@ -3084,9 +3079,9 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
           (let ((txt (editor-minibuffer-text core)))
             (when (> (length txt) 0)
               (setf (editor-minibuffer-text core) (subseq txt 0 (1- (length txt)))))))
-         ((and (zerop (logand clean-mods #x0C)) (%keysym-char ks))
+         ((and (zerop (logand clean-mods #x0C)) (keysym-character ks))
           (setf (editor-minibuffer-text core)
-                (concatenate 'string (editor-minibuffer-text core) (string (%keysym-char ks))))))
+                (concatenate 'string (editor-minibuffer-text core) (string (keysym-character ks))))))
        t)
 
       ;; 2) Active prefix chord map (C-c, C-x, g, d, y)
@@ -3172,8 +3167,8 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
                 t))
              (found
               (%dispatch-editor-action core win eng cmd))
-             ((and insert-p (zerop (logand clean-mods #x0C)) (%keysym-char ks))
-              (%insert-char core (%keysym-char ks)))
+             ((and insert-p (zerop (logand clean-mods #x0C)) (keysym-character ks))
+              (%insert-char core (keysym-character ks)))
              (t nil))))))))
 
 ;;; The pointer. A host turns a pixel into a line and an insertion column and

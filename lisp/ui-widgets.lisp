@@ -972,7 +972,7 @@ deep ink in light themes, elevated surface-2 slate in dark themes."
             (when (eq (ui-focused-node root) n)
               (canvas-fill-rect c (+ start px) caret-y 1 caret-h (theme-well-fg theme)))))))))
 (defmethod ui-repeatable-key-p ((n ui-text-input) ks mods)
-  (and (zerop (logand mods #x4c)) (or (<= #x20 ks #x7e) (member ks '(#xff08 #xffff #xff51 #xff53)))))
+  (and (zerop (logand mods #x4c)) (or (keysym-character ks) (member ks '(#xff08 #xffff #xff51 #xff53)))))
 (defun text-index-at-x (n px)
   "Binary-search the character caret index closest to pixel offset PX in O(log L)."
   (let* ((len (length (ui-value n)))
@@ -994,7 +994,8 @@ deep ink in light themes, elevated surface-2 slate in dark themes."
     (values t (when (eq phase :press) n))))
 (defmethod ui-handle-key ((n ui-text-input) kc ks mods state)
   (when (= state 1)
-    (let ((extend (logbitp 0 mods)) (pos (text-cursor n)) (len (length (ui-value n))))
+    (let ((extend (logbitp 0 mods)) (pos (text-cursor n)) (len (length (ui-value n)))
+          (char (and (zerop (logand mods #x4c)) (keysym-character ks))))
       (cond ((and (logbitp 2 mods) (= ks #x61)) (setf (text-anchor n) 0) (text-move n len t))
             ((and (logbitp 2 mods) (= ks #x76))
              (let ((clip (and *input-engine* (backend-clipboard-get (engine-backend *input-engine*)))))
@@ -1007,7 +1008,7 @@ deep ink in light themes, elevated surface-2 slate in dark themes."
              (when (= pos (text-anchor n)) (text-move n (+ pos (if (= ks #xff08) -1 1)) t))
              (text-replace n ""))
             ((= ks #xff0d) (notify-control n))
-            ((and (zerop (logand mods #x4c)) (<= #x20 ks #x7e)) (text-replace n (string (code-char ks))))
+            (char (text-replace n (string char)))
             (t (return-from ui-handle-key nil))) t)))
 
 (defvar *virtualize-threshold* 128

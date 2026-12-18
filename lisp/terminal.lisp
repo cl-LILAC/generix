@@ -484,9 +484,8 @@ Returns T when the terminal changed."
   (+ 1 (if shift 1 0) (if alt 2 0) (if ctrl 4 0)))
 
 (defun %keysym-unicode (ks)
-  (cond ((or (<= #x20 ks #x7E) (<= #xA0 ks #xFF)) ks)
-        ((<= #x1000100 ks #x110FFFF) (- ks #x1000000))
-        (t nil)))
+  (let ((char (keysym-character ks)))
+    (and char (char-code char))))
 
 (defun terminal-encode-key (ks mods &key decckm-p (kitty-flags 0))
   "Encode XKB keysym KS + modifier mask MODS to a VT/xterm/Kitty byte string, or NIL."

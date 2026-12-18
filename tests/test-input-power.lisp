@@ -175,7 +175,30 @@
       (hal-inject-pointer-button backend 272 0 0)
       (pump session))))
 
+(defun direct-keysym-tests ()
+  (run-check "Direct printable keysyms accept Latin-1 and Unicode scalar values"
+    (and (equal '(#\a #\é #\λ #\🌗)
+                (mapcar #'keysym-character '(#x61 #xe9 #x010003bb #x0101f317)))
+         (notany #'keysym-character '(0 8 31 127 159 #xffe1 #x0100d800 #x0100dfff #x01110000))))
+  (let ((input (make-instance 'ui-text-input))
+        (masked (make-instance 'ui-secret-input)))
+    (dolist (widget (list input masked))
+      (dolist (key '(#xe9 #x010003bb #x0100d800))
+        (ui-handle-key widget 0 key 0 +hal-key-pressed+)))
+    (run-check "Plain and masked text fields agree on input while keeping public values separate"
+      (and (string= "éλ" (ui-value input))
+           (string= "••" (ui-value masked))
+           (ui-repeatable-key-p input #xe9 0)
+           (not (ui-repeatable-key-p input #xe9 #x04))
+           (string= "éλ" (ui-take-secret masked))))
+    (setf (ui-value masked) (make-string 128 :initial-element #\a))
+    (ui-handle-key masked 0 #x010003bb 0 +hal-key-pressed+)
+    (run-check "A full masked field consumes the next direct character without overflowing"
+      (= 128 (ui-secret-length masked)))
+    (ui-clear-secret masked)))
+
 (defun session-and-ui-tests (dir)
+  (direct-keysym-tests)
   (run-check "display-backend protocol is 100% compliant on c-hal-backend and framebuffer backend"
     (and (protocol-compliance-report 'display-backend 'c-hal-backend)
          (protocol-compliance-report 'display-backend 'generix.fb-backend:lisp-framebuffer-backend)))
@@ -321,8 +344,33 @@
              (trigger-session-power :lock)
              (run-check "Built-in :lock action engages session lock screen"
                (engine-locked-p eng))
-             (invoke-command 'unlock-session nil)
-             (pump session 2))
+             (flet ((key (sym &optional (mods 0))
+                      (hal-inject-key backend 0 sym mods +hal-key-pressed+)
+                      (hal-inject-key backend 0 sym mods +hal-key-released+)
+                      (pump session 2)))
+               (key #xff0d)
+               (run-check "Return closes the stock lock prompt" (not (engine-locked-p eng)))
+               (unwind-protect
+                    (progn
+                      (setf (setting-value :lock-passphrase) "éλ")
+                      (key #x6c #x44)
+                      (run-check "Super+Ctrl+l engages the lock" (engine-locked-p eng))
+                      (key #xe9)
+                      (key #xff0d)
+                      (run-check "An incomplete passphrase is rejected and cleared"
+                        (and (engine-locked-p eng)
+                             (zerop (length (generix.session::%session-lock-input session)))))
+                      (key #xe9)
+                      (key #x010003bb)
+                      (key #xff8d)
+                      (run-check "The lock accepts direct Latin-1 and Unicode followed by keypad Enter"
+                        (not (engine-locked-p eng)))
+                      (setf (setting-value :lock-passphrase) "")
+                      (key #x4c #x41)
+                      (run-check "Super+Shift+L also engages the lock" (engine-locked-p eng))
+                      (key #xff0d))
+                 (setf (setting-value :lock-passphrase) "")
+                 (when (engine-locked-p eng) (invoke-command 'unlock-session nil)))))
 
            ;; Open Settings Studio via Super+,
            (hal-inject-key backend 0 #x2c #x40 +hal-key-pressed+)
@@ -382,6 +430,8 @@
                  (and (equal power-log '(:reboot))
                       (null (settings-pending-power-action app))
                       (not (ui-visible-p (named-widget :ip-power-confirm-bar root)))))
+               (run-check "The Lock button does not promise an unrelated shortcut"
+                 (string= "Lock Screen" (ui-label-text (named-widget :ip-power-lock root))))
                (click-widget session win root (named-widget :ip-power-lock root))
                (run-check "Clicking Lock Screen executes :LOCK immediately without 2-step wait"
                  (equal power-log '(:lock :reboot))))

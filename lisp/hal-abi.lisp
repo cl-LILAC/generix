@@ -577,6 +577,15 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 (defun event-key-modifiers (sap)      (sb-sys:sap-ref-32 sap 32))
 (defun event-key-state (sap)          (sb-sys:sap-ref-32 sap 36))
 
+(defun keysym-character (ks)
+  "Decode a direct ASCII, Latin-1 or Unicode keysym. Ignore controls,
+function keys and invalid scalar values. Callers decide which modifiers
+consume the event. This does not compose dead keys or run an input method."
+  (cond ((or (<= #x20 ks #x7e) (<= #xa0 ks #xff)) (code-char ks))
+        ((and (<= #x01000100 ks #x0110ffff)
+              (not (<= #x0100d800 ks #x0100dfff)))
+         (code-char (- ks #x01000000)))))
+
 ;; u.pointer_motion at offset 24: dx(24), dy(28), abs_x(32), abs_y(36)
 (defun event-pointer-dx (sap)         (sb-sys:sap-ref-single sap 24))
 (defun event-pointer-dy (sap)         (sb-sys:sap-ref-single sap 28))

@@ -275,6 +275,7 @@
    #:event-frame-seq
    #:event-key-keycode
    #:event-key-keysym
+   #:keysym-character
    #:event-key-modifiers
    #:event-key-state
    #:event-pointer-dx

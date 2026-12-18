@@ -1300,11 +1300,8 @@ true when the request was queued, else NIL and the reason."
 
 (defun keysym-text (keysym)
   "The character KEYSYM types, as a string; empty for a key that types none."
-  (cond ((or (<= #x20 keysym #x7e) (<= #xa0 keysym #xff)) (string (code-char keysym)))
-        ((and (<= #x01000100 keysym #x0110ffff)
-              (not (<= #xd800 (- keysym #x01000000) #xdfff)))
-         (string (code-char (- keysym #x01000000))))
-        (t "")))
+  (let ((char (generix.hal:keysym-character keysym)))
+    (if char (string char) "")))
 
 (defun ghostty-mods (mods)
   "Generix modifier bits (1 shift, 4 ctrl, 8 alt, #x40 super) as Ghostty's."

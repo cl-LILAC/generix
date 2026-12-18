@@ -3232,13 +3232,9 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
            (generix.ui::text-move n (+ pos (if (= ks #xff08) -1 1)) t))
          (generix.ui::text-replace n "")
          t)
-        ;; Printable ASCII / Unicode
-        ((and (zerop (logand mods #x4c))
-              (or (<= #x20 ks #x7e)
-                  (and (>= ks #x01000000) (<= ks #x0110ffff))))
-         (let ((code (if (>= ks #x01000000) (- ks #x01000000) ks)))
-           (setf (composer-goal-x n) nil)
-           (generix.ui::text-replace n (string (code-char code))))
+        ((and (zerop (logand mods #x4c)) (generix.hal:keysym-character ks))
+         (setf (composer-goal-x n) nil)
+         (generix.ui::text-replace n (string (generix.hal:keysym-character ks)))
          t)
         (t nil)))))
 

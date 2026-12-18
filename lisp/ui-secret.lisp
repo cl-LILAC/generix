@@ -70,7 +70,7 @@ This protects normal UI presentations, not code running inside the same Lisp ima
          (ui-clear-secret input) t)
         ;; Don't import clipboard text or let keyboard overflow raise an error.
         ((and (logbitp 2 mods) (= ks #x76)) t)
-        ((and (<= #x20 ks #x7e) (zerop (logand mods #x4c))
+        ((and (keysym-character ks) (zerop (logand mods #x4c))
               (= (text-anchor input) (text-cursor input))
               (= (secret-count input) (length (secret-storage input)))) t)
         (t (call-next-method))))

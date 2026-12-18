@@ -563,7 +563,7 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                          :action (lambda (n) (write-studio-setting app :keyboard-repeat-delay (ui-value n)))))
          (delay-label (make-instance 'ui-label :id :ip-kb-repeat-delay-label :label "250 ms" :min-w 64))
          ;; --- Session & Power ---
-         (lock-btn (studio-button "Lock Screen (Super+L)" :ip-power-lock
+         (lock-btn (studio-button "Lock Screen" :ip-power-lock
                      (lambda ()
                        (%clear-power-action app nil)
                        (multiple-value-bind (ok msg) (%invoke-session-power :lock)

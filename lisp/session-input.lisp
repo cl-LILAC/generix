@@ -1098,7 +1098,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          ((engine-locked-p eng)
           (when (= d +hal-key-pressed+)
             (cond
-              ((= b #xFF0D) ;; Return -> verify passphrase
+              ((or (= b #xFF0D) (= b #xFF8D)) ;; Return or keypad Enter
                (let ((expected (or (setting-value :lock-passphrase) "")))
                  (if (or (zerop (length expected))
                          (string= (%session-lock-input session) expected))
@@ -1115,11 +1115,13 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                (setf (%session-lock-input session) ""
                      (%session-lock-status session) ""
                      (%session-lock-dirty-p session) t))
-              ((and (>= b #x20) (<= b #x7E) (not (logtest c #x44)))
-               (setf (%session-lock-input session)
-                     (concatenate 'string (%session-lock-input session) (string (code-char b)))
-                     (%session-lock-status session) ""
-                     (%session-lock-dirty-p session) t)))))
+              ((not (logtest c #x44))
+               (let ((char (keysym-character b)))
+                 (when char
+                   (setf (%session-lock-input session)
+                         (concatenate 'string (%session-lock-input session) (string char))
+                         (%session-lock-status session) ""
+                         (%session-lock-dirty-p session) t)))))))
          ((and (hud-probe-mode-p hud) (= b #xff1b))
           (when (= d +hal-key-pressed+) (set-inspection-mode session nil)))
          ((and (not (generix.palette:meta-run-window))
