@@ -45,6 +45,8 @@
          (generix.sound:*sound-player-command* nil)
          (lc::*llm-chat-window* nil)
          (hn::*hn-window* nil)
+         (generix.irc::*irc-window* nil)
+         (generix.irc:*profile-path* (merge-pathnames "irc.tsv" dir))
          (sm::*service-manager-window* nil)
          (ep::*epoch-window* nil)
          (ds::*diffusion-window* nil)
@@ -68,6 +70,7 @@
            (check-reveal s "Diffusion Studio" (lambda () (ds:open-diffusion-studio :backend images)))
            (check-reveal s "LLM Studio" (lambda () (lc:open-llm-chat :backend llm)))
            (check-reveal s "Hacker News" (lambda () (hn:open-hacker-news :backend news)))
+           (check-reveal s "IRC" #'generix.irc:open-irc)
            (check-reveal s "Service Manager"
                          (lambda () (sm:open-service-manager :backend services :backend-choice :mock)))
            (check-reveal s "Epoch" (lambda () (ep:open-epoch :backend services))))

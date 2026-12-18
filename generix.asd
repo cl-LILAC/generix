@@ -352,6 +352,18 @@
                  (:file "state")
                  (:file "hacker-news")))))
 
+(asdf:defsystem "generix/irc"
+  :description "Native IRC messaging with verified TLS, channel and direct-message buffers, and offline demo"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/irc"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "client")
+                 (:file "state")
+                 (:file "irc")))))
+
 (asdf:defsystem "generix/llm-chat"
   :description "Native Common Lisp LLM Studio with multi-backend SSE/NDJSON streaming (Avalon/llama.cpp, Ollama, Open WebUI, Mock), live telemetry, vision splicing, sandbox eval, and branchable chats"
   :version "0.1.0"
@@ -423,6 +435,7 @@
                "generix/calendar"
                "generix/handbook"
                "generix/hacker-news"
+               "generix/irc"
                "generix/llm-chat"
                "generix/diffusion-studio"
                "generix/epoch"

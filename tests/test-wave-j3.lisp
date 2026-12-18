@@ -549,7 +549,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
                      (multiple-value-bind (wx wy) (desktop-menu-item-rect state :workbench)
                        (and (equal (sort (list :meta-run :workbench :terminal :layout :workspaces
                                               :theme :reload :quit :files :calendar :docs-examiner
-                                              :hacker-news :llm-chat :diffusion-studio :side2 :nyxt-bridge
+                                              :hacker-news :irc :llm-chat :diffusion-studio :side2 :nyxt-bridge
                                               :displays :lispcalc :lispamp :hardware-rack :epoch
                                               :service-manager :process-inspector :settings) #'string<)
                                    (sort (mapcar #'first icons) #'string<))

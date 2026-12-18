@@ -15,6 +15,12 @@
       (dolist (name '(object-inspector-app document-examiner-app))
         (retire #'app-handle-key (cons (find-class name) (make-list 6 :initial-element (find-class t))))))))
 
+;; The optional IRC module loads after the session and the core apps.
+(define-command open-irc ((object presentation-object)) ()
+  "Open or focus IRC messaging, starting in the offline workshop."
+  (declare (ignore object))
+  (uiop:symbol-call :generix.irc :open-irc))
+
 ;;; Desktop applications refresh their live data on a dirty paint. Rows keep
 ;;; their identity across paints, including the press and release of a button.
 (defclass desktop-ui-app (ui-window-app)

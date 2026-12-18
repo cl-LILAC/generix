@@ -202,7 +202,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
     :ai-quota :nyxt-bridge :browser-desk :gbc-studio :image-viewer
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
-    :hardware-rack :lispcalc :lispamp :hacker-news :agent-bus
+    :hardware-rack :lispcalc :lispamp :hacker-news :irc :agent-bus
     :llm-chat :llm-studio :diffusion-studio :darkroom
     :epoch :service-manager :services
     :layout :workspaces :theme :reload :quit
@@ -339,6 +339,7 @@ names, or a list of those of which the first registered one is used.")
     (:calendar          . :calendar)
     (:handbook          . :docs-examiner)
     (:hacker-news       . :hacker-news)
+    (:irc               . :irc)
     (:diffusion-studio  . :diffusion-studio)
     (:browser-desk      . :nyxt-bridge)
     (:nyxt-bridge       . :nyxt-bridge)
@@ -555,6 +556,7 @@ Returns true when there was something to run."
                            (item :calendar "Calendar & Agenda" :command "OPEN-CALENDAR")
                            (item :handbook "Handbook" :command "OPEN-HANDBOOK")
                            (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
+                           (item :irc "IRC" :command "OPEN-IRC")
                            (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
                            (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
