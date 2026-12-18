@@ -4,7 +4,7 @@
 ;;;;   - Feed tabs (Top, Best, New, Ask, Show, Saved) + live Algolia search (/)
 ;;;;   - Live Lisp filter/boost predicates (*HN-MUTE-DOMAINS*, *HN-BOOST-PREDICATES*)
 ;;;;   - Ranked 2-line story list with orange score badges, boost pills, ★ saved,
-;;;;     read dimming, and +N new comment deltas
+;;;;     read dimming, and +N new comment deltas. Toggle with s for full-width reading.
 ;;;;   - Foldable nested comment tree with color-coded depth bars, [OP] badges,
 ;;;;     collapsed child counts [+N], and tinted code blocks
 ;;;;   - Nyxt handoff (o / O), SilverBullet Notes clipping (c), present-to-agent (a),
@@ -721,6 +721,7 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (search-input :accessor %hn-search-input)
    (boost-btn :accessor %hn-boost-btn)
    (status-label :accessor %hn-status-label)
+   (split :accessor %hn-split)
    (story-scroll :accessor %hn-story-scroll)
    (story-list :accessor %hn-story-list)
    (story-pane-hdr :accessor %hn-story-pane-hdr)
@@ -978,7 +979,16 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
       (hn-app-search app (hn-app-search-query app))
       (hn-app-select-feed app (hn-app-feed app) :force t)))
 
+(defun %hn-set-stories-collapsed (app collapsed)
+  ;; The sash can reopen the pane itself. Keep the split as the only state.
+  (let ((split (%hn-split app)))
+    (unless (eq collapsed (split-collapsed-p split))
+      (setf (split-collapsed-p split) collapsed)
+      (ui-repair-root (ui-app-root app)))))
+
 (defun hn-app-set-focus-pane (app pane)
+  ;; Tab, Left and submitting a search all need a visible target.
+  (when (eq pane :stories) (%hn-set-stories-collapsed app nil))
   (setf (hn-app-focus-pane app) pane)
   (let ((root (ui-app-root app)))
     (when root
@@ -986,6 +996,14 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
   (ui-invalidate (%hn-story-list app))
   (ui-invalidate (%hn-comment-tree app))
   pane)
+
+(defun hn-app-toggle-stories (app)
+  "Toggle the story list in APP, focusing the revealed list or the full-width thread.
+Return true when the list is visible."
+  (let ((show (split-collapsed-p (%hn-split app))))
+    (unless show (%hn-set-stories-collapsed app t))
+    (hn-app-set-focus-pane app (if show :stories :comments))
+    show))
 
 (defun hn-app-toggle-collapse (app)
   "Collapse or expand the currently selected comment subtree."
@@ -1218,7 +1236,12 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                        :id :hn-status :font :mono-small :color-role :well
                        :text "Ready" :weight 1))
          (toolbar (make-instance 'ui-hstack :raised-p t :gap 5 :padding 4
-                    :children (list feed-bar
+                    :children (list (ui-btn "Stories [s]" (lambda () (hn-app-toggle-stories app))
+                                            :id :hn-toggle-stories
+                                            :hint "Show or hide the story list [s]"
+                                            :tooltip "Toggle the story list with s. Click the left sash to reopen it."
+                                            :active-fn (lambda () (not (split-collapsed-p (%hn-split app)))))
+                                    feed-bar
                                     (make-instance 'ui-label :text "/" :font :mono-bold)
                                     search-in
                                     search-btn
@@ -1293,12 +1316,14 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
                                        (make-instance 'ui-hstack :well-p t :padding 4 :gap 4
                                          :children (list comment-pane-hdr))
                                        comment-scroll)))
-         (split (make-instance 'ui-split-pane :orientation :horizontal
+         (split (make-instance 'ui-split-pane :id :hn-split :orientation :horizontal
+                  :collapse-side :first :click-sash-to-reopen-p t
                   :ratio 0.43f0 :preserve-ratio-p t :weight 1
                   :children (list left-pane right-pane)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
                        :children (list toolbar split))))
-    (setf (%hn-feed-bar app) feed-bar
+    (setf (%hn-split app) split
+          (%hn-feed-bar app) feed-bar
           (%hn-search-input app) search-in
           (%hn-boost-btn app) boost-btn
           (%hn-status-label app) status-lbl
@@ -1341,7 +1366,7 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
     ;; Escape exits search box cleanly
     (when (and (= state 1) (= ks #xff1b) (zerop (logand mods #x4c)))
       (when (eq focused (%hn-search-input app))
-        (hn-app-set-focus-pane app :stories)
+        (hn-app-set-focus-pane app (if (split-collapsed-p (%hn-split app)) :comments :stories))
         (return-from win:app-handle-key t)))
     ;; While typing in the search input, let ui-text-input handle keys normally
     (when (typep focused 'ui-text-input)
@@ -1358,6 +1383,11 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
         ;; '/' -> focus search box
         ((= ks #x2f)
          (ui-focus root (%hn-search-input app))
+         (return-from win:app-handle-key t))
+        ;; s -> toggle the story list independently of comment folds
+        ((= ks #x73)
+         (hn-app-toggle-stories app)
+         (ui-play-sound :click)
          (return-from win:app-handle-key t))
         ;; Tab -> toggle focus between stories and comments panes
         ((= ks #xff09)

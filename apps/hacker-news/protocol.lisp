@@ -50,7 +50,7 @@
    #:hn-app-boosted-only-p #:hn-app-search-query #:hn-app-focus-pane
    #:hn-app-select-feed #:hn-app-select-story #:hn-app-search
    #:hn-app-toggle-boosted-only #:hn-app-refresh
-   #:hn-app-toggle-collapse #:hn-app-toggle-collapse-all
+   #:hn-app-toggle-stories #:hn-app-toggle-collapse #:hn-app-toggle-collapse-all
    #:hn-app-jump-top-level #:hn-app-toggle-save
    #:hn-app-open-article #:hn-app-open-thread
    #:hn-app-clip-notes #:hn-app-send-to-agent #:hn-app-inspect

@@ -323,6 +323,99 @@
                  (and (hn::%hn-thread-current-p app) (null (hn:hn-app-comments app)) (null jobs)))))
         (setf (hn:hn-app-backend app) original)))))
 
+(defun stories-pane-tests (s win app)
+  (let* ((root (ui-app-root app))
+         (split (ui-find-node root :hn-split))
+         (button (ui-find-node root :hn-toggle-stories))
+         (tree (ui-find-node root :hn-comment-tree))
+         (story (hn:hn-app-selected-story app))
+         (first-comment (hn:hn-app-selected-comment app))
+         (original (ui-sash-position split))
+         (position (- original 40)))
+    (flet ((key (sym &optional (mods 0))
+             (app-handle-key app win (session-engine s) 0 sym mods 1))
+           (click (node)
+             (let* ((entry (window-entry win))
+                    (x (+ (surface-entry-x entry) (ui-draw-x node root) 3))
+                    (y (+ (surface-entry-y entry) (ui-draw-y node root) 3)))
+               (app-pointer-button app win (session-engine s) x y 272 1 0)
+               (app-pointer-button app win (session-engine s) x y 272 0 0)
+               (pump s 2))))
+      (setf (ui-sash-position split) position)
+      (pump s 2)
+      (let ((width (ui-w tree)))
+        (key #x73 4)
+        (check "Stories starts visible and Ctrl+s leaves the layout alone"
+          (and (not (split-collapsed-p split)) (funcall (ui-button-active-fn button))))
+        (key #x73)
+        (pump s 2)
+        (check "s hides Stories, focuses comments and rewraps the thread across the freed width"
+          (and (split-collapsed-p split) (not (funcall (ui-button-active-fn button)))
+               (null (ui-find-node root :hn-story-list :active-only t))
+               (eq :comments (hn:hn-app-focus-pane app)) (eq tree (ui-focused-node root))
+               (= (+ width position) (ui-w tree) (hn::ctree-cached-width tree))
+               (eq story (hn:hn-app-selected-story app))
+               (eq first-comment (hn:hn-app-selected-comment app))))
+        (when (uiop:getenvp "GENERIX_HN_CAPTURE")
+          (capture s "build/hacker-news-collapsed.png"))
+        (key #x6a) ; j
+        (let ((reply (hn:hn-app-selected-comment app)))
+          (click split)
+          (check "Clicking the left sash restores the custom split and keeps the selected reply"
+            (and (not (eq reply first-comment)) (eq reply (hn:hn-app-selected-comment app))
+                 (eq story (hn:hn-app-selected-story app))
+                 (funcall (ui-button-active-fn button))
+                 (= position (ui-sash-position split) (ui-w (first (ui-active-children split))))
+                 (= width (ui-w tree) (hn::ctree-cached-width tree)))))
+        (key #x6b) ; k
+        (click button)
+        (key #x2f) ; /
+        (key #x73)
+        (check "Typing s in search leaves the toolbar's collapsed state intact"
+          (and (split-collapsed-p split) (string= "s" (ui-value (hn::%hn-search-input app)))))
+        (setf (ui-value (hn::%hn-search-input app)) "")
+        (key #xff1b)
+        (check "Esc from search returns to the visible thread"
+          (and (split-collapsed-p split) (eq tree (ui-focused-node root))))
+        (click button)
+        (check "The toolbar restores the list and story navigation"
+          (and (not (split-collapsed-p split)) (eq :stories (hn:hn-app-focus-pane app))
+               (eq (hn::%hn-story-list app) (ui-focused-node root))))
+        (dolist (sym '(#x73 #x68 #xff51 #xff09))
+          (key #x73)
+          (key sym)
+          (check (format nil "Key ~X restores visible story focus from full width" sym)
+            (and (not (split-collapsed-p split))
+                 (eq (hn::%hn-story-list app) (ui-focused-node root)))))
+        (setf (ui-sash-position split) original)
+        (pump s 2)))))
+
+(defun check-reader-allocation (s win app)
+  (let* ((root (ui-app-root app))
+         (entry (window-entry win))
+         (canvas (generix.canvas:make-rgba-canvas (surface-entry-width entry) (surface-entry-height entry)))
+         (theme (generix.theme:active-theme)))
+    (unwind-protect
+         (dolist (mode '(:expanded :collapsed))
+           (when (eq mode :collapsed) (hn:hn-app-toggle-stories app))
+           (pump s 12)
+           (dotimes (i 60) (session-step s :timeout-ms 0))
+           (dotimes (i 8) (ui-render root canvas theme root))
+           (sb-ext:gc :full t)
+           (let ((paints (ui-paint-count root)) (before (settled-heap-bytes)))
+             (dotimes (i 4096) (session-step s :timeout-ms 0))
+             (let ((bytes (- (settled-heap-bytes) before)))
+               (check (format nil "~A reader, 4096 idle steps, ~D B and no repaints" mode bytes)
+                 (and (zerop bytes) (= paints (ui-paint-count root))))))
+           (let ((before (settled-heap-bytes)))
+             (dotimes (i 128) (ui-render root canvas theme root))
+             (let ((bytes (- (settled-heap-bytes) before)))
+               (check (format nil "~A reader, 128 steady renders, ~D B" mode bytes)
+                 (zerop bytes)))))
+      (generix.canvas:destroy-rgba-canvas canvas))
+    (hn:hn-app-toggle-stories app)
+    (pump s 2)))
+
 (defun compositor-tests (s dir)
   (let* ((opened-urls nil)
          (opened-notes nil)
@@ -359,6 +452,7 @@
       ;; Capture demo screenshot while the rich top story & nested thread are displayed!
       (when (uiop:getenvp "GENERIX_HN_CAPTURE")
         (capture s "build/hacker-news-demo.png"))
+      (stories-pane-tests s win app)
 
       ;; 2. Comment tree folding (Tab -> comments, z fold/unfold, Z fold/unfold all, n/p top-level jump)
       (app-handle-key app win eng 0 #xff09 0 1) ; Tab -> focus comments
@@ -508,17 +602,7 @@
 
       ;; 7. Strict 0 B idle allocation gate across 4,096 idle session-step calls
       (generix.notifications:dismiss-notification :all)
-      (sb-ext:gc :full t)
-      (pump s 12)
-      (dotimes (i 60) (session-step s :timeout-ms 0))
-      (let* ((root (ui-app-root app))
-             (paints-before (ui-paint-count root))
-             (bytes-before (sb-ext:get-bytes-consed)))
-        (dotimes (i 4096) (session-step s :timeout-ms 0))
-        (let ((bytes (- (sb-ext:get-bytes-consed) bytes-before)))
-          (format t "~&4096 idle session-step calls allocated ~D B~%" bytes)
-          (check "4096 idle session-step calls allocate 0 B with 0 repaints"
-            (and (zerop bytes) (= paints-before (ui-paint-count root))))))
+      (check-reader-allocation s win app)
 
       ;; Splicing uses the displayed object even when the app supplied its
       ;; own backend. Exercise both pointer handlers and the real REPL field.
