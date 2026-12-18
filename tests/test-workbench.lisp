@@ -865,10 +865,26 @@
                (uiop:string-prefix-p "Conflict" (sync-label))))
         (setf *now* (+ start 2000000)) (pump 4)
         (check "A conflict is never retried on a timer" (and (= 8 (publishes)) (not (wb::notes-busy-p *app*))))
+        (wb::save-document *app* (note-buffer))
+        (wb::save-document *app* (note-buffer) :force t)
+        (ed::%execute-ex-command (note-view) nil nil "w")
         (click (find-id :sync-now)) (wait-for-notes)
-        (check "[SYNC NOW] settles the conflict in favour of this copy"
+        (check "Save, :w and SYNC NOW never settle a conflict"
+          (and (= 8 (publishes)) (equal "# Plan C" (sw-content "plan")) (dirty)
+               (showing-p :resolve-note) (equal "REVIEW REMOTE" (ui-label-text (find-id :resolve-note)))))
+        (click (find-id :resolve-note)) (wait-for-notes)
+        (check "Review opens a detached remote snapshot and preserves our draft"
+          (and (eq (mode) :code) (null (ed:buffer-pathname (buffer))) (= 8 (publishes))
+               (equal "# Plan C" (ed:buffer-text (buffer)))
+               (equal "g# Plan B" (ed:buffer-text (note-buffer))) (dirty)))
+        (rail :notes)
+        (check "Keep Mine is an explicit choice on the reviewed note"
+          (and (showing-p :resolve-note) (equal "KEEP MINE" (ui-label-text (find-id :resolve-note)))))
+        (click (find-id :resolve-note)) (wait-for-notes)
+        (check "Keep Mine publishes the current note against the reviewed revision"
           (and (= 9 (publishes)) (equal "g# Plan B" (sw-content "plan")) (equal "Synced" (sync-label))
-               (not (dirty))))
+               (equal '(:publish "plan" "8") (find :publish *sw-calls* :key #'first))
+               (not (showing-p :resolve-note)) (not (dirty))))
         ;; New Note.
         (let ((notes (length *sw-notes*)) (rows (length (ui-rows (find-id :note-pages)))))
           (click (find-id :new-note)) (pump)

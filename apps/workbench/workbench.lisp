@@ -3003,7 +3003,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
-                                  :hint "Send unsynced notes now and read the Switchyard list again"))
+                                  :hint "Send edits without conflicts and read the Switchyard list again"))
                      (bar :docs (control app 'ui-button :tour :label "Guided Tour" :hint "Guided Tour lessons"
                                    :active-fn (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
                                    :on-click (lambda () (toggle-tour app)))

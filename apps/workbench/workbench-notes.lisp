@@ -156,6 +156,10 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
    (failures :initform 0 :accessor entry-failures)
    (retry-ms :initform nil :accessor entry-retry-ms)
    (conflict :initform nil :accessor entry-conflict-p)
+   ;; Only an explicit review can authorize replacing this exact revision.
+   ;; Closing or replaying the notebook always requires another review.
+   (reviewing :initform nil :accessor entry-reviewing-p)
+   (reviewed-revision :initform nil :accessor entry-reviewed-revision)
    (fetching :initform nil :accessor entry-fetching-p)
    (wanted :initform nil :accessor entry-wanted-p)
    (last-touch :initform 0 :accessor entry-last-touch)))
@@ -586,6 +590,25 @@ the folder tree, or the flat list of matches while a filter is typed."
     (:reading (values nil :accent))
     (:offline (values nil :warn))))
 
+(defun current-note-entry (app)
+  (let ((view (widget app :note-view)) (state (notes-model app)))
+    (when (and state view (slot-boundp view 'buffer))
+      (find (code-buffer view) (open-entries state) :key #'entry-buffer))))
+
+(defun update-note-resolution (app)
+  (let ((button (widget app :resolve-note)))
+    (when button
+      (let* ((entry (current-note-entry app))
+             (visible (and entry (entry-conflict-p entry)
+                           (not (entry-reviewing-p entry)) (not (entry-sending entry)))))
+        (when visible
+          (setf (ui-label-text button)
+                (cond ((null (page-id (entry-page entry))) "RETRY CREATE")
+                      ((entry-reviewed-revision entry) "KEEP MINE")
+                      (t "REVIEW REMOTE"))))
+        (unless (eq visible (ui-visible-p button))
+          (setf (ui-visible-p button) visible))))))
+
 (defun update-note-status (app &optional now)
   "Rewrite the header's sync label only when what it says has changed."
   (let ((state (notes-model app)))
@@ -603,12 +626,13 @@ the folder tree, or the flat list of matches while a filter is typed."
               (ui-label-text (widget app :note-status))
               (ecase kind
                 (:syncing "Syncing…")
-                (:conflict "Conflict — SYNC NOW keeps your copy")
+                (:conflict "Conflict — review the marked note")
                 (:queued (if (= detail 1) "Offline — queued" (format nil "Offline — ~D queued" detail)))
                 (:edited (format nil "Edited — auto-sync in ~Ds" detail))
                 (:reading "Reading Switchyard…")
                 (:offline "Offline — local pages only")
                 (:synced "Synced")))
+        (update-note-resolution app)
         (ui-invalidate (widget app :note-pages))))))
 
 (defun note-heading (text fallback)
@@ -688,22 +712,24 @@ the folder tree, or the flat list of matches while a filter is typed."
     (when (and entry (/= (entry-seen entry) (ed:buffer-revision buffer)))
       (note-edited app entry))))
 
-(defun publish-entry (app entry &key force)
+(defun publish-entry (app entry &key (revision (entry-revision entry)))
   (let* ((buffer (entry-buffer entry)) (text (ed:buffer-text buffer)))
+    (when (and (page-id (entry-page entry)) (not (and (stringp revision) (plusp (length revision)))))
+      (error "Cannot replace a Switchyard note without an expected revision."))
     (setf (entry-sending entry) (ed:buffer-revision buffer) (entry-sent-text entry) text
           (entry-pending-first-ms entry) nil (entry-retry-ms entry) nil)
     (unless (page-id (entry-page entry)) (journal-entry app entry))
     (enqueue-note-job app :publish
                       (list :id (page-id (entry-page entry))
-                            :revision (unless force (entry-revision entry))
+                            :revision revision
                             :title (note-heading text (page-title (entry-page entry))) :content text)
                       :entry entry :urgent t)))
 
 (defun sync-entry-now (app entry)
-  "Send ENTRY at once if it has unsent edits. A conflict is settled in favour of this copy."
+  "Send ordinary edits only. Conflicts need a decision on that particular note."
   (unless (= (ed:buffer-revision (entry-buffer entry)) (entry-seen entry)) (note-edited app entry))
-  (when (and (entry-first-dirty-ms entry) (not (entry-sending entry)))
-    (publish-entry app entry :force (entry-conflict-p entry))
+  (when (and (entry-first-dirty-ms entry) (not (entry-sending entry)) (not (entry-conflict-p entry)))
+    (publish-entry app entry)
     t))
 
 (defun refresh-notes (app)
@@ -730,6 +756,30 @@ the folder tree, or the flat list of matches while a filter is typed."
              (let ((job (find entry (note-queue state) :key #'note-job-entry)))
                (when job (setf (note-queue state) (cons job (remove job (note-queue state)))))))))))
 
+(defun resolve-current-note (app)
+  "Review the displayed note in a detached Editor buffer before replacing it.
+An interrupted create, which has no ID to compare, needs an explicit retry."
+  (let ((entry (current-note-entry app)))
+    (when (and entry (entry-conflict-p entry) (not (entry-sending entry)) (not (entry-reviewing-p entry)))
+      (cond ((or (entry-reviewed-revision entry) (not (page-id (entry-page entry))))
+             (publish-entry app entry :revision (entry-reviewed-revision entry))
+             (status app "Sending this note to Switchyard"))
+            (t
+             (setf (entry-reviewing-p entry) t)
+             (fetch-entry app entry :urgent t)
+             (status app "Reading the remote copy for review")))
+      (update-note-resolution app))))
+
+(defun show-note-review (app entry text revision)
+  ;; A late reply must never change the user's newly selected page or mode.
+  (when (and (entry-conflict-p entry) (eq entry (current-note-entry app))
+             (eq :notes (workbench-mode app)))
+    (select-buffer app (ed:make-editor-buffer
+                        :name (format nil "Remote · ~A · ~A" (page-title (entry-page entry)) revision)
+                        :text text :syntax :markdown))
+    (setf (entry-reviewed-revision entry) revision)
+    (status app "Remote snapshot. Return to Notes to merge your edits. KEEP MINE replaces this revision.")))
+
 (defmethod note-buffer-p ((app workbench-app) buffer)
   (gethash buffer (note-buffers (notes-model app))))
 (defun existing-note-buffer (app page)
@@ -745,6 +795,7 @@ the folder tree, or the flat list of matches while a filter is typed."
             (ui-visible-p (widget app :follow-link)) t
             (ui-visible-p view) t))
     (unless (eq local (ui-visible-p copy)) (setf (ui-visible-p copy) local))
+    (update-note-resolution app)
     (setf (ui-label-text (widget app :note-title))
           (format nil "~A   ·   ~A" (page-title page)
                   (if local (format nil "~A.md" (page-id page)) "Switchyard note"))
@@ -896,6 +947,7 @@ the folder tree, or the flat list of matches while a filter is typed."
   (some (lambda (word) (search word text :test #'char-equal)) '("modified elsewhere" "conflict" "revision" "stale")))
 
 (defun finish-publish (app state entry outcome value)
+  (setf (entry-reviewed-revision entry) nil)
   (let ((sent (shiftf (entry-sending entry) nil)) (text (shiftf (entry-sent-text entry) nil))
         (first-pending (shiftf (entry-pending-first-ms entry) nil))
         (buffer (entry-buffer entry)) (page (entry-page entry)) (now (funcall *notes-clock-fn*)))
@@ -943,8 +995,11 @@ the folder tree, or the flat list of matches while a filter is typed."
         (:read
          (setf (entry-fetching-p entry) nil)
          (cond (ok (setf (notes-offline-p state) nil)
-                   (accept-note-content app entry value revision))
+                   (if (shiftf (entry-reviewing-p entry) nil)
+                       (show-note-review app entry value revision)
+                       (accept-note-content app entry value revision)))
                (t
+                (setf (entry-reviewing-p entry) nil)
                 ;; Do not spend a timeout on every other note that was queued to be read ahead.
                 (sb-thread:with-mutex ((note-lock state))
                   (setf (note-queue state)
@@ -978,6 +1033,7 @@ the folder tree, or the flat list of matches while a filter is typed."
               (if (eq :ok (car data))
                   (progn (setf (local-pages state) (cdr data)) (update-note-rows app))
                   (note-problem app (cdr data))))))
+      (update-note-resolution app)
       (update-note-status app))
     (dolist (entry (open-entries state))
       (unless (= (ed:buffer-revision (entry-buffer entry)) (entry-seen entry)) (note-edited app entry))
@@ -1001,8 +1057,9 @@ the folder tree, or the flat list of matches while a filter is typed."
           (sync-badge-face :synced))
     (setf (ui-label-text (widget app :note-title)) "Notebook"
           (ui-label-text (widget app :note-status)) "Synced")
-    (dolist (id '(:note-view :follow-link :publish-note))
-      (when (ui-visible-p (widget app id)) (setf (ui-visible-p (widget app id)) nil)))
+    (dolist (id '(:note-view :follow-link :publish-note :resolve-note))
+      (let ((node (widget app id)))
+        (when (and node (ui-visible-p node)) (setf (ui-visible-p node) nil))))
     (unless (ui-visible-p (widget app :note-hint)) (setf (ui-visible-p (widget app :note-hint)) t))))
 
 (defun drain-closing-publishes (app state)
@@ -1063,7 +1120,10 @@ the folder tree, or the flat list of matches while a filter is typed."
           (t
            ;; Ctrl+S on a Switchyard note sends it now instead of waiting for the timer.
            (let ((entry (find buffer (open-entries state) :key #'entry-buffer)))
-             (status app (if (and entry (sync-entry-now app entry)) "Syncing to Switchyard" "Already synced"))
+             (status app (cond ((and entry (sync-entry-now app entry)) "Syncing to Switchyard")
+                               ((and entry (entry-sending entry)) "Sync in progress")
+                               ((and entry (entry-conflict-p entry)) "Conflict. Review this note before replacing it.")
+                               (t "Already synced")))
              (update-note-status app)
              nil)))))
 
@@ -1151,6 +1211,9 @@ the folder tree, or the flat list of matches while a filter is typed."
                                 (control app 'ui-button :follow-link :label "FOLLOW LINK" :visible-p nil
                                          :hint "Alt+. · open the [[page]] under the cursor"
                                          :on-click (lambda () (follow-note-link app)))
+                                (control app 'ui-button :resolve-note :label "REVIEW REMOTE" :visible-p nil
+                                         :hint "Review the remote copy in Editor. Keep Mine replaces that revision. Retry Create may duplicate a draft."
+                                         :on-click (lambda () (resolve-current-note app)))
                                 (control app 'ui-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
                                          :hint "Publish this local page as a new Switchyard note"
                                          :on-click (lambda () (publish-note app))))
