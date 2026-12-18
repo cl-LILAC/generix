@@ -496,9 +496,17 @@
              (and target (eq :side2 (agent-target-harness target)) (eq :working (agent-target-state target))
                   (equal "claude #3" (agent-target-name target)) (eq agent (agent-target-source target))
                   (equal "Editing lisp/session.lisp" (agent-target-detail target))))
-      (check "Without a daemon the Side2 transport reports why nothing was pasted"
+      (check "An agent with no terminal cannot receive a paste"
              (let ((record (present-to-agent 'car :target target :notify nil)))
-               (and (eq :failed (dispatch-status record)) (has (dispatch-detail record) "not connected"))))
+               (and (eq :failed (dispatch-status record))
+                    (equal "No terminal for this agent" (dispatch-detail record)))))
+      ;; Reach the transport's connection check with an interned, live terminal.
+      (let ((terminal (side2::%ensure-terminal daemon 3)))
+        (check "Without a daemon the Side2 transport reports why nothing was pasted"
+               (let ((record (present-to-agent 'car :target target :notify nil)))
+                 (and (eq terminal (side2:side2-agent-terminal agent))
+                      (eq :failed (dispatch-status record))
+                      (equal "side2d is not connected" (dispatch-detail record))))))
       (sync-side2-agents (list agent) (list prompt))
       (let ((item (first (list-pending-attention))))
         (check "An open Side2 prompt becomes a question with one action per option"
