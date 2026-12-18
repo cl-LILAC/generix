@@ -17,7 +17,7 @@
   "Find the installed JSON edition or a sibling generix-handbook checkout.
 GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
   (let* ((override (or (uiop:getenvp "GENERIX_HANDBOOK_DIR")
-                       (uiop:getenvp "HANDBOOK_DIR")))
+                       (unless (generix.world:packaged-p) (uiop:getenvp "HANDBOOK_DIR"))))
          (root (if override
                    (uiop:ensure-directory-pathname (sb-ext:parse-native-namestring override))
                    (desktop-root))))
@@ -62,9 +62,10 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
   (strings-field ref "chords"))
 
 (defun validate-chapter (page)
-  (dolist (key '("id" "volume" "title" "label" "precis" "verified" "status"))
+  (dolist (key '("id" "volume" "title" "label" "precis" "status"))
     (string-field page key))
-  (when (json-field page "group") (string-field page "group"))
+  (dolist (key '("group" "verified" "verification"))
+    (when (json-field page key) (string-field page key)))
   (strings-field page "examples")
   (strings-field page "covers")
   (loop for block across (json-records page "figures") do
@@ -107,8 +108,17 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
         (error "Invalid chapter index for ~A" (item-id page))))
     (loop for file across files do (string-field file "name") (string-field file "text"))
     (map nil #'validate-reference keys)
-    (make-edition :pages pages :volumes volumes :shortcuts keys :files files :path path
+    (make-edition :pages pages :volumes volumes :shortcuts keys :files files :path (truename path)
                   :revision (string-field (json-field data "repos") "generix"))))
+
+(defun review-warning (page)
+  ;; Verification compares the author's evidence to the exported snapshot.
+  ;; Even a current edition cannot tell which forms have been redefined live.
+  (let ((checked (json-field page "verified")))
+    (cond ((or (null checked) (equal "unverified" (json-field page "verification")))
+           "Needs review. This chapter has no recorded verification.")
+          ((not (equal "current" (json-field page "verification")))
+           (format nil "Needs review. The snapshot differs from the last check (~A)." checked)))))
 
 (defun find-page (book id)
   (when book (find id (edition-pages book) :test #'equal :key #'item-id)))
@@ -170,9 +180,8 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
 (defun chapter-match (page query keys)
   "Return a title or the first matching passage, including hidden depths."
   (let* ((terms (uiop:split-string query :separator '(#\Space #\Tab)))
-         (title (format nil "~A ~A ~A ~A ~{~A~^ ~}" (item-id page) (item-label page)
-                        (json-field page "title") (json-field page "precis")
-                        (coerce (strings-field page "covers") 'list))))
+         (title (format nil "~A ~A ~A ~A" (item-id page) (item-label page)
+                        (json-field page "title") (json-field page "precis"))))
     (or (when (matches-all-p terms title) :title)
         (loop for line across (chapter-lines page)
               when (matches-all-p
@@ -181,4 +190,8 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
                               (write-string (part-text part keys) out)
                               (unless (stringp part)
                                 (format out " ~A ~A " (item-target part) (item-label part))))))
-                return line))))
+                return line)
+        ;; A declaration can support a chapter without appearing in its text.
+        ;; Prefer the actual passage for a search from Inspector.
+        (when (some (lambda (ref) (matches-all-p terms ref)) (strings-field page "covers"))
+          :title))))

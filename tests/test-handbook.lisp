@@ -71,11 +71,24 @@
       (run-check "The fixture installs in place" (hb:reload-handbook app fixture))
       (pump s)
       (run-check "User sees the task without the deeper sections"
-        (and (equal "start" (where)) (node 2) (not (node 7)) (not (node 9))))
+        (and (equal "start" (where)) (node 2) (not (node 7)) (not (node 9))
+             (not (node :reader-review))))
+      (run-check "A new chapter with no verification remains readable and flagged"
+        (let ((page (hb::find-page (hb::read-edition fixture) "start")))
+          (setf (gethash "verified" page) nil (gethash "verification" page) "unverified")
+          (hb::validate-chapter page)
+          (search "no recorded verification" (hb::review-warning page))))
       (run-check "Press a real inline link to a hidden Lisp heading"
         (and (press-ref (node 2)) (equal "next" (where)) (= 1 (hb::depth-of panel))
              (node 12) (node 13) (not (node 14))))
       (pump s)
+      (run-check "Following a deep link still shows the changed-source warning"
+        (and (node :reader-review) (search "Needs review" (ui-label-text (node :reader-status)))
+             (search "old snapshot" (ui-label-text (node :reader-status)))))
+      (run-check "Search prefers a matching passage to metadata and keeps declaration-only results"
+        (let ((page (hb::find-page (hb::book panel) "next")))
+          (and (= 13 (hb::line-number-of (hb::chapter-match page "needle" nil)))
+               (eq :title (hb::chapter-match page "coverage-only" nil)))))
       (run-check "Both history keys restore the destination and depth"
         (and (key #xff51 8) (equal "start" (where)) (zerop (hb::depth-of panel))
              (key #xff53 8) (equal "next" (where)) (= 1 (hb::depth-of panel))))
@@ -125,7 +138,13 @@
                         (not (member "Super+Space" (gethash "open-meta-run" (hb::live-keys panel)) :test #'equal))
                         (search "edition" (aref (hb::passage-parts row) 2))
                         (press-ref row) (node :reader-source)))))
-          (bind-key :global-wm #x40 #x20 (car binding) (cdr binding))))
+          (bind-key :global-wm #x40 #x20 (car binding) (cdr binding)))
+        (let ((ref (where)))
+          (run-check "Reload stays on this command with a new reference and the restored binding"
+            (and (hb:reload-handbook app fixture)
+                 (eq :reference (hb::place-kind (hb::current panel)))
+                 (not (eq ref (where))) (equal "open-meta-run" (hb::item-target (where)))
+                 (equal stock (gethash "open-meta-run" (hb::live-keys panel)))))))
       (let ((book (hb::book panel)) (place (hb::current panel)))
         (with-open-file (out bad :direction :output :if-does-not-exist :create)
           (write-string "{\"schema\":\"wrong\",\"pages\":[]}" out))
@@ -185,6 +204,8 @@
   (let* ((panel (hb::app-panel (w:native-window-app win)))
          (book (hb:reload-handbook panel path)))
     (assert book)
+    (hb::visit panel :chapter (hb::item-id (aref (hb::edition-pages book) 0)) :depth 0)
+    (setf (ui-value (ui-find-node panel :reader-query)) "")
     (capture s "reader")
     (idle-check s win)
     (run-check "Every chapter lays out at full depth with links to valid sections"

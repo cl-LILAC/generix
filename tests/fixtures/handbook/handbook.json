@@ -6,7 +6,7 @@
   "shortcuts":[{"kind":"key","target":"open-meta-run","label":"open-meta-run","chords":["Super+Space"],"doc":"Open Meta-Run."}],
   "pages":[
     {"id":"start","title":"A question","label":"Start","group":"Test","precis":"Start here",
-     "volume":"test","verified":"fixture","status":"draft","examples":["example.lisp"],"figures":[],
+     "volume":"test","verified":"fixture","verification":"current","status":"draft","examples":["example.lisp"],"figures":[],
      "lines":[
        {"kind":"heading","line":1,"layer":"user","parts":["# A question"]},
        {"kind":"text","line":2,"layer":"user","parts":["Follow ",{"kind":"link","target":"next#second","label":"this link"},"."]},
@@ -19,7 +19,8 @@
        {"kind":"text","line":9,"layer":"designer","parts":["A private session owns the registry."]}
      ]},
     {"id":"next","title":"Next page","label":"Next","group":"Test","precis":"A different chapter",
-     "volume":"test","verified":"fixture","status":"draft","examples":[],"figures":[],
+     "volume":"test","verified":"old snapshot","verification":"changed","status":"draft","examples":[],"figures":[],
+     "covers":["sym:needle","cmd:coverage-only"],
      "lines":[
        {"kind":"heading","line":11,"layer":"user","parts":["# Next page"]},
        {"kind":"heading","line":12,"layer":"hacker","parts":["## The next step ",{"kind":"anchor","target":"second","label":""}]},

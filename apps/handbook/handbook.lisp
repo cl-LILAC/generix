@@ -185,6 +185,8 @@
          (items nil) (block nil) (start nil))
     (flet ((emit (node) (push node items)))
       (emit (paragraph (page-context book page) :style :section))
+      (let ((warning (review-warning page)))
+        (when warning (emit (paragraph warning :style :warning :id :reader-review))))
       (loop for line across (chapter-lines page) when (<= (line-depth line) depth) do
         (let ((kind (item-kind line)) (id (line-number-of line)))
           (cond
@@ -217,8 +219,8 @@
           (let ((name file))
             (emit (ui-btn name (lambda () (visit reader :example name)))))))
       (emit (make-instance 'ui-divider))
-      (emit (paragraph (format nil "~A    ·    Checked ~A" (string-capitalize (json-field page "status"))
-                               (json-field page "verified")) :style :caption))
+      (emit (paragraph (format nil "~A    ·    ~A" (string-capitalize (json-field page "status"))
+                               (or (review-warning page) (json-field page "verified"))) :style :caption))
       (when (< (1+ index) (length pages))
         (let ((next (aref pages (1+ index))))
           (emit (ui-btn (format nil "Next    /    ~A" (item-label next))
@@ -408,6 +410,7 @@
                       finally (return (and id (ui-find-node article id)))))
               (place-offset place)))
     (cond ((load-problem reader) (message reader (load-problem reader) :warn))
+          ((and chapter (review-warning chapter)) (message reader (review-warning chapter) :warn))
           (chapter (message reader (format nil "~A    ·    ~A    ·    ~A"
                                            (volume-label (book reader) chapter)
                                            (string-capitalize (json-field chapter "status"))
@@ -415,6 +418,22 @@
           (t (message reader "Ctrl+F  Find    ·    Alt+Left  Back    ·    Page Up / Down  Read" :muted)))
     (focus-pane reader)
     (ui-invalidate reader :layout t)))
+
+(defun resume-place (reader old)
+  ;; Retain identity, never a reference object or a source line from an old
+  ;; edition. In particular, Reload on a shortcut should update both columns.
+  (when old
+    (let ((value (place-value old)) (book (book reader)))
+      (case (place-kind old)
+        ((:keys :search :guide) old)
+        (:chapter (when (find-page book value) old))
+        (:example (when (find value (edition-files book) :test #'equal
+                              :key (lambda (file) (json-field file "name"))) old))
+        (:reference
+         (when (equal "key" (item-kind value))
+           (setf (live-keys reader) (global-chords))
+           (let ((ref (find (item-target value) (shortcut-index reader) :key #'item-target :test #'equal)))
+             (when ref (make-place :kind :reference :value ref :depth (place-depth old))))))))))
 
 (defun reload-handbook (host &optional path)
   "Reread the local edition and live keys in HOST. Keep the previous book on failure.
@@ -431,13 +450,9 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
            (setf (load-problem reader) nil (book reader) replacement
                  (past reader) nil (future reader) nil)
            (build-contents reader)
-           (show-place reader
-                       (if (and old
-                                (or (member (place-kind old) '(:keys :search :guide))
-                                    (and (eq (place-kind old) :chapter)
-                                         (find-page replacement (place-value old)))))
-                           old
-                           (make-place :kind :chapter :value (item-id (aref (edition-pages replacement) 0))))))
+           (show-place reader (or (resume-place reader old)
+                                  (make-place :kind :chapter
+                                              :value (item-id (aref (edition-pages replacement) 0))))))
           (old (message reader (load-problem reader) :warn))
           (t (build-contents reader) (show-place reader (make-place :kind :help))))
     replacement))

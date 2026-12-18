@@ -9,7 +9,7 @@ Choose **Applications → Handbook**, type `>open-handbook` in Meta-Run, or sele
 3. Select an underlined command to inspect its live object or visit its definition in Editor. In Inspector, **Find in Handbook** searches for the selected command, application or setting. File links that only have an edition line number can move with later edits.
 4. Click a figure to see it in Image Viewer. **Copy example** copies the original text, including line breaks. Review examples before running them.
 
-The edition stays local. **Reload** rereads it and the keymap. A failed reload keeps the previous book open. A successful reload starts a fresh navigation history. Quick guides and the live key list work without a book.
+The edition stays local. **Reload** rereads it and the keymap. A failed reload keeps the previous book open. A successful reload starts a fresh navigation history and keeps the current chapter or shortcut when available. **Needs review** means an author’s preview has changed since verification or the chapter has no recorded check. Even a reviewed edition can differ from the running image. Quick guides and the live key list work without a book.
 
 ## Supply the edition
 
