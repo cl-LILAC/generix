@@ -170,6 +170,8 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
    ;; Closing or replaying the notebook always requires another review.
    (reviewing :initform nil :accessor entry-reviewing-p)
    (reviewed-revision :initform nil :accessor entry-reviewed-revision)
+   ;; The local edit the user agreed to discard, never a server revision.
+   (reload-buffer-revision :initform nil :accessor entry-reload-buffer-revision)
    (fetching :initform nil :accessor entry-fetching-p)
    (wanted :initform nil :accessor entry-wanted-p)
    (last-touch :initform 0 :accessor entry-last-touch)))
@@ -605,19 +607,35 @@ the folder tree, or the flat list of matches while a filter is typed."
     (when (and state view (slot-boundp view 'buffer))
       (find (code-buffer view) (open-entries state) :key #'entry-buffer))))
 
+(defun displayed-conflict-p (app entry)
+  (and entry (entry-conflict-p entry) (not (entry-sending entry))
+       (eq entry (current-note-entry app))
+       (or (eq :notes (workbench-mode app)) (eq :notes (workbench-split-mode app)))))
+
+(defun close-reload-prompt (app)
+  (let ((banner (widget app :confirm-note-reload)))
+    (when (and banner (ui-visible-p banner)) (banner-close banner))))
+
 (defun update-note-resolution (app)
-  (let ((button (widget app :resolve-note)))
-    (when button
-      (let* ((entry (current-note-entry app))
-             (visible (and entry (entry-conflict-p entry)
-                           (not (entry-reviewing-p entry)) (not (entry-sending entry)))))
-        (when visible
-          (setf (ui-label-text button)
-                (cond ((null (page-id (entry-page entry))) "RETRY CREATE")
-                      ((entry-reviewed-revision entry) "KEEP MINE")
-                      (t "REVIEW REMOTE"))))
-        (unless (eq visible (ui-visible-p button))
-          (setf (ui-visible-p button) visible))))))
+  (let* ((entry (current-note-entry app))
+         (bar (widget app :note-conflict))
+         (visible (and bar entry (entry-conflict-p entry) (not (entry-sending entry))
+                       (not (ui-visible-p (widget app :confirm-note-reload))))))
+    (when visible
+      (let ((draft (null (page-id (entry-page entry))))
+            (reviewed (entry-reviewed-revision entry))
+            (busy (entry-fetching-p entry)))
+        (setf (ui-label-text (widget app :note-conflict-message))
+              (cond (busy "Reading server copy…")
+                    (draft "Retrying may create a duplicate.")
+                    (reviewed "Keep Mine replaces the server copy.")
+                    (t "Server changed. Edits kept locally."))
+              (ui-label-text (widget app :resolve-note))
+              (cond (draft "RETRY CREATE") (reviewed "KEEP MINE") (t "REVIEW REMOTE"))
+              (ui-visible-p (widget app :resolve-note)) (not busy)
+              (ui-visible-p (widget app :reload-note)) (not (or busy draft)))))
+    (when (and bar (not (eq visible (ui-visible-p bar))))
+      (setf (ui-visible-p bar) visible))))
 
 (defun update-note-status (app &optional now)
   "Rewrite the header's sync label only when what it says has changed."
@@ -711,11 +729,14 @@ the folder tree, or the flat list of matches while a filter is typed."
     (error (e) (note-problem app (format nil "Cannot journal note locally. ~A" e)) nil)))
 
 (defun retire-journal (app entry)
-  (when (entry-journal entry)
-    (handler-case (progn (delete-file (entry-journal entry))
-                         (sync-note-directory (entry-journal entry))
-                         (setf (entry-journal entry) nil))
-      (error (e) (note-problem app (format nil "Cannot remove synced journal. ~A" e))))))
+  (handler-case
+      (let ((path (entry-journal entry)))
+        (when (and path (probe-file path))
+          (delete-file path)
+          (sync-note-directory path))
+        (setf (entry-journal entry) nil)
+        t)
+    (error (e) (note-problem app (format nil "Cannot remove note journal. ~A" e)) nil)))
 
 (defun note-edited (app entry)
   (let ((now (funcall *notes-clock-fn*)))
@@ -785,7 +806,7 @@ the folder tree, or the flat list of matches while a filter is typed."
   "Review the displayed note in a detached Editor buffer before replacing it.
 An interrupted create, which has no ID to compare, needs an explicit retry."
   (let ((entry (current-note-entry app)))
-    (when (and entry (entry-conflict-p entry) (not (entry-sending entry)) (not (entry-reviewing-p entry)))
+    (when (and (displayed-conflict-p app entry) (not (entry-fetching-p entry)))
       (cond ((or (entry-reviewed-revision entry) (not (page-id (entry-page entry))))
              (publish-entry app entry :revision (entry-reviewed-revision entry))
              (status app "Sending this note to Switchyard"))
@@ -795,15 +816,38 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
              (status app "Reading the remote copy for review")))
       (update-note-resolution app))))
 
+(defun confirm-note-reload (app)
+  "Ask before discarding edits. A fresh read, never the disk cache, supplies the replacement."
+  (let* ((entry (current-note-entry app))
+         (banner (widget app :confirm-note-reload))
+         (root (ui-app-root app)))
+    (when (and (displayed-conflict-p app entry) (page-id (entry-page entry))
+               (not (entry-fetching-p entry)))
+      (banner-open banner "Discard local edits?" :confirm-label "Reload"
+                   :on-cancel (lambda ()
+                                (update-note-resolution app)
+                                (ui-focus root (widget app :reload-note)))
+                   :on-confirm
+                   (lambda (text)
+                     (declare (ignore text))
+                     (when (and (displayed-conflict-p app entry) (not (entry-fetching-p entry)))
+                       (setf (entry-reload-buffer-revision entry) (ed:buffer-revision (entry-buffer entry))
+                             (entry-reviewed-revision entry) nil)
+                       (fetch-entry app entry :urgent t)
+                       (ui-focus root (widget app :note-view)))
+                     (update-note-resolution app)))
+      (update-note-resolution app)
+      ;; Escape cancels, Shift+Tab moves from Cancel to Reload.
+      (ui-focus root (car (last (ui-children banner)))))))
+
 (defun show-note-review (app entry text revision)
   ;; A late reply must never change the user's newly selected page or mode.
-  (when (and (entry-conflict-p entry) (eq entry (current-note-entry app))
-             (eq :notes (workbench-mode app)))
+  (when (displayed-conflict-p app entry)
     (select-buffer app (ed:make-editor-buffer
                         :name (format nil "Remote · ~A · ~A" (page-title (entry-page entry)) revision)
                         :text text :syntax :markdown))
     (setf (entry-reviewed-revision entry) revision)
-    (status app "Remote snapshot. Return to Notes to merge your edits. KEEP MINE replaces this revision.")))
+    (status app "Server snapshot. Return to Notes to resolve the conflict.")))
 
 (defmethod note-buffer-p ((app workbench-app) buffer)
   (gethash buffer (note-buffers (notes-model app))))
@@ -820,6 +864,7 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
             (ui-visible-p (widget app :follow-link)) t
             (ui-visible-p view) t))
     (unless (eq local (ui-visible-p copy)) (setf (ui-visible-p copy) local))
+    (close-reload-prompt app)
     (update-note-resolution app)
     (setf (ui-label-text (widget app :note-title))
           (format nil "~A   ·   ~A" (page-title page)
@@ -907,6 +952,17 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
                         :urgent t)
       (status app (format nil "Copying ~A to Switchyard" (page-title page))))))
 
+(defun check-note-revision (app entry revision)
+  "A listing or late background read can expose a conflict before the next write."
+  (when (and revision (entry-dirty-p entry) (not (entry-sending entry)))
+    (unless (equal revision (entry-reviewed-revision entry))
+      (setf (entry-reviewed-revision entry) nil))
+    (unless (or (equal revision (entry-revision entry)) (entry-conflict-p entry))
+      (setf (entry-conflict-p entry) t (entry-retry-ms entry) nil)
+      (when (displayed-conflict-p app entry)
+        (status app "Review or reload the server copy."))
+      (journal-entry app entry))))
+
 (defun reconcile-notes (app state pages)
   "Fold a fresh listing into the cache, keeping each note's page object and local edits."
   (let ((listed nil))
@@ -936,6 +992,7 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
     (dolist (entry (reverse listed))
       (let* ((page (entry-page entry))
              (latest (page-revision page)))
+        (check-note-revision app entry latest)
         (when (and (not (entry-dirty-p entry)) (not (entry-sending entry)))
           (when (and latest (or (null (entry-content entry)) (not (equal latest (entry-revision entry)))))
             (multiple-value-bind (cached-text cached-rev) (read-cached-note (page-id page) latest)
@@ -947,23 +1004,41 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
             (fetch-entry app entry)))))
     (trim-note-content-cache state)))
 
-(defun accept-note-content (app entry text revision)
+(defun accept-note-content (app entry text revision &key reload-buffer-revision)
   (let ((buffer (entry-buffer entry))
         (state (notes-model app)))
-    (when (or (entry-dirty-p entry) (entry-sending entry))
-      (setf (entry-wanted-p entry) nil)
-      (return-from accept-note-content nil))
-    (setf (entry-content entry) text (entry-revision entry) revision)
+    (cond (reload-buffer-revision
+           ;; A late reply cannot discard newer edits or a different page.
+           (unless (and (displayed-conflict-p app entry)
+                        (= reload-buffer-revision (ed:buffer-revision buffer)))
+             (status app "Note changed. Kept local edits.")
+             (return-from accept-note-content nil))
+           ;; Never report a clean reload if the draft would replay at startup.
+           (unless (retire-journal app entry) (return-from accept-note-content nil)))
+          ((or (entry-dirty-p entry) (entry-sending entry))
+           (check-note-revision app entry revision)
+           (setf (entry-wanted-p entry) nil)
+           (return-from accept-note-content nil)))
+    (setf (entry-content entry) text (entry-revision entry) revision
+          (page-revision (entry-page entry)) revision)
     (touch-note-entry state entry)
     (write-cached-note (page-id (entry-page entry)) revision text)
-    (cond ((and buffer (string/= text (ed:buffer-text buffer)))
-           ;; Switchyard has a newer copy of a note that is open and unedited.
-           (ed:buffer-replace-text buffer text)
+    (cond (buffer
+           ;; Preserve the buffer identity and its undo history.
+           (unless (equal text (ed:buffer-text buffer))
+             (ed:buffer-replace-text buffer text))
            (setf (ed:buffer-modified-p buffer) nil
                  (entry-seen entry) (ed:buffer-revision buffer)
                  (entry-synced entry) (ed:buffer-revision buffer))
+           (when reload-buffer-revision
+             (setf (entry-conflict-p entry) nil (entry-reviewed-revision entry) nil
+                   (entry-first-dirty-ms entry) nil (entry-last-edit-ms entry) nil
+                   (entry-failures entry) 0 (entry-retry-ms entry) nil)
+             (status app "Reloaded from Switchyard")
+             (refresh-note-buffer-label app buffer)
+             (update-note-rows app))
            (ui-invalidate (widget app :note-view) :layout t))
-          ((and (null buffer) (entry-wanted-p entry) (eq :notes (workbench-mode app)))
+          ((and (entry-wanted-p entry) (eq :notes (workbench-mode app)))
            (open-entry app entry)))
     (setf (entry-wanted-p entry) nil)
     (trim-note-content-cache state entry)))
@@ -1022,9 +1097,11 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
          (cond (ok (setf (notes-offline-p state) nil)
                    (if (shiftf (entry-reviewing-p entry) nil)
                        (show-note-review app entry value revision)
-                       (accept-note-content app entry value revision)))
+                       (accept-note-content app entry value revision
+                                            :reload-buffer-revision
+                                            (shiftf (entry-reload-buffer-revision entry) nil))))
                (t
-                (setf (entry-reviewing-p entry) nil)
+                (setf (entry-reviewing-p entry) nil (entry-reload-buffer-revision entry) nil)
                 ;; Do not spend a timeout on every other note that was queued to be read ahead.
                 (sb-thread:with-mutex ((note-lock state))
                   (setf (note-queue state)
@@ -1082,7 +1159,8 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
           (sync-badge-face :synced))
     (setf (ui-label-text (widget app :note-title)) "Notebook"
           (ui-label-text (widget app :note-status)) "Synced")
-    (dolist (id '(:note-view :follow-link :publish-note :resolve-note))
+    (close-reload-prompt app)
+    (dolist (id '(:note-view :follow-link :publish-note :note-conflict))
       (let ((node (widget app id)))
         (when (and node (ui-visible-p node)) (setf (ui-visible-p node) nil))))
     (unless (ui-visible-p (widget app :note-hint)) (setf (ui-visible-p (widget app :note-hint)) t))))
@@ -1212,6 +1290,36 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
                         (ed:buffer-word-count buf)
                         (length (ed:buffer-lines buf)))))))))
 
+;;; Both conflict strips have one message followed by up to two actions.
+;;; Keep the buttons together below the message when the editor is narrow.
+(defclass note-action-strip (ui-hstack) () (:default-initargs :padding 0 :gap 4))
+(defclass note-reload-banner (note-action-strip ui-confirm-banner) ())
+
+(defun arrange-note-actions (strip w h &optional layout-p)
+  (let* ((message (first (ui-children strip)))
+         (buttons (rest (ui-children strip)))
+         (actions-width (loop for b in buttons when (ui-visible-p b) sum (+ 4 (ui-measure b w h))))
+         (message-width (if (<= (+ (ui-measure message w h) actions-width) w)
+                            (- w actions-width) w))
+         (height (ui-control-height))
+         (x 0) (y 0))
+    (dolist (item (ui-children strip))
+      (when (ui-visible-p item)
+        (let ((width (if (eq item message) message-width (min w (ui-measure item w h)))))
+          (when (> (+ x width) w)
+            (setf x 0)
+            (incf y (+ height 4)))
+          (when layout-p
+            (ui-layout item (+ (ui-x strip) x) (+ (ui-y strip) y) width height))
+          (incf x (+ width 4)))))
+    (values 0 (+ y height))))
+
+(defmethod ui-measure ((strip note-action-strip) w h)
+  (arrange-note-actions strip w h))
+(defmethod ui-layout ((strip note-action-strip) x y w h)
+  (declare (ignore x y))
+  (arrange-note-actions strip w h t))
+
 (defmethod notes-page ((app workbench-app))
   (let* ((table (control app 'note-table :note-pages :app app
                          :action (lambda (n) (visit-note app (ui-value n)))))
@@ -1240,12 +1348,20 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
                                 (control app 'ui-button :follow-link :label "FOLLOW LINK" :visible-p nil
                                          :hint "Alt+. · open the [[page]] under the cursor"
                                          :on-click (lambda () (follow-note-link app)))
-                                (control app 'ui-button :resolve-note :label "REVIEW REMOTE" :visible-p nil
-                                         :hint "Review the remote copy in Editor. Keep Mine replaces that revision. Retry Create may duplicate a draft."
-                                         :on-click (lambda () (resolve-current-note app)))
                                 (control app 'ui-button :publish-note :label "COPY TO SWITCHYARD" :visible-p nil
                                          :hint "Publish this local page as a new Switchyard note"
                                          :on-click (lambda () (publish-note app))))
+                         (control app 'note-action-strip :note-conflict :visible-p nil
+                                  :children
+                                  (list (control app 'ui-badge :note-conflict-message
+                                                 :surface :pill :color-role :err :font :ui-small)
+                                        (control app 'ui-button :reload-note :label "RELOAD FROM SERVER"
+                                                 :hint "Discard local edits and reload the latest server copy"
+                                                 :on-click (lambda () (confirm-note-reload app)))
+                                        (control app 'ui-button :resolve-note :label "REVIEW REMOTE"
+                                                 :hint "Review in Editor before Keep Mine can replace that revision"
+                                                 :on-click (lambda () (resolve-current-note app)))))
+                         (control app 'note-reload-banner :confirm-note-reload)
                          (control app 'ui-wrapped-label :note-hint :text "Choose a page on the left, or press NEW NOTE. SilverBullet pages are listed under their folders and Switchyard notes in their own section: click a section or a folder to fold it. The Notes viewport uses the same editing keys as Editor. Switchyard notes are sent in the background: ten seconds after you stop typing, and at least every ten minutes while you keep typing. Ctrl+S saves a local page, or sends a Switchyard note at once.")
                          view
                          (ui-status-bar
