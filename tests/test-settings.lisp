@@ -426,6 +426,9 @@ open(sys.argv[2], 'wb').write(png)"
   (check "Human-readable WM key chords"
          (and (equal (format-key-chord #x41 #x20) "Super+Shift+Space")
               (equal (format-key-chord #x08 #x78) "Alt+x")
+              (equal (format-key-chord 0 #x1008ff02) "XF86MonBrightnessUp")
+              (equal (format-key-chord 0 #x1008ff03) "XF86MonBrightnessDown")
+              (equal (format-key-chord #x41 #xfe20) "Super+Shift+ISO_Left_Tab")
               (equal (format-key-chord #x04 #x63) "Ctrl+c")
               (equal (format-key-chord #x40 #x2C) "Super+,")
               (equal (format-key-chord 0 #xff0d) "Return")))

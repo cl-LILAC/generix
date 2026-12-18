@@ -458,6 +458,7 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
     (let ((key-name
             (case keysym
               (#x20   "Space")
+              (#xFE20 "ISO_Left_Tab")
               (#xFF08 "BackSpace")
               (#xFF09 "Tab")
               (#xFF0D "Return")
@@ -472,6 +473,8 @@ MODS is an integer modifier bitmask (or :ANY). KEYSYM is an XKB keysym integer o
               (#xFF56 "PgDn")
               (#xFF57 "End")
               (#xFFFF "Del")
+              (#x1008FF02 "XF86MonBrightnessUp")
+              (#x1008FF03 "XF86MonBrightnessDown")
               (#x1008FF11 "XF86AudioLowerVolume")
               (#x1008FF12 "XF86AudioMute")
               (#x1008FF13 "XF86AudioRaiseVolume")
