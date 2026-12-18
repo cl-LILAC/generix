@@ -8,7 +8,7 @@
   (:use #:cl #:generix.agent-bus #:generix.test-helpers)
   (:local-nicknames (#:bus #:generix.agent-bus) (#:agent #:generix.agentic)
                     (#:proto #:generix.protocol) (#:net #:sb-bsd-sockets)
-                    (#:session #:generix.session))
+                    (#:session #:generix.session) (#:tier #:generix.tier1))
   (:import-from #:generix.json #:parse-json)
   (:import-from #:generix.lsp #:encode-json))
 (in-package #:generix.agent-bus-tests)
@@ -254,6 +254,55 @@
                (= 3 (length (field (tool "merge_queue_status" "repo" repo) "queue")))
                (merge-queue-remove id3) (not (merge-queue-remove id3))))))))
 
+(defun focus-identity-tests ()
+  ;; No live session, transport, renderer or capture. Recycle the very same
+  ;; entry inside each command callback and check where the request stops.
+  (let* ((bus::*surface->mcp-window-id* (make-hash-table :test 'eql))
+         (bus::*mcp-window-id->surface* (make-hash-table :test 'eql))
+         (bus::*next-mcp-window-id* 0)
+         (bus::*socket-worker* nil)
+         (proto::*commands* (make-hash-table :test 'eq))
+         (sid #x8000000000000001)
+         (id (bus::mcp-window-id sid))
+         (entry (tier::make-surface-entry :id sid :active-p t :activity :web))
+         (eng (tier::%make-tier1-engine :surfaces (vector entry) :surface-count 1
+                :layout-hook (generix.isolation:make-guarded-hook :fixture 'identity)))
+         (session:*active-session* (make-instance 'session:desktop-session :engine eng :backend :fixture))
+         (focus-count 0))
+    (flet ((stub (name fn)
+             ;; INVOKE-COMMAND prefers a live definition. Use an unbound
+             ;; descriptor name to select the closure in this private table.
+             (setf (gethash name proto::*commands*)
+                   (make-instance 'proto:command-descriptor :name (gensym) :function fn)))
+           (changed-p (reply)
+             (and (eq t (field reply "result" "isError"))
+                  (search "Window target changed" (field reply "result" "structuredContent" "error")))))
+      (let ((other (tier::make-surface-entry :id id :active-p t)))
+        (run-check "A stale short id cannot be reinterpreted as a different raw id"
+          (and (null (bus::%find-window-by-id id (list other)))
+               (eq entry (bus::%find-window-by-id (princ-to-string sid) (list entry))))))
+      (stub 'proto:switch-activity
+            (lambda (ws)
+              (setf (tier:engine-active-activity eng) ws
+                    (tier:surface-entry-id entry) (1+ sid))))
+      (stub 'proto:focus-window
+            (lambda (target)
+              (incf focus-count)
+              (setf (tier:surface-entry-id target) (+ 2 sid))))
+      (dolist (name '("sys_focus_window" "sys_screenshot"))
+        (flet ((request ()
+                 (if (equal name "sys_focus_window")
+                     (call-result name "id" id)
+                     (call-result name "window_id" id "focus" t))))
+          (setf (tier:engine-active-activity eng) :dev (tier:surface-entry-id entry) sid
+                focus-count 0)
+          (run-check (format nil "~A stops before focus on Activity slot reuse" name)
+            (and (changed-p (request)) (zerop focus-count)))
+          (setf (tier:engine-active-activity eng) :web (tier:surface-entry-id entry) sid
+                focus-count 0)
+          (run-check (format nil "~A stops after focus on callback slot reuse" name)
+            (and (changed-p (request)) (= focus-count 1))))))))
+
 (defun desktop-tests (dir)
   (let ((s (session:make-workspace-session :library "build/libhal_mock.so" :nested-p nil :headless-p t
                                            :launch-inspector-p nil :launch-listener-p nil)))
@@ -453,6 +502,7 @@
     (let ((*merge-train-store-path* (namestring (merge-pathnames "queues/train.sexp" dir)))
           (*watched-repos* nil))
       (mcp-tests)
+      (focus-identity-tests)
       (socket-tests dir)
       (train-tests dir)
       (unless (equal "1" (uiop:getenv "GENERIX_BUS_UNIT_ONLY")) (desktop-tests dir))
