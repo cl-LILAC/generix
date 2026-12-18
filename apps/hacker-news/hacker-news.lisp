@@ -712,6 +712,8 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (stories :initform nil :accessor hn-app-stories)
    (selected-story :initform nil :accessor hn-app-selected-story)
    (comments :initform nil :accessor hn-app-comments)
+   ;; A completed thread may legitimately contain no replies.
+   (comments-story-id :initform nil :accessor %hn-comments-story-id)
    (boosted-only-p :initform nil :accessor hn-app-boosted-only-p)
    (search-query :initform "" :accessor hn-app-search-query)
    (focus-pane :initform :stories :accessor hn-app-focus-pane)
@@ -737,8 +739,16 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
    (comment-tree :accessor %hn-comment-tree))
   (:documentation "Native Generix Hacker News desktop reader application."))
 
+(defun %hn-thread-current-p (app)
+  (let ((story (hn-app-selected-story app)))
+    (and story (eql (story-id story) (%hn-comments-story-id app))
+         (%hn-thread-matches-p story (hn-app-comments app)
+                               (hn-comment-tree-selected (%hn-comment-tree app))))))
+
 (defun hn-app-selected-comment (app)
-  (hn-comment-tree-selected (%hn-comment-tree app)))
+  "Return the selected comment only for the current story's loaded thread."
+  (when (%hn-thread-current-p app)
+    (hn-comment-tree-selected (%hn-comment-tree app))))
 
 (defmethod win:app-title ((app hacker-news-app))
   (declare (ignore app))
@@ -827,17 +837,53 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
       (if sel
           (hn-app-select-story app sel :mark-read nil)
           (progn
+            (incf (%hn-comments-seq app))
             (setf (hn-app-selected-story app) nil
+                  (%hn-comments-story-id app) nil
+                  (%hn-loading-p app) nil
                   (hn-app-comments app) nil)
             (%hn-update-header-card app nil)
             (hn-comment-tree-set-content (%hn-comment-tree app) nil nil)
             (%hn-update-comment-header app))))))
 
-(defun %hn-apply-comments (app story comments)
+(defun %hn-show-thread (app story comments)
   (setf (hn-app-comments app) comments)
   (hn-comment-tree-set-content (%hn-comment-tree app) story comments)
   (ui-scroll-to (%hn-comment-scroll app) :y 0)
   (%hn-update-comment-header app))
+
+(defun %hn-comment-failure (app reason)
+  (setf (ui-label-text (%hn-comment-pane-hdr app)) "COMMENTS  •  Click the story again to retry")
+  (%hn-set-status app reason)
+  nil)
+
+(defun %hn-apply-comments (app story comments)
+  (if (%hn-thread-matches-p story comments)
+      (progn
+        ;; The backend can fill missing self-text on the worker's private copy.
+        (setf (story-text (hn-app-selected-story app)) (story-text story))
+        (%hn-show-thread app story comments)
+        (setf (%hn-comments-story-id app) (story-id story)))
+      (%hn-comment-failure app "Wrong discussion received")))
+
+(defvar *hn-submit-job* 'async:submit-async-job)
+
+(defun %hn-submit-request (app kind seq subject fetch &optional keep-id)
+  ;; Do not leave the last feed actionable while its replacement loads.
+  (unless (eq kind :comments)
+    (%hn-apply-and-render-stories app nil))
+  (let ((inbox (hn-app-inbox app)))
+    (setf (%hn-loading-p app) kind)
+    (funcall *hn-submit-job*
+             (lambda ()
+               (handler-case
+                   (let ((result (funcall fetch)))
+                     (async:channel-post inbox (if (eq kind :comments)
+                                                   (list kind seq subject result)
+                                                   (list kind seq subject result keep-id))))
+                 (serious-condition (e)
+                   (async:channel-post inbox (list :request-error kind seq (princ-to-string e))))))
+             :name (format nil "HN ~A" kind))))
 
 (defun %hn-sync-backend-p (backend)
   (and (typep backend 'mock-hn-backend) (hn-backend-sync-p backend)))
@@ -850,33 +896,30 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
       (setf (hn-app-selected-story app) story)
       (when mark-read
         (hn-mark-story-read (hn-app-state app) story)
-        (save-hn-state (hn-app-state app))
         (hn-story-list-rebuild-cache (%hn-story-list app) (hn-app-stories app)
                                      :keep-story-id (story-id story)))
       (%hn-update-header-card app story)
-      (unless (and same-p (hn-app-comments app))
+      (unless (and same-p (%hn-thread-current-p app))
         (let ((seq (incf (%hn-comments-seq app)))
               (backend (hn-app-backend app)))
+          (setf (%hn-comments-story-id app) nil)
+          (%hn-show-thread app story nil)
           (if (%hn-sync-backend-p backend)
               (%hn-apply-comments app story (hn-fetch-comments backend story))
-              (progn
-                (setf (%hn-loading-p app) t)
+              (let ((copy (%copy-story story)))
+                (setf (ui-label-text (%hn-comment-pane-hdr app)) "COMMENTS  •  Loading…")
                 (%hn-set-status app (format nil "Loading comments for #~A..." (story-id story)))
-                (let ((inbox (hn-app-inbox app)))
-                  (async:submit-async-job
-                   (lambda ()
-                     (handler-case
-                         (let ((cs (hn-fetch-comments backend story)))
-                           (async:channel-post inbox (list :comments seq story cs)))
-                       (serious-condition (e)
-                         (async:channel-post inbox (list :error seq (princ-to-string e))))))
-                   :name "HN fetch comments")))))))
+                (%hn-submit-request app :comments seq copy (lambda () (hn-fetch-comments backend copy))))))))
+    (when mark-read (save-hn-state (hn-app-state app)))
     story))
 
 (defun hn-app-select-feed (app feed &key (force nil))
   "Switch active feed tab to FEED (:top :best :new :ask :show :saved) and load stories."
-  (let ((was (hn-app-feed app)))
-    (setf (hn-app-feed app) feed
+  (when force (setf (%hn-comments-story-id app) nil))
+  (let ((keep-id (and (eq feed (hn-app-feed app)) (zerop (length (hn-app-search-query app)))
+                      (hn-app-selected-story app) (story-id (hn-app-selected-story app)))))
+    (setf (%hn-loading-p app) nil
+          (hn-app-feed app) feed
           (hn-app-search-query app) "")
     (setf (ui-value (%hn-feed-bar app)) feed)
     (when (plusp (length (ui-value (%hn-search-input app))))
@@ -886,54 +929,38 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
       (cond
         ((eq feed :saved)
          (let ((saved (hn-saved-stories-list (hn-app-state app))))
-           (%hn-apply-and-render-stories app saved)))
+           (%hn-apply-and-render-stories app saved :keep-story-id keep-id)))
         ((%hn-sync-backend-p backend)
          (let ((stories (hn-fetch-feed backend feed :limit 30)))
-           (%hn-apply-and-render-stories app stories
-                                         :keep-story-id (when (and (not force) (eq was feed) (hn-app-selected-story app))
-                                                          (story-id (hn-app-selected-story app))))))
+           (%hn-apply-and-render-stories app stories :keep-story-id keep-id)))
         (t
-         (setf (%hn-loading-p app) t)
-         (%hn-set-status app (format nil "Fetching ~A stories..." (string-downcase (symbol-name feed))))
-         (let ((inbox (hn-app-inbox app)))
-           (async:submit-async-job
-            (lambda ()
-              (handler-case
-                  (let ((stories (hn-fetch-feed backend feed :limit 30)))
-                    (async:channel-post inbox (list :feed seq feed stories)))
-                (serious-condition (e)
-                  (async:channel-post inbox (list :error seq (princ-to-string e))))))
-            :name "HN fetch feed")))))))
+         (%hn-submit-request app :feed seq feed (lambda () (hn-fetch-feed backend feed :limit 30)) keep-id)
+         (%hn-set-status app (format nil "Fetching ~A stories..." (string-downcase (symbol-name feed)))))))))
 
 (defun hn-app-search (app query)
   "Search Hacker News stories via the active backend for QUERY."
-  (let ((q (string-trim '(#\Space #\Tab #\Newline) (or query ""))))
-    (setf (hn-app-search-query app) q)
+  (let* ((q (string-trim '(#\Space #\Tab #\Newline) (or query "")))
+         (keep-id (and (equal q (hn-app-search-query app)) (hn-app-selected-story app)
+                       (story-id (hn-app-selected-story app)))))
     (if (zerop (length q))
         (hn-app-select-feed app (hn-app-feed app) :force t)
         (let ((seq (incf (%hn-feed-seq app)))
               (backend (hn-app-backend app)))
+          (setf (hn-app-search-query app) q (%hn-loading-p app) nil)
           (if (%hn-sync-backend-p backend)
-              (%hn-apply-and-render-stories app (hn-search backend q :limit 30))
+              (%hn-apply-and-render-stories app (hn-search backend q :limit 30) :keep-story-id keep-id)
               (progn
-                (setf (%hn-loading-p app) t)
-                (%hn-set-status app (format nil "Searching \"~A\"..." q))
-                (let ((inbox (hn-app-inbox app)))
-                  (async:submit-async-job
-                   (lambda ()
-                     (handler-case
-                         (let ((stories (hn-search backend q :limit 30)))
-                           (async:channel-post inbox (list :search seq q stories)))
-                       (serious-condition (e)
-                         (async:channel-post inbox (list :error seq (princ-to-string e))))))
-                   :name "HN search"))))))))
+                (%hn-submit-request app :search seq q (lambda () (hn-search backend q :limit 30)) keep-id)
+                (%hn-set-status app (format nil "Searching ~S..." q))))))))
 
 (defun hn-app-toggle-boosted-only (app)
   "Toggle Boosted Only story filter and re-apply live Lisp predicates."
   (setf (hn-app-boosted-only-p app) (not (hn-app-boosted-only-p app)))
-  (%hn-apply-and-render-stories app (%hn-raw-stories app)
-                                :keep-story-id (and (hn-app-selected-story app)
-                                                    (story-id (hn-app-selected-story app))))
+  ;; A pending list request will apply the new filter when it completes.
+  (unless (member (%hn-loading-p app) '(:feed :search))
+    (%hn-apply-and-render-stories app (%hn-raw-stories app)
+                                  :keep-story-id (and (hn-app-selected-story app)
+                                                      (story-id (hn-app-selected-story app)))))
   (ui-invalidate (%hn-boost-btn app))
   (hn-app-boosted-only-p app))
 
@@ -1040,6 +1067,9 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
   "Clip the selected story + selected comment thread to SilverBullet Notes and open in Editor."
   (let ((story (hn-app-selected-story app)))
     (when story
+      (unless (%hn-thread-current-p app)
+        (%hn-set-status app "No clip. Wait for comments or click the story again.")
+        (return-from hn-app-clip-notes nil))
       (multiple-value-bind (path md)
           (hn-clip-story-to-notes story
                                   :comments (hn-app-comments app)
@@ -1051,11 +1081,15 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
         (ui-play-sound :click)
         (values path md)))))
 
+(defun %hn-action-target (app)
+  (if (eq (hn-app-focus-pane app) :comments)
+      (or (hn-app-selected-comment app)
+          (progn (%hn-set-status app "No comment selected. Left for story.") nil))
+      (hn-app-selected-story app)))
+
 (defun hn-app-send-to-agent (app)
   "Present the selected comment (when comment pane is focused) or story to Generix Agent Desk."
-  (let ((target (or (when (eq (hn-app-focus-pane app) :comments)
-                      (hn-app-selected-comment app))
-                    (hn-app-selected-story app))))
+  (let ((target (%hn-action-target app)))
     (when target
       (let ((rec (ignore-errors (agent:present-to-agent target :notify nil))))
         (%hn-set-status app (format nil "Sent ~A to Agent Desk"
@@ -1065,9 +1099,7 @@ or gracefully copy to clipboard / launch xdg-open in interactive sessions."
 
 (defun hn-app-inspect (app)
   "Open the Generix Object Inspector on the active HN-COMMENT or HN-STORY."
-  (let ((target (or (when (eq (hn-app-focus-pane app) :comments)
-                      (hn-app-selected-comment app))
-                    (hn-app-selected-story app))))
+  (let ((target (%hn-action-target app)))
     (when target
       (%inspect-hn-object target)
       (%hn-set-status app (format nil "Inspecting ~A" (type-of target)))
@@ -1085,34 +1117,34 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
       (let ((changed nil))
         (dolist (msg (async:channel-drain inbox))
           (case (first msg)
-            (:feed
-             (destructuring-bind (_ seq feed stories) msg
-               (declare (ignore _ feed))
+            ((:feed :search)
+             (destructuring-bind (_ seq subject stories &optional keep-id) msg
+               (declare (ignore _ subject))
                (when (= seq (%hn-feed-seq app))
                  (setf (%hn-loading-p app) nil)
-                 (%hn-apply-and-render-stories app stories)
-                 (setf changed t))))
-            (:search
-             (destructuring-bind (_ seq q stories) msg
-               (declare (ignore _ q))
-               (when (= seq (%hn-feed-seq app))
-                 (setf (%hn-loading-p app) nil)
-                 (%hn-apply-and-render-stories app stories)
+                 (%hn-apply-and-render-stories app stories :keep-story-id keep-id)
                  (setf changed t))))
             (:comments
              (destructuring-bind (_ seq story comments) msg
                (declare (ignore _))
-               (when (= seq (%hn-comments-seq app))
+               (when (and (= seq (%hn-comments-seq app))
+                          (hn-app-selected-story app)
+                          (eql (story-id story) (story-id (hn-app-selected-story app))))
                  (setf (%hn-loading-p app) nil)
-                 (%hn-apply-comments app story comments)
-                 (%hn-set-status app (format nil "Loaded ~D comments" (length comments)))
+                 (when (%hn-apply-comments app story comments)
+                   (%hn-set-status app (format nil "Loaded ~D comments" (length comments))))
                  (setf changed t))))
-            (:error
-             (destructuring-bind (_ seq err) msg
-               (declare (ignore _ seq))
-               (setf (%hn-loading-p app) nil)
-               (%hn-set-status app (format nil "Error: ~A" (subseq err 0 (min 72 (length err)))))
-               (setf changed t)))))
+            (:request-error
+             (destructuring-bind (_ kind seq err) msg
+               (declare (ignore _))
+               (when (and (eq kind (%hn-loading-p app))
+                          (= seq (if (eq kind :comments) (%hn-comments-seq app) (%hn-feed-seq app))))
+                 (setf (%hn-loading-p app) nil)
+                 (let ((msg (format nil "Error: ~A" (subseq err 0 (min 72 (length err))))))
+                   (if (eq kind :comments)
+                       (%hn-comment-failure app msg)
+                       (%hn-set-status app msg)))
+                 (setf changed t))))))
         changed))))
 
 (defun poll-hacker-news (session)
