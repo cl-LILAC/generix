@@ -264,8 +264,20 @@
            (groups (mapcar #'parse-integer (uiop:split-string
                                             (uiop:run-program '("id" "-G") :output :line)
                                             :separator '(#\Space)))))
-      (let ((other (find-if (lambda (n) (/= n gid)) groups)))
-        (when other (sb-posix:chown path uid other))
+      ;; A user namespace can report an unmapped supplementary group as
+      ;; 65534 even though the file system cannot assign that ID. Exercise
+      ;; the first usable extra group. Always verify the original group
+      ;; when the builder has only one.
+      (let ((other (loop for n in groups
+                         unless (= n gid)
+                           do (handler-case
+                                  (progn (sb-posix:chown path uid n) (return n))
+                                (sb-posix:syscall-error (e)
+                                  (unless (member (sb-posix:syscall-errno e)
+                                                  (list sb-posix:einval sb-posix:eperm))
+                                    (error e)))))))
+        (format t "~&  [INFO] Checking note replacement with ~A group.~%"
+                (if other "a supplementary" "the original"))
         (sb-posix:chmod path #o640)
         (run-check "Notes replacement retains the file owner and group before granting group read"
           (let* ((result (put "second")) (after (sb-posix:stat path)))
