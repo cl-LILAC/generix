@@ -156,7 +156,20 @@
             (:architecture "Architecture") (t (second guide)))
           (lambda () (visit reader :guide (first guide))) :tooltip (second guide)))
 
+(declaim (ftype function install-reader-controls))
+
+(defun upgrade-reader-controls (reader)
+  ;; A source reload updates the class of an open panel, but not the
+  ;; existing widgets or the closures that refer to it. Upgrade in place
+  ;; on the next navigation, outside the layout and paint paths.
+  (unless (widget reader :reader-index)
+    (let ((query (ui-value (widget reader :reader-query))))
+      (install-reader-controls reader)
+      (setf (ui-value (widget reader :reader-query)) query)
+      t)))
+
 (defun build-contents (reader &optional selection)
+  (upgrade-reader-controls reader)
   ;; Choosing a volume browses its table of contents. It should neither
   ;; displace the current article nor add an entry to reading history.
   (let* ((book (book reader)) (volumes (and book (edition-volumes book)))
@@ -338,6 +351,10 @@
   (let* ((entry (find-catalog-entry (book reader) ref))
          (kind (item-kind ref)) (name (item-target ref))
          (key (equal kind "key")) (command (equal kind "cmd"))
+         (related (related-pages reader ref entry))
+         ;; Short reading lists fit alongside the definition. Keep the
+         ;; actions reachable for a ubiquitous command or a key lookup.
+         (early-links (and (not key) (<= (length related) 6)))
          (owner (json-field ref "owner"))
          (live (live-descriptor kind name owner))
          (source (or live (local-source ref)))
@@ -355,7 +372,10 @@
                                           (chord-summary (strings-field ref "chords")))))
              (when (json-field ref "doc") (paragraph (json-field ref "doc")))
              (when (json-field entry "detail")
-               (paragraph (json-field entry "detail") :id :reader-detail :style :code))
+               (paragraph (json-field entry "detail") :id :reader-detail :style :code))))
+     (when early-links related)
+     (remove nil
+       (list
              (when (and (or key command) live)
                (ui-btn "Find in Settings" (lambda () (show-binding live)) :id :reader-settings))
              (when (and (or key command) (find-page (book reader) "bindings"))
@@ -382,7 +402,7 @@
                          when (equal name (subseq target 0 (position #\Space target)))
                            collect (key-result reader binding))))
          (when rows (cons (paragraph "Global shortcuts" :style :heading) rows))))
-     (related-pages reader ref entry))))
+     (unless early-links related))))
 
 (defun shortcut-index (reader)
   (let ((rows (make-hash-table :test #'equal)))
@@ -512,6 +532,7 @@
       (:help (reader-help reader)))))
 
 (defun show-place (reader place)
+  (when (upgrade-reader-controls reader) (build-contents reader))
   (let* ((pane (reading-pane reader))
          (article (widget reader :reader-article))
          (chapter (and (eq (place-kind place) :chapter)
@@ -521,7 +542,11 @@
                       ((:catalog :declarations) "Reference index")
                       (:reference "Reference") (:search "Search") (:keys "Global shortcuts")
                       (:guide "Quick guides") (:example "Companion file") (t "Handbook")))))
-    (when (narrow-p reader) (setf (contents-mode reader) :auto))
+    (when (narrow-p reader)
+      ;; The layout pass happens later. The keyboard needs an eligible
+      ;; target now, before a navigation button disappears from the tree.
+      (setf (contents-mode reader) :auto)
+      (visible pane t))
     (setf (current reader) place (live-keys reader) (global-chords)
           (ui-value (widget reader :reader-layers)) (place-depth place)
           (ui-label-text (widget reader :reader-heading)) title
@@ -621,11 +646,13 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
 (defun toggle-contents (reader)
   (let ((nav (widget reader :reader-contents)))
     (setf (contents-mode reader) (if (ui-visible-p nav) :hide :show))
+    (when (and (eq :hide (contents-mode reader)) (narrow-p reader))
+      (visible (reading-pane reader) t)
+      (focus-pane reader))
     (ui-invalidate reader :layout t)))
 
-(defun make-reader ()
-  (let* ((panel (make-instance 'reader-panel))
-         (back (ui-btn "Back" (lambda () (history-step panel t))
+(defun install-reader-controls (panel)
+  (let* ((back (ui-btn "Back" (lambda () (history-step panel t))
                        :id :reader-back :hint "Alt+Left"))
          (forward (ui-btn "Fwd" (lambda () (history-step panel nil))
                           :id :reader-forward :hint "Alt+Right"))
@@ -663,7 +690,11 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
          (body (ui-row :padding 0 :gap 6 :weight 1 contents scroll)))
     (ui-rebuild-children panel
                          (list toolbar section body
-                               (ui-lbl "" :id :reader-status :shrink-p t :font :ui-small)))
+                               (ui-lbl "" :id :reader-status :shrink-p t :font :ui-small)))))
+
+(defun make-reader ()
+  (let ((panel (make-instance 'reader-panel)))
+    (install-reader-controls panel)
     (reload-handbook panel)
     panel))
 
