@@ -404,6 +404,10 @@ through the compositor main-loop eval mailbox."
             ((or (string= s "terminal") (string= s "term") (string= s "shell")) :terminal)
             (t (%wb-invalid-params "Unknown terminal kind ~S (expected \"lisp-shell\" or \"terminal\")" val)))))))
 
+(defun %wb-note-extension-p (name)
+  "Whether NAME ends in the optional case-insensitive Markdown suffix."
+  (and (> (length name) 3) (string-equal ".md" name :start2 (- (length name) 3))))
+
 (defun %wb-validate-note-relative-id (id)
   "Validate ID as a safe relative Markdown page identifier inside *NOTES-DIR*.
 Rejects empty strings, NULs, backslashes, absolute paths, '..'/'.' traversal,
@@ -417,8 +421,7 @@ Returns canonical relative ID without trailing '.md'."
               (char= (char s 0) #\/)
               (char= (char s (1- (length s))) #\/))
       (%wb-invalid-params "Invalid note id ~S: absolute paths, backslashes, or trailing slashes are forbidden" id))
-    (let* ((no-ext (if (and (> (length s) 3)
-                            (string-equal ".md" (subseq s (- (length s) 3))))
+    (let* ((no-ext (if (%wb-note-extension-p s)
                        (subseq s 0 (- (length s) 3))
                        s))
            (segments (uiop:split-string no-ext :separator "/")))
@@ -432,15 +435,26 @@ Returns canonical relative ID without trailing '.md'."
           (%wb-invalid-params "Invalid note id ~S: path traversal or hidden segment ~S is forbidden" id seg)))
       no-ext)))
 
+(defun %wb-local-note-id (stem)
+  "Keep the .md suffix when resubmitting STEM would strip part of the name."
+  (if (or (%wb-note-extension-p stem)
+          (member (char stem (1- (length stem))) '(#\Space #\Tab)))
+      (concatenate 'string stem ".md")
+      stem))
+
+(defun %wb-note-target (root stem)
+  "Resolve the validated relative STEM literally, including wildcard characters."
+  (merge-pathnames (sb-ext:parse-native-namestring (concatenate 'string stem ".md")) root))
+
 (defun %wb-path-has-symlink-ancestor-p (root-truename target-path)
   "Return T if any existing path component between ROOT-TRUENAME and TARGET-PATH is a symlink."
-  (let* ((rel (enough-namestring target-path root-truename))
-         (parts (remove "" (uiop:split-string rel :separator "/") :test #'string=))
+  (let* ((rel (or (uiop:subpathp target-path root-truename)
+                  (return-from %wb-path-has-symlink-ancestor-p t)))
+         (parts (uiop:split-string (sb-ext:native-namestring rel) :separator "/"))
          (cur (uiop:ensure-directory-pathname root-truename)))
     (loop for (part . rest) on parts
-          do (let* ((next (if rest
-                              (merge-pathnames (concatenate 'string part "/") cur)
-                              (merge-pathnames part cur)))
+          do (let* ((name (if rest (concatenate 'string part "/") part))
+                    (next (merge-pathnames (sb-ext:parse-native-namestring name) cur))
                     (raw-str (string-right-trim "/" (sb-ext:native-namestring next)))
                     (st (ignore-errors (sb-posix:lstat raw-str))))
                (when st
@@ -960,6 +974,12 @@ in vector LINES with REPLACEMENT."
         ((string= target "live")    (%wb-eval-live code timeout-ms))
         (t (%wb-invalid-params "Unknown eval target ~S (expected \"sandbox\" or \"live\")" target-raw))))))
 
+(defun %wb-page-id (page)
+  "Return the ID to display, filter and pass back in MCP calls."
+  (if (eq :local (page-kind page))
+      (%wb-local-note-id (page-id page))
+      (page-id page)))
+
 (defun %tool-wb-list-notes (app args)
   (let* ((wb (%resolve-mcp-workbench app))
          (query-raw (%wb-arg args "query"))
@@ -975,23 +995,24 @@ in vector LINES with REPLACEMENT."
          (seen (make-hash-table :test 'equal))
          (all nil))
     (dolist (p (append local remote))
-      (let ((k (cons (page-kind p) (or (page-id p) (page-title p)))))
+      (let* ((id (%wb-page-id p))
+             (k (cons (page-kind p) (or id (page-title p)))))
         (unless (gethash k seen)
           (setf (gethash k seen) t)
           (when (or (null query) (zerop (length query))
-                    (search query (or (page-id p) "") :test #'char-equal)
+                    (search query (or id "") :test #'char-equal)
                     (search query (or (page-title p) "") :test #'char-equal))
             (push p all)))))
     (setf all (nreverse all))
     (%wb-jobj "count" (length all)
-              "notes_dir" (namestring (uiop:ensure-directory-pathname *notes-dir*))
+              "notes_dir" (sb-ext:native-namestring (uiop:ensure-directory-pathname *notes-dir*))
               "notes"
               (coerce
                (loop for p in all
-                     collect (%wb-jobj "id" (page-id p)
+                     collect (%wb-jobj "id" (%wb-page-id p)
                                        "title" (page-title p)
                                        "kind" (string-downcase (symbol-name (page-kind p)))
-                                       "path" (and (page-path p) (namestring (page-path p)))))
+                                       "path" (and (page-path p) (sb-ext:native-namestring (page-path p)))))
                'vector))))
 
 (defun %wb-unique-note-match (pages value key)
@@ -1021,7 +1042,7 @@ in vector LINES with REPLACEMENT."
                     (%wb-mcp-invalid-params () nil)))
            (candidate-path
              (when clean
-               (let ((p (merge-pathnames (concatenate 'string clean ".md") real-root)))
+               (let ((p (%wb-note-target real-root clean)))
                  (when (and (not (%wb-path-has-symlink-ancestor-p real-root p))
                             (probe-file p))
                    p))))
@@ -1040,12 +1061,12 @@ in vector LINES with REPLACEMENT."
                      real-path (uiop:subpathp real-path real-root)
                      (note-path-under-root-p final-path))
           (%wb-invalid-params "Refused to read note outside *notes-dir*: ~A" raw-id))
-        (let ((id (enough-namestring (make-pathname :type nil :defaults real-path) real-root))
+        (let ((id (%wb-local-note-id (local-note-id real-path real-root)))
               (content (uiop:read-file-string real-path :external-format :utf-8)))
           (%wb-jobj "id" id
                     "title" (markdown-title real-path)
                     "kind" "local"
-                    "path" (namestring real-path)
+                    "path" (sb-ext:native-namestring real-path)
                     "content" content))))))
 
 (defun %wb-note-lstat (target)
@@ -1063,7 +1084,7 @@ in vector LINES with REPLACEMENT."
            (root (uiop:ensure-directory-pathname *notes-dir*)))
       (ensure-directories-exist root)
       (let* ((real-root (truename root))
-             (target (merge-pathnames (concatenate 'string clean-id ".md") real-root)))
+             (target (%wb-note-target real-root clean-id)))
         (when (%wb-path-has-symlink-ancestor-p real-root target)
           (%wb-invalid-params "Refused to write note through symlink outside *notes-dir*: ~A" raw-id))
         ;; The base belongs to this request only. As in the Notes editor,
@@ -1094,10 +1115,10 @@ in vector LINES with REPLACEMENT."
                 (setf (local-pages (notes-model wb)) (scan-pages))
                 (update-note-rows wb))))
           (%wb-jobj "ok" t
-                    "id" clean-id
+                    "id" (%wb-local-note-id clean-id)
                     "title" (markdown-title real-target)
                     "kind" "local"
-                    "path" (namestring real-target)
+                    "path" (sb-ext:native-namestring real-target)
                     "bytes" (length (sb-ext:string-to-octets content :external-format :utf-8))))))))
 
 (defun %tool-wb-list-pins (app args)
