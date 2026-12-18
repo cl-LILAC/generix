@@ -1180,17 +1180,35 @@ fetches it asynchronously from DAEMON and updates the widget in place."
                   "")))
     (values daemon cwd)))
 
+(defstruct chat-stream-state
+  epoch source tail (turns 0)
+  (messages (make-hash-table :test #'equal))
+  (positions (make-hash-table :test #'eq))
+  (widgets (make-hash-table :test #'eq)))
+
+(defun %chat-stream-state (app)
+  ;; Seed once for existing views, including those populated before a reload.
+  (let ((state (chat-stream-index app)) (messages (chat-messages-data app)))
+    (if (and state (eq (chat-stream-state-source state) messages))
+        state
+        (let* ((new (make-chat-stream-state :source messages :tail (last messages)))
+               (box (widget app :chat-messages))
+               (cards (and box (ui-children box))))
+          (dolist (m messages)
+            (when (chat-message-uid m)
+              (setf (gethash (chat-message-uid m) (chat-stream-state-messages new)) m))
+            (when (eq (chat-message-role m) :user) (incf (chat-stream-state-turns new)))
+            (when cards (setf (gethash m (chat-stream-state-widgets new)) (pop cards))))
+          (setf (chat-stream-index app) new)))))
+
 (defun refresh-moshi-tool-card-for-message (app msg)
   "Update an existing CHAT-TOOL-CARD in APP when a live tool output/error arrives in a later chunk."
   (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
       (%chat-app-image-context app)
     (let ((box (widget app :chat-messages)))
       (when box
-        (let ((card (find-if (lambda (child)
-                               (and (typep child 'chat-tool-card)
-                                    (eq msg (tool-card-message child))))
-                             (ui-children box))))
-          (when card
+        (let ((card (gethash msg (chat-stream-state-widgets (%chat-stream-state app)))))
+          (when (typep card 'chat-tool-card)
             (let* ((err-p (not (null (chat-message-tool-error-p msg))))
                    (has-res (or (and (stringp (chat-message-tool-output msg))
                                      (plusp (length (chat-message-tool-output msg))))
@@ -2665,25 +2683,35 @@ Returns the new expanded state (T or NIL)."
     (when rail (ui-invalidate rail))
     (refresh-moshi-chat-prompt-bar app)))
 
-(defun append-moshi-chat-messages (app new-messages)
+(defun %chat-following-p (app)
+  (let ((scroll (widget app :chat-scroll)))
+    (or (null scroll) (not (generix.ui::scroll-laid-out-p scroll))
+        (>= (+ (ui-scroll-y scroll) (generix.ui::viewport-height scroll) 2)
+            (generix.ui::scroll-content-h scroll)))))
+
+(defun append-moshi-chat-messages (app new-messages &key (follow (%chat-following-p app)))
   (when new-messages
-    (let ((turn-count (count :user (chat-messages-data app) :key #'chat-message-role)))
-      (dolist (m new-messages)
-        (when (eq (chat-message-role m) :user)
-          (incf turn-count)
-          (setf (chat-message-turn-index m) turn-count))))
-    (setf (chat-messages-data app) (append (chat-messages-data app) new-messages))
-    (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
-        (%chat-app-image-context app)
-      (let ((box (widget app :chat-messages)))
-        (when box
-          (dolist (m new-messages)
-            (ui-attach box (build-moshi-chat-message-widget m)))
-          (ui-invalidate box :layout t))))
-    (refresh-moshi-chat-ui app :scroll-to-end t)))
+    (let ((state (%chat-stream-state app)) (box (widget app :chat-messages)))
+      (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
+          (%chat-app-image-context app)
+        (dolist (m new-messages)
+          (when (eq (chat-message-role m) :user)
+            (setf (chat-message-turn-index m) (incf (chat-stream-state-turns state))))
+          (when (chat-message-uid m)
+            (setf (gethash (chat-message-uid m) (chat-stream-state-messages state)) m))
+          (when box
+            (let ((card (build-moshi-chat-message-widget m)))
+              (setf (gethash m (chat-stream-state-widgets state)) card)
+              (ui-attach box card)))))
+      (if (chat-stream-state-tail state)
+          (setf (cdr (chat-stream-state-tail state)) new-messages)
+          (setf (chat-messages-data app) new-messages))
+      (setf (chat-stream-state-source state) (chat-messages-data app)
+            (chat-stream-state-tail state) (last new-messages)))
+    (refresh-moshi-chat-ui app :scroll-to-end follow)))
 
 (defun clear-moshi-chat-messages (app)
-  (setf (chat-messages-data app) nil
+  (setf (chat-stream-index app) nil (chat-messages-data app) nil
         (chat-pending-line app) "")
   (let ((box (widget app :chat-messages))
         (rail (widget app :chat-minimap)))
@@ -2705,6 +2733,7 @@ Returns the new expanded state (T or NIL)."
     ((typep entry 'cl-side2:side2-chat-entry)
      (case slot-name
        (:uid         (cl-side2:chat-entry-uid entry))
+       (:display-pos (cl-side2:chat-entry-display-pos entry))
        (:rev         (cl-side2:chat-entry-rev entry))
        (:role        (cl-side2:chat-entry-role entry))
        (:kind        (cl-side2:chat-entry-kind entry))
@@ -2768,38 +2797,92 @@ into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE st
   "Project an ordered list of TranscriptStream entries into CHAT-MESSAGE structs."
   (loop for e in entries collect (project-transcript-stream-entry e base-dir)))
 
-(defun apply-transcript-stream-entries (app entries &optional base-dir)
-  "Idempotently upsert daemon-side TranscriptStream ENTRIES into APP's chat view.
-Monotonic REV ordering is enforced per UID: older revisions never overwrite newer
-revisions, and RUNNING -> DONE updates revise existing tool cards in place."
-  (let ((to-append nil)
-        (revised nil)
-        (existing-list (chat-messages-data app)))
-    (dolist (entry entries)
-      (let* ((projected (project-transcript-stream-entry entry base-dir))
-             (uid (chat-message-uid projected))
-             (rev (chat-message-rev projected))
-             (existing (and uid (find uid existing-list :key #'chat-message-uid :test #'equal))))
-        (cond
-          ((null existing)
-           (push projected to-append))
-          ((> rev (chat-message-rev existing))
-           (setf (chat-message-rev existing) rev
-                 (chat-message-status existing) (chat-message-status projected)
-                 (chat-message-text existing) (chat-message-text projected)
-                 (chat-message-tool-detail existing) (chat-message-tool-detail projected)
-                 (chat-message-tool-output existing) (chat-message-tool-output projected)
-                 (chat-message-tool-error-p existing) (chat-message-tool-error-p projected)
-                 (chat-message-file-refs existing) (chat-message-file-refs projected))
-           (push existing revised)))))
-    (when to-append
-      (append-moshi-chat-messages app (nreverse to-append)))
-    (when revised
-      (dolist (m (nreverse revised))
-        (when (eq (chat-message-role m) :tool)
-          (refresh-moshi-tool-card-for-message app m)))
-      (refresh-moshi-chat-ui app))
-    (chat-messages-data app)))
+(defun %reconcile-chat-cards (app state follow &key reorder)
+  "Reuse retained cards, preserving the reader's offset when the prefix rolls off."
+  (let* ((box (widget app :chat-messages))
+         (scroll (widget app :chat-scroll))
+         (widgets (chat-stream-state-widgets state))
+         (positions (chat-stream-state-positions state))
+         (index (chat-stream-state-messages state))
+         (messages (delete-if (lambda (m) (and (chat-message-uid m)
+                                               (not (gethash (chat-message-uid m) index))))
+                              (chat-messages-data app))))
+    (when reorder
+      (setf messages (stable-sort messages #'< :key (lambda (m) (gethash m positions 0)))))
+    (setf (chat-messages-data app) messages
+          (chat-stream-state-source state) messages
+          (chat-stream-state-tail state) (last messages))
+    (when box
+      (let* ((old (first (ui-children box)))
+             (next (and messages (gethash (first messages) widgets))))
+        (when (and scroll (not follow) old next (> (ui-y next) (ui-y old)))
+          (setf (ui-scroll-y scroll) (max 0 (- (ui-scroll-y scroll) (- (ui-y next) (ui-y old)))))))
+      (ui-rebuild-children box (loop for m in messages for w = (gethash m widgets) when w collect w))
+      (ui-invalidate box :layout t))))
+
+(defun apply-transcript-stream-entries (app entries &optional base-dir event)
+  "Apply one stream event. Existing UIDs are looked up before any text projection."
+  (let* ((epoch (or (getf event :epoch)
+                    (when (typep (first entries) 'cl-side2:side2-chat-entry)
+                      (cl-side2:chat-entry-epoch (first entries)))))
+         (old (chat-stream-index app))
+         (reset (or (getf event :reset)
+                    (and old epoch (chat-stream-state-epoch old)
+                         (not (eql epoch (chat-stream-state-epoch old))))))
+         (follow (or reset (%chat-following-p app))))
+    (when reset (clear-moshi-chat-messages app))
+    (let* ((state (%chat-stream-state app))
+           (index (chat-stream-state-messages state))
+           (positions (chat-stream-state-positions state))
+           (widgets (chat-stream-state-widgets state))
+           (last (gethash (car (chat-stream-state-tail state)) positions))
+           (new nil) (changed nil) (reconcile nil) (reorder nil))
+      (when epoch (setf (chat-stream-state-epoch state) epoch))
+      (when event
+        (setf (chat-status-text app) (if (getf event :truncated) "Transcript · recent history" "Transcript")))
+      (dolist (uid (getf event :removed))
+        (let ((m (gethash uid index)))
+          (when m
+            (remhash uid index)
+            (remhash m positions)
+            (remhash m widgets)
+            (setf reconcile t))))
+      (dolist (entry entries)
+        (let* ((uid (%ts-entry-field entry :uid :uid))
+               (existing (and uid (gethash uid index)))
+               (rev (or (%ts-entry-field entry :rev :rev) 1)))
+          (when (or (null existing) (> rev (chat-message-rev existing)))
+            (let ((projected (project-transcript-stream-entry entry base-dir)))
+              (cond
+                ((null existing)
+                 (when (chat-message-uid projected) (setf (gethash uid index) projected))
+                 (let ((pos (%ts-entry-field entry :display-pos :display-pos)))
+                   (when pos
+                     (when (and last (< pos last)) (setf reorder t))
+                     (setf last pos (gethash projected positions) pos)))
+                 (push projected new))
+                (t
+                 (setf (chat-message-rev existing) rev
+                       (chat-message-status existing) (chat-message-status projected)
+                       (chat-message-text existing) (chat-message-text projected)
+                       (chat-message-tool-detail existing) (chat-message-tool-detail projected)
+                       (chat-message-tool-output existing) (chat-message-tool-output projected)
+                       (chat-message-tool-error-p existing) (chat-message-tool-error-p projected)
+                       (chat-message-file-refs existing) (chat-message-file-refs projected))
+                 (when (gethash existing widgets)
+                   (if (eq (chat-message-role existing) :tool)
+                       (refresh-moshi-tool-card-for-message app existing)
+                       (multiple-value-bind (*chat-image-fetch-daemon* *chat-image-fetch-cwd*)
+                           (%chat-app-image-context app)
+                         (setf (gethash existing widgets) (build-moshi-chat-message-widget existing)
+                               reconcile t))))
+                 (setf changed t)))))))
+      (when new (append-moshi-chat-messages app (nreverse new) :follow follow))
+      (when (or reconcile reorder)
+        (%reconcile-chat-cards app state follow :reorder reorder))
+      (when (or changed reconcile reorder (and reset (null new)))
+        (refresh-moshi-chat-ui app :scroll-to-end follow))
+      (chat-messages-data app))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 8b. Auto-Expanding Multi-Line Chat Composer Input (1..*chat-input-max-lines*)

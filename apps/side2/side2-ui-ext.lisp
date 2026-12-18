@@ -808,7 +808,7 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
                        (eq ep (side2-daemon-endpoint daemon))
                        (eql (getf ev :session-id) (side2-object-id terminal))
                        (fboundp 'apply-transcript-stream-entries))
-              (funcall 'apply-transcript-stream-entries app (getf ev :entries)))))
+              (funcall 'apply-transcript-stream-entries app (getf ev :entries) nil ev))))
          (side2-transcript-subscribe
           terminal :continuation
           (lambda (event)

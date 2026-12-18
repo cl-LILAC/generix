@@ -689,6 +689,38 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (= 74 (third (first (generix.side2::saved-edits ep)))))))
         (side2-disconnect ep)))))
 
+(defun transcript-window-tests ()
+  (let* ((app (make-instance 'mc::mission-control-app))
+         (pane (mc::build-moshi-chat-pane app))
+         (box (mc::widget app :chat-messages))
+         (scroll (mc::widget app :chat-scroll)))
+    (declare (ignore pane))
+    (flet ((item (id) (list :uid (write-to-string id) :display-pos id
+                            :rev 1 :role "assistant" :text "Example message")))
+      (mc:apply-transcript-stream-entries app (loop for i below 16 collect (item i))
+                                          nil '(:epoch 1 :reset t))
+      (ui-layout scroll 0 0 500 200)
+      (ui-scroll-to scroll :y 300)
+      (let* ((anchor (fifth (ui-children box)))
+             (before (ui-y anchor))
+             (first (first (ui-children box))))
+        (mc:apply-transcript-stream-entries app (list (item 16) (item 16))
+                                            nil '(:epoch 1 :removed ("0")))
+        (ui-layout scroll 0 0 500 200)
+        (check "An eviction and duplicate append preserve retained cards and the scroll anchor"
+          (and (= 16 (length (mc::chat-messages-data app))) (= 16 (length (ui-children box)))
+               (null (ui-parent first)) (eq anchor (fourth (ui-children box)))
+               (= before (ui-y anchor))))
+        (mc:apply-transcript-stream-entries app (list (item 0)) nil '(:epoch 2))
+        (check "Epoch change clears old cards even when the new stream reuses a UID"
+          (and (null (ui-parent anchor)) (= 1 (length (ui-children box)))
+               (equal '("0") (mapcar #'mc::chat-message-uid (mc::chat-messages-data app)))))
+        (mc:apply-transcript-stream-entries app nil nil '(:epoch 2 :reset t))
+        (check "An empty reset clears the retained window and its index"
+          (and (null (ui-children box)) (null (mc::chat-messages-data app))
+               (zerop (hash-table-count
+                       (mc::chat-stream-state-messages (mc::chat-stream-index app))))))))))
+
 (defun lifecycle-tests ()
   (check "Workbench starts with the shared client"
     (and (eq (side2-active-backend) :cl-side2) (side2-cl-backend-available-p)))
@@ -846,8 +878,17 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                                             "role" "tool" "kind" "tool" "status" "complete"
                                                             "tool_name" "run_command" "detail" "make test"
                                                             "text" "All checks passed" "exit_code" 0))))))
-                   (side2-poll)
-                   (mc:apply-transcript-stream-entries mc-app (side2-terminal-transcript-entries cterm))
+                   (let ((event nil))
+                     (unwind-protect
+                          (progn
+                            (side2-register-transcript-stream-listener
+                             mc-app (lambda (ep ev) (when (eq ep cl-ep) (setf event ev))))
+                            (side2-poll))
+                       (side2-unregister-transcript-stream-listener mc-app))
+                     (check "The backend dispatches only the revised tool, with its stream epoch"
+                       (and (eql 1 (getf event :epoch)) (= 1 (length (getf event :entries)))
+                            (string= "t1" (cl-side2:chat-entry-uid (first (getf event :entries))))))
+                     (mc:apply-transcript-stream-entries mc-app (getf event :entries) nil event))
                    ;; Deliver stale delayed rev=1 — must NOT overwrite rev=2!
                    (mc:apply-transcript-stream-entries
                     mc-app (list (list :uid "t1" :rev 1 :role "tool" :status "running"
@@ -899,7 +940,8 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                   (chat-rendering-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
-                  (committed-edit-tests))
+                  (committed-edit-tests)
+                  (transcript-window-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
     (side2-disconnect-all)

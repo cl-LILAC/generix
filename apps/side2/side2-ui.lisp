@@ -176,6 +176,7 @@ opened a prompt gets the prompt toast only."
    (chat-watch-token :initform 0 :accessor chat-watch-token)
    (chat-pending-line :initform "" :accessor chat-pending-line)
    (chat-messages-data :initform nil :accessor chat-messages-data)
+   (chat-stream-index :initform nil :accessor chat-stream-index)
    (chat-status-text :initform "" :accessor chat-status-text)
    (chat-prompt-key :initform :unset :accessor chat-prompt-key)
    ;; The engine of the last render, for uploads made between renders.

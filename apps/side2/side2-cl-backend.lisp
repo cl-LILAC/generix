@@ -730,11 +730,14 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
       (:transcript-entries
        (when (and daemon payload)
          (let* ((sid (cl-side2:session-id payload))
-                (entries (cl-side2:session-transcript-list payload))
+                (entries (cl-side2:session-transcript-changes payload))
                 (ev (list :kind :transcript-stream
                           :session-id sid
                           :epoch (cl-side2:session-transcript-epoch payload)
                           :cursor (cl-side2:session-transcript-cursor payload)
+                          :reset (cl-side2:session-transcript-reset-p payload)
+                          :removed (cl-side2:session-transcript-removed-uids payload)
+                          :truncated (cl-side2:session-transcript-truncated-p payload)
                           :entries entries)))
            (%dispatch-transcript-stream endpoint ev))))
       (:disconnected
