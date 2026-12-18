@@ -875,6 +875,23 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
                             (< ta tb)
                             (string-lessp (event-summary a) (event-summary b))))))))))
 
+(defun %editable-rrule-p (value)
+  ;; Import is deliberately lenient. A write must not assume an ordinal
+  ;; BYDAY, an unknown constraint or a malformed count was understood.
+  ;; Compare the fields we can actually represent, independent of order.
+  (flet ((parts (s)
+           (sort (loop for part in (%split-char (string-upcase s) #\;)
+                       unless (equal part "INTERVAL=1")
+                         collect (if (uiop:string-prefix-p "BYDAY=" part)
+                                     (format nil "BYDAY=~{~A~^,~}"
+                                             (sort (%split-char (subseq part 6) #\,) #'string<))
+                                     part))
+                 #'string<)))
+    (let ((rule (parse-ics-rrule value)))
+      (and rule (or (null (ics-rrule-byday rule)) (eq :weekly (ics-rrule-freq rule)))
+           (not (and (ics-rrule-count rule) (ics-rrule-until rule)))
+           (equal (parts value) (parts (format-ics-rrule rule)))))))
+
 ;;; The parser intentionally presents a subset of iCalendar. Never serialize
 ;;; that projection over a user's other events, time zones or alarm components.
 ;;; Find an unambiguous VEVENT by UID, preserving the original physical lines.
@@ -906,7 +923,7 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
            ((equal (first stack) "VEVENT")
             (cond ((equal name "UID") (push (string-trim '(#\Space #\Tab) value) ids))
                   ((equal name "RRULE")
-                   (when (or rule (not (parse-ics-rrule value))) (setf unsupported t))
+                   (when (or rule (not (%editable-rrule-p value))) (setf unsupported t))
                    (setf rule t))
                   ((member name '("RDATE" "EXRULE" "RECURRENCE-ID") :test #'equal)
                    (setf unsupported t)))))))

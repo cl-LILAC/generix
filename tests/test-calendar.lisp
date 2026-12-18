@@ -124,6 +124,29 @@ END:VEVENT
         (cal:backend-sync store)
         (check "An unsupported recurrence is never mistaken for a single event"
           (and (not (cal:backend-delete-event store (first (rows start)))) (search "RDATE" (disk))))
+        ;; A best-effort import can display the wrong dates for these rules.
+        ;; It must not authorize a destructive edit to the original event.
+        (dolist (rule '("FREQ=MONTHLY;BYDAY=-1TU" "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29"
+                        "FREQ=DAILY;COUNT=2junk" "FREQ=DAILY;BYDAY=MO,FR"))
+          (let ((text (format nil "~ABEGIN:VEVENT~%UID:subset~%DTSTART;VALUE=DATE:20280229~%RRULE:~A~%END:VEVENT~%~A"
+                              head rule tail)))
+            (put text)
+            (cal:backend-sync store)
+            (let ((row (first (rows start))))
+              (check (format nil "Unsupported recurrence keeps its original bytes (~A)" rule)
+                (and row (not (cal:backend-delete-event store row))
+                     (not (cal:backend-delete-series store row)) (equal text (disk)))))))
+        (put (concatenate 'string head "BEGIN:VEVENT
+UID:weekly
+DTSTART;VALUE=DATE:20280229
+RRULE:COUNT=5;FREQ=WEEKLY;INTERVAL=1;BYDAY=FR,TU
+END:VEVENT
+" tail))
+        (cal:backend-sync store)
+        (check "Field order, weekday order and an explicit unit interval preserve a valid skip"
+          (and (cal:backend-delete-event store (first (rows start)))
+               (search "EXDATE;VALUE=DATE:20280229" (disk))
+               (null (rows start))))
         (put original)
         (cal:backend-save-event store
           (cal:make-calendar-event :uid "added" :dtstart (cal:make-ics-datetime 2028 2 29 :hour 19)))
