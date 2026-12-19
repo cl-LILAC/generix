@@ -543,7 +543,7 @@ Returns true when there was something to run."
                  :command "SWITCH-THEME" :argument (theme-name theme) :checked (eq theme active))))
 
 (defun layout-checked-p (mode)
-  (lambda (engine) (and engine (eq mode (generix.tier1:engine-layout-mode engine)))))
+  (lambda (engine) (and engine (eq mode (generix.tier1:engine-focused-layout-mode engine)))))
 
 (defun default-desktop-menu ()
   (flet ((item (id label &rest initargs)

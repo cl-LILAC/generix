@@ -1511,8 +1511,8 @@ and any open pop-up subpanel drawer."
     (unless (or force (%session-tab-bar-dirty-p session) (/= (session-tab-generation session) generation))
       (return-from %sync-tab-bar nil))
     (let ((cache (session-tab-strips session)) (next nil) (quads nil) (boxes nil))
-      (when (eq (engine-layout-mode eng) :tabbed)
-        (dolist (output (engine-list-outputs eng))
+      (dolist (output (engine-list-outputs eng))
+        (when (eq (engine-output-layout-mode eng (output-entry-id output)) :tabbed)
           (let* ((id (output-entry-id output)) (generix.tier1::*listing-output* id)
                  (tiled (remove-if #'surface-entry-floating-p (engine-list-active-surfaces eng))))
             (when tiled
@@ -1537,8 +1537,10 @@ and any open pop-up subpanel drawer."
                                     (make-tab-strip :output-id id :canvas c :texture tex))))
                        (canvas (tab-strip-canvas strip)) (texture (tab-strip-texture strip))
                        (view (generix.tier1::copy-tier1-engine eng)))
-                  (setf (engine-focused-surface-id view)
-                        (or (generix.tier1::selected-tile-id eng output (focused-entry eng)) 0))
+                  ;; The view shares Activity descriptors. Merely painting a
+                  ;; tab must not update the real seat's remembered focus.
+                  (funcall #'(setf engine-focused-surface-id)
+                           (or (generix.tier1::selected-tile-id eng output (focused-entry eng)) 0) view)
                   (let ((*tab-bar-hit-boxes* nil))
                     (render-motif-tab-bar canvas view tx ty)
                     (setf boxes (nconc *tab-bar-hit-boxes* boxes)))

@@ -1446,7 +1446,7 @@ When NIL, invokes TOGGLE-CALENDAR / OPEN-CALENDAR if registered, or cycles layou
     (multiple-value-bind (tstr _dstr) (cached-clock-strings)
       (declare (ignore _dstr))
       (let ((dname (truncate-text (front-panel-display-name fp) 11))
-            (lstr (case (engine-layout-mode engine)
+            (lstr (case (engine-focused-layout-mode engine)
                     (:master-stack "MASTER")
                     (:bsp "BSP")
                     (:tabbed "TABBED")

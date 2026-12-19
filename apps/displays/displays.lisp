@@ -14,7 +14,7 @@
 ;;;;        :edid-fingerprint "edid-1f0c..."
 ;;;;        :enabled t :primary t :x 0 :y 0
 ;;;;        :mode (:width 2560 :height 1440 :refresh-mhz 143998)
-;;;;        :scale 1.0 :transform :normal)
+;;;;        :scale 1.0 :transform :normal :window-layout :bsp)
 ;;;;       ...))))
 ;;;;
 ;;;; The file is data only. It is read with *READ-EVAL* NIL and a readtable in
@@ -31,7 +31,7 @@
    #:mode-preferred-p
    #:display-output #:output-id #:copy-display-output #:output-name #:output-make #:output-model
    #:output-serial #:output-edid-fingerprint #:output-x #:output-y #:output-width
-   #:output-height #:output-refresh-mhz #:output-scale #:output-transform
+   #:output-height #:output-refresh-mhz #:output-scale #:output-transform #:output-window-layout
    #:output-enabled-p #:output-primary-p #:output-available-modes #:output-extra
    #:output-label #:output-logical-size #:output-config=
    #:display-profile #:make-display-profile #:copy-display-profile #:profile-name
@@ -57,7 +57,7 @@
    #:ui-display-canvas #:display-arranger #:display-arranger-app #:open-display-arranger
    #:arranger-manager #:arranger-draft #:arranger-selected #:arranger-front-panel
    #:arranger-widget #:arranger-dirty-p #:arranger-select #:cycle-output-mode
-   #:cycle-output-refresh #:set-output-scale #:set-output-transform #:set-primary-output
+   #:cycle-output-refresh #:cycle-output-layout #:set-output-scale #:set-output-transform #:set-primary-output
    #:toggle-output-enabled #:set-front-panel-here #:arranger-apply #:arranger-reset
    #:arranger-save-profile #:arranger-keep #:arranger-revert))
 (in-package #:generix.displays)
@@ -131,6 +131,9 @@ the last resort for a display without any EDID."
    (refresh-mhz :initarg :refresh-mhz :initform nil :accessor output-refresh-mhz)
    (scale :initarg :scale :initform 1.0 :accessor output-scale)
    (transform :initarg :transform :initform :normal :accessor output-transform)
+   (window-layout :initarg :window-layout :initform :activity :accessor output-window-layout
+                  :type (member :activity :bsp :tabbed :floating)
+                  :documentation "Window policy for this monitor. :ACTIVITY follows the current workspace.")
    (enabled-p :initarg :enabled-p :initform t :accessor output-enabled-p)
    (primary-p :initarg :primary-p :initform nil :accessor output-primary-p)
    (available-modes :initarg :available-modes :initform nil :accessor output-available-modes)
@@ -161,6 +164,7 @@ the last resort for a display without any EDID."
     :x (output-x output) :y (output-y output) :width (output-width output)
     :height (output-height output) :refresh-mhz (output-refresh-mhz output)
     :scale (output-scale output) :transform (output-transform output)
+    :window-layout (output-window-layout output)
     :enabled-p (output-enabled-p output) :primary-p (output-primary-p output)
     :available-modes (output-available-modes output) :extra (copy-tree (output-extra output))))
 
@@ -183,6 +187,7 @@ the last resort for a display without any EDID."
        (= (output-refresh-mhz a) (output-refresh-mhz b))
        (= (output-scale a) (output-scale b))
        (eq (output-transform a) (output-transform b))
+       (eq (output-window-layout a) (output-window-layout b))
        (eq (not (output-enabled-p a)) (not (output-enabled-p b)))
        (eq (not (output-primary-p a)) (not (output-primary-p b)))))
 
@@ -273,6 +278,7 @@ the last resort for a display without any EDID."
           (format nil "Fingerprint   ~A" (output-edid-fingerprint output))
           (format nil "Position   ~D, ~D" (output-x output) (output-y output))
           (format nil "Scale ~A   Transform ~(~A~)" (output-scale output) (output-transform output))
+          (format nil "Window layout   ~A" (output-window-layout output))
           (format nil "Available modes   ~{~A~^, ~}"
                   (loop for mode in (output-available-modes output)
                         collect (format-mode (mode-width mode) (mode-height mode)
@@ -539,6 +545,8 @@ parked in a row below them."
                                 (output-refresh-mhz output))
                         (format stream "     :scale ~S :transform ~S"
                                 (float (output-scale output) 1.0) (output-transform output))
+                        (unless (eq :activity (output-window-layout output))
+                          (format stream " :window-layout ~S" (output-window-layout output)))
                         (when (output-extra output)
                           (format stream "~%     ~{~S~^ ~}" (output-extra output)))
                         (format stream ")"))
@@ -616,8 +624,10 @@ parked in a row below them."
       :refresh-mhz (config-field mode :refresh-mhz '(integer 1 1000000) what 60000)
       :scale (float (config-field plist :scale '(real 1/4 8) what 1.0) 1.0)
       :transform transform
+      :window-layout (config-field plist :window-layout '(member :activity :bsp :tabbed :floating)
+                                   what :activity)
       :extra (extra-fields plist '(:name :make :model :serial :edid-fingerprint :enabled
-                                   :primary :x :y :mode :scale :transform)
+                                   :primary :x :y :mode :scale :transform :window-layout)
                            what))))
 
 (defun parse-profile (plist)
@@ -726,6 +736,8 @@ manager itself holds the resulting in-memory outputs."
                     (generix.tier1:engine-output-height engine) h))
             (setf (generix.tier1:engine-panel-output-id engine)
                   (if (profile-front-panel-output layout) (output-id (profile-front-panel-display layout)) 0))
+            (dolist (o outputs)
+              (generix.tier1:engine-set-output-layout-mode engine (output-id o) (output-window-layout o)))
             (generix.session::%resize-top-bar session (generix.tier1:engine-output-width engine))
             (generix.session::%sync-front-panel session :force t)
             (generix.tier1:engine-reconfigure-surfaces engine)
@@ -808,6 +820,7 @@ confirmed layout and DEADLINE-MS the monotonic time it is restored at."))
                              (setf (output-x copy) (output-x match) (output-y copy) (output-y match)
                                    (output-scale copy) (output-scale match)
                                    (output-transform copy) (output-transform match)
+                                   (output-window-layout copy) (output-window-layout match)
                                    (output-enabled-p copy) (output-enabled-p match)
                                    (output-primary-p copy) (output-primary-p match)
                                    (output-extra copy) (copy-tree (output-extra match)))
@@ -865,6 +878,8 @@ confirmation: it was kept before. An unknown set is adopted as reported."
                   for w = (generix.tier1:output-entry-width e) for h = (generix.tier1:output-entry-height e)
                   collect (make-instance 'display-output :name (format nil "OUTPUT-~D" i)
                             :id (generix.tier1:output-entry-id e)
+                            :window-layout (or (generix.tier1:engine-output-layout-override
+                                                engine (generix.tier1:output-entry-id e)) :activity)
                             :x (generix.tier1:output-entry-x e) :y (generix.tier1:output-entry-y e)
                             :primary-p (= (generix.tier1:output-entry-id e) (generix.tier1:engine-output-id engine))
                             :available-modes (list (make-display-mode w h 60000 t))))))
@@ -878,11 +893,24 @@ confirmation: it was kept before. An unknown set is adopted as reported."
                                                 (compute-edid-fingerprint :name name))
                           :x x :y y :width width :height height :refresh-mhz refresh-mhz
                           :scale scale :transform (nth transform *transforms*) :enabled-p enabled
+                          :window-layout (or (generix.tier1:engine-output-layout-override engine id) :activity)
                           :primary-p (= id (generix.tier1:engine-output-id engine))
                           :available-modes (loop for mode in modes collect (apply #'make-display-mode mode)))))))))
 
 (defvar *display-probe-fn* 'probe-session-outputs
   "Function of no arguments returning the connected outputs, or NIL when unknown.")
+
+(defun sync-live-window-layouts (manager layout)
+  ;; A shortcut can change a pinned layout in between display polls, including
+  ;; during a confirmation. Snapshot exactly what is on screen for Keep/Revert.
+  (let ((engine (manager-backend manager)))
+    (when (and engine (eq *display-apply-fn* 'apply-session-layout)
+               (eq *display-probe-fn* 'probe-session-outputs))
+      (dolist (output (profile-outputs layout))
+        (when (output-id output)
+          (setf (output-window-layout output)
+                (or (generix.tier1:engine-output-layout-override engine (output-id output)) :activity))))))
+  layout)
 
 (defun refresh-displays (&key (manager *display-manager*) force)
   "Probe the connected outputs and re-match profiles when the set changed."
@@ -894,6 +922,10 @@ confirmation: it was kept before. An unknown set is adopted as reported."
   (let ((probed (funcall *display-probe-fn*)))
     (cond ((and probed
                (or force (null (manager-layout manager))
+                   ;; A disconnect and reconnect between two polls can leave
+                   ;; the same EDIDs with entirely new HAL handles.
+                   (set-difference (mapcar #'output-id probed)
+                                   (mapcar #'output-id (profile-outputs (manager-layout manager))))
                    (not (equal (fingerprint-set probed)
                                (profile-fingerprint-set (manager-layout manager))))))
       (update-connected-displays probed :manager manager))
@@ -920,7 +952,7 @@ again while a confirmation is pending keeps the original remembered layout."
          (previous (if (eq (manager-state manager) :pending-confirm)
                        (manager-snapshot manager)
                        (and (manager-layout manager)
-                            (copy-display-profile (manager-layout manager))))))
+                            (sync-live-window-layouts manager (copy-display-profile (manager-layout manager)))))))
     (handler-case (funcall *display-apply-fn* layout :apply)
       (error (condition)
         ;; The backend may have changed some outputs before it failed.
@@ -987,7 +1019,8 @@ signalled after the confirmation has ended."
   (when (eq (manager-state manager) :pending-confirm)
     (setf (manager-state manager) :idle (manager-snapshot manager) nil)
     (unwind-protect
-         (prog1 (save-layout-as-profile (manager-layout manager) :manager manager)
+         (prog1 (save-layout-as-profile (sync-live-window-layouts manager (manager-layout manager))
+                                        :manager manager)
            (handler-case (forget-display-draft (manager-layout manager))
              (error (e) (format *error-output* "~&Display draft cleanup failed: ~A~%" e))))
       (announce manager :kept))))
@@ -1177,9 +1210,11 @@ drawn touching."
         (find-if #'output-primary-p (arranger-draft app)))))
 
 (defun output-detail-lines (app output)
-  "Extra canvas lines: a scale or transform that is not the default, and the Front Panel."
+  "Extra canvas lines for window layout, scale, transform and the Front Panel."
   (let ((rotation (cdr (assoc (output-transform output) *arranger-transforms*))))
     (append
+     (unless (eq :activity (output-window-layout output))
+       (list (string (output-window-layout output))))
      (unless (= 1.0 (output-scale output))
        (list (format nil "Scale ~Ax" (output-scale output))))
      (unless (eq :normal (output-transform output))
@@ -1460,6 +1495,16 @@ were on."
                                 :flipped :flipped-90 :flipped-180 :flipped-270))
   (edit-selected app (lambda (output) (setf (output-transform output) transform))))
 
+(defun cycle-output-layout (app)
+  "Cycle the selected display's draft through Activity, BSP, tabbed and floating."
+  (let ((selected (arranger-selected app)))
+    (when (and selected (output-enabled-p selected))
+      (setf (output-window-layout selected)
+            (ecase (output-window-layout selected)
+              (:activity :bsp) (:bsp :tabbed) (:tabbed :floating) (:floating :activity)))
+      (draft-changed app)
+      selected)))
+
 (defun set-primary-output (app)
   (let ((selected (arranger-selected app)))
     (when (and selected (output-enabled-p selected))
@@ -1636,6 +1681,14 @@ were on."
         (let ((button (widget (list :transform transform))))
           (set-control button (ui-label-text button) enabled)
           (set-latched button (and selected (eq transform (output-transform selected))))))
+      (set-control (widget :window-layout)
+                   (if selected
+                       (format nil "Window layout   ~A"
+                               (ecase (output-window-layout selected)
+                                 (:activity "Follow Activity") (:bsp "BSP")
+                                 (:tabbed "Tabbed") (:floating "Floating")))
+                       "Window layout")
+                   enabled)
       (set-control (widget :primary) "SET PRIMARY"
                    (and enabled (not (output-primary-p selected))))
       (set-control (widget :enable) (if (and selected (not enabled)) "ENABLE" "DISABLE")
@@ -1696,10 +1749,13 @@ were on."
                                                   :id (list :transform transform) :weight 1
                                                   :hint (format nil "Rotate display (~A)" text)))))
                    (make-instance 'ui-divider)
-                   (ui-btn "SET PRIMARY" (lambda () (set-primary-output app))
-                           :id :primary :hint "Make selected monitor primary")
-                   (ui-btn "DISABLE" (lambda () (toggle-output-enabled app))
-                           :id :enable :hint "Enable or disable selected monitor")
+                   (ui-btn "Window layout" (lambda () (cycle-output-layout app))
+                           :id :window-layout :hint "Cycle Follow Activity, BSP, Tabbed, Floating")
+                   (ui-row :padding 0 :gap 4
+                     (ui-btn "SET PRIMARY" (lambda () (set-primary-output app))
+                             :id :primary :weight 1 :hint "Make selected monitor primary")
+                     (ui-btn "DISABLE" (lambda () (toggle-output-enabled app))
+                             :id :enable :weight 1 :hint "Enable or disable selected monitor"))
                    (ui-btn "FRONT PANEL HERE" (lambda () (set-front-panel-here app))
                            :id :front-panel :hint "Anchor Front Panel on this display"))))
          (banner

@@ -970,7 +970,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
            ((and (= d 1) (= c 272) super-p)
             (let ((surf (unless (%overlay-at-point session a b) (engine-surface-at-point eng a b))))
               (when surf
-                (if (and (eq :bsp (engine-layout-mode eng)) (not (surface-entry-floating-p surf))
+                (if (and (eq :bsp (engine-output-layout-mode eng (surface-entry-output-id surf)))
+                         (not (surface-entry-floating-p surf))
                          (not (fullscreen-at-point eng a b)))
                     (progn
                       (setf (drag-button session) c (%session-drag-mode session) :bsp-swap

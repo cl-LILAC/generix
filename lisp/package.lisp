@@ -324,6 +324,8 @@
    #:surface-client-decorated-p #:surface-shaded-p #:surface-visible-height #:bsp-layout
    #:engine-set-bsp-ratio #:surface-entry-output-id #:engine-focused-output-id
    #:engine-panel-output-id #:engine-find-output #:engine-panel-output #:engine-move-to-output
+   #:engine-output-layout-override #:engine-output-layout-mode #:engine-focused-layout-mode
+   #:engine-set-output-layout-mode #:engine-surface-presented-p
    #:engine-output-ready-p #:fullscreen-at-point #:activity-descriptor #:activity-name
    #:activity-layout #:engine-find-activity #:engine-create-activity #:engine-rename-activity
    #:engine-delete-activity #:*window-mapped-hook* #:engine-bsp-move-window

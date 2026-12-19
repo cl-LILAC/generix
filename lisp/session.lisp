@@ -638,32 +638,41 @@ unless the Super-Workbench is being stowed while keeping its model alive."
     (%session-inspect *active-session* obj))
   obj)
 
+(defun switch-output-layout (session oid mode)
+  "Cycle or set an explicitly pinned output, or the shared Activity layout it follows."
+  (let* ((eng (session-engine session))
+         (hud (session-hud session))
+         (output (and (engine-output-layout-override eng oid) (engine-find-output eng oid)))
+         (cur (engine-output-layout-mode eng oid))
+         (activity (engine-find-activity eng (engine-active-activity eng)))
+         (toggle (case mode ((:toggle-monocle :toggle-tabbed) :tabbed)
+                            (:toggle-floating-layout :floating)))
+         (previous (if output (getf (output-entry-ext output) :previous-layout :bsp)
+                       (generix.tier1::activity-previous-layout activity)))
+         (next (cond (toggle (if (eq cur toggle) (normalize-layout-mode previous) toggle))
+                     ((member mode '(nil :cycle))
+                      (ecase cur (:bsp :tabbed) (:tabbed :floating) (:floating :bsp)))
+                     (t (normalize-layout-mode mode)))))
+    (when (and toggle (not (eq cur toggle)))
+      (if output (setf (getf (output-entry-ext output) :previous-layout) cur)
+          (setf (generix.tier1::activity-previous-layout activity) cur)))
+    (if output (engine-set-output-layout-mode eng oid next)
+        (engine-set-layout-mode eng next))
+    (when hud
+      (setf (hud-last-action hud) (format nil "> (SWITCH-LAYOUT-MODE ~S)" next)
+            (hud-dirty-p hud) t))
+    (%mark-all-native-dirty session)
+    next))
+
 (define-command switch-layout-mode ((mode presentation-object))
     (:keybinding "Super-Tab")
-  "Select a layout or cycle BSP, tabbed and floating."
+  "Select or cycle the focused display's layout. Unpinned displays share the Activity layout."
   (when *active-session*
-    (let* ((eng (session-engine *active-session*))
-           (hud (session-hud *active-session*))
-           (cur (normalize-layout-mode (engine-layout-mode eng)))
-           (activity (engine-find-activity eng (engine-active-activity eng)))
-           (toggle (case mode ((:toggle-monocle :toggle-tabbed) :tabbed)
-                              (:toggle-floating-layout :floating)))
-           (next (cond (toggle
-                        (if (eq cur toggle)
-                            (normalize-layout-mode (generix.tier1::activity-previous-layout activity))
-                            (progn (setf (generix.tier1::activity-previous-layout activity) cur) toggle)))
-                       ((member mode '(nil :cycle))
-                        (ecase cur (:bsp :tabbed) (:tabbed :floating) (:floating :bsp)))
-                       (t (normalize-layout-mode mode)))))
-      (engine-set-layout-mode eng next)
-      (when hud
-        (setf (hud-last-action hud) (format nil "> (SWITCH-LAYOUT-MODE ~S)" next)
-              (hud-dirty-p hud) t))
-      (%mark-all-native-dirty *active-session*)
-      next)))
+    (switch-output-layout *active-session*
+                          (generix.tier1::new-window-output-id (session-engine *active-session*)) mode)))
 
 (define-command cycle-layout-mode ((object presentation-object)) ()
-  "Cycle BSP, tabbed and floating layouts in the current Activity."
+  "Cycle BSP, tabbed and floating on the focused display."
   (declare (ignore object)) (switch-layout-mode :cycle))
 
 (defun %trigger-bsp-swap-flash (session &optional entry)
@@ -1029,7 +1038,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
 (defun move-focused-tile (direction snap-region)
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
-      (if (eq (engine-layout-mode eng) :bsp)
+      (if (eq (engine-focused-layout-mode eng) :bsp)
           (let ((res (engine-bsp-move-window eng direction)))
             (when res (%trigger-bsp-swap-flash *active-session*))
             res)
@@ -1793,7 +1802,7 @@ presentation pills into scrollback."
         (%disarm-key-repeat *active-session*)
         (let* ((was-shaded (surface-shaded-p entry))
                (bsp-tiled-p (and (not (surface-entry-floating-p entry))
-                                 (eq (normalize-layout-mode (engine-layout-mode eng)) :bsp)))
+                                 (eq (engine-output-layout-mode eng (surface-entry-output-id entry)) :bsp)))
                (title-h (let ((generix.theme:*force-draw-window-titlebar* t))
                           (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
                                                                (surface-entry-height entry)))))
