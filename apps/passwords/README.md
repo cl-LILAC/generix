@@ -23,3 +23,4 @@ Then open **Applications → Passwords** (or run `open-passwords` from Meta-Run 
 ## Keyboard Shortcuts
 - Locked: `Enter` unlock, `Esc` scrub passphrase field
 - Unlocked: `j`/`k` or `Up`/`Down` navigate, `/` focus search, `c`/`Enter` copy password, `u` copy username, `t` copy TOTP, `r` toggle 15 s reveal, `s` sync, `l` lock, `i` inspect metadata, `Esc` hide reveal / exit search
+- Meta-Run (`Super+Space`, when vault unlocked): match any vault entry by name, username, or host — `Enter` copies password (30 s auto-clear), `Shift+Enter` copies username, `Ctrl+Enter` copies TOTP code

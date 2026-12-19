@@ -349,6 +349,56 @@
                (not (search "482917" all-text))
                (string= "482917" totp-clip)))))
 
+    ;; Meta-Run integration: one [VAULT] row per entry, Enter -> Password, Shift+Enter -> Username, Ctrl+Enter -> TOTP
+    (let* ((mr-win (pal:meta-run-open-with-prefix "github" s))
+           (mr-app (and mr-win (native-window-app mr-win))))
+      (pump s 3)
+      (let* ((res (pal:meta-run-results mr-app))
+             (top (first res))
+             (hint (pal::chooser-hint mr-app))
+             (mr-all-text (format nil "~{~A ~A~^ | ~}"
+                                  (loop for it in (pw:vault-meta-run-candidates)
+                                        collect (pal:palette-item-label it)
+                                        collect (pal:palette-item-detail it)))))
+        (%maybe-capture s "build/passwords-meta-run.png")
+        ;; Plain Enter -> copies password to clipboard and closes Meta-Run
+        (app-handle-key mr-app mr-win eng 0 #xff0d 0 1)
+        (pump s 3)
+        (let ((pw-clip (backend-clipboard-get hal))
+              (pw-armed (pw:pwd-app-clipboard-active-p app))
+              (closed-1 (not (native-window-live-p mr-win))))
+          ;; Re-open Meta-Run, match github, Shift+Enter -> copies username to clipboard (never runs raw shell!)
+          (let* ((mr-win2 (pal:meta-run-open-with-prefix "github" s))
+                 (mr-app2 (and mr-win2 (native-window-app mr-win2))))
+            (pump s 2)
+            (app-handle-key mr-app2 mr-win2 eng 0 #xff0d #x01 1) ; Shift+Return
+            (pump s 3)
+            (let ((user-clip (backend-clipboard-get hal))
+                  (closed-2 (not (native-window-live-p mr-win2))))
+              ;; Re-open Meta-Run, match github, Ctrl+Enter -> copies TOTP to clipboard
+              (let* ((mr-win3 (pal:meta-run-open-with-prefix "github" s))
+                     (mr-app3 (and mr-win3 (native-window-app mr-win3))))
+                (pump s 2)
+                (app-handle-key mr-app3 mr-win3 eng 0 #xff0d #x04 1) ; Ctrl+Return
+                (pump s 3)
+                (let ((totp-clip (backend-clipboard-get hal))
+                      (closed-3 (not (native-window-live-p mr-win3))))
+                  (pw:pwd-app-clear-clipboard app)
+                  (generix.notifications:dismiss-notification :all)
+                  (pump s 2)
+                  (check "Meta-Run matches unlocked vault entries: Enter copies password, Shift+Enter copies username, Ctrl+Enter copies TOTP"
+                    (and top
+                         (eq :vault (pal:palette-item-kind top))
+                         (string= "GitHub" (pal:palette-item-label top))
+                         (search "Copy Password" hint)
+                         (search "Shift+Enter  Copy Username" hint)
+                         (search "Ctrl+Enter  Copy TOTP" hint)
+                         (not (search "gh-mock-p@ss-9841" mr-all-text))
+                         (not (search "482917" mr-all-text))
+                         closed-1 (string= "gh-mock-p@ss-9841" pw-clip) pw-armed
+                         closed-2 (string= "swatson" user-clip)
+                         closed-3 (string= "482917" totp-clip))))))))))
+
     ;; Light theme readability capture (Chroma Lithograph Warm Stone)
     (when (equal (sb-ext:posix-getenv "GENERIX_PASSWORDS_CAPTURE") "1")
       (let ((orig (generix.theme:active-theme)))

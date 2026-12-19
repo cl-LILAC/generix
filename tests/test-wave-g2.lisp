@@ -146,10 +146,10 @@
                   :separator :reload :quit)
                 (mapcar #'desktop-menu-item-id *desktop-menu*)))
   (check "Applications lists the native desks (retired Agent Desk absent)"
-         (equal '("File Browser" "Calendar & Agenda" "Handbook" "Hacker News"
+         (equal '("File Browser" "Calendar & Agenda" "Handbook" "Hacker News" "IRC"
                   "LLM Studio" "Diffusion Studio" "Side2 Mission Control" "Browser Desk"
-                  "Display Arranger" "LispCalc" "LispAmp" "Hardware Rack"
-                  "Generix Epoch" "Service Manager" "Process Inspector" "Settings Studio")
+                  "Display Arranger" "LispCalc" "LispAmp" "Hardware Rack" "MicroBench"
+                  "Generix Epoch" "Service Manager" "Passwords" "Process Inspector" "Settings Studio")
                 (mapcar #'desktop-menu-item-label
                         (desktop-menu-item-children (find-desktop-menu-item :applications)))))
   (check "Layout offers BSP, Tabbed and Floating"
@@ -346,7 +346,7 @@
 (defun check-menu-render ()
   (desktop-menu-reset-defaults)
   (let ((state (make-desktop-menu-state)) (theme (active-theme)))
-    (desktop-menu-open-at state 300 200 1280 720)
+    (desktop-menu-open-at state 300 120 1280 900)
     (hover state :applications)
     (multiple-value-bind (x y w h) (desktop-menu-bounds state)
       (let ((canvas (make-rgba-canvas w h)))

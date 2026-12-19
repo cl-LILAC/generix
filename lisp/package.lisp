@@ -1056,6 +1056,8 @@
    #:palette-item-detail
    #:palette-item-object
    #:palette-item-action-fn
+   #:palette-item-shift-action-fn
+   #:palette-item-ctrl-action-fn
    #:command-palette
    #:command-palette-app
    #:palette-query

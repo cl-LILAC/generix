@@ -53,7 +53,7 @@
    #:*vault-idle-lock-seconds* #:*clipboard-clear-seconds*
    #:*reveal-auto-hide-seconds* #:*vault-lock-on-close-p*
    #:passwords #:passwords-app #:open-passwords #:lock-passwords
-   #:poll-passwords #:vault-palette-candidates
+   #:poll-passwords #:vault-palette-candidates #:vault-meta-run-candidates
    #:pwd-app-backend #:pwd-app-backend-choice #:pwd-app-state
    #:pwd-app-status-info #:pwd-app-folders #:pwd-app-entries
    #:pwd-app-filtered-entries #:pwd-app-selected-entry

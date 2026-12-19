@@ -22,14 +22,20 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass palette-item ()
-  ((kind      :initarg :kind      :initform :cmd :accessor palette-item-kind)
-   (label     :initarg :label     :initform ""   :accessor palette-item-label)
-   (detail    :initarg :detail    :initform ""   :accessor palette-item-detail)
-   (object    :initarg :object    :initform nil  :accessor palette-item-object)
+  ((kind            :initarg :kind            :initform :cmd :accessor palette-item-kind)
+   (label           :initarg :label           :initform ""   :accessor palette-item-label)
+   (detail          :initarg :detail          :initform ""   :accessor palette-item-detail)
+   (object          :initarg :object          :initform nil  :accessor palette-item-object)
    ;; Snapshot IDs because the engine reuses inactive SURFACE-ENTRY objects.
-   (window-sid :initarg :window-sid :initform nil :reader candidate-window-sid)
-   (action-fn :initarg :action-fn :initform nil  :accessor palette-item-action-fn))
+   (window-sid      :initarg :window-sid      :initform nil  :reader candidate-window-sid)
+   (action-fn       :initarg :action-fn       :initform nil  :accessor palette-item-action-fn)
+   (shift-action-fn :initarg :shift-action-fn :initform nil  :accessor palette-item-shift-action-fn)
+   (ctrl-action-fn  :initarg :ctrl-action-fn  :initform nil  :accessor palette-item-ctrl-action-fn))
   (:documentation "CLOS palette/launcher candidate item (live-migratable across reloads)."))
+
+(dolist (pair '((palette-item-shift-action-fn . "Optional zero-arg thunk invoked on Shift+Enter for a PALETTE-ITEM.")
+                (palette-item-ctrl-action-fn  . "Optional zero-arg thunk invoked on Ctrl+Enter for a PALETTE-ITEM.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defun make-palette-item (&rest initargs)
   (apply #'make-instance 'palette-item initargs))
@@ -225,7 +231,7 @@
   (ecase mode
     (:launcher (case kind ((:app :cmd) 80) (:desk 40) (t 0)))
     (:blend (case kind
-              (:app 80) (:win 70) (:cmd 60) (:buf 50) (:desk 40)
+              (:app 80) (:win 70) (:cmd 60) (:buf 50) (:vault 45) (:desk 40)
               (:firefox-tab 38) (:nyxt-tab 35)
               ((:firefox-bookmark :nyxt-bookmark) 30) (:file 20)
               ((:doc :proto :setting :keymap) 10) (t 0)))))
@@ -601,6 +607,26 @@ Zero subprocess I/O and zero secret values; returns NIL when locked or unloaded.
          (candidates (and pkg (find-symbol "VAULT-PALETTE-CANDIDATES" pkg))))
     (when (and candidates (fboundp candidates))
       (ignore-errors (funcall candidates)))))
+
+(defun %vault-meta-run-items ()
+  "Unlocked Passwords vault entries for Meta-Run (one row per entry: Enter copies
+password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess I/O."
+  (let* ((pkg (find-package :generix.passwords))
+         (candidates (and pkg (find-symbol "VAULT-META-RUN-CANDIDATES" pkg))))
+    (when (and candidates (fboundp candidates))
+      (ignore-errors (funcall candidates)))))
+
+(defun vault-candidate-p (item)
+  "Return T when ITEM is a read-only Passwords vault candidate."
+  (and item (eq (palette-item-kind item) :vault)))
+
+(defparameter *vault-hint*
+  "Enter  Copy Password   Shift+Enter  Copy Username   Esc  Close"
+  "Pre-allocated Meta-Run hint text for vault entries without TOTP.")
+
+(defparameter *vault-totp-hint*
+  "Enter  Copy Password   Shift+Enter  Copy Username   Ctrl+Enter  Copy TOTP   Esc  Close"
+  "Pre-allocated Meta-Run hint text for vault entries with TOTP.")
 
 (defun %file-item (label path detail &optional (kind :file))
   (make-palette-item :kind kind :label label :detail detail :object path
@@ -1395,11 +1421,18 @@ presentation Target Lighting."))
   (make-instance 'meta-run-hint-label :app app :text (chooser-hint app)))
 
 (defmethod chooser-hint ((app meta-run-app))
-  (if (litho-theme-p (active-theme))
-      (%meta-run-litho-hint-text app)
-      (if (window-candidate-p (nth (meta-run-selected-index app) (meta-run-results app)))
-          "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close"
-          "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close")))
+  (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
+    (cond
+      ((litho-theme-p (active-theme))
+       (%meta-run-litho-hint-text app))
+      ((vault-candidate-p sel)
+       (if (functionp (palette-item-ctrl-action-fn sel))
+           *vault-totp-hint*
+           *vault-hint*))
+      ((window-candidate-p sel)
+       "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close")
+      (t
+       "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close"))))
 
 (defun sync-meta-run-hint (app)
   (let ((label (or (chooser-hint-label app)
@@ -1539,6 +1572,10 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
     (setf (meta-run-lit-target-count app) count
           (%meta-run-litho-hint-text app)
           (cond
+            ((vault-candidate-p selected)
+             (if (functionp (palette-item-ctrl-action-fn selected))
+                 *vault-totp-hint*
+                 *vault-hint*))
             (win-cand-p (if (plusp count) *litho-window-lit-hint* *litho-window-unlit-hint*))
             (t (aref *litho-lit-hint-table* (min count +target-light-max-rects+)))))
     (when (and eng (or (plusp count) (plusp old-count)))
@@ -1689,7 +1726,7 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                     desktop
                     (%firefox-items)
                     (%nyxt-items)
-                    (%vault-items)
+                    (%vault-meta-run-items)
                     (%project-file-items :docs nil)
                     (%home-file-items)
                     (%doc-items)
@@ -1734,12 +1771,15 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                      :key #'native-window-app)))
       (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*)))))
 
-(defun meta-run-execute-selected (app win eng &key force-raw-p)
+(defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p)
   "Run the highlighted candidate and close the dialog. In All and Apps, a query
 with arguments that matched only a program name, a query nothing matches, or
 FORCE-RAW-P runs the typed text as a shell command. For a window-backed row,
-FORCE-RAW-P brings the window to the current Activity instead. Returns the candidate, the
-command line, or NIL when there was nothing to run and the dialog stays open."
+FORCE-RAW-P brings the window to the current Activity instead. For a Passwords
+vault row, Enter invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P)
+invokes SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes
+CTRL-ACTION-FN (copy TOTP). Returns the candidate, the command line, or NIL
+when there was nothing to run and the dialog stays open."
   (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
     (let* ((runnable (member category '(:all :apps)))
            (results (meta-run-results app))
@@ -1747,8 +1787,9 @@ command line, or NIL when there was nothing to run and the dialog stays open."
            (item (and results (< index (length results)) (nth index results)))
            (kind (and item (palette-item-kind item)))
            (window-p (window-candidate-p item))
+           (vault-p (vault-candidate-p item))
            (chosen (and item
-                        (or window-p (not (and force-raw-p runnable)))
+                        (or window-p vault-p (not (and force-raw-p runnable)))
                         (or (null (position #\Space term))
                             (not (member kind '(:app :cmd :desk :bin)))
                             (and (not (eq kind :bin))
@@ -1763,8 +1804,14 @@ command line, or NIL when there was nothing to run and the dialog stays open."
             (return-from meta-run-execute-selected
               (activate-window-item item (and force-raw-p here)))))
         (cond (chosen
-               (when (functionp (palette-item-action-fn chosen))
-                 (funcall (palette-item-action-fn chosen)))
+               (let ((fn (cond
+                           ((and ctrl-p (functionp (palette-item-ctrl-action-fn chosen)))
+                            (palette-item-ctrl-action-fn chosen))
+                           ((and force-raw-p (functionp (palette-item-shift-action-fn chosen)))
+                            (palette-item-shift-action-fn chosen))
+                           (t (palette-item-action-fn chosen)))))
+                 (when (functionp fn)
+                   (funcall fn)))
                chosen)
               (t (%spawn-raw-command raw (%meta-run-display-name app) (%meta-run-xdisplay-name app))
                  raw))))))
@@ -1784,6 +1831,9 @@ command line, or NIL when there was nothing to run and the dialog stays open."
                  (select-candidate app (if wrap (mod to count) (max 0 (min (1- count) to)))))
                t))
         (cond ((= ks #xff1b) (dismiss-meta-run win eng) t)
+              ((and ctrl (member ks '(#xff0d #xff8d)))
+               (meta-run-execute-selected app win eng :ctrl-p t)
+               t)
               ((or (and plain (member ks '(#xff0d #xff8d))) (and ctrl (member ks '(#x6a #x6d))))
                (execute-candidate app win eng shift)
                t)

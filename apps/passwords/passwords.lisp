@@ -1103,18 +1103,31 @@ and ticking clipboard auto-clear and reveal auto-hide timers. Allocates 0 B when
                 (%pwd-mark-dirty-in-session session app)))))))))
 
 (defun %pwd-palette-trigger-copy (app entry field)
-  "Trigger an on-demand copy from the Command Palette without retaining any secret in palette items."
+  "Trigger an on-demand copy from the Command Palette or Meta-Run without retaining any secret in palette items."
   (when (and app entry (not (%pwd-closed-p app)) (eq :unlocked (pwd-app-state app)))
     (%pwd-touch-activity app)
     (let ((backend (pwd-app-backend app))
           (id (vault-entry-id entry))
           (name (vault-entry-name entry)))
       (cond
-        ((and (eq field :username) (plusp (length (vault-entry-username entry))))
-         (%pwd-arm-clipboard app (vault-entry-username entry)
-                             (format nil "username for ~A" name) :auto-clear-p nil)
-         (generix.notifications:push-notification
-          :app-name "Passwords" :summary "Copied username" :body name))
+        ((eq field :username)
+         (if (plusp (length (vault-entry-username entry)))
+             (progn
+               (%pwd-arm-clipboard app (vault-entry-username entry)
+                                   (format nil "username for ~A" name) :auto-clear-p nil)
+               (generix.notifications:push-notification
+                :app-name "Passwords" :summary "Copied username" :body name))
+             (generix.notifications:push-notification
+              :app-name "Passwords" :summary "No username stored" :body name)))
+        ((eq field :uri)
+         (if (first (vault-entry-uris entry))
+             (progn
+               (%pwd-arm-clipboard app (first (vault-entry-uris entry))
+                                   (format nil "URI for ~A" name) :auto-clear-p nil)
+               (generix.notifications:push-notification
+                :app-name "Passwords" :summary "Copied URI" :body name))
+             (generix.notifications:push-notification
+              :app-name "Passwords" :summary "No URI stored" :body name)))
         ((%pwd-sync-p app)
          (multiple-value-bind (secret ok msg) (vault-get-secret backend id field)
            (%pwd-handle-reply app (list :palette-copy 0 ok secret name field msg))))
@@ -1126,8 +1139,60 @@ and ticking clipboard auto-clear and reveal auto-hide timers. Allocates 0 B when
                 (async:channel-post inbox (list :palette-copy 0 ok secret name field msg))))
             :name "passwords-palette-copy")))))))
 
+(defun %pwd-entry-summary-detail (entry)
+  "Build a concise metadata-only summary string for ENTRY (never includes secrets)."
+  (let* ((uname (vault-entry-username entry))
+         (host (vault-entry-primary-host entry))
+         (folder (vault-entry-folder-name entry))
+         (base (cond
+                 ((and (plusp (length uname)) (plusp (length host)))
+                  (format nil "~A · ~A" uname host))
+                 ((plusp (length uname)) uname)
+                 ((and (eq (vault-entry-kind entry) :card)
+                       (plusp (length (vault-entry-card-last4 entry))))
+                  (format nil "~A ••••~A"
+                          (if (plusp (length (vault-entry-card-brand entry)))
+                              (vault-entry-card-brand entry) "Card")
+                          (vault-entry-card-last4 entry)))
+                 ((plusp (length host)) host)
+                 ((plusp (length folder)) folder)
+                 (t "Read-only vault entry"))))
+    (if (vault-entry-has-totp-p entry)
+        (format nil "~A · 2FA" base)
+        base)))
+
+(defun vault-meta-run-candidates ()
+  "Return one metadata-only [VAULT] candidate per unlocked Bitwarden entry for Meta-Run.
+Enter copies password (or note/username fallback), Shift+Enter copies username,
+and Ctrl+Enter copies TOTP when present. Zero subprocess I/O and zero secret leakage."
+  (let ((app (find-if (lambda (a) (and (not (%pwd-closed-p a)) (eq :unlocked (pwd-app-state a))))
+                      *active-passwords-apps*)))
+    (unless app (return-from vault-meta-run-candidates nil))
+    (loop for entry in (pwd-app-entries app)
+          collect
+          (let* ((e entry)
+                 (primary-field (cond
+                                  ((vault-entry-has-password-p e) :password)
+                                  ((vault-entry-has-notes-p e)    :notes)
+                                  ((plusp (length (vault-entry-username e))) :username)
+                                  ((first (vault-entry-uris e))   :uri)
+                                  (t :password)))
+                 (shift-field (cond
+                                ((plusp (length (vault-entry-username e))) :username)
+                                ((first (vault-entry-uris e)) :uri)
+                                (t :username))))
+            (make-instance 'palette:palette-item
+                           :kind :vault
+                           :label (vault-entry-name e)
+                           :detail (%pwd-entry-summary-detail e)
+                           :object e
+                           :action-fn (lambda () (%pwd-palette-trigger-copy app e primary-field))
+                           :shift-action-fn (lambda () (%pwd-palette-trigger-copy app e shift-field))
+                           :ctrl-action-fn (when (vault-entry-has-totp-p e)
+                                             (lambda () (%pwd-palette-trigger-copy app e :totp))))))))
+
 (defun vault-palette-candidates ()
-  "Return metadata-only Command Palette / Meta-Run quick-copy items for unlocked vaults.
+  "Return metadata-only Command Palette quick-copy items for unlocked vaults.
 Zero subprocess I/O and zero secret values in candidate labels, details, or objects."
   (let ((app (find-if (lambda (a) (and (not (%pwd-closed-p a)) (eq :unlocked (pwd-app-state a))))
                       *active-passwords-apps*)))
@@ -1135,26 +1200,23 @@ Zero subprocess I/O and zero secret values in candidate labels, details, or obje
     (let ((items '()))
       (dolist (entry (pwd-app-entries app))
         (let* ((e entry)
-               (detail (cond
-                         ((and (plusp (length (vault-entry-username e)))
-                               (plusp (length (vault-entry-primary-host e))))
-                          (format nil "~A · ~A" (vault-entry-username e) (vault-entry-primary-host e)))
-                         ((plusp (length (vault-entry-username e))) (vault-entry-username e))
-                         ((plusp (length (vault-entry-folder-name e))) (vault-entry-folder-name e))
-                         (t "Read-only vault entry"))))
+               (detail (%pwd-entry-summary-detail e)))
           (when (vault-entry-has-password-p e)
             (push (make-instance 'palette:palette-item
                    :kind :vault
                    :label (format nil "Copy Password: ~A" (vault-entry-name e))
                    :detail detail
                    :object e
-                   :action-fn (lambda () (%pwd-palette-trigger-copy app e :password)))
+                   :action-fn (lambda () (%pwd-palette-trigger-copy app e :password))
+                   :shift-action-fn (lambda () (%pwd-palette-trigger-copy app e :username))
+                   :ctrl-action-fn (when (vault-entry-has-totp-p e)
+                                     (lambda () (%pwd-palette-trigger-copy app e :totp))))
                   items))
           (when (vault-entry-has-totp-p e)
             (push (make-instance 'palette:palette-item
                    :kind :vault
                    :label (format nil "Copy TOTP: ~A" (vault-entry-name e))
-                   :detail (format nil "2FA · ~A" detail)
+                   :detail detail
                    :object e
                    :action-fn (lambda () (%pwd-palette-trigger-copy app e :totp)))
                   items))
