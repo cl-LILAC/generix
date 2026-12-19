@@ -1,0 +1,22 @@
+#!/usr/bin/env -S sbcl --script
+;;;; Start from any directory. Keep fd 1 clean even for native toolchain output.
+(setf *standard-output* *error-output*
+      *trace-output* *error-output*
+      *compile-verbose* nil *load-verbose* nil)
+(require :sb-posix)
+(defparameter *protocol-output*
+  (sb-sys:make-fd-stream (sb-posix:dup 1) :output t :external-format :utf-8))
+(sb-posix:fcntl (sb-sys:fd-stream-fd *protocol-output*) sb-posix:f-setfd 1) ; FD_CLOEXEC
+(sb-posix:dup2 2 1)
+(require :asdf)
+(asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
+(asdf:load-system "generix/microbench-mcp")
+(when (asdf:find-system "generix/microbench-backends" nil)
+  (asdf:load-system "generix/microbench-backends"))
+(let ((mb:*serial-by-id-dir* (or (uiop:getenvp "GENERIX_MICROBENCH_BY_ID_DIR")
+                                 mb:*serial-by-id-dir*))
+      (mb:*sys-tty-dir* (or (uiop:getenvp "GENERIX_MICROBENCH_SYS_TTY_DIR")
+                            mb:*sys-tty-dir*)))
+  (mb:run-microbench-mcp-stdio
+   :in-stream (sb-sys:make-fd-stream 0 :input t :external-format :utf-8)
+   :out-stream *protocol-output*))

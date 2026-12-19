@@ -80,7 +80,9 @@ static int configure_serial_raw(int fd, int baud) {
     tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB | CSTOPB);
     tio.c_cflag |= (CS8 | CREAD | CLOCAL);
-    tio.c_cc[VMIN] = 0;
+    /* With O_NONBLOCK an idle port must report EAGAIN, not a zero-byte
+     * read (which the session treats as hangup and closes). */
+    tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
     if (tcsetattr(fd, TCSANOW, &tio) < 0) return -1;
     return 0;
@@ -95,7 +97,8 @@ int mb_serial_open(const char *path, int baud) {
             close(fd);
             return -1;
         }
-        (void)tcflush(fd, TCIOFLUSH);
+        /* Keep queued boot logs and replies. Only an explicit
+         * mb_serial_flush should discard pending data. */
     }
     return fd;
 }

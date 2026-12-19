@@ -144,6 +144,7 @@
 ;;; 3. Config Persistence, Local Board Locks, Dead-PID Reaping & Yield/Reclaim
 ;;; ============================================================================
 (let* ((tmp (%temp-dir))
+       (*serial-by-id-dir* (merge-pathnames "by-id/" tmp))
        (*config-path-override* (merge-pathnames "config/microbench.lisp" tmp))
        (*state-dir-override* (merge-pathnames "state/" tmp)))
   (unwind-protect
