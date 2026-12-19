@@ -1,5 +1,5 @@
 ;;;; make test-irc. Set GENERIX_IRC_CAPTURE=1 to keep a PNG for each theme.
-;;;; All network tests are on loopback or a deterministic in-process backend.
+;;;; Network traffic stays on loopback. State tests supply each server reply explicitly.
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system :generix)
@@ -93,24 +93,45 @@
 (defun latest (b)
   (let ((v (i::conversation-history b))) (aref v (1- (length v)))))
 
+(defclass recording-backend (irc-backend)
+  ((sent :initform nil :accessor sent-lines)))
+
+(defmethod backend-open ((backend recording-backend) profile password)
+  (declare (ignore profile))
+  (assert (null password)))
+
+(defmethod backend-send ((backend recording-backend) line)
+  (push line (sent-lines backend)))
+
+(defmethod backend-close ((backend recording-backend))
+  (backend-post backend '(:closed "Disconnected.")))
+
 (defun state-tests ()
-  (let* ((desk (i::make-desk)) (backend (make-instance 'mock-backend))
+  (let* ((desk (i::make-desk)) (backend (make-instance 'recording-backend))
          (profile (make-irc-profile :host "test" :nick "me" :channels '("#one" "#two")))
          (n (i::start-network desk profile backend)))
     (flet ((feed (&rest lines)
              (dolist (line lines) (backend-post backend line))
              (i::drain-network desk n))
            (send (s) (i::submit desk s))
-           (sent () (first (i::mock-sent backend))))
-      (feed) (feed)
+           (sent () (first (sent-lines backend))))
+      (check "Registration starts with only a server buffer"
+        (and (eq :connecting (i::network-status n)) (null (sent-lines backend))
+             (equal (list (i::desk-current desk)) (i::network-buffers n))
+             (eq :server (i::conversation-kind (i::desk-current desk)))))
+      (feed ":server 001 me :Welcome")
+      (check "Welcome requests the configured channels without inventing joins"
+        (and (equal '("JOIN #two" "JOIN #one") (sent-lines backend))
+             (null (i::find-buffer n "#one"))))
+      (feed ":me JOIN :#one" ":server 324 me #one +nt" ":me JOIN :#two")
       (let ((one (i::find-buffer n "#ONE")) (two (i::find-buffer n "#two")))
         (check "Registration auto-joins, selects first channel and receives modes"
           (and (eq (i::network-status n) :online) (eq one (i::desk-current desk))
                (i::conversation-joined two) (equal "nt" (i::conversation-modes one))))
         (feed "PING :token")
         (check "PING token answered" (equal "PONG :token" (sent)))
-        (feed ":demo 353 me = #one :@Foo +bar" ":demo 353 me = #one :me baz"
-              ":demo 366 me #one :end" ":demo MODE #one +o-v baz bar")
+        (feed ":server 353 me = #one :@Foo +bar" ":server 353 me = #one :me baz"
+              ":server 366 me #one :end" ":server MODE #one +o-v baz bar")
         (check "NAMES batches replace stale names, MODE updates rank"
           (and (= 4 (hash-table-count (i::conversation-members one)))
                (equal "@" (cdr (i::member-record one "baz")))
@@ -140,9 +161,13 @@
         (i::select-buffer desk two)
         (check "Visiting clears both counters" (and (zerop (i::conversation-mentions two))
                                                      (zerop (i::conversation-unread two))))
-        (send "/topic New topic") (feed)
+        (send "/topic New topic")
+        (check "TOPIC requests a change" (equal "TOPIC #two :New topic" (sent)))
+        (feed ":me TOPIC #two :New topic")
         (check "TOPIC changes on server reply" (equal "New topic" (i::conversation-topic two)))
-        (send "/nick tester") (feed)
+        (send "/nick tester")
+        (check "NICK waits for confirmation" (and (equal "NICK tester" (sent)) (equal "me" (i::network-nick n))))
+        (feed ":me NICK :tester")
         (check "Own nick follows server" (equal "tester" (i::network-nick n)))
         (send "/me waves")
         (check "CTCP ACTION formatted and echoed"
@@ -151,22 +176,33 @@
         (feed (format nil ":new PRIVMSG #two :~CACTION nods~C" (code-char 1) (code-char 1)))
         (check "Inbound action styled without delimiters"
           (and (eq :action (i::entry-style (latest two))) (equal "nods" (i::entry-text (latest two)))))
-        (send "/whois new") (feed)
+        (send "/whois new")
+        (check "WHOIS requests the selected nick" (equal "WHOIS new" (sent)))
+        (feed ":server 311 tester new user host * :Name")
         (check "WHOIS numeric appears in active buffer" (equal "311" (i::entry-nick (latest two))))
-        (feed ":demo 403 tester #gone :No such channel")
+        (feed ":server 403 tester #gone :No such channel")
         (check "Error replies distinct" (eq :error (i::entry-style (latest two))))
-        (send "/part bye") (feed)
+        (send "/part bye")
+        (check "PART carries the reason" (equal "PART #two :bye" (sent)))
+        (feed ":tester PART #two :bye")
         (check "PART clears joined state and blocks accidental send"
           (and (not (i::conversation-joined two)) (not (send "oops"))))
-        (send "/join #three") (feed)
+        (send "/join #three")
+        (check "JOIN waits for confirmation" (and (equal "JOIN #three" (sent)) (eq two (i::desk-current desk))))
+        (feed ":tester JOIN #three")
         (let ((three (i::desk-current desk)))
           (check "JOIN selects acknowledged channel" (equal "#three" (i::conversation-name three)))
           (feed ":op KICK #three tester :bye")
           (check "Own KICK clears roster" (and (not (i::conversation-joined three))
                                                 (zerop (hash-table-count (i::conversation-members three))))))
-        (send "/msg ada hello") (feed)
-        (check "DM creation, reply routing, local echo" (and (eq (i::desk-current desk) (i::find-buffer n "ada"))
-            (equal "ada" (i::entry-nick (latest (i::desk-current desk)))) (equal "PRIVMSG ada :hello" (sent))))
+        (send "/msg ada hello")
+        (check "DM send selects the conversation and echoes locally"
+          (and (eq (i::desk-current desk) (i::find-buffer n "ada"))
+               (equal "tester" (i::entry-nick (latest (i::desk-current desk))))
+               (equal "PRIVMSG ada :hello" (sent))))
+        (feed ":ada PRIVMSG tester :hi")
+        (check "DM replies reach the same conversation"
+          (equal "ada" (i::entry-nick (latest (i::desk-current desk)))))
         (send "/clear")
         (check "Clear affects only current conversation"
           (and (zerop (length (i::conversation-history (i::desk-current desk))))
@@ -176,10 +212,14 @@
         (check "NickServ identification cannot be echoed into history"
           (and (not (send "/msg NickServ IDENTIFY dummy-private"))
                (not (search "dummy-private" (i::entry-text (latest (i::desk-current desk)))))))
-        (let ((second (i::start-network desk profile (make-instance 'mock-backend))))
-          (i::drain-network desk second) (i::drain-network desk second)
+        (let* ((other (make-instance 'recording-backend))
+               (second (i::start-network desk profile other)))
+          (backend-post other ":server 001 me :Welcome")
+          (backend-post other ":me JOIN :#one")
+          (i::drain-network desk second)
           (check "Identically named channels on two networks are independent"
-            (and (= 2 (length (i::desk-networks desk))) (not (eq one (i::desk-current desk)))))
+            (and (= 2 (length (i::desk-networks desk))) (not (eq one (i::desk-current desk)))
+                 (eq (i::find-buffer second "#one") (i::desk-current desk))))
           (send "/quit bye") (i::drain-network desk second)
           (check "QUIT only disconnects that network"
             (and (eq :offline (i::network-status second)) (eq :online (i::network-status n)))))))))
@@ -232,6 +272,7 @@
 
 (defun render-tests (s w app)
   (let* ((root (ui-app-root app)) (entry (window-entry w)) (orig (active-theme))
+         (chat (i::current app))
          (canvas (generix.canvas:make-rgba-canvas (surface-entry-width entry) (surface-entry-height entry))))
     (unwind-protect
          (progn
@@ -248,28 +289,56 @@
              (set-active-theme theme)
              (ui-invalidate root :layout t)
              (pump s)
-             (capture s (theme-name theme))
+             (capture s (if chat (theme-name theme) (format nil "connect-~A" (theme-name theme))))
              (dotimes (k 6) (ui-render root canvas theme root))
              (let ((before (settled-heap-bytes)))
                (dotimes (k 32) (ui-render root canvas theme root))
                (let ((bytes (- (settled-heap-bytes) before)))
                  (check (format nil "~A steady renders, ~D bytes" (theme-name theme) bytes)
-                   (and (zerop bytes) (plusp (ui-w (ui-widget app :log)))
-                        (plusp (ui-h (ui-widget app :compose)))))))))
+                   (and (zerop bytes) (plusp (ui-w (ui-widget app (if chat :log :host))))
+                        (plusp (ui-h (ui-widget app (if chat :compose :connect))))))))))
       (set-active-theme orig)
       (generix.canvas:destroy-rgba-canvas canvas))))
 
-(defun ui-tests (s)
-  (let* ((w (invoke-command 'generix.apps::open-irc nil)) (app (native-window-app w))
-         (root (ui-app-root app)) (network (i::active-network app)) (backend (i::network-backend network))
-         (room (i::current app)) (input (ui-widget app :compose)))
+(defun empty-ui-tests (s w app)
+  (let ((root (ui-app-root app)) (desk (i::model app)) (host (ui-widget app :host))
+        (secret (ui-widget app :secret)))
     (pump s 8)
+    (check "Desktop command opens a reusable connection form without a network"
+      (and (native-window-live-p w) (typep app 'irc-app) (eq w (open-irc))
+           (null (i::desk-networks desk)) (null (i::current app)) (null (i::active-network app))
+           (null (i::profiles app)) (not (ui-visible-p (ui-widget app :profile-list)))
+           (eq host (ui-focused-node root)) (not (ui-find-node root :compose :active-only t))
+           (every (lambda (id) (equal "" (ui-value (ui-widget app id))))
+                  '(:host :nickname :username :channels))
+           (equal "6697" (ui-value (ui-widget app :port))) (ui-value (ui-widget app :tls))
+           (not (ui-value (ui-widget app :sasl))) (zerop (ui-secret-length secret))))
+    (render-tests s w app)
+    (click (ui-widget app :connect)) (pump s)
+    (check "Invalid input stays in the editor without creating a conversation"
+      (and (plusp (length (ui-label-text (ui-widget app :problem))))
+           (not (i::submit desk "/help")) (null (i::desk-networks desk))))
+    (ui-text-insert host "localhost")
+    (ui-text-insert secret "dummy-private")
+    (click (ui-widget app :cancel)) (pump s)
+    (check "Reset clears the form without exposing chat controls"
+      (and (zerop (ui-secret-length secret)) (equal "" (ui-value host))
+           (eq host (ui-focused-node root)) (null (i::current app))))
+    (app-handle-key app w (session-engine s) 0 #xff1b 0 1) (pump s)
+    (check "Escape before connecting leaves the server field focused"
+      (and (eq host (ui-focused-node root)) (null (i::desk-networks desk))))))
+
+(defun chat-tests (s w app stream)
+  (let* ((root (ui-app-root app)) (network (i::active-network app)) (backend (i::network-backend network))
+         (room (i::current app)) (input (ui-widget app :compose)))
     (flet ((key (ks) (app-handle-key app w (session-engine s) 0 ks 0 1))
            (button (id) (click (ui-widget app id)) (pump s)))
-      (check "Desktop command opens a reusable offline workshop without sockets"
-        (and (native-window-live-p w) (typep app 'irc-app) (eq w (open-irc))
-             (typep backend 'mock-backend) (equal "#generix" (i::conversation-name room))
-             (eq input (ui-focused-node root)) (= 8 (hash-table-count (i::conversation-members room)))))
+      (backend-post backend ":server 353 me = #one :@ada me")
+      (backend-post backend ":server 366 me #one :End of names")
+      (backend-post backend (format nil ":ada PRIVMSG #one :me, ~A" (make-string 140 :initial-element #\x)))
+      (backend-post backend (format nil ":ada PRIVMSG #one :~CACTION nods~C" (code-char 1) (code-char 1)))
+      (backend-post backend ":server NOTICE #one :Notice")
+      (pump s)
       (check "Transcript wraps and styles messages, actions, notices and mentions"
         (let ((history (i::conversation-history room)))
           (and (some (lambda (e) (cdr (i::entry-lines e))) history)
@@ -282,9 +351,9 @@
       (ui-text-insert input "ad") (key #xff09)
       (check "Tab completes a member in the composer" (equal "ada: " (ui-value input)))
       (ui-text-insert input "hello") (key #xff0d) (pump s)
-      (check "Enter submits and poller receives a simulated reply"
-        (and (equal "" (ui-value input)) (equal "ada" (i::entry-nick (latest room)))
-             (equal "PRIVMSG #generix :ada: hello" (first (i::mock-sent backend)))))
+      (check "Enter sends through the TCP worker and echoes only the local message"
+        (and (equal "" (ui-value input)) (equal "me" (i::entry-nick (latest room)))
+             (equal "PRIVMSG #one :ada: hello" (string-right-trim '(#\Return) (read-line stream)))))
       (button :toggle-left) (button :toggle-right)
       (check "Both rails collapse independently"
         (and (split-collapsed-p (ui-widget app :left)) (split-collapsed-p (ui-widget app :right))))
@@ -300,7 +369,7 @@
             (and (native-window-live-p inspector)
                  (eq (ui-object chip) (generix.apps:inspector-app-target (native-window-app inspector)))))
           (toast:dismiss-notification :all)
-          (backend-post backend ":ada PRIVMSG #generix :you, look")
+          (backend-post backend ":ada PRIVMSG #one :me, look")
           (pump s)
           (check "While another window has focus the active room can receive an unread mention"
             (and (= 1 (i::conversation-mentions room)) (toast:list-notifications)))
@@ -325,7 +394,10 @@
           (and (typep secret 'ui-secret-input) (= 13 (ui-secret-length secret))
                (not (search "dummy" (ui-value secret)))))
         (capture s "connect")
-        (setf (ui-value (ui-widget app :tls)) nil)
+        (setf (ui-value (ui-widget app :host)) "localhost"
+              (ui-value (ui-widget app :nickname)) "me"
+              (ui-value (ui-widget app :username)) "user"
+              (ui-value (ui-widget app :tls)) nil)
         (button :connect)
         (check "Insecure identification blocked before creating a connection"
           (and (search "TLS" (ui-label-text (ui-widget app :problem)))
@@ -333,63 +405,108 @@
         (key #xff1b) (pump s)
         (check "Cancel wipes password and restores keyboard focus"
           (and (zerop (ui-secret-length secret)) (eq input (ui-focused-node root)))))
-      (dotimes (k 80) (backend-post backend (format nil ":ada PRIVMSG #generix :Line ~D" k)))
+      (dotimes (k 80) (backend-post backend (format nil ":ada PRIVMSG #one :Line ~D" k)))
       (pump s)
       (let ((view (ui-widget app :history)))
         (check "Transcript follows the tail" (plusp (ui-scroll-y view)))
         (ui-scroll-to view :y 40)
-        (backend-post backend ":ada PRIVMSG #generix :one more")
+        (backend-post backend ":ada PRIVMSG #one :one more")
         (pump s)
-        (check "Incoming traffic preserves scrollback position" (= 40 (ui-scroll-y view))))
-      (button :connection)
-      (check "Disconnect marks the network offline" (eq :offline (i::network-status network)))
-      (button :connection)
-      (backend-post backend ":stale PRIVMSG #generix :old connection")
-      (pump s)
-      (check "Reconnect isolates old replies and retains scrollback"
-        (and (eq :online (i::network-status network)) (eq room (i::current app))
-             (not (equal "stale" (i::entry-nick (latest room))))
-             (> (length (i::conversation-history room)) 80)))
-      (let ((listener (make-instance 'net:inet-socket :type :stream :protocol :tcp)) peer)
-        (unwind-protect
-             (sb-ext:with-timeout 6
-               (net:socket-bind listener #(127 0 0 1) 0)
-               (net:socket-listen listener 1)
-               (button :add)
+        (check "Incoming traffic preserves scrollback position" (= 40 (ui-scroll-y view)))))))
+
+(defun connect-peer (s app listener)
+  (click (ui-widget app :connect))
+  (pump s)
+  (let ((network (i::active-network app)))
+    (check "Connect starts a TCP worker and selects only the server until welcome"
+      (and (typep (i::network-backend network) 'tcp-backend)
+           (eq :connecting (i::network-status network))
+           (eq (i::status-buffer network) (i::current app))
+           (eq (ui-widget app :compose) (ui-focused-node (ui-app-root app))))))
+  (net:socket-make-stream (sb-ext:with-timeout 6 (net:socket-accept listener))
+                          :input t :output t :buffering :none :external-format :utf-8 :timeout 3))
+
+(defun welcome-peer (s app stream)
+  (flet ((line () (string-right-trim '(#\Return) (read-line stream))))
+    (check "Form values reach the server" (and (equal "NICK me" (line)) (equal "USER user 0 * :me" (line))))
+    (format stream ":local 001 me :Hi~C~%" #\Return)
+    (loop repeat 200 until (eq :online (i::network-status (i::active-network app))) do (pump s 1))
+    (check "Desktop polls the welcome and requests the configured channel" (equal "JOIN #one" (line)))
+    (format stream ":me JOIN :#one~C~%" #\Return)
+    (loop repeat 200 until (i::conversation-joined (i::current app)) do (pump s 1))
+    (check "Acknowledged join selects the channel and requests its modes"
+      (and (equal "#one" (i::conversation-name (i::current app))) (equal "MODE #one" (line))))))
+
+(defun worker-stopped-p (backend)
+  (let ((thread (i::worker backend)))
+    (sb-thread:join-thread thread :timeout 2 :default nil)
+    (not (sb-thread:thread-alive-p thread))))
+
+(defun ui-tests (s)
+  (let* ((w (invoke-command 'generix.apps::open-irc nil)) (app (native-window-app w))
+         (desk (i::model app)) (listener (make-instance 'net:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect
+         (progn
+           (empty-ui-tests s w app)
+           (net:socket-bind listener #(127 0 0 1) 0)
+           (net:socket-listen listener 1)
+           (setf (ui-value (ui-widget app :host)) "127.0.0.1"
+                 (ui-value (ui-widget app :port)) (princ-to-string (nth-value 1 (net:socket-name listener)))
+                 (ui-value (ui-widget app :tls)) nil
+                 (ui-value (ui-widget app :nickname)) "me"
+                 (ui-value (ui-widget app :username)) "user"
+                 (ui-value (ui-widget app :channels)) "#one"
+                 (ui-value (ui-widget app :remember)) t)
+           (with-open-stream (stream (connect-peer s app listener))
+             (check "First connection has no channel or message history from another session"
+               (and (= 1 (length (i::desk-networks desk)))
+                    (= 1 (length (i::network-buffers (i::active-network app))))
+                    (= 1 (length (i::conversation-history (i::current app))))
+                    (not (search "dummy-private" (uiop:read-file-string *profile-path*)))))
+             (welcome-peer s app stream)
+             (chat-tests s w app stream)
+             (click (ui-widget app :connection))
+             (check "Disconnect finishes the worker" (worker-stopped-p (i::network-backend (i::active-network app)))))
+           (pump s)
+           (let* ((network (i::active-network app)) (room (i::current app)) (old (i::network-backend network)))
+             (check "Disconnect marks the network offline" (eq :offline (i::network-status network)))
+             (click (ui-widget app :connection)) (pump s)
+             (check "Reconnect waits for confirmation with an empty password"
+               (and (eq network (i::reconnecting app)) (eq old (i::network-backend network))
+                    (equal "127.0.0.1" (ui-value (ui-widget app :host)))
+                    (zerop (ui-secret-length (ui-widget app :secret)))))
+             (with-open-stream (stream (connect-peer s app listener))
+               (welcome-peer s app stream)
+               (backend-post old ":stale PRIVMSG #one :old connection")
+               (pump s)
+               (check "Reconnect isolates old replies and retains scrollback"
+                 (and (not (eq old (i::network-backend network))) (eq room (i::current app))
+                      (not (equal "stale" (i::entry-nick (latest room))))
+                      (> (length (i::conversation-history room)) 80)))
+               (click (ui-widget app :add)) (pump s)
                (click (first (ui-children (ui-widget app :saved))))
                (check "Saved connection restores fields without a password"
                  (and (equal "me" (ui-value (ui-widget app :nickname)))
                       (not (ui-value (ui-widget app :tls)))
                       (zerop (ui-secret-length (ui-widget app :secret)))))
-               (setf (ui-value (ui-widget app :host)) "127.0.0.1"
-                     (ui-value (ui-widget app :port)) (princ-to-string (nth-value 1 (net:socket-name listener)))
-                     (ui-value (ui-widget app :remember)) t)
-               (button :connect)
-               (setf peer (net:socket-accept listener))
-               (let* ((live (i::active-network app))
-                      (stream (net:socket-make-stream peer :input t :output t :buffering :none
-                                                     :external-format :utf-8)))
-                 (read-line stream) (read-line stream)
-                 (check "Desktop stays responsive while waiting for server welcome"
-                   (and (eq :connecting (i::network-status live)) (eq :online (i::network-status network))
-                        (= 2 (length (i::desk-networks (i::model app))))))
-                 (format stream ":local 001 me :Hi~C~%:me JOIN :#one~C~%" #\Return #\Return)
-                 (loop repeat 100 until (i::conversation-joined (i::current app)) do (pump s 1))
-                 (check "Desktop polls real TCP and switches to joined channel"
-                   (and (eq :online (i::network-status live)) (equal "#one" (i::conversation-name (i::current app)))
-                        (not (search "dummy-private" (uiop:read-file-string *profile-path*)))))
+               (with-open-stream (second (connect-peer s app listener))
+                 (welcome-peer s app second)
+                 (check "Adding another server keeps the first network online"
+                   (and (eq :online (i::network-status network)) (= 2 (length (i::desk-networks desk)))))
                  (capture s "networks")
-                 (button :connection)
-                 (check "Disconnect finishes the worker"
-                   (let ((thread (i::worker (i::network-backend live))))
-                     (sb-thread:join-thread thread :timeout 2 :default nil)
-                     (not (sb-thread:thread-alive-p thread))))))
-          (when peer (net:socket-close peer))
-          (net:socket-close listener)))
-      (invoke-command 'close-window (window-entry w)) (pump s)
-      (check "Closing stops the backend and releases the session poller"
-        (and (not (assoc :irc *session-step-pollers*)) (not (native-window-live-p w))
-        (equal :closed (caar (backend-drain (i::network-backend network)))))))))
+                 (invoke-command 'close-window (window-entry w)) (pump s)
+                 (check "Closing stops both workers and releases the session poller"
+                   (and (not (assoc :irc *session-step-pollers*)) (not (native-window-live-p w))
+                        (every (lambda (n) (worker-stopped-p (i::network-backend n))) (i::desk-networks desk)))))))
+           (let* ((reopened (open-irc)) (fresh (native-window-app reopened)))
+             (pump s)
+             (check "Reopening lists saved profiles without selecting or connecting to one"
+               (and (= 1 (length (i::profiles fresh))) (ui-visible-p (ui-widget fresh :profile-list))
+                    (null (i::desk-networks (i::model fresh))) (null (i::current fresh))
+                    (equal "" (ui-value (ui-widget fresh :host)))))
+             (invoke-command 'close-window (window-entry reopened)) (pump s)
+             (check "Closing before connecting releases the poller" (not (assoc :irc *session-step-pollers*)))))
+      (net:socket-close listener))))
 
 (with-checks ("Generix IRC")
   (with-temp-dir (dir "irc-" :in "build/")
@@ -398,6 +515,7 @@
       (sasl-tests)
       (state-tests)
       (loopback-test)
-      (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+      (let ((*profile-path* (merge-pathnames "ui.tsv" dir))
+            (s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                        :width 1180 :height 720 :launch-listener-p nil :launch-inspector-p nil)))
         (unwind-protect (ui-tests s) (destroy-desktop-session s))))))

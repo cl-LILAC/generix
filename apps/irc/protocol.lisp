@@ -9,7 +9,7 @@
            #:message-command #:message-params #:message-trailing
            #:irc-profile #:make-irc-profile #:profile-host #:profile-port #:profile-tls-p #:profile-sasl-p
            #:profile-nick #:profile-username #:profile-channels #:*profile-path*
-           #:irc-backend #:tcp-backend #:mock-backend #:backend-open #:backend-send
+           #:irc-backend #:tcp-backend #:backend-open #:backend-send
            #:backend-close #:backend-drain #:backend-post #:*notify-mentions*))
 
 (in-package #:generix.irc)
