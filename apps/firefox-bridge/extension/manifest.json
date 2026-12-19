@@ -1,0 +1,52 @@
+{
+  "manifest_version": 2,
+  "name": "Generix Desktop Bridge",
+  "version": "1.0.0",
+  "description": "Live Firefox tab/bookmark surfacing in Generix Meta-Run, bidirectional tab focusing, live Generix theme sync, and Workbench/Notes/Agent splicing.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "generix-bridge@lilac.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "permissions": [
+    "tabs",
+    "bookmarks",
+    "history",
+    "theme",
+    "nativeMessaging",
+    "activeTab",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "browser_action": {
+    "default_title": "Generix Desktop Bridge",
+    "default_icon": "icon.svg",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "splice-workbench": {
+      "suggested_key": { "default": "Alt+Shift+W" },
+      "description": "Splice active page or selection to Generix Workbench"
+    },
+    "splice-notes": {
+      "suggested_key": { "default": "Alt+Shift+N" },
+      "description": "Clip active page or selection as Markdown to Generix Notes"
+    },
+    "present-agent": {
+      "suggested_key": { "default": "Alt+Shift+A" },
+      "description": "Present active page to Generix Agent Desk"
+    },
+    "inspect-tab": {
+      "suggested_key": { "default": "Alt+Shift+I" },
+      "description": "Inspect active tab in Generix Object Inspector"
+    }
+  }
+}

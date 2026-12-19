@@ -559,6 +559,7 @@
     (:activity-monitor      . "assets/icons/apps/process-inspector.png")
     (:ai-quota              . "assets/icons/apps/ai-quota.png")
     (:nyxt-bridge           . "assets/icons/apps/nyxt-bridge.png")
+    (:firefox-bridge        . "assets/icons/apps/nyxt-bridge.png")
     (:browser-desk          . "assets/icons/apps/nyxt-bridge.png")
     (:gbc-studio            . "assets/icons/apps/gbc-studio.png")
     (:image-viewer          . "assets/icons/apps/image-viewer.png")

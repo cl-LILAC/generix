@@ -226,7 +226,8 @@
     (:launcher (case kind ((:app :cmd) 80) (:desk 40) (t 0)))
     (:blend (case kind
               (:app 80) (:win 70) (:cmd 60) (:buf 50) (:desk 40)
-              (:nyxt-tab 35) (:nyxt-bookmark 30) (:file 20)
+              (:firefox-tab 38) (:nyxt-tab 35)
+              ((:firefox-bookmark :nyxt-bookmark) 30) (:file 20)
               ((:doc :proto :setting :keymap) 10) (t 0)))))
 
 (defun %command-target-ptype (cmd-desc)
@@ -406,8 +407,8 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
   "Command Palette")
 
 (defparameter *palette-prefix-kinds*
-  '((#\> :cmd :app) (#\! :desk) (#\@ :file) (#\# :win :buf :nyxt-tab)
-    (#\% :nyxt-tab :nyxt-bookmark) (#\? :proto :setting :keymap))
+  '((#\> :cmd :app) (#\! :desk) (#\@ :file) (#\# :win :buf :nyxt-tab :firefox-tab)
+    (#\% :nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark) (#\? :proto :setting :keymap))
   "The Command Palette's prefix characters and the candidate kinds each admits.")
 
 (defparameter *palette-result-limit* 120
@@ -583,6 +584,16 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
           (setf (palette-item-kind item)
                 (if (eq (palette-item-kind item) :bookmark) :nyxt-bookmark :nyxt-tab)))))))
 
+(defun %firefox-items ()
+  "Firefox tabs and bookmarks, from the firefox-bridge cache alone.
+Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not connected."
+  (let* ((pkg (find-package :generix.firefox-bridge))
+         (connected-p (and pkg (find-symbol "FIREFOX-CONNECTED-P" pkg)))
+         (candidates (and pkg (find-symbol "FIREFOX-PALETTE-CANDIDATES" pkg))))
+    (when (and connected-p candidates (fboundp connected-p) (fboundp candidates)
+               (ignore-errors (funcall connected-p)))
+      (ignore-errors (funcall candidates)))))
+
 (defun %file-item (label path detail &optional (kind :file))
   (make-palette-item :kind kind :label label :detail detail :object path
                      :action-fn (lambda () (invoke-command 'edit-source path))))
@@ -646,6 +657,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
                   (%desktop-app-items disp xdisp)
                   (%window-items engine)
                   (%buffer-items editor-app)
+                  (%firefox-items)
                   (%nyxt-items)
                   (%project-file-items)
                   (%discovery-items))
@@ -796,6 +808,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   "The bracketed category badge shown before a candidate of KIND."
   (case kind
     ((:app :desk :bin) "[APP]") (:cmd "[CMD]") ((:win :buf) "[WIN]") (:file "[FILE]")
+    ((:firefox-tab :firefox-bookmark) "[FF]")
     ((:nyxt-tab :nyxt-bookmark :bookmark) "[NYXT]") (:setting "[SET]")
     ((:doc :proto :keymap) "[DOC]") (otherwise "[ITEM]")))
 
@@ -804,7 +817,8 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
   (case kind
     ((:app :desk :bin) (theme-syn-str theme)) (:cmd (theme-syn-kw theme))
     ((:win :buf) (theme-syn-def theme)) (:file (theme-syn-num theme))
-    ((:nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme)) (:setting (theme-well-fg theme))
+    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme))
+    (:setting (theme-well-fg theme))
     (otherwise (theme-muted-fg theme))))
 
 (defun candidate-chip-accent-color (kind theme)
@@ -814,7 +828,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
     (:cmd (theme-chrome-accent-fg theme))
     ((:win :buf) (theme-semantic-fg theme :def :surface :chrome))
     (:file (theme-chrome-warn-fg theme))
-    ((:nyxt-tab :nyxt-bookmark :bookmark) (theme-chrome-err-fg theme))
+    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-chrome-err-fg theme))
     (:setting (bevel-ramp-fg (theme-chrome-ramp theme)))
     (otherwise (theme-chrome-muted-fg theme))))
 
@@ -827,7 +841,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
     (:cmd #'theme-syn-kw)
     ((:win :buf) #'theme-syn-def)
     (:file #'theme-syn-num)
-    ((:nyxt-tab :nyxt-bookmark :bookmark) #'theme-err-fg)
+    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) #'theme-err-fg)
     (:setting #'theme-well-fg)
     (otherwise #'theme-muted-fg)))
 
@@ -1010,7 +1024,7 @@ fresh. Returns NIL when generix/nyxt-bridge is not loaded or not connected."
     (:cmds  "Cmds"  #\> (:cmd))
     (:wins  "Wins"  #\# (:win :buf))
     (:files "Files" #\@ (:file))
-    (:nyxt  "Nyxt"  #\% (:nyxt-tab :nyxt-bookmark))
+    (:nyxt  "Web"   #\% (:nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark))
     (:docs  "Docs"  #\? (:doc :proto :setting :keymap)))
   "Meta-Run's filters in chip order: key, chip label, prefix character and the
 candidate kinds it admits. :ALL has no prefix and admits every kind.")
@@ -1661,6 +1675,7 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                                     (engine-list-all-active-surfaces engine))))
                     (%command-items)
                     desktop
+                    (%firefox-items)
                     (%nyxt-items)
                     (%project-file-items :docs nil)
                     (%home-file-items)

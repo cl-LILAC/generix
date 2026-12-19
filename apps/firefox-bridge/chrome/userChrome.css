@@ -1,0 +1,66 @@
+/* Generix Chroma Lithograph / Motif flat ink-ruled Firefox chrome preset.
+ * All colours inherit from Firefox's live WebExtension theme variables pushed
+ * by Generix (browser.theme.update), so light and dark desktop theme switches
+ * repaint cleanly with zero CSS edits.
+ */
+
+:root {
+  --tab-min-height: 28px !important;
+  --tab-border-radius: 0px !important;
+  --toolbarbutton-border-radius: 0px !important;
+  --urlbar-border-radius: 0px !important;
+  --arrowpanel-border-radius: 0px !important;
+  --tab-block-margin: 0px !important;
+}
+
+/* Flatten tab strip: crisp 1px ink rules, no floating rounded pills or shadows. */
+#TabsToolbar {
+  border-bottom: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.28)) !important;
+}
+
+.tabbrowser-tab {
+  padding-inline: 0 !important;
+}
+
+.tab-background {
+  border-radius: 0px !important;
+  margin-block: 0px !important;
+  box-shadow: none !important;
+  border-right: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.22)) !important;
+}
+
+.tabbrowser-tab[selected="true"] .tab-background {
+  border-top: 2px solid var(--lwt-tab-line-color, #d44d28) !important;
+  box-shadow: none !important;
+}
+
+.tab-label {
+  font-size: 12px !important;
+  letter-spacing: 0.01em !important;
+}
+
+/* Compact, sharp navigation bar and URL field. */
+#nav-bar {
+  box-shadow: none !important;
+  border-bottom: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.28)) !important;
+  padding-block: 2px !important;
+}
+
+#urlbar-background {
+  border-radius: 0px !important;
+  box-shadow: none !important;
+}
+
+#urlbar[breakout][breakout-extend] > #urlbar-background {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18) !important;
+}
+
+.toolbarbutton-1 {
+  --toolbarbutton-inner-padding: 5px !important;
+}
+
+/* Remove window spacer clutter on tiled Wayland compositors like Generix. */
+.titlebar-spacer[type="pre-tabs"],
+.titlebar-spacer[type="post-tabs"] {
+  display: none !important;
+}

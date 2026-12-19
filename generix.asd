@@ -181,6 +181,15 @@
     :components ((:file "nyxt-bridge")
                  (:file "nyxt-preset")))))
 
+(asdf:defsystem "generix/firefox-bridge"
+  :description "Zero-eval bidirectional Firefox Native Messaging bridge, Meta-Run tab surfacing, live theme sync, and Browser Desk"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/firefox-bridge"
+    :serial t
+    :components ((:file "firefox-bridge")))))
+
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"
   :version "0.1.0"
@@ -423,6 +432,7 @@
                "generix/ai-quota"
                "generix/switchyard"
                "generix/nyxt-bridge"
+               "generix/firefox-bridge"
                "generix/displays"
                "generix/agentic"
                "generix/agent-bus"

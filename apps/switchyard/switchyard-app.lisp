@@ -117,6 +117,25 @@
             (not (null (sb-posix:s-issock (sb-posix:stat-mode st)))))
         (error () nil)))))
 
+(defun %firefox-bridge-reachable-p ()
+  "Return T when generix.firefox-bridge is loaded and either connected or its Unix socket exists."
+  (let ((pkg (find-package :generix.firefox-bridge)))
+    (when pkg
+      (let ((conn-fn (find-symbol "FIREFOX-CONNECTED-P" pkg))
+            (ep-fn (find-symbol "ENDPOINT" pkg)))
+        (or (and conn-fn (fboundp conn-fn)
+                 (ignore-errors (funcall conn-fn)))
+            (and ep-fn (fboundp ep-fn)
+                 (let ((ep (ignore-errors (funcall ep-fn))))
+                   (and (stringp ep) (%socket-exists-p ep)))))))))
+
+(defun %focus-firefox-surface ()
+  "Best-effort focus of any mapped Firefox surface in the active Generix session."
+  (let* ((pkg (find-package :generix.firefox-bridge))
+         (focus-fn (and pkg (find-symbol "FOCUS-FIREFOX-WINDOW" pkg))))
+    (when (and focus-fn (fboundp focus-fn))
+      (ignore-errors (funcall focus-fn)))))
+
 (defun %nyxt-bridge-reachable-p ()
   "Return T when generix.nyxt-bridge is loaded and either connected or its Unix socket exists."
   (let ((pkg (find-package :generix.nyxt-bridge)))
@@ -244,6 +263,13 @@ Returns (values program args)."
 Returns (values T url via) on success, or (values NIL reason) on failure."
   (unless (%safe-http-url-p url)
     (return-from default-open-artifact-url (values nil "Invalid or unsafe URL")))
+  (when (%firefox-bridge-reachable-p)
+    (let* ((pkg (find-package :generix.firefox-bridge))
+           (open-fn (and pkg (find-symbol "FIREFOX-OPEN-URL" pkg))))
+      (when (and open-fn (fboundp open-fn)
+                 (ignore-errors (funcall open-fn url)))
+        (%focus-firefox-surface)
+        (return-from default-open-artifact-url (values t url "Firefox")))))
   (when (%nyxt-bridge-reachable-p)
     (let* ((pkg (find-package :generix.nyxt-bridge))
            (open-fn (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Generix Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fdfbf5;
+      --surface: #efece3;
+      --fg: #161614;
+      --muted: #5a584f;
+      --accent: #d44d28;
+      --ok: #246b45;
+      --rule: #d6d0c2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #131411;
+        --surface: #1c1e19;
+        --fg: #f0ece0;
+        --muted: #a4a092;
+        --accent: #f0673e;
+        --ok: #7cc98b;
+        --rule: #2e3129;
+      }
+    }
+    body {
+      margin: 0;
+      padding: 12px;
+      width: 260px;
+      font: 12px/1.4 monospace;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .title { font-weight: 700; letter-spacing: 0.04em; }
+    .pill {
+      padding: 2px 6px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      font-size: 11px;
+    }
+    .pill.ok { border-color: var(--ok); color: var(--ok); }
+    .pill.err { border-color: var(--accent); color: var(--accent); }
+    .meta { color: var(--muted); font-size: 11px; margin-bottom: 10px; }
+    .grid { display: grid; gap: 6px; }
+    button {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+      padding: 6px 8px;
+      font: inherit;
+      color: var(--fg);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      cursor: pointer;
+      text-align: left;
+    }
+    button:hover { border-color: var(--accent); }
+    .kbd { color: var(--muted); font-size: 10px; }
+    .foot {
+      margin-top: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--rule);
+      color: var(--muted);
+      font-size: 10px;
+      min-height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="title">GENERIX BRIDGE</span>
+    <span id="status-pill" class="pill">...</span>
+  </header>
+  <div id="meta" class="meta">Checking native host...</div>
+  <div class="grid">
+    <button data-action="splice-workbench"><span>Splice -&gt; Workbench</span><span class="kbd">Alt+Shift+W</span></button>
+    <button data-action="splice-notes"><span>Clip -&gt; Notes (MD)</span><span class="kbd">Alt+Shift+N</span></button>
+    <button data-action="present-agent"><span>Present -&gt; Agent Desk</span><span class="kbd">Alt+Shift+A</span></button>
+    <button data-action="inspect-tab"><span>Inspect Tab</span><span class="kbd">Alt+Shift+I</span></button>
+    <button data-action="sync-now"><span>Sync Tabs to Meta-Run</span><span class="kbd">LIVE</span></button>
+    <button data-action="open-desk"><span>Open Browser Desk</span><span class="kbd">DESK</span></button>
+    <button data-action="cycle-theme"><span>Cycle Generix Theme</span><span class="kbd">THEME</span></button>
+  </div>
+  <div id="feedback" class="foot"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
