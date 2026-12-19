@@ -162,15 +162,24 @@ sign_xpi() {
     echo "web-ext is required for --sign (install via: npm i -g web-ext)" >&2
     exit 1
   fi
-  : "${AMO_JWT_ISSUER:?Set AMO_JWT_ISSUER from https://addons.mozilla.org/developers/addon/api/key/}"
-  : "${AMO_JWT_SECRET:?Set AMO_JWT_SECRET from https://addons.mozilla.org/developers/addon/api/key/}"
+  local creds_file="${AMO_CREDS_FILE:-$HOME/.firefox-addon-creds}"
+  if [[ ( -z "${AMO_JWT_ISSUER:-}" || -z "${AMO_JWT_SECRET:-}" ) && -f "$creds_file" ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$creds_file"
+    set +a
+  fi
+  local api_key="${AMO_JWT_ISSUER:-${WEB_EXT_API_KEY:-}}"
+  local api_secret="${AMO_JWT_SECRET:-${WEB_EXT_API_SECRET:-}}"
+  : "${api_key:?Set/export AMO_JWT_ISSUER (or put it in ~/.firefox-addon-creds) from https://addons.mozilla.org/developers/addon/api/key/}"
+  : "${api_secret:?Set/export AMO_JWT_SECRET (or put it in ~/.firefox-addon-creds) from https://addons.mozilla.org/developers/addon/api/key/}"
   mkdir -p "$DIST_DIR"
   web-ext sign \
     --source-dir="$EXT_DIR" \
     --artifacts-dir="$DIST_DIR" \
     --channel=unlisted \
-    --api-key="$AMO_JWT_ISSUER" \
-    --api-secret="$AMO_JWT_SECRET"
+    --api-key="$api_key" \
+    --api-secret="$api_secret"
   echo "Signed unlisted XPI written into $DIST_DIR/"
 }
 
