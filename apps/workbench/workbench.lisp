@@ -45,6 +45,7 @@
 (defgeneric note-shown (app buffer) (:documentation "BUFFER became the note on display."))
 (defgeneric new-note (app))
 (defgeneric sync-notes-now (app))
+(defgeneric reload-notes (app))
 (defgeneric record-note-edit (app buffer))
 (defgeneric save-document (app buffer &key force)
   (:documentation "Save BUFFER. FORCE explicitly permits replacing an externally changed local file."))
@@ -3122,7 +3123,9 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                           (button "NEW NOTE" (lambda () (new-note app)) :id :new-note
                                   :hint "Start a Switchyard note. It is created there after your first edit")
                           (button "SYNC NOW" (lambda () (sync-notes-now app)) :id :sync-now
-                                  :hint "Send edits without conflicts and read the Switchyard list again"))
+                                  :hint "Send edits without conflicts and read the Switchyard list again")
+                          (button "RELOAD" (lambda () (reload-notes app)) :id :reload-notes
+                                  :hint "Refresh the Switchyard list and reread the open note, keeping local edits"))
                      (bar :docs (control app 'ui-button :tour :label "Guided Tour" :hint "Guided Tour lessons"
                                    :active-fn (lambda () (= 1 (ui-selected-index (widget app :docs-deck))))
                                    :on-click (lambda () (toggle-tour app)))

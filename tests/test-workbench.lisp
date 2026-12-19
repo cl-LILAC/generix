@@ -146,7 +146,7 @@
       (equal '("Inspector" "Debugger" "Buffers" "System" "Output" "IDE" "Margin") (generix.ui::tab-titles drawer)))
     (flet ((controls () (remove-if-not #'showing-p
                                        '(:eval-form :eval-buffer :target :repl-clear :repl-run
-                                         :note-status :new-note :sync-now :tour :refresh-docs))))
+                                         :note-status :new-note :sync-now :reload-notes :tour :refresh-docs))))
       (check "Code shows Eval Form, Eval Buffer and Sandbox/Live"
         (equal '(:eval-form :eval-buffer :target) (controls)))
       (rail :repl)
@@ -154,8 +154,8 @@
         (and (eq :repl (mode)) (equal '(:repl-clear :repl-run) (controls))
              (eq (find-id :shell-input) (ui-focused-node root))))
       (rail :notes)
-      (check "The rail opens Notes, whose header shows the sync state, New Note and Sync Now"
-        (and (eq :notes (mode)) (equal '(:note-status :new-note :sync-now) (controls))))
+      (check "Notes shows the sync state, New Note, Sync Now and Reload"
+        (and (eq :notes (mode)) (equal '(:note-status :new-note :sync-now :reload-notes) (controls))))
       (rail :docs)
       (check "The rail opens Docs, whose header shows Tour and Refresh"
         (and (eq :docs (mode)) (equal '(:tour :refresh-docs) (controls))
@@ -971,9 +971,44 @@
            (reload-server ()
              (click (find-id :reload-note))
              (key #xfe20 1) (key #xff0d)))
-      (type-in-note "x")
+      ;; A journal can remain after a successful send if its removal failed.
+      (let ((journal (wb::journal-entry *app* entry)) (reads (sw-count :read)))
+        (unwind-protect
+             (progn
+               (click (find-id :reload-notes)) (wait-for-notes)
+               (check "Reload protects a remaining journal even when the buffer appears clean"
+                 (and (not (wb::entry-dirty-p entry)) (= reads (sw-count :read))
+                      (probe-file journal) (equal journal (wb::entry-journal entry))
+                      (search "Kept local edits" (ui-label-text (find-id :status))))))
+          (wb::retire-journal *app* entry)))
+      (let* ((gate (sb-thread:make-semaphore))
+             (wb:*switchyard-notes-provider*
+               (lambda (op &rest args)
+                 (when (eq op :read) (assert (sb-thread:wait-on-semaphore gate :timeout 10)))
+                 (apply #'fake-switchyard op args))))
+        (unwind-protect
+             (progn
+               (click (find-id :reload-notes))
+               (loop repeat 2000 until (wb::entry-fetching-p entry) do (pump) (sleep .001))
+               (check "Reload requests a fresh read even with the same revision"
+                 (and (wb::entry-fetching-p entry) (equal "Reading Switchyard…" (sync-label))))
+               (type-in-note "x"))
+          (sb-thread:signal-semaphore gate))
+        (wait-for-notes))
+      (let* ((draft (ed:buffer-text buffer)) (journal (wb::entry-journal entry))
+             (pending (uiop:read-file-string journal)) (reads (sw-count :read)))
+        (check "An edit during Reload survives the late reply in the buffer and journal"
+          (and (wb::entry-dirty-p entry) (equal base (wb::entry-revision entry))
+               (search "x" draft) (search draft pending)
+               (search "Kept local edits" (ui-label-text (find-id :status)))))
+        (click (find-id :reload-notes)) (wait-for-notes)
+        (check "Reload skips a dirty note without publishing, discarding or rebasing its edits"
+          (and (= reads (sw-count :read)) (= publishes (sw-count :publish))
+               (equal draft (ed:buffer-text buffer)) (equal pending (uiop:read-file-string journal))
+               (equal base (wb::entry-revision entry)) (wb::entry-dirty-p entry)
+               (search "Kept local edits" (ui-label-text (find-id :status))))))
       (advance server)
-      (wb::refresh-notes *app*) (wait-for-notes)
+      (click (find-id :reload-notes)) (wait-for-notes)
       (let ((draft (ed:buffer-text buffer)) (journal (wb::entry-journal entry)))
         (check "A changed listing stops auto-sync and offers review or reload for this note"
           (and (wb::entry-conflict-p entry) (showing-p :note-conflict)
