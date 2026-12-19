@@ -447,6 +447,10 @@
 
 (invalidate-setters ui-cycle-button t cycle-options cycle-prefix)
 
+(defmethod (setf cycle-options) :after (val (n ui-cycle-button))
+  (declare (ignore val))
+  (setf (cycle-cached-value n) '#:unset))
+
 (defun %cycle-refresh-caption (n)
   (let ((val (ui-value n))
         (pfx (cycle-prefix n)))

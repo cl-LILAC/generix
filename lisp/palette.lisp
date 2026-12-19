@@ -594,6 +594,14 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
                (ignore-errors (funcall connected-p)))
       (ignore-errors (funcall candidates)))))
 
+(defun %vault-items ()
+  "Unlocked Passwords vault quick-copy candidates from the metadata cache alone.
+Zero subprocess I/O and zero secret values; returns NIL when locked or unloaded."
+  (let* ((pkg (find-package :generix.passwords))
+         (candidates (and pkg (find-symbol "VAULT-PALETTE-CANDIDATES" pkg))))
+    (when (and candidates (fboundp candidates))
+      (ignore-errors (funcall candidates)))))
+
 (defun %file-item (label path detail &optional (kind :file))
   (make-palette-item :kind kind :label label :detail detail :object path
                      :action-fn (lambda () (invoke-command 'edit-source path))))
@@ -659,6 +667,7 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
                   (%buffer-items editor-app)
                   (%firefox-items)
                   (%nyxt-items)
+                  (%vault-items)
                   (%project-file-items)
                   (%discovery-items))
           (palette-query app) ""
@@ -809,7 +818,7 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
   (case kind
     ((:app :desk :bin) "[APP]") (:cmd "[CMD]") ((:win :buf) "[WIN]") (:file "[FILE]")
     ((:firefox-tab :firefox-bookmark) "[FF]")
-    ((:nyxt-tab :nyxt-bookmark :bookmark) "[NYXT]") (:setting "[SET]")
+    ((:nyxt-tab :nyxt-bookmark :bookmark) "[NYXT]") (:vault "[VAULT]") (:setting "[SET]")
     ((:doc :proto :keymap) "[DOC]") (otherwise "[ITEM]")))
 
 (defun candidate-badge-color (kind theme)
@@ -818,6 +827,7 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
     ((:app :desk :bin) (theme-syn-str theme)) (:cmd (theme-syn-kw theme))
     ((:win :buf) (theme-syn-def theme)) (:file (theme-syn-num theme))
     ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme))
+    (:vault (theme-ok-fg theme))
     (:setting (theme-well-fg theme))
     (otherwise (theme-muted-fg theme))))
 
@@ -829,6 +839,7 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
     ((:win :buf) (theme-semantic-fg theme :def :surface :chrome))
     (:file (theme-chrome-warn-fg theme))
     ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-chrome-err-fg theme))
+    (:vault (theme-chrome-ok-fg theme))
     (:setting (bevel-ramp-fg (theme-chrome-ramp theme)))
     (otherwise (theme-chrome-muted-fg theme))))
 
@@ -842,6 +853,7 @@ Zero network I/O; returns NIL when generix/firefox-bridge is not loaded or not c
     ((:win :buf) #'theme-syn-def)
     (:file #'theme-syn-num)
     ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) #'theme-err-fg)
+    (:vault #'theme-ok-fg)
     (:setting #'theme-well-fg)
     (otherwise #'theme-muted-fg)))
 
@@ -1677,6 +1689,7 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                     desktop
                     (%firefox-items)
                     (%nyxt-items)
+                    (%vault-items)
                     (%project-file-items :docs nil)
                     (%home-file-items)
                     (%doc-items)

@@ -142,14 +142,14 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
 
 ## Deferred (Recorded for Later)
 
-### Passwords App (Bitwarden First)
-- **Status:** Deferred until core desktop apps and security plumbing mature; recorded here so the architectural and security boundaries are clear up front.
+### Passwords App (`generix/passwords` — Bitwarden First)
+- **Status:** Implemented (read-only v1 in `apps/passwords/`).
 - **Goal:** Fast Motif vault browser and palette quick-picker for looking up credentials, TOTP codes, and secure notes without leaving Generix.
-- **Lisp Machine Twist:** Clean `vault-protocol` CLOS interface so **Bitwarden** is the first backend and KeePassXC / `pass` / others can plug in cleanly later; integrates into the Command Palette (`Super+p`) and auto-expiring Wayland clipboard copy.
+- **Lisp Machine Twist:** Clean `vault-protocol` CLOS interface so **Bitwarden** is the first backend and KeePassXC / `pass` / others can plug in cleanly later; integrates into the Command Palette (`Super+p`) and Meta-Run with auto-expiring Wayland clipboard copy.
 - **Explicit Exceptions & Security Boundaries:**
-  - Wraps the **official `bw` CLI binary** behind `vault-protocol` — never reimplements vault cryptography, KDF, or sync protocol in Common Lisp.
-  - Only opaque `vault-entry` metadata (title, username, folder, ID) enters presentations. Secret material must **never** be exposed to `serialize-for-agent`, presentation print strings, REPL history, or debug logs.
-  - Clipboard copies auto-clear after a short timer (verifying clipboard ownership first), and vault sessions lock on idle/suspend.
+  - Wraps the **official `bw` CLI binary** behind `vault-protocol` (100% read-only; never invokes `bw serve` or write subcommands; never reimplements vault cryptography, KDF, or sync protocol in Common Lisp).
+  - Only opaque `vault-entry` metadata (title, username, folder, ID) enters presentations. Secret material is fetched strictly on demand and never exposed to `serialize-for-agent`, presentation print strings, REPL history, or debug logs.
+  - Clipboard copies auto-clear after a short timer (verifying clipboard ownership via FNV-1a fingerprint first), revealed secrets auto-hide after 15 s, and vault sessions lock on idle, Generix session lock, or window close.
 
 ---
 

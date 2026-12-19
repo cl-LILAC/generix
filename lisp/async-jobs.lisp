@@ -63,46 +63,81 @@
   (sb-ext:octets-to-string (capture-bytes capture)
                            :external-format '(:utf-8 :replacement #\Replacement_Character)))
 
+(defun %build-child-environment (extra-env)
+  "Return (VALUES ENV-LIST EPHEMERAL-STRINGS) merging EXTRA-ENV alist onto POSIX-ENVIRON.
+Each entry is (KEY . VALUE) where VALUE is a string to set or NIL to unset KEY."
+  (let ((keys (mapcar #'car extra-env))
+        (ephemeral '())
+        (result '()))
+    (dolist (entry (sb-ext:posix-environ))
+      (let* ((eq-pos (position #\= entry))
+             (key (if eq-pos (subseq entry 0 eq-pos) entry)))
+        (unless (member key keys :test #'string=)
+          (push entry result))))
+    (dolist (pair extra-env)
+      (destructuring-bind (key . val) pair
+        (check-type key string)
+        (when val
+          (check-type val string)
+          (let ((line (concatenate 'string key "=" val)))
+            (push line ephemeral)
+            (push line result)))))
+    (values (nreverse result) ephemeral)))
+
 (defun run-bounded-command (argv &key (timeout 30) (kill-after 1) input directory binary-output
                                       (output-limit (* 32 1024 1024)) (error-limit 65536)
-                                      (ignore-error-status t))
-  "Run literal ARGV with optional UTF-8 stdin text. Return stdout, stderr, exit
-code and two truncation flags. BINARY-OUTPUT returns stdout as octets, leaving
-stderr as text. Limits count bytes per pipe. GNU timeout sends
-TERM after TIMEOUT seconds and KILL after KILL-AFTER more seconds."
+                                      (ignore-error-status t) extra-env)
+  "Run literal ARGV with optional UTF-8 stdin text and optional child-only EXTRA-ENV
+alist ((KEY . VALUE-OR-NIL) ...). Return stdout, stderr, exit code and two
+truncation flags. BINARY-OUTPUT returns stdout as octets, leaving stderr as
+text. Limits count bytes per pipe. GNU timeout sends TERM after TIMEOUT seconds
+and KILL after KILL-AFTER more seconds."
   (check-type argv (cons string))
   (check-type timeout (integer 1))
   (check-type kill-after (integer 1))
   (check-type output-limit (integer 0))
   (check-type error-limit (integer 0))
   (let ((command (list* "timeout" "-k" (format nil "~D" kill-after) (format nil "~D" timeout) argv)))
-    (with-input-from-string (stdin (or input ""))
-      (let ((process (sb-ext:run-program (car command) (cdr command) :search t :wait nil
-                                         :directory directory :input stdin :output :stream
-                                         :error :stream :external-format :utf-8)))
-        (unwind-protect
-             (let ((out (make-capture (sb-ext:process-output process) output-limit))
-                   (err (make-capture (sb-ext:process-error process) error-limit))
-                   (scratch (make-array 16384 :element-type '(unsigned-byte 8)))
-                   (deadline (+ (get-internal-real-time)
-                                (* (+ timeout kill-after 1) internal-time-units-per-second))))
-               ;; Alternate pipes even when a child continuously fills one of them.
-               (loop for alive = (sb-ext:process-alive-p process)
-                     for stdout = (read-command-pipe out scratch)
-                     for stderr = (read-command-pipe err scratch)
-                     until (not (or alive stdout stderr))
-                     when (>= (get-internal-real-time) deadline) do (return)
-                     unless (or stdout stderr) do (sleep 0.005))
-               (let ((code (case (sb-ext:process-status process)
-                             (:exited (sb-ext:process-exit-code process))
-                             (:signaled (+ 128 (sb-ext:process-exit-code process)))
-                             (t 124))))
-                 (unless (or (zerop code) ignore-error-status)
-                   (error 'uiop:subprocess-error :command command :code code :process process))
-                 (values (if binary-output (capture-bytes out) (captured-text out)) (captured-text err) code
-                         (capture-truncated out) (capture-truncated err))))
-          (when (sb-ext:process-alive-p process)
-            (sb-ext:process-kill process 9 :process-group)
-            (sb-ext:process-kill process 9)
-            (sb-ext:process-wait process))
-          (sb-ext:process-close process))))))
+    (multiple-value-bind (child-env ephemeral-env)
+        (when extra-env (%build-child-environment extra-env))
+      (unwind-protect
+           (with-input-from-string (stdin (or input ""))
+             (let ((process (if extra-env
+                                (sb-ext:run-program (car command) (cdr command) :search t :wait nil
+                                                    :directory directory :environment child-env
+                                                    :input stdin :output :stream
+                                                    :error :stream :external-format :utf-8)
+                                (sb-ext:run-program (car command) (cdr command) :search t :wait nil
+                                                    :directory directory :input stdin :output :stream
+                                                    :error :stream :external-format :utf-8))))
+               (unwind-protect
+                    (let ((out (make-capture (sb-ext:process-output process) output-limit))
+                          (err (make-capture (sb-ext:process-error process) error-limit))
+                          (scratch (make-array 16384 :element-type '(unsigned-byte 8)))
+                          (deadline (+ (get-internal-real-time)
+                                       (* (+ timeout kill-after 1) internal-time-units-per-second))))
+                      (unwind-protect
+                           (progn
+                             ;; Alternate pipes even when a child continuously fills one of them.
+                             (loop for alive = (sb-ext:process-alive-p process)
+                                   for stdout = (read-command-pipe out scratch)
+                                   for stderr = (read-command-pipe err scratch)
+                                   until (not (or alive stdout stderr))
+                                   when (>= (get-internal-real-time) deadline) do (return)
+                                   unless (or stdout stderr) do (sleep 0.005))
+                             (let ((code (case (sb-ext:process-status process)
+                                           (:exited (sb-ext:process-exit-code process))
+                                           (:signaled (+ 128 (sb-ext:process-exit-code process)))
+                                           (t 124))))
+                               (unless (or (zerop code) ignore-error-status)
+                                 (error 'uiop:subprocess-error :command command :code code :process process))
+                               (values (if binary-output (capture-bytes out) (captured-text out)) (captured-text err) code
+                                       (capture-truncated out) (capture-truncated err))))
+                        (fill scratch 0)))
+                 (when (sb-ext:process-alive-p process)
+                   (sb-ext:process-kill process 9 :process-group)
+                   (sb-ext:process-kill process 9)
+                   (sb-ext:process-wait process))
+                 (sb-ext:process-close process))))
+        (dolist (line ephemeral-env)
+          (fill line #\Nul))))))

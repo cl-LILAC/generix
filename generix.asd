@@ -467,6 +467,17 @@
   :depends-on ("generix/epoch")
   :components ((:file "apps/service-manager/service-manager")))
 
+(asdf:defsystem "generix/passwords"
+  :description "Read-only Passwords vault browser wrapping the official Bitwarden CLI behind VAULT-PROTOCOL"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/passwords"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "passwords")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -494,4 +505,5 @@
                "generix/llm-chat"
                "generix/diffusion-studio"
                "generix/epoch"
-               "generix/service-manager"))
+               "generix/service-manager"
+               "generix/passwords"))

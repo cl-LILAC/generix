@@ -585,6 +585,7 @@
     (:epoch                 . "assets/icons/apps/epoch.png")
     (:service-manager       . "assets/icons/apps/service-manager.png")
     (:services              . "assets/icons/apps/service-manager.png")
+    (:passwords             . "assets/icons/apps/passwords.png")
     (:switchyard-desk       . "assets/icons/fleet.png")
     (:file-browser          . "assets/icons/files.png")
     (:display-arranger      . "assets/icons/displays.png")
