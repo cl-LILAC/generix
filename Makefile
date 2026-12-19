@@ -422,6 +422,10 @@ test-llm-chat: mock wlroots font
 test-microbench-core: microbench
 	$(TEST_SBCL) --load tests/test-microbench-core.lisp
 
+.PHONY: test-microbench-tui
+test-microbench-tui: microbench
+	$(TEST_SBCL) --load tests/test-microbench-tui.lisp
+
 test-diffusion-studio: mock wlroots font
 	$(TEST_SBCL) --load tests/test-diffusion-studio.lisp
 

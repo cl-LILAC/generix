@@ -429,6 +429,12 @@
                  (:file "serial")
                  (:file "locks")))))
 
+(asdf:defsystem "generix/microbench-tui"
+  :description "Standalone TrueColor terminal for MicroBench"
+  :version "0.1.0"
+  :depends-on ("generix/microbench-core")
+  :components ((:file "apps/microbench/tui")))
+
 (asdf:defsystem "generix/service-manager"
   :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
   :version "0.1.0"
