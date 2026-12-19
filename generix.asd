@@ -429,6 +429,17 @@
                  (:file "serial")
                  (:file "locks")))))
 
+(asdf:defsystem "generix/microbench-backends"
+  :description "Headless MicroBench PlatformIO, ESP-IDF and live uLisp backends"
+  :version "0.1.0"
+  :depends-on ("generix/microbench-core")
+  :components
+  ((:module "apps/microbench"
+    :serial t
+    :components ((:file "backend-pio")
+                 (:file "backend-espidf")
+                 (:file "ulisp")))))
+
 (asdf:defsystem "generix/service-manager"
   :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
   :version "0.1.0"
