@@ -8,6 +8,7 @@
 # C / Native shim build artifacts
 build/
 /handbook/edition/
+apps/firefox-bridge/dist/
 *.o
 *.so
 *.a
