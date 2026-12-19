@@ -1153,8 +1153,7 @@ Return the native window. Omitting EXISTING always creates a new instance."
       (%mark-all-native-dirty *active-session*)
       dw)))
 
-(define-command open-workbench ((obj presentation-object))
-    (:keybinding "Super-e")
+(define-command open-workbench ((obj presentation-object)) ()
   "Open or focus the Interactive Lisp Workbench."
   (declare (ignore obj))
   (let ((session *active-session*))
@@ -1571,7 +1570,7 @@ presentation pills into scrollback."
                  (eq (lookup-key km #x41 key) 'quit-session))
         (unbind-key km #x41 key)))))
 
-(defparameter *global-keymap*
+(defun %define-global-keymap ()
   (define-keymap :global-wm
     "Live introspectable global WM keymap (Super = #x40, Shift = #x01). Rebind live via BIND-KEY."
     (#x40 #xFF1B quit-session nil)
@@ -1658,7 +1657,7 @@ presentation pills into scrollback."
     (#x41 #x34   move-focused-to-activity 4)
     (#x40 #x60   generix.workbench:toggle-super-workbench nil)
     (#x40 #x64   generix.workbench:open-workbench-docs nil)
-    (#x40 #x65   open-workbench nil)
+    (#x40 #x65   generix.workbench:toggle-super-workbench :visibility)
     (#x40 #x61   open-side2-mission-control nil)
     (#x40 #x74   open-shell nil)
     (#x40 #x70   open-meta-run nil)
@@ -1673,6 +1672,22 @@ presentation pills into scrollback."
     ;; Chroma Lithograph Structural X-Ray blueprint overlay (Super+Shift+X)
     (#x41 #x78   toggle-xray-mode nil)
     (#x41 #x58   toggle-xray-mode nil)))
+
+(defun %install-global-keymap ()
+  ;; DEFINE-KEYMAP replaces both tables' entries for every default chord.
+  ;; Upgrade the old Super+e default but keep live rebinds and explicit unbinds.
+  (let* ((old (find-keymap :global-wm))
+         (chord '(#x40 . #x65))
+         (default (and old (gethash chord (keymap-default-bindings old))))
+         (binding (and old (gethash chord (keymap-bindings old))))
+         (km (%define-global-keymap)))
+    (unless (equal binding default)
+      (if binding
+          (bind-key km #x40 #x65 (car binding) (cdr binding))
+          (unbind-key km #x40 #x65)))
+    km))
+
+(defparameter *global-keymap* (%install-global-keymap))
 
 (define-command screenshot-region-overlay ((ignored presentation-object))
     (:keybinding "Print")
@@ -2720,7 +2735,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
              (format t "~%=== generix nested workspace running ===~%")
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
-             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+e (Workbench), Super+x/v/[/]/= (BSP split), Super+t (shell), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc (quit)~%~%")
+             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+e (toggle Workbench), Super+x/v/[/]/= (BSP split), Super+t (shell), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc (quit)~%~%")
              (finish-output)
              (loop while (session-running-p session) do
                (session-step-guarded session :timeout-ms 150))))
@@ -2774,7 +2789,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                      (session-display-name session))
              (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
              (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%")
-             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+Arrows/u/o/n/. (snap), Super+Shift+f (:floating), Super+e (Workbench), Super+, (settings)~%~%")
+             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+Arrows/u/o/n/. (snap), Super+Shift+f (:floating), Super+e (toggle Workbench), Super+, (settings)~%~%")
              (finish-output)
              (when spawn-terminal-p
                (%spawn-terminal session))

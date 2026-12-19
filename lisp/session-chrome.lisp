@@ -393,7 +393,7 @@ widget placements use the unified zone ordering, including multi-zone items."
              (cy (max 96 (floor (- h 104) 2)))
              (icon-size 48)
              (title "L I L A C  ·  G E N E R I X")
-             (hints "Super+Space Meta-Run  ·  Super+` Workbench  ·  Right-Click Menu")
+             (hints "Super+Space Meta-Run  ·  Super+e Workbench  ·  Right-Click Menu")
              (tw (measure-text title :font :ui-bold))
              (hw (measure-text hints :font :mono-small)))
         (let ((icon (generix.icons:find-icon :lambda)))

@@ -10,7 +10,7 @@ The base system retains the built-in guides without loading an edition.")
 (defparameter *handbook-chapters*
   '((:quickstart "Welcome & Quickstart"
      "Press Super+Space to open Meta-Run. Type part of a command or application name, use the arrows to select it, and press Return. Escape dismisses the search. Try searching for Workbench."
-     "Super+e opens the Super-Workbench. Ctrl+1 selects Editor, Ctrl+2 the live REPL, Ctrl+3 Notes, and Ctrl+4 Docs. In Editor, type (+ 20 22) and press Ctrl+Enter. Right-click the result to inspect the integer. Use Guided Tour for another small experiment."
+     "Press Super+e to show the Super-Workbench. Press it again to hide it without closing your buffers. This works both docked and popped out. Ctrl+1 selects Editor, Ctrl+2 the live REPL, Ctrl+3 Notes, and Ctrl+4 Docs. In Editor, type (+ 20 22) and press Ctrl+Enter. Right-click the result to inspect the integer. Use Guided Tour for another small experiment."
      "Use Mission Control (Super+w or the top-left corner on desktops with the overview enabled) to see your windows together. If a shortcut differs on your machine, open Docs → Keymaps to see the bindings actually installed.")
     (:window-management "Window Management & BSP Tiling"
      "Choose an Activity with the Front Panel rocker. Each Activity remembers its windows and layout. Open two windows in one Activity and press Super+b for BSP. A leaf of the split tree holds one window. An internal node divides its rectangle along a horizontal or vertical axis."

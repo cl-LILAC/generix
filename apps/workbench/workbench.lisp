@@ -2613,16 +2613,31 @@ One column stays free for the cursor after the last character of a row."
 (define-command dock-super-workbench ((object presentation-object)) ()
   "Tile the Workbench in the current Activity with its context drawer open."
   (declare (ignore object)) (let ((win (surface-workbench))) (when win (set-docking win nil :drawer t))))
+
+(defun workbench-shown-p (engine entry)
+  (and (eq (generix.tier1:surface-entry-activity entry) (generix.tier1:engine-active-activity engine))
+       (or (generix.tier1:surface-entry-floating-p entry)
+           (not (member (generix.tier1:engine-layout-mode engine) '(:tabbed :monocle)))
+           ;; A selected tab stays visible even when a popup has focus.
+           (let ((output (generix.tier1:engine-find-output engine (generix.tier1:surface-entry-output-id entry))))
+             (eql (generix.tier1:surface-entry-id entry)
+                  (generix.tier1::selected-tile-id engine output (generix.session::focused-entry engine)))))))
+
 (defvar *stowing* nil)
-(define-command toggle-super-workbench ((object presentation-object)) ()
-  "Surface the Workbench here, or stow its surface while keeping its model alive."
-  (declare (ignore object))
+(define-command toggle-super-workbench ((object presentation-object))
+    (:keybinding "Super-e")
+  "Show or stow the Workbench here without closing its buffers.
+With :VISIBILITY, toggle even when another window has focus and retain the
+docking and drawer state. The default drop-down stows only when focused."
   (let* ((s (current-session)) (old (and s (generix.session:session-workbench-win s)))
-         (engine (and s (generix.session:session-engine s))))
+         (engine (and s (generix.session:session-engine s)))
+         (old-entry (and (native-window-live-p old) (window-entry old)))
+         (visibility-p (eq object :visibility)))
     (when s
-      (if (and (native-window-live-p old)
-               (eq (generix.tier1:surface-entry-activity (window-entry old)) (generix.tier1:engine-active-activity engine))
-               (= (generix.tier1:surface-entry-id (window-entry old)) (generix.tier1:engine-focused-surface-id engine)))
+      (if (and old-entry
+               (if visibility-p
+                   (workbench-shown-p engine old-entry)
+                   (eq old-entry (generix.session::focused-entry engine))))
           (let ((*stowing* t))
             (generix.motion:motion-cancel :workbench-slide)
             (generix.sound:play-ui-sound :close)
@@ -2636,9 +2651,9 @@ One column stays free for the cursor after the last character of a row."
             (generix.session::%mark-all-native-dirty s)
             nil)
           (let ((win (surface-workbench)))
-            ;; Every drop-down starts as a console: the drawer waits for a result to show.
-            (when (and win (or (null old) (overlay-p (native-window-app win))))
-              (set-docking win t :drawer nil)
+            ;; Super+e starts docked. Super+grave starts as a console with the drawer closed.
+            (when (and win (or (and (null old) (not visibility-p)) (overlay-p (native-window-app win))))
+              (set-docking win t :drawer (if visibility-p :keep nil))
               (let ((entry (window-entry win)))
                 (generix.motion:motion-start :workbench-slide -110.0f0 0.0f0)
                 (if (generix.motion:motion-active-p :workbench-slide)

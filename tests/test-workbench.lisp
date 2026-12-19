@@ -479,7 +479,7 @@
       (check "A live-only lesson suggests RUN LIVE"
         (and (search "RUN LIVE" (ui-label-text (find-id :status)))
              (null (wb::active-job *app*))))
-      (let ((expected (find-command 'open-workbench)))
+      (let ((expected (find-command 'wb:toggle-super-workbench)))
         (check "Super+E resolves the actual Workbench command in the Keybinding Tour"
           (and expected (eq expected (run)))))
       (multiple-value-bind (cmd arg bound-p) (lookup-key :global-wm #x40 #x65)
@@ -1044,6 +1044,66 @@
 ;;; Quick overlay, docking and reload
 ;;; ---------------------------------------------------------------------------
 
+(defun workbench-keymap-tests ()
+  (check "Super+e is advertised on the toggle and in the desktop menu"
+    (and (equal "Super-e" (command-keybinding-hint (find-command 'wb:toggle-super-workbench)))
+         (null (command-keybinding-hint (find-command 'open-workbench)))
+         (equal "Super+e" (generix.desktop-menu:desktop-menu-item-shortcut
+                           (generix.desktop-menu:find-desktop-menu-item :workbench)))))
+  (let* ((generix.protocol::*keymaps* (make-hash-table :test #'eq))
+         (km (define-keymap :global-wm "Before the upgrade" (#x40 #x65 open-workbench nil))))
+    (generix.session::%install-global-keymap)
+    (check "Live upgrade replaces the old Super+e default in place"
+      (and (eq km (find-keymap :global-wm))
+           (eq (lookup-key km #x40 #x65) 'wb:toggle-super-workbench)
+           (equal (gethash '(#x40 . #x65) (keymap-default-bindings km))
+                  (gethash '(#x40 . #x65) (keymap-bindings km)))))
+    (bind-key km #x40 #x65 'open-workbench)
+    (generix.session::%install-global-keymap)
+    (check "A deliberate Super+e rebind to open-workbench survives reload"
+      (eq (lookup-key km #x40 #x65) 'open-workbench))
+    (unbind-key km #x40 #x65)
+    (generix.session::%install-global-keymap)
+    (check "An explicit Super+e unbind survives reload"
+      (not (nth-value 2 (lookup-key km #x40 #x65))))))
+
+(defun workbench-toggle-tests ()
+  (let* ((eng (session-engine *session*)) (b (buffer)) (text (ed:buffer-text b))
+         (here (engine-active-activity eng)) (away (find-if-not (lambda (a) (eq here a)) (engine-activities eng))))
+    (check "Super+e starts docked with the editor focused"
+      (and (not (surface-entry-floating-p (window-entry *win*)))
+           (eq (view) (ui-focused-node (ui-app-root *app*)))))
+    (key #x65 #x40)
+    (check "Super+e inside the editor stows the surface without typing into the buffer"
+      (and (not (native-window-live-p *win*)) (wb::stowed-p *app*) (equal text (ed:buffer-text b))))
+    (key #x65 #x40)
+    (setf *win* (session-workbench-win *session*))
+    (check "Super+e restores the same docked editor and buffer exactly once"
+      (and (native-window-live-p *win*) (eq *app* (native-window-app *win*)) (eq b (buffer))
+           (= 1 (count *app* (session-native-windows *session*) :key #'native-window-app))
+           (not (surface-entry-floating-p (window-entry *win*))) (drawer-open)))
+    (invoke-command 'switch-activity away)
+    (key #x65 #x40)
+    (check "Super+e brings a Workbench on another Activity here"
+      (and (native-window-live-p *win*) (eq away (surface-entry-activity (window-entry *win*)))
+           (eq away (engine-active-activity eng))))
+    (invoke-command 'switch-activity here)
+    (key #x65 #x40)
+    (let ((other (invoke-command 'open-listener nil)))
+      (invoke-command 'switch-layout-mode :tabbed)
+      (key #x65 #x40)
+      (check "Super+e reveals the hidden Workbench tab"
+        (and (native-window-live-p *win*) (= (surface-entry-id (window-entry *win*)) (engine-focused-surface-id eng))))
+      (invoke-command 'switch-layout-mode :bsp)
+      (invoke-command 'focus-window (window-entry other))
+      (key #x65 #x40)
+      (check "Super+e stows a visible unfocused tile and leaves focus on the other window"
+        (and (not (native-window-live-p *win*))
+             (= (surface-entry-id (window-entry other)) (engine-focused-surface-id eng))))
+      (window-close-request other eng)
+      (key #x65 #x40)
+      (setf *win* (session-workbench-win *session*)))))
+
 (defun overlay-tests ()
   (invoke-command 'wb:open-workbench-shell nil)
   (let* ((b (buffer)) (history (generix.shell:shell-app-history (wb::shell-model *app*)))
@@ -1066,9 +1126,17 @@
       (check "Inspecting a result opens the drawer inside the overlay"
         (and (drawer-open) (equal '(1 2 3) (tour:inspector-object (wb::inspector *app*))))))
     (setf history (generix.shell:shell-app-history (wb::shell-model *app*)))
-    (wb:toggle-super-workbench nil) (pump)
+    (key #x65 #x40)
+    (check "Super+e stows the popped-out Workbench" (not (native-window-live-p *win*)))
+    (key #x65 #x40)
+    (setf *win* (session-workbench-win *session*))
+    (check "Super+e restores the popped-out REPL with its inspector still open"
+      (and (native-window-live-p *win*) (eq *app* (native-window-app *win*))
+           (surface-entry-floating-p (window-entry *win*)) (eq :repl (mode)) (drawer-open)))
+    (key #x60 #x40)
     (check "Super+grave stows the focused overlay" (not (native-window-live-p *win*)))
-    (setf *win* (wb:toggle-super-workbench nil)) (pump)
+    (key #x60 #x40)
+    (setf *win* (session-workbench-win *session*))
     (check "Super+grave drops the overlay down again as a calm console: REPL, drawer closed"
       (and (native-window-live-p *win*) (eq *app* (native-window-app *win*)) (wb::overlay-p *app*)
            (surface-entry-floating-p (window-entry *win*)) (eq :repl (mode)) (not (drawer-open))))
@@ -1326,7 +1394,8 @@ Edited here, in the Workbench. Nothing was sent while I typed.
                (and (typep *app* 'wb:workbench-app) (eq *win* (invoke-command 'open-workbench nil))))
              (pump 4)
              (if capture (if (equal capture "polish") (capture-conflict-and-pins) (capture-demo))
-                 (progn (allocation-test) (studio-tests) (navigation-tests) (code-tests)
+                 (progn (workbench-keymap-tests) (workbench-toggle-tests)
+                        (allocation-test) (studio-tests) (navigation-tests) (code-tests)
                         (debugger-timeout-test) (restart-tests :sandbox) (restart-tests :live) (edit-during-stop) (scroll-test)
                         (docs-tests) (new-tour-tests) (lifecycle-tests) (repl-tests)
                         (file-write-tests) (notebook-tests) (sync-tests) (reload-note-tests)
