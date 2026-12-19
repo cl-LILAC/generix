@@ -261,24 +261,6 @@
     ("gif"  . "image/gif"))
   "File extensions recognized as inline chat images.")
 
-(defun %percent-decode-uri (str)
-  "Decode %XX sequences in a file:// URI path."
-  (if (or (not (stringp str)) (not (find #\% str)))
-      (or str "")
-      (with-output-to-string (out)
-        (let ((len (length str)) (i 0))
-          (loop while (< i len) do
-            (let ((ch (char str i)))
-              (if (and (char= ch #\%) (<= (+ i 3) len))
-                  (let ((hi (digit-char-p (char str (+ i 1)) 16))
-                        (lo (digit-char-p (char str (+ i 2)) 16)))
-                    (if (and hi lo)
-                        (progn
-                          (write-char (code-char (logior (ash hi 4) lo)) out)
-                          (incf i 3))
-                        (progn (write-char ch out) (incf i))))
-                  (progn (write-char ch out) (incf i)))))))))
-
 (defun %strip-uri-query (path)
   (let ((q (position-if (lambda (ch) (or (char= ch #\?) (char= ch #\#))) path)))
     (if q (subseq path 0 q) path)))
