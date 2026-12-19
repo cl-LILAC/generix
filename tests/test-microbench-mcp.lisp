@@ -238,7 +238,7 @@
     (check "uLisp sends expression over PTY" (equal (format nil "(+ 2 3)~%") (read-pty master)))
     (write-pty master (format nil "5~C~%1234> " #\Return))
     (check "uLisp recognizes a prompt without newline"
-           (equal (format nil "5~%") (field (payload (receive-frame owner)) "output")))
+           (equal "5" (field (payload (receive-frame owner)) "output")))
     (check "uLisp times out rather than treating an old prompt as a response"
            (and (failure owner "mb_ulisp_eval" "board" "lab" "form" "(test)" "timeout_ms" 10)
                 (equal (read-pty master) (format nil "(test)~%"))))

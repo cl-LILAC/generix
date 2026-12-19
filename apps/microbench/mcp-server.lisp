@@ -335,10 +335,11 @@
       (dolist (line (session-poll session))
         (let ((text (serial-line-text line)))
           (when (%ulisp-prompt-line-p text)
-            (return-from %serial-ulisp-eval (values (get-output-stream-string out) t)))
+            (return-from %serial-ulisp-eval
+              (values (string-trim '(#\Space #\Tab #\Return #\Newline) (get-output-stream-string out)) t)))
           (write-line text out)))
       (when (%ulisp-prompt-line-p (%session-partial session))
-        (return (values (get-output-stream-string out) t)))
+        (return (values (string-trim '(#\Space #\Tab #\Return #\Newline) (get-output-stream-string out)) t)))
       (when (or (minusp (session-fd session)) (>= (monotonic-ms) deadline))
         (error "No uLisp prompt received")))))
 
