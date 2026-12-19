@@ -452,6 +452,15 @@
   :depends-on ("generix/microbench-core")
   :components ((:file "apps/microbench/tui")))
 
+(asdf:defsystem "generix/microbench-mcp"
+  :description "Standalone MicroBench JSON-RPC 2.0 MCP server over stdio"
+  :version "0.1.0"
+  :depends-on ("generix/microbench-core")
+  :serial t
+  :components ((:file "apps/microbench/mcp-server")
+               (:file "lisp/json")
+               (:file "apps/microbench/mcp-stdio")))
+
 (asdf:defsystem "generix/service-manager"
   :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
   :version "0.1.0"

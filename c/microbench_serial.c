@@ -97,7 +97,8 @@ int mb_serial_open(const char *path, int baud) {
             close(fd);
             return -1;
         }
-        (void)tcflush(fd, TCIOFLUSH);
+        /* Keep queued boot logs and replies. Only an explicit
+         * mb_serial_flush should discard pending data. */
     }
     return fd;
 }
