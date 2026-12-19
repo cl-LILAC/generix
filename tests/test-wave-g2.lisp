@@ -70,8 +70,8 @@
                       ("#shell" :wins "shell") ("%lisp" :nyxt "lisp") ("? theme " :docs "theme")
                       ("plain" :all "plain") ("  !x" :apps "x") ("" :all ""))
                always (equal (list category term) (multiple-value-list (meta-run-parse-query query)))))
-  (check "Chips run All, Apps, Cmds, Wins, Files, Nyxt, Docs"
-         (equal '("All" "Apps" "Cmds" "Wins" "Files" "Nyxt" "Docs")
+  (check "Chips run All, Apps, Cmds, Wins, Files, Web, Docs"
+         (equal '("All" "Apps" "Cmds" "Wins" "Files" "Web" "Docs")
                 (mapcar #'second *meta-run-categories*)))
   (check "Every candidate kind has one of the seven badges"
          (equal '("[APP]" "[APP]" "[APP]" "[CMD]" "[WIN]" "[WIN]" "[FILE]" "[NYXT]" "[NYXT]"

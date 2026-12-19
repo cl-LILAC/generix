@@ -2335,6 +2335,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                       (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
                  (when (and fn (fboundp fn))
                    (ignore-errors (funcall fn :sync-if-present-p t))))
+               (let* ((pkg (find-package :generix.firefox-bridge))
+                      (fn (and pkg (find-symbol "FIREFOX-START-EVENT-LISTENER" pkg))))
+                 (when (and fn (fboundp fn))
+                   (ignore-errors (funcall fn :sync-if-present-p t))))
                ;; Optional subsystem. Leave a manually started bus to its owner.
                (let ((pkg (find-package :generix.agent-bus)))
                  (when (and pkg (fboundp (find-symbol "START-AGENT-BUS-SERVER" pkg))
@@ -2359,6 +2363,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (ignore-errors
       (let* ((pkg (find-package :generix.nyxt-bridge))
              (fn (and pkg (find-symbol "NYXT-STOP-EVENT-LISTENER" pkg))))
+        (when (and fn (fboundp fn)) (funcall fn))))
+    (ignore-errors
+      (let* ((pkg (find-package :generix.firefox-bridge))
+             (fn (and pkg (find-symbol "FIREFOX-STOP-EVENT-LISTENER" pkg))))
         (when (and fn (fboundp fn)) (funcall fn))))
     (ignore-errors
       (let* ((wb-pkg (find-package :generix.workbench))
