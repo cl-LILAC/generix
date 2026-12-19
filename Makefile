@@ -430,6 +430,10 @@ test-microbench-backends: microbench
 test-microbench-gui: mock wlroots font microbench
 	$(TEST_SBCL) --load tests/test-microbench-gui.lisp
 
+.PHONY: test-microbench-tui
+test-microbench-tui: microbench
+	$(TEST_SBCL) --load tests/test-microbench-tui.lisp
+
 test-diffusion-studio: mock wlroots font
 	$(TEST_SBCL) --load tests/test-diffusion-studio.lisp
 

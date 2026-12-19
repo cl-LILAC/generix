@@ -1,0 +1,25 @@
+#!/bin/sh
+# Resolve the checkout independently of the firmware project's working directory.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+case "${1-}" in
+    -h|--help)
+        cat <<'HELP'
+Usage: microbench-tui [--board ID] [--project DIR] [--backend SYSTEM]
+  --board     Limit discovery to an alias, device or board ID (repeatable).
+  --project   Override saved board projects (default fallback is the current directory).
+  --backend   Load an additional headless ASDF backend (repeatable).
+
+Requires SBCL and the serial shim built by 'make microbench'.
+1-9 / Tab switch boards. F1-F3 or Alt+1-3 switch views. Ctrl+C quits.
+HELP
+        exit 0 ;;
+esac
+export MICROBENCH_ASD="$root/generix.asd"
+exec sbcl --noinform --no-sysinit --no-userinit --non-interactive \
+    --eval '(require :asdf)' \
+    --eval '(asdf:load-asd (truename (uiop:getenv "MICROBENCH_ASD")))' \
+    --eval '(asdf:load-system "generix/microbench-tui" :verbose nil)' \
+    --eval '(handler-case (generix.microbench.tui:main (uiop:command-line-arguments))
+              (error (e) (format *error-output* "MicroBench: ~A~%" e) (uiop:quit 1)))' \
+    --end-toplevel-options "$@"
