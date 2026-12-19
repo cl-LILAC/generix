@@ -622,6 +622,9 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 (define-setting :auto-float-dialogs boolean t
   "Automatically float transient Wayland child dialogs (file pickers, popups).")
 
+(define-setting :shadow-realm-apps string "silverbullet"
+  "Comma-separated, exact app IDs to park on open and on Generix Close. Empty disables automatic parking.")
+
 (define-setting :terminal-command string "alacritty"
   "External Wayland terminal emulator binary (empty = auto-detect from $TERMINAL or $PATH).")
 

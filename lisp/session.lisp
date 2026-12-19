@@ -411,6 +411,9 @@ leaving unrelated windows across all Activities untouched."
     (let* ((eng (session-engine *active-session*))
            (old-foc (engine-focused-surface-id eng))
            (new-foc (surface-entry-id win)))
+      (when (surface-parked-p win)
+        (engine-unpark-window eng new-foc)
+        (%mark-all-native-dirty *active-session*))
       (setf (engine-focused-surface-id eng) new-foc)
       (when (surface-entry-floating-p win)
         (engine-raise-window eng new-foc))
@@ -570,9 +573,39 @@ unless the Super-Workbench is being stowed while keeping its model alive."
 
 (setf generix.windows::*on-native-window-destroyed* '%on-native-window-destroyed)
 
+(defun finish-parking (session entry)
+  (when (or (eq entry (%session-pending-drag-surf session))
+            (= (surface-entry-id entry) (%session-drag-surface-id session)))
+    (%end-window-drag session))
+  (when (and (hover-window session) (eq (surface-entry-peer entry) (hover-window session)))
+    (%change-hover-window session nil))
+  (when (eq entry (%session-shade-anim-entry session))
+    (setf (%session-shade-anim-entry session) nil))
+  (%sync-focus-to-backend session)
+  (%mark-all-native-dirty session)
+  entry)
+
+(define-command park-in-shadow-realm ((win desktop-window))
+    (:keybinding "Super+Shift+P")
+  "Hide this window on every monitor and keep it running. Bring it back with Meta-Run."
+  (when *active-session*
+    (let* ((engine (session-engine *active-session*))
+           (entry (or win (focused-entry engine))))
+      (when (and (typep entry 'surface-entry)
+                 (engine-park-window engine (surface-entry-id entry)))
+        (finish-parking *active-session* entry)))))
+
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
-  "Request WIN (or the currently focused window if NIL) to close cleanly."
+  "Close the window, or return a background app to the Shadow Realm."
+  (when *active-session*
+    (let ((entry (or win (focused-entry (session-engine *active-session*)))))
+      (if (and (typep entry 'surface-entry) (surface-park-on-close-p entry))
+          (park-in-shadow-realm entry)
+          (close-window-without-parking win)))))
+
+(define-command close-window-without-parking ((win desktop-window)) ()
+  "Ask this window to close cleanly, bypassing its Shadow Realm preference."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
            (target (if (typep win 'surface-entry)
@@ -1098,9 +1131,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when *active-session*
     (session-eval-listener-input *active-session*)))
 
-(defun reveal-window (target &key bring-to)
+(defun reveal-window (target &key bring-to output-id)
   "Follow a live native window or a saved surface ID in the active session.
-With BRING-TO, move it to that Activity first. Return TARGET on success,
+With BRING-TO, move it to that Activity first. Parked windows come to the
+current Activity and OUTPUT-ID (defaulting to the focused output). Return TARGET on success,
 or NIL for a stale reference or lost focus. A switch may already have run.
 Successful focus alone says nothing about shading or occlusion."
   (let* ((session *active-session*)
@@ -1119,6 +1153,10 @@ Successful focus alone says nothing about shading or occlusion."
                            (member target (session-native-windows session))))))
            (here-p () (eq (engine-active-activity engine) (surface-entry-activity entry))))
       (when (and entry (same-window-p))
+        (when (surface-parked-p entry)
+          (engine-unpark-window engine id :activity (or bring-to (engine-active-activity engine))
+                                          :output-id output-id)
+          (%mark-all-native-dirty session))
         (when (and bring-to (not (eq bring-to (surface-entry-activity entry))))
           (engine-move-surface-to-activity engine id bring-to)
           (%mark-all-native-dirty session))
@@ -1633,6 +1671,8 @@ presentation pills into scrollback."
     (#x44 #x6C   lock-session nil)
     (#x44 #x4C   lock-session nil)
     (#x40 #x71   close-window nil)
+    (#x41 #x70   park-in-shadow-realm nil)
+    (#x41 #x50   park-in-shadow-realm nil)
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
     (#x00 #x1008FF12 volume-mute nil)
@@ -2470,7 +2510,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (destroy-rgba-canvas (%session-screenshot-overlay-canvas session)))
     (%release-lock-screen-resources session)
     (when (session-engine session)
-      (dolist (s (engine-list-all-active-surfaces (session-engine session)))
+      (dolist (s (engine-list-all-active-surfaces (session-engine session) :include-parked t))
         (when (surface-entry-chrome-canvas s)
           (ignore-errors (destroy-rgba-canvas (surface-entry-chrome-canvas s)))
           (setf (surface-entry-chrome-canvas s) nil))))

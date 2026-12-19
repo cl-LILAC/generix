@@ -1869,7 +1869,8 @@ unified foreign Wayland SSD frames, and native Lisp windows."
     (when win (generix.workbench:workbench-sync (native-window-app win) (session-incidents session))))
   (let* ((eng (session-engine session))
          (changed nil)
-         (active-n (loop for i below (engine-surface-count eng) count (surface-entry-active-p (engine-surface-at eng i))))
+         (active-n (loop for i below (engine-surface-count eng) for entry = (engine-surface-at eng i)
+                         count (and (surface-entry-active-p entry) (surface-entry-activity entry))))
          (tgen (theme-generation)))
     (let* ((activities-changed (not (eq (engine-activities eng) (session-last-activities session))))
            (activity-changed (not (eq (engine-active-activity eng) (session-last-activity session))))
@@ -1882,7 +1883,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
           (let ((ids (switcher-ids session)))
             (when ids
               (let* ((old (nth (switcher-index session) ids))
-                     (live (remove-if-not (lambda (id) (generix.tier1::%find-surface-entry eng id)) ids)))
+                     (live (remove-if-not (lambda (id)
+                                            (let ((entry (generix.tier1::%find-surface-entry eng id)))
+                                              (and entry (not (surface-parked-p entry))))) ids)))
                 (if live
                     (progn (setf (switcher-ids session) live
                                  (switcher-index session) (or (position old live) 0))

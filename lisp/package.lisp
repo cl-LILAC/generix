@@ -95,6 +95,7 @@
    ;; Shared canonical desktop command symbols (usable across apps & session)
    #:focus-window
    #:close-window
+   #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
    #:eval-listener
    #:switch-layout-mode
@@ -381,6 +382,8 @@
    #:engine-surface-at
    #:engine-list-active-surfaces
    #:engine-list-all-active-surfaces
+   #:surface-parked-p #:surface-park-on-close-p
+   #:engine-park-window #:engine-unpark-window
    #:engine-surface-at-point
    #:engine-register-native-window
    #:engine-unregister-window
@@ -1356,6 +1359,7 @@
    #:run-standalone-session
    #:focus-window
    #:close-window
+   #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
    #:eval-listener
    #:switch-layout-mode

@@ -41,7 +41,7 @@
   (chrome-w 0 :type fixnum)
   (chrome-h 0 :type fixnum)
   (chrome-dirty-p t :type boolean)
-  (activity :dev :type symbol)           ;; Genera Activity / Workspace tag
+  (activity :dev :type symbol)           ;; An Activity keyword, or NIL while parked
   (peer nil)                             ;; Optional Tier 2 CLOS desktop-window-base
   (x 0 :type fixnum)
   (y 0 :type fixnum)
@@ -846,10 +846,24 @@ cleanly in true painter's order."
         for o = (svref (engine-outputs engine) i)
         when (output-entry-active-p o) collect o))
 
+(defun surface-parked-p (entry)
+  "True for a mapped window in the Shadow Realm. It belongs to no Activity or output."
+  (and (surface-entry-active-p entry) (null (surface-entry-activity entry))))
+
+(defun surface-park-on-close-p (entry)
+  "Match a foreign toplevel's exact app ID, never a document title or transient dialog."
+  (let ((id (surface-entry-app-id entry)))
+    (and (eq :foreign (surface-entry-kind entry))
+         (not (getf (surface-entry-ext entry) :transient))
+         (plusp (length id))
+         (loop for item in (uiop:split-string (setting-value :shadow-realm-apps) :separator '(#\,))
+               thereis (string-equal id (string-trim '(#\Space #\Tab) item))))))
+
 (defun translate-output-windows (engine old-id new-id dx dy)
   ;; Floating and unmaximize coordinates are global, including on inactive activities.
   (loop for i below (engine-surface-count engine) for e = (svref (engine-surfaces engine) i)
-        when (and (surface-entry-active-p e) (= old-id (surface-entry-output-id e))) do
+        when (and (surface-entry-active-p e) (surface-entry-activity e)
+                  (= old-id (surface-entry-output-id e))) do
           (setf (surface-entry-output-id e) new-id)
           (when (plusp (surface-entry-float-width e))
             (incf (surface-entry-float-x e) dx) (incf (surface-entry-float-y e) dy))
@@ -931,11 +945,11 @@ cleanly in true painter's order."
 (defun engine-surface-at (engine index)
   (svref (engine-surfaces engine) index))
 
-(defun engine-list-all-active-surfaces (engine)
-  "Return all active windows across all Activities."
+(defun engine-list-all-active-surfaces (engine &key include-parked)
+  "Return residents of all Activities. INCLUDE-PARKED also lists live windows in the Shadow Realm."
   (loop for i below (engine-surface-count engine)
         for entry = (svref (engine-surfaces engine) i)
-        when (surface-entry-active-p entry)
+        when (and (surface-entry-active-p entry) (or include-parked (surface-entry-activity entry)))
           collect entry))
 
 (defvar *listing-output* nil "Optional monitor filter for output-local tab presentations.")
@@ -1470,6 +1484,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
   "Enter or exit true edge-to-edge fullscreen for SID."
   (let* ((old-id (engine-fullscreen-surface-id engine))
          (target (and fullscreen-p (%find-surface-entry engine sid))))
+    (when (and target (surface-parked-p target)) (return-from engine-set-fullscreen nil))
     (setf (engine-fullscreen-surface-id engine)
           (if target sid +hal-handle-null+))
     (when (and (/= old-id +hal-handle-null+) (/= old-id (engine-fullscreen-surface-id engine)))
@@ -1494,6 +1509,32 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (or (string= app-id "command-palette")
       (string= app-id "run-launcher")
       (string= app-id "meta-run")))
+
+(defun engine-park-window (engine sid)
+  "Keep SID mapped without a workspace, output, keyboard focus or visible geometry.
+Return the parked entry, or NIL for a stale handle or a modal chooser."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when (and entry (not (%modal-app-id-p (surface-entry-app-id entry))))
+      (unless (surface-parked-p entry)
+        (let* ((oid (surface-entry-output-id entry))
+               (output (engine-find-output engine oid)))
+          (forget-resident engine entry)
+          (when (and output (eql sid (getf (output-entry-ext output) :selected)))
+            (remf (output-entry-ext output) :selected))
+          (when (= sid (engine-fullscreen-surface-id engine))
+            (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
+          (when (= sid (engine-highlighted-surface-id engine))
+            (setf (engine-highlighted-surface-id engine) +hal-handle-null+))
+          (setf (surface-entry-activity entry) nil
+                (surface-entry-output-id entry) +hal-handle-null+)
+          (when (= sid (engine-focused-surface-id engine))
+            (let* ((wins (engine-list-active-surfaces engine))
+                   (next (or (find oid wins :key #'surface-entry-output-id) (first wins))))
+              (setf (engine-focused-surface-id engine) (if next (surface-entry-id next) +hal-handle-null+))))
+          (when (eq :foreign (surface-entry-kind entry))
+            (configure-entry engine entry (surface-entry-width entry) (surface-entry-height entry) 0))
+          (engine-reconfigure-surfaces engine)))
+      entry)))
 
 (defun %spawn-floated-entry (engine sid &key width height)
   "Float a newly spawned window with centered, gently cascaded geometry."
@@ -1667,10 +1708,33 @@ with the BSP manipulation commands retain their splits across layout changes."
     (engine-reconfigure-surfaces engine)
     (activity-name target)))
 
+(defun engine-unpark-window (engine sid &key (activity (engine-active-activity engine)) output-id)
+  "Return a parked SID to ACTIVITY on the focused output, even after a hotplug.
+Keep the same native peer or Wayland client. The caller decides whether to focus it."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when (and entry (surface-parked-p entry))
+      (let ((target (%ensure-activity engine activity)))
+        (setf (surface-entry-activity entry) (activity-name target)
+              (surface-entry-output-id entry) (if (and output-id (engine-find-output engine output-id))
+                                                  output-id (new-window-output-id engine))
+              (surface-entry-chrome-dirty-p entry) t
+              (getf (surface-entry-ext entry) :unparked) t)
+        (remf (surface-entry-ext entry) :shade-height)
+        (remf (surface-entry-ext entry) :shade-render-height)
+        (cond ((surface-entry-floating-p entry)
+               ;; Previous global coordinates may now be off-screen.
+               (%spawn-floated-entry engine sid :width (surface-entry-float-width entry)
+                                                :height (surface-entry-float-height entry)))
+              ((eq :floating (activity-layout target)) (%spawn-floated-entry engine sid))
+              (t (engine-reconfigure-surfaces engine)))
+        entry))))
+
 (defun engine-move-surface-to-activity (engine sid activity)
   "Move window SID to ACTIVITY and reconfigure."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
+      (when (surface-parked-p entry)
+        (return-from engine-move-surface-to-activity (engine-unpark-window engine sid :activity activity)))
       (setf activity (activity-name (%ensure-activity engine activity)))
       (unless (eq activity (surface-entry-activity entry)) (forget-resident engine entry))
       (setf (surface-entry-activity entry) activity)
@@ -1968,6 +2032,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
           entry)))))
 
 (defun engine-move-to-output (engine entry dest)
+  (when (surface-parked-p entry) (return-from engine-move-to-output nil))
   (let ((old (engine-find-output engine (surface-entry-output-id entry))))
     (when (and old (surface-entry-floating-p entry))
       (incf (surface-entry-float-x entry) (- (output-entry-x dest) (output-entry-x old)))
@@ -2022,6 +2087,10 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-active-p entry) t
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
+        (when transient-p (setf (getf (surface-entry-ext entry) :transient) t))
+        ;; Park before a first focus, BSP insertion or frame could reveal the client.
+        (when (surface-park-on-close-p entry)
+          (return-from %register-surface (engine-park-window engine sid)))
         (when (= (engine-focused-surface-id engine) +hal-handle-null+)
           (setf (engine-focused-surface-id engine) sid))
         (cond
@@ -2115,7 +2184,15 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                  (setf (getf (surface-entry-ext entry) :csd) (logtest 2 (event-flags ev-sap)))
                  (engine-reconfigure-surfaces engine))
                (setf (surface-entry-chrome-dirty-p entry) t)
-               (when (> (length app-id) 0) (setf (surface-entry-app-id entry) app-id))
+               (when (and (plusp (length app-id)) (not (string= app-id (surface-entry-app-id entry))))
+                 (setf (surface-entry-app-id entry) app-id)
+                 ;; Some clients supply their identity after the first commit.
+                 ;; Title updates and activation requests must never undo a reveal.
+                 (when (and (not (getf (surface-entry-ext entry) :unparked))
+                            (surface-park-on-close-p entry))
+                   (engine-park-window engine (surface-entry-id entry))
+                   (let ((cb (engine-input-callback engine)))
+                     (when cb (funcall cb :surface-parked (surface-entry-id entry) 0 0 0)))))
                (when (> (length title) 0) (setf (surface-entry-title entry) title))
                (setf (engine-scene-dirty-p engine) t))))))
       ((= kind +hal-ev-surface-unmap+)
