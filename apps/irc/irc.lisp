@@ -9,7 +9,7 @@
    (member-key :initform nil :accessor member-key)
    (rail-key :initform nil :accessor rail-key))
   (:default-initargs :title "IRC  /  Messaging")
-  (:documentation "Multi-network IRC window with an offline workshop and optional live connections."))
+  (:documentation "Multi-network IRC window with saved profiles and per-conversation drafts."))
 
 (defvar *irc-window* nil)
 
@@ -102,7 +102,7 @@
   (ui-lbl title :color-role :accent :font :mono-small :shrink-p t))
 
 (defun current (app) (desk-current (model app)))
-(defun active-network (app) (conversation-network (current app)))
+(defun active-network (app) (when (current app) (conversation-network (current app))))
 (defun composer (app) (ui-widget app :compose))
 
 (defun set-text (node text)
@@ -189,12 +189,12 @@
              (list (ui-lbl "No channel roster" :color-role :muted :shrink-p t))))))))
 
 (defun status-text (network)
-  (format nil "~A  /  ~A" (cond ((typep (network-backend network) 'mock-backend) "DEMO")
-                                ((profile-sasl-p (network-profile network)) "TLS + SASL")
+  (format nil "~A  /  ~A" (cond ((profile-sasl-p (network-profile network)) "TLS + SASL")
                                 ((profile-tls-p (network-profile network)) "TLS") (t "PLAIN TCP"))
           (network-status network)))
 
 (defun refresh (app)
+  (unless (current app) (return-from refresh))
   (let* ((buffer (current app)) (network (active-network app))
          (old (shown app)) (switched (not (eq old buffer)))
          (view (ui-widget app :history)) (log (ui-widget app :log))
@@ -244,19 +244,27 @@
   (setf (ui-selected-index (ui-widget app :pages)) page)
   (ui-focus (ui-app-root app) (if (zerop page) (composer app) (ui-widget app :host))))
 
-(defun edit-profile (app profile &optional existing)
+(defun edit-profile (app &optional profile existing)
   (setf (reconnecting app) existing)
   (loop for id in '(:host :port :nickname :username :channels)
-        for value in (list (profile-host profile) (princ-to-string (profile-port profile))
-                           (profile-nick profile) (profile-username profile)
-                           (format nil "~{~A~^, ~}" (profile-channels profile)))
+        for value in (if profile
+                         (list (profile-host profile) (princ-to-string (profile-port profile))
+                               (profile-nick profile) (profile-username profile)
+                               (format nil "~{~A~^, ~}" (profile-channels profile)))
+                         '("" "6697" "" "" ""))
         do (set-text (ui-widget app id) value))
-  (setf (ui-value (ui-widget app :tls)) (profile-tls-p profile)
-        (ui-value (ui-widget app :sasl)) (profile-sasl-p profile)
+  (setf (ui-value (ui-widget app :tls)) (or (null profile) (profile-tls-p profile))
+        (ui-value (ui-widget app :sasl)) (and profile (profile-sasl-p profile))
+        (ui-value (ui-widget app :remember)) nil
+        (ui-label-text (ui-widget app :cancel)) (if (current app) "Cancel" "Reset")
         (ui-label-text (ui-widget app :problem)) "")
   (switch-page app 1))
 
+(defun cancel-profile (app)
+  (if (current app) (switch-page app 0) (edit-profile app)))
+
 (defun refresh-profiles (app)
+  (setf (ui-visible-p (ui-widget app :profile-list)) (not (null (profiles app))))
   (ui-rebuild-children
    (ui-widget app :saved)
    (loop for p in (profiles app) collect
@@ -300,13 +308,9 @@
               (if (typep e 'parse-error) "Enter a numeric port." (princ-to-string e)))))))
 
 (defun connection-action (app)
-  (let* ((network (active-network app)) (profile (network-profile network)))
+  (let ((network (active-network app)))
     (case (network-status network)
-      (:offline
-       (if (typep (network-backend network) 'mock-backend)
-           (progn (start-network (model app) profile (make-instance 'mock-backend) nil network)
-                  (refresh app))
-           (edit-profile app profile network)))
+      (:offline (edit-profile app (network-profile network) network))
       (:closing nil)
       (otherwise (submit (model app) "/quit") (refresh app)))))
 
@@ -315,7 +319,7 @@
            (ui-row :padding 0 (ui-lbl name :min-w 134 :shrink-p t)
                    (make-instance type :id id :weight 1 :font :mono))))
     (ui-row :padding 12 :gap 12
-      (ui-col :padding 8 :raised-p t
+      (ui-col :id :profile-list :padding 8 :raised-p t
         (section-label "SAVED PROFILES")
         (ui-scroll (ui-col :id :saved :padding 2) :min-w 210 :shrink-p t :auto-hide-p t))
       (ui-col :padding 12 :raised-p t :weight 1 :gap 6
@@ -335,14 +339,12 @@
         (ui-lbl "" :id :problem :color-role :err :shrink-p t)
         (ui-row :padding 0
           (ui-btn "Connect" (lambda () (connect-form app)) :primary t :id :connect)
-          (ui-btn "Cancel" (lambda () (switch-page app 0)) :id :cancel))))))
+          (ui-btn "Cancel" (lambda () (cancel-profile app)) :id :cancel))))))
 
 (defun chat-page (app)
   (let* ((left
            (ui-col :padding 4 :min-w 150
-             (ui-btn "+ Add server" (lambda () (edit-profile app (make-irc-profile :host "irc.libera.chat"
-                                                                                    :nick "guest")))
-                     :id :add :primary t)
+             (ui-btn "+ Add server" (lambda () (edit-profile app)) :id :add :primary t)
              (ui-scroll (ui-col :id :networks :gap 3 :padding 2) :shrink-p t :auto-hide-p t)
              (ui-btn "Disconnect" (lambda () (connection-action app)) :id :connection)))
          (right
@@ -383,7 +385,8 @@
     (let ((app (win:native-window-app window)))
       (when (and (typep app 'irc-app) (win:native-window-live-p window))
         (let* ((desk (model app))
-               (focused (and (= (generix.tier1:engine-focused-surface-id (session:session-engine session))
+               (focused (and (desk-current desk)
+                             (= (generix.tier1:engine-focused-surface-id (session:session-engine session))
                                 (generix.tier1:surface-entry-id (win:window-entry window)))
                              (zerop (ui-selected-index (ui-widget app :pages)))))
                (changed nil))
@@ -401,21 +404,14 @@
                (make-instance 'ui-deck :id :pages :children (list (chat-page app) (profile-editor app)))))
   (setf (profiles app) (ignore-errors (load-profiles)))
   (refresh-profiles app)
-  (let ((demo (start-network (model app)
-                             (make-irc-profile :host "Workshop" :nick "you"
-                                               :channels '("#generix" "#afterhours"))
-                             (make-instance 'mock-backend))))
-    (drain-network (model app) demo)
-    (drain-network (model app) demo))
-  (refresh app)
-  (ui-focus (ui-app-root app) (composer app))
+  (edit-profile app)
   (session:register-session-poller :irc 'poll-irc))
 
 (defmethod win:app-handle-key ((app irc-app) win engine kc ks mods state)
   (when (and (= state 1) (zerop mods))
     (cond
       ((and (= ks #xff1b) (= 1 (ui-selected-index (ui-widget app :pages))))
-       (switch-page app 0)
+       (cancel-profile app)
        (return-from win:app-handle-key t))
       ((and (= ks #xff09) (eq (ui-focused-node (ui-app-root app)) (composer app)))
        (let ((text (complete-nick (current app) (ui-value (composer app)))))

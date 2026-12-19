@@ -308,6 +308,7 @@
 
 (defun submit (desk line)
   "Process a composer line. A failed submission leaves the draft editable."
+  (unless (desk-current desk) (return-from submit nil))
   (let* ((buffer (desk-current desk)) (network (conversation-network buffer))
          (target (conversation-name buffer)) (channel (eq :channel (conversation-kind buffer))))
     (handler-case

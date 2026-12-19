@@ -1,14 +1,14 @@
 # IRC
 
-Open **Applications → IRC** or run `OPEN-IRC`. The Workshop network runs
-entirely in memory. Try a message in `#generix` or click a member to start a
-direct conversation. Right-click a member to inspect their channel and rank.
+Open **Applications → IRC** or run `OPEN-IRC`. IRC starts on the connection
+form with no active networks or conversations. Choose a saved profile or
+enter new settings. Only **Connect** opens a connection.
 
 ## Connect to a server
 
-Choose **Add server**, enter the host, port, nickname and username, and list
-any channels to join after registration, separated by commas. Use a DNS name
-with an IPv4 address or an IPv4 literal. Verified TLS uses the existing
+Enter the host, port, nickname and username, and list any channels to join
+after registration, separated by commas. Use a DNS name with an IPv4 address
+or an IPv4 literal. The default is **Verified TLS** on port 6697. It uses the
 `cl-side2` OpenSSL adapter, which requires TLS 1.3 and validates the server
 against the system trust roots. Plain TCP is available for unauthenticated
 connections.
@@ -23,10 +23,13 @@ Both password options require TLS. **Save profile** writes connection
 settings to `$XDG_CONFIG_HOME/generix/irc.tsv` (normally
 `~/.config/generix/irc.tsv`). Passwords, drafts and transcripts stay out of
 the file. Choose **Reconnect** after disconnecting to review the settings
-and reenter credentials. Opening IRC never connects to saved servers.
+and reenter credentials. Use **Add server** to connect to another network
+while keeping the current one open.
 
 ## Conversations
 
+Use `/join #room` to join a channel. Click a member to start a direct
+conversation or right-click to inspect their channel and rank.
 **Networks** and **Members** toggle the side panes. Drag a divider to resize
 a pane. Each buffer keeps its own draft and up to 1,000 entries while the
 window is open. A number marks unread messages and `@N` counts mentions or
@@ -49,6 +52,6 @@ draft. Use **Commands** or `/help` for the command list.
 
 ## Verification
 
-Run `make test-irc` from the repository root. Tests use an offline backend
-and ephemeral loopback sockets. Run `GENERIX_IRC_CAPTURE=1 make test-irc`
+Run `make test-irc` from the repository root. Tests use explicit protocol
+fixtures and ephemeral loopback sockets. Run `GENERIX_IRC_CAPTURE=1 make test-irc`
 to keep headless screenshots under `build/irc-*.png`.
