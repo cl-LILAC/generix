@@ -9,6 +9,11 @@
 build/
 /handbook/edition/
 apps/firefox-bridge/dist/
+apps/firefox-bridge/extension/.amo-upload-uuid
+apps/firefox-bridge/host/__pycache__/
+apps/firefox-bridge/node_modules/
+apps/firefox-bridge/package.json
+apps/firefox-bridge/package-lock.json
 *.o
 *.so
 *.a
