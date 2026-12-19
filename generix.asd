@@ -440,6 +440,12 @@
                  (:file "backend-espidf")
                  (:file "ulisp")))))
 
+(asdf:defsystem "generix/microbench"
+  :description "MicroBench serial monitor, firmware and filesystem tools, and uLisp REPL"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/microbench-core" "generix/microbench-backends")
+  :components ((:file "apps/microbench/ui")))
+
 (asdf:defsystem "generix/service-manager"
   :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
   :version "0.1.0"
@@ -460,6 +466,7 @@
                "generix/agentic"
                "generix/agent-bus"
                "generix/hardware-rack"
+               "generix/microbench"
                "generix/gbc-studio"
                "generix/image-studio"
                "generix/lispcalc"
