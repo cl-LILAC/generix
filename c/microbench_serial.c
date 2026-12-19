@@ -80,7 +80,9 @@ static int configure_serial_raw(int fd, int baud) {
     tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB | CSTOPB);
     tio.c_cflag |= (CS8 | CREAD | CLOCAL);
-    tio.c_cc[VMIN] = 0;
+    /* O_NONBLOCK + VMIN=1 returns EAGAIN on a quiet Linux tty. With
+     * VMIN=0 a zero-length read is indistinguishable from a hangup. */
+    tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
     if (tcsetattr(fd, TCSANOW, &tio) < 0) return -1;
     return 0;
