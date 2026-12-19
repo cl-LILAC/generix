@@ -29,8 +29,8 @@
       mc:*side2-names-persist-p* nil)
 
 (defvar *session* nil)
-(defun pump (&optional (n 1))
-  (dotimes (i n) (session-step *session* :timeout-ms 0)))
+(defun pump (&optional (n 1) (timeout-ms 0))
+  (dotimes (i n) (session-step *session* :timeout-ms timeout-ms)))
 
 (defun ghostty-header-keys ()
   "Key names and codes from the Ghostty header in the side2 tree, when it is there."
@@ -480,6 +480,166 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
               (aref buf (+ off 1)) g
               (aref buf (+ off 2)) b
               (aref buf (+ off 3)) a)))))
+
+(defun link-tests ()
+  (with-temp-dir (dir "side2-links-" :in *directory*)
+    (let* ((md (merge-pathnames "guide λ.md" dir))
+           (code (merge-pathnames "main.lisp" dir))
+           (html (merge-pathnames "demo page.HTML" dir))
+           (url "https://example.org/guide_(v2).md?q=a&b=2#intro")
+           (uri (generix.lsp:lsp-file-uri md))
+           (base (namestring dir))
+           (mc::*chat-base-dir* base)
+           (opened nil))
+      (dolist (file (list md code html))
+        (with-open-file (s file :direction :output)
+          (format s "First~%Second~%Third~%")))
+      (let* ((mc:*side2-open-file-fn* (lambda (p l c) (push (list p l c) opened)))
+             (mc::*side2-open-url-fn* (lambda (u) (push u opened)))
+             (node (mc::%make-rich-widget
+                    (format nil "See [guide](~A#L2), `main.lisp:3:7` or ~A. [page](demo%20page.HTML#top)"
+                            uri url))))
+        (ui-layout node 23 51 224 180)
+        (flet ((click (index)
+                 (destructuring-bind (x y w h target) (nth index (mc::rich-link-rects node))
+                   (declare (ignore target))
+                   (ui-handle-pointer node :press (+ 23 x (floor w 2)) (+ 51 y (floor h 2)) 272 0))))
+          (check "Wrapped links, inline code and a bare web URL have distinct hit rectangles"
+            (and (= 4 (length (mc::rich-link-rects node)))
+                 (click 0) (equal (pop opened) (list (namestring md) 2 nil))
+                 (click 1) (equal (pop opened) (list (namestring code) 3 7))
+                 (click 2) (equal (pop opened) url)
+                 (click 3) (equal (pop opened) (concatenate 'string (generix.lsp:lsp-file-uri html) "#top"))))
+          (ui-layout node 23 51 600 120)
+          (check "Reflow updates hit boxes and the keyboard can traverse and open links"
+            (and (click 0) (ui-focusable-p node)
+                 (ui-handle-key node 0 #xff53 0 1)
+                 (ui-handle-key node 0 #xff0d 0 1)
+                 (equal (pop opened) (list (namestring code) 3 7)))))
+        (setf opened nil)
+        (let* ((href (concatenate 'string (generix.lsp:lsp-file-uri html) "?x=42#details"))
+               (msg (mc:project-transcript-stream-entry (list :role "assistant" :text href) base)))
+          (let* ((card (mc::build-moshi-chat-message-widget msg))
+                 (strip (car (last (ui-children card))))
+                 (button (first (ui-children strip))))
+            (check "Activating a file reference button routes HTML to Nyxt"
+              (and (ui-handle-key button 0 #xff0d 0 1) (equal (pop opened) href)))))
+        (dolist (invalid (list "javascript:alert(1)" "file://remote/etc/passwd" "missing.md"
+                               "https://example.org/unsafe value" "file:///dev/null" base
+                               (format nil "https://example.org/~%extra")))
+          (mc::%chat-open-url-or-file invalid base))
+        (check "Nonlocal file authorities, directories, devices, missing files and unsafe URLs are inert"
+          (null opened)))
+      (let* ((*active-session* *session*)
+             (win (invoke-command 'open-workbench nil))
+             (app (native-window-app win)))
+        (unwind-protect
+             (progn
+               (wb:select-mode app :side2)
+               (pump 2)
+               (mc::%chat-open-url-or-file (format nil "file://localhost~A#L2" (subseq uri 7)))
+               (let ((buffer (wb:code-buffer (wb:workbench-code app))))
+                 (check "A local Markdown link leaves SIDE2 for the Workbench Editor at the requested line"
+                   (and (eq :code (wb:workbench-mode app))
+                        (equal (truename md) (generix.editor:buffer-pathname buffer))
+                        (= 1 (generix.editor:buffer-cursor-line buffer))
+                        (eq (wb:workbench-code app) (ui-focused-node (ui-app-root app)))))))
+          (window-close-request win (session-engine *session*))
+          (pump 2))))))
+
+(defun sidebar-render-test ()
+  (let* ((root (make-instance 'ui-root))
+         (text (mc::%make-rich-widget "Read [the guide](README.md) or https://example.org/"))
+         (split (make-instance 'mc::side2-nav-split :children (list (make-instance 'ui-node) text)))
+         (canvas (make-rgba-canvas 760 110))
+         (theme (generix.theme:active-theme)))
+    (unwind-protect
+         (progn
+           (ui-attach root split)
+           (generix.ui::ensure-layout root 760 110)
+           (ui-focus root text)
+           (setf (ui-hovered-node root) split)
+           (dotimes (i 4) (ui-render root canvas theme root))
+           (let ((before (settled-heap-bytes)))
+             (dotimes (i 64) (ui-render root canvas theme root))
+             (let ((bytes (- (settled-heap-bytes) before)))
+               (check (format nil "Hovered divider and focused rich links render without allocating (~D B)" bytes)
+                 (zerop bytes)))))
+      (destroy-rgba-canvas canvas))))
+
+(defun sidebar-tests ()
+  (let* ((root (make-instance 'ui-root))
+         (view (mc:make-side2-workbench-view :auto-connect-p nil))
+         (app (mc::embedded-control view))
+         (split (mc::widget app :outer))
+         (left (first (ui-children split)))
+         (right (second (ui-children split)))
+         (previous (setting-value :side2-sidebar-width))
+         (saves 0)
+         (generix.protocol::*setting-change-hook*
+           (lambda (key value by)
+             (declare (ignore value by))
+             (when (eq key :side2-sidebar-width) (incf saves)))))
+    (flet ((layout (&optional (width 1100)) (generix.ui::ensure-layout root width 720))
+           (screen-x (width) (+ (ui-x split) width 5)))
+      (unwind-protect
+           (progn
+             (ui-attach root view)
+             (layout)
+             (let ((y (+ (ui-y split) 65)) (start (ui-w left)))
+               (check "The embedded sidebar has a dedicated hit target between panes"
+                 (and (eq split (ui-hit-test root (screen-x start) y))
+                      (not (ui-handle-pointer split :press (screen-x start) y 273 0))))
+               (multiple-value-bind (handled generix.ui::*captured-target*)
+                   (ui-handle-pointer split :press (screen-x start) y 272 0)
+                 (check "Left drag captures the divider" (and handled (eq split generix.ui::*captured-target*)))
+                 (ui-handle-pointer split :motion (screen-x -800) y 0 0)
+                 (layout)
+                 (let ((count (ui-layout-count root)))
+                   (ui-handle-pointer split :motion (screen-x -300) y 0 0)
+                   (layout)
+                   (check "Minimum width clamps without repeatedly invalidating the layout"
+                     (and (= 180 (ui-w left)) (= count (ui-layout-count root)))))
+                 (ui-handle-pointer split :motion (screen-x 3000) y 0 0)
+                 (layout)
+                 (check "The sidebar has a maximum width and leaves room for content"
+                   (and (= 640 (ui-w left)) (>= (ui-w right) 320)))
+                 (let ((bar (mc::widget app :term-bar)))
+                   (check "The narrow detail view wraps the header and keeps its controls reachable"
+                     (and (> (ui-h bar) (* 2 (ui-control-height)))
+                          (loop for button in (ui-children bar)
+                                always (and (plusp (ui-w button))
+                                            (<= (+ (ui-x button) (ui-w button)) (+ (ui-x bar) (ui-w bar)))
+                                            (<= (+ (ui-y button) (ui-h button)) (+ (ui-y bar) (ui-h bar))))))))
+                 (ui-handle-pointer split :motion (screen-x 361) y 0 0)
+                 (layout)
+                 (check "Motion honors the grab offset, reflows both panes and does not persist"
+                   (and (= 361 (ui-w left)) (= (ui-x right) (+ (ui-x left) 361 8))
+                        (= (+ (ui-w right) 369) (ui-w split)) (zerop saves)))
+                 (ui-handle-pointer split :release (screen-x 361) y 272 0))
+               (check "Release commits once through the desktop settings hook"
+                 (and (= saves 1) (= 361 (setting-value :side2-sidebar-width))
+                      (null (mc::nav-drag-start split))))
+               (layout 440)
+               (check "A small window constrains the sidebar without losing the saved width"
+                 (and (plusp (ui-w left)) (< (ui-w left) 361) (plusp (ui-w right))))
+               (layout)
+               (mc:set-side2-nav-open app nil)
+               (layout)
+               (ui-handle-pointer split :press (+ (ui-x split) 4) y 272 0)
+               (layout)
+               (check "Collapse and reopen restore the preferred width"
+                 (and (mc:side2-nav-open-p app) (= 361 (ui-w left))))
+               (let ((generix.ui::*captured-target*
+                       (nth-value 1 (ui-handle-pointer split :press (screen-x 361) y 272 0))))
+                 (ui-handle-pointer split :motion (screen-x 205) y 0 0)
+                 (layout)
+                 (ui-handle-pointer split :cancel 0 0 272 0)
+                 (layout)
+                 (check "Cancelling a drag restores the layout without writing settings"
+                   (and (= 361 (ui-w left)) (= 1 saves) (null (mc::nav-drag-start split)))))))
+        (mc::retire-control view)
+        (setf (setting-value :side2-sidebar-width :by :default) previous)))))
 
 (defun chat-rendering-tests ()
   (let ((input (make-instance 'mc:chat-composer-input :value "Draft"))
@@ -1144,6 +1304,23 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
              (ui-layout node 27 31 600 210)
              (ui-layout input 27 259 600 70)
              (ui-render root canvas theme root)
+             (when (= percent 100)
+               (let* ((key (mc::term-key node))
+                      (x (- (aref key mc::+tk-grid-x+) 9))
+                      (y (+ (- (aref key mc::+tk-grid-y+) 23) (* 19 (aref key mc::+tk-cell-h+)) 2))
+                      (cw (aref key mc::+tk-cell-w+))
+                      (opened nil)
+                      (mc:*side2-open-file-fn* (lambda (p l c) (push (list p l c) opened)))
+                      (mc::*side2-open-url-fn* (lambda (url) (push url opened))))
+                 (drag node (+ x cw) y (+ x (* 5 cw)) y)
+                 (check "Dragging across a terminal path selects without activation"
+                   (and (mc::term-sel-active node) (null opened)))
+                 (drag node (+ x (* 4 cw)) y (+ x (* 4 cw)) y)
+                 (check "Single-click on a scrollback file opens its line and column"
+                   (equal (pop opened) (list (namestring (truename "README.md")) 4 2)))
+                 (ui-handle-pointer node :press (+ x (* 25 cw)) y 272 4)
+                 (check "Ctrl+click on a terminal URL retains its query and fragment"
+                   (equal (pop opened) "https://example.org/a?q=1&b=2#part"))))
              (let ((left (canvas-pixel-width canvas)) (right 0)
                    (top (canvas-pixel-height canvas)) (bottom 0))
                (dotimes (y (canvas-pixel-height canvas))
@@ -1196,7 +1373,8 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                  :scrollback-rows #("one" "two" "three")))
          (frame (cl-side2:encode-s2f2-frame
                  :snapshot nil :session-id (side2-object-id term) :generation 6
-                 :dirty-rows (list (cons 17 (list (list :text (format nil "~47A" "Look for the highlighted word"))
+                 :dirty-rows (list (cons 16 (list (list :text "README.md:4:2 https://example.org/a?q=1&b=2#part.")))
+                                   (cons 17 (list (list :text (format nil "~47A" "Look for the highlighted word"))
                                                   (list :text "TARGET" :bg-tag 2 :bg-r 39 :bg-g 82 :bg-b 96)
                                                   (list :text " here.")))))))
     (assert (zerop (side2-grid-apply-s2f2 grid frame)))
@@ -1217,14 +1395,59 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
     (unwind-protect
          (progn
            (wb:select-mode app :side2)
-           (pump 4)
+           (pump 3 12)
            (let* ((control (wb::%workbench-mounted-side2-mc app))
                   (node (mc::widget control :terminal-view))
                   (key (mc::term-key node)))
              (mc:set-side2-auto-claim control nil)
+             (mc:set-side2-active-view control :chat)
+             (pump 3 12)
+             (mc::clear-moshi-chat-messages control)
+             (mc::append-moshi-chat-messages
+              control (list (mc::make-chat-message
+                             :role :assistant
+                             :text "See [the guide](README.md), apps/side2/side2-ui.lisp:12 or https://example.org/.")))
+             (pump 3 12)
+             (let* ((outer (mc::widget control :outer))
+                    (root (ui-app-root app))
+                    (width (ui-sash-position outer))
+                    (sx (+ (surface-entry-x entry) (ui-draw-x outer root) width 4))
+                    (sy (+ (surface-entry-y entry) (ui-draw-y outer root) 70)))
+               ;; The wlroots input queue is serviced asynchronously.
+               (hal-inject-pointer-motion backend (float sx) (float sy))
+               (pump 3 12)
+               (check "Workbench shows the resize cursor over the SIDE2 divider"
+                 (and (eq outer (ui-hovered-node root))
+                      (= +hal-cursor-resize+ (generix.session::%session-last-cursor-shape *session*))))
+               (hal-inject-pointer-button backend 272 1 0)
+               (pump 3 12)
+               (hal-inject-pointer-motion backend (float (+ sx 48)) (float sy))
+               (pump 3 12)
+               (check "Captured drag resizes the embedded sidebar through the Workbench input path"
+                 (and (eq outer (generix.session::capture-target *session*))
+                      (= (+ width 48) (ui-w (first (ui-children outer))))))
+               (capture-session-png *session* "build/side2-sidebar.png")
+               (hal-inject-pointer-button backend 272 0 0)
+               (pump 3 12)
+               (let* ((card (first (ui-children (mc::widget control :chat-messages))))
+                      (text (find-if (lambda (n) (typep n 'mc:chat-rich-text)) (ui-children card)))
+                      (rect (first (mc::rich-link-rects text)))
+                      (opened nil)
+                      (mc:*side2-open-file-fn* (lambda (path line col)
+                                                (declare (ignore line col)) (setf opened path))))
+                 (hal-inject-pointer-motion
+                  backend (float (+ (surface-entry-x entry) (ui-draw-x text root) (first rect) 2))
+                  (float (+ (surface-entry-y entry) (ui-draw-y text root) (second rect) 2)))
+                 (pump 3 12)
+                 (dolist (state '(1 0))
+                   (hal-inject-pointer-button backend 272 state 0)
+                   (pump 3 12))
+                 (check "Release clears capture and a screen-space click hits the reflowed chat link"
+                   (and (null (generix.session::capture-target *session*))
+                        (equal opened (namestring (truename "README.md")))))))
              (mc:set-side2-active-view control :terminal)
              (mc:set-side2-terminal-focus control t)
-             (pump 4)
+             (pump 3 12)
              (flet ((point (col)
                       (hal-inject-pointer-motion
                        backend
@@ -1232,10 +1455,10 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                  (* (aref key mc::+tk-cell-w+) (+ col 1/2))))
                        (float (+ (surface-entry-y entry) (aref key mc::+tk-grid-y+)
                                  (* (aref key mc::+tk-cell-h+) (+ 17 1/2)))))
-                      (pump)))
+                      (pump 3 12)))
                (point 47)
                (hal-inject-pointer-button backend 272 1 0)
-               (pump)
+               (pump 3 12)
                (point 52)
                (hal-inject-pointer-button backend 272 0 0))
              (dotimes (i 10) (session-step *session* :timeout-ms 16))
@@ -1464,13 +1687,17 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                 (progn
                   (side2-grid-cabi-tests)
                   (chat-rendering-tests)
+                  (sidebar-render-test)
+                  (sidebar-tests)
                   (completion-tests)
                   (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
                   (committed-edit-tests)
                   (delete-shell-tests)
-                  (transcript-window-tests))
+                  (transcript-window-tests)
+                  ;; Opening the full Workbench also starts unrelated background jobs.
+                  (link-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
     (side2-disconnect-all)

@@ -376,6 +376,82 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
         t)
       (call-next-method)))
 
+(define-setting :side2-sidebar-width (integer 0 640) 0
+  "Preferred SIDE2 sidebar width in logical pixels. Zero follows the window at 30%.")
+
+(defclass side2-nav-split (collapsible-split)
+  ((drag-start :initform nil :accessor nav-drag-start))
+  (:default-initargs :focusable-p nil)
+  (:documentation "The horizontal navigation split. Only a completed drag changes the preference."))
+
+(defun bounded-nav-width (width requested)
+  ;; Leave room for the detail view. In a very narrow window share the
+  ;; available space instead of making either pane or the sash unreachable.
+  (let* ((space (max 0 (- width 8)))
+         (limit (min 640 (max (floor space 2) (- space 320)))))
+    (min limit (max 180 requested))))
+
+(defmethod ui-layout :before ((node side2-nav-split) x y w h)
+  (declare (ignore x y h))
+  (let ((preferred (setting-value :side2-sidebar-width)))
+    ;; As in Workbench's drawer-split, placement during layout must not
+    ;; invalidate the same layout again through the public setter.
+    (setf (slot-value node 'position)
+          (bounded-nav-width w (cond ((nav-drag-start node) (ui-sash-position node))
+                                     ((plusp preferred) preferred)
+                                     (t (round (* 3 (- w 8)) 10)))))))
+
+(defmethod (setf ui-sash-position) :around (value (node side2-nav-split))
+  ;; The toolkit handles capture and preserves the grab offset. Avoid a
+  ;; layout on every motion past a bound or in the same logical pixel.
+  (let ((next (bounded-nav-width (ui-w node) value)))
+    (unless (eql next (ui-sash-position node))
+      (call-next-method next node))
+    next))
+
+(defmethod ui-pointer-action ((node side2-nav-split) (button (eql 272)))
+  (if (split-only-child node)
+      (when (split-reopen-strip-p node) (values :open "Show sidebar"))
+      (values :drag "Drag to resize sidebar")))
+
+(defun nav-cursor (shape)
+  (declare (special generix.session:*active-session*))
+  (when (and (boundp 'generix.session:*active-session*) generix.session:*active-session*
+             (fboundp 'generix.session::%set-cursor-shape-cached))
+    (funcall 'generix.session::%set-cursor-shape-cached generix.session:*active-session* shape)))
+
+(defmethod ui-handle-pointer ((node side2-nav-split) phase x y button mods)
+  (cond
+    ((and (nav-drag-start node) (member phase '(:cancel :release)))
+     (let ((start (shiftf (nav-drag-start node) nil)))
+       (cond ((eq phase :cancel)
+              (setf (ui-sash-position node) start)
+              (nav-cursor generix.hal:+hal-cursor-default+))
+             ((/= start (ui-sash-position node))
+              (setf (setting-value :side2-sidebar-width) (ui-sash-position node)))))
+     (ui-invalidate node)
+     t)
+    ((split-only-child node) (call-next-method))
+    ((eq phase :press)
+     (multiple-value-bind (handled capture) (call-next-method)
+       (when capture
+         (setf (nav-drag-start node) (ui-sash-position node))
+         (nav-cursor generix.hal:+hal-cursor-resize+)
+         (ui-invalidate node))
+       (values handled capture)))
+    (t
+     (when (eq phase :motion) (nav-cursor generix.hal:+hal-cursor-resize+))
+     (call-next-method))))
+
+(defmethod ui-render :after ((node side2-nav-split) canvas theme root)
+  (when (and (not (split-only-child node))
+             (or (nav-drag-start node) (eq node (ui-hovered-node root))))
+    (let* ((dragging (nav-drag-start node))
+           (stroke (if dragging 4 2))
+           (center (+ (ui-draw-x node root) (ui-sash-position node) 4)))
+      (canvas-fill-rect canvas (- center (floor stroke 2)) (ui-draw-y node root) stroke (ui-h node)
+                        (if dragging (theme-signal-accent theme) (theme-chrome-accent-fg theme))))))
+
 ;;; A tab view whose 24px tab strip can hide while Terminal Focus mode is active.
 (defclass focusable-tab-view (ui-tab-view)
   ((hide-strip-p :initform nil :accessor tab-strip-hidden-p)))
@@ -1988,7 +2064,7 @@ terminal has a grid to paint."
           (canvas-scale-px (aref key +tk-cell-w+) sfp)
           (canvas-scale-px (aref key +tk-cell-h+) sfp)))
 
-(defun %side2-term-point->cell (node x y)
+(defun %side2-term-point->cell (node x y &key (clamp t))
   "Map content-local logical pixels to the painted viewport row and column.
 The grid already maps viewport rows into scrollback for both paint and copy."
   (let* ((key (term-key node))
@@ -2002,8 +2078,9 @@ The grid already maps viewport rows into scrollback for both paint and copy."
              (px (canvas-scale-px (+ (aref key +tk-x+) (- x (ui-x node))) sfp))
              (py (canvas-scale-px (+ (aref key +tk-y+) (- y (ui-y node))) sfp)))
         (multiple-value-bind (gx gy cw ch) (%side2-physical-grid key sfp)
-          (values (max 0 (min (1- rows) (floor (- py gy) ch)))
-                  (max 0 (min (1- cols) (floor (- px gx) cw)))))))))
+          (let ((row (floor (- py gy) ch)) (col (floor (- px gx) cw)))
+            (cond (clamp (values (max 0 (min (1- rows) row)) (max 0 (min (1- cols) col))))
+                  ((and (< -1 row rows) (< -1 col cols)) (values row col)))))))))
 
 (defun %side2-word-char-p (ch)
   (and ch (or (alphanumericp ch) (find ch "_-./:~+"))))
@@ -2287,80 +2364,186 @@ steady path allocates nothing."
   (not (or (logbitp 6 mods) (<= #xffe1 ks #xffee))))
 
 (defun default-side2-open-file (path &optional line col)
-  "Open PATH (at optional 1-based LINE) in the live Workbench Editor if present, else EDIT-SOURCE."
+  "Surface the Workbench and visit PATH at the optional 1-based LINE."
   (declare (ignore col))
-  (let* ((session (and (boundp 'generix.session:*active-session*)
-                       (symbol-value 'generix.session:*active-session*)))
-         (wb-win (and session (fboundp 'generix.session:session-workbench-win)
-                      (ignore-errors (funcall 'generix.session:session-workbench-win session))))
-         (wb-app (and wb-win (native-window-live-p wb-win) (native-window-app wb-win)))
-         (open-fn (let ((pkg (find-package "GENERIX.WORKBENCH")))
-                    (and pkg (let ((sym (find-symbol "OPEN-FILE-AT-LINE" pkg)))
-                               (and sym (fboundp sym) sym))))))
-    (cond ((and wb-app open-fn)
-           (funcall open-fn wb-app path line)
-           t)
-          ((find-command 'edit-source)
-           (invoke-command 'edit-source path)
-           t)
-          (t nil))))
+  (let ((file (sb-ext:parse-native-namestring path)))
+    ;; The editor reads the full file as text. Only sample on activation,
+    ;; so recognizing paths in a transcript never reads their contents.
+    (unless (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:stat file)))
+      (error "Not a regular file: ~A" path))
+    (with-open-file (in file :element-type '(unsigned-byte 8))
+      (let ((sample (make-array 4096 :element-type '(unsigned-byte 8))))
+        (when (find 0 sample :end (read-sequence sample in))
+          (error "Cannot edit a binary file: ~A" path))))
+    (let ((win (invoke-command 'open-workbench nil)))
+      (when (native-window-live-p win)
+        (generix.workbench:open-file-at-line (native-window-app win) file line)))))
+
+(defun default-side2-open-url (url)
+  "Use the optional Nyxt bridge for web links. Nyxt accepts local HTML on its command line."
+  (declare (special generix.session:*active-session*))
+  (let* ((pkg (find-package :generix.nyxt-bridge))
+         (open (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))
+    (or (and open (fboundp open) (not (uiop:string-prefix-p "file://" url))
+             (funcall open url))
+        (let* ((nyxt (find-executable-in-path "nyxt"))
+               (backend (and generix.session:*active-session*
+                             (generix.session:session-backend generix.session:*active-session*))))
+          (unless nyxt (error "Nyxt is unavailable. Check the browser bridge or PATH."))
+          (sb-ext:run-program
+           "/usr/bin/env"
+           (generix.palette:build-desktop-env-args
+            (and backend (generix.hal:backend-display-name backend))
+            (and backend (generix.hal:backend-xwayland-display backend))
+            (list nyxt url))
+           :wait nil :input nil :output nil :error nil)))))
+
+(defvar *side2-open-url-fn* 'default-side2-open-url
+  "Function of a validated HTTP(S) or local HTML file URL.")
 
 (defvar *side2-open-file-fn* 'default-side2-open-file
-  "Function of (PATH &optional LINE COL) called on Ctrl+click file:line in Side2 Terminal or Chat.")
+  "Function of (PATH &optional LINE COL) for local editor links in Side2 Terminal and Chat.")
 
-(defun %side2-path-token-char-p (ch)
-  (or (alphanumericp ch) (find ch "/._-~:+")))
+(defun %link-control-p (ch)
+  (or (< (char-code ch) 32) (= (char-code ch) 127)))
+
+(defun %web-url (text)
+  (let ((prefix (cond ((and (> (length text) 8) (string-equal "https://" text :end2 8)) "https://")
+                      ((and (> (length text) 7) (string-equal "http://" text :end2 7)) "http://"))))
+    (when (and prefix (<= (length text) 4096)
+               (not (find (char text (length prefix)) "/?#"))
+               (not (find #\Space text)) (not (some #'%link-control-p text)))
+      (if (uiop:string-prefix-p prefix text) text
+          (concatenate 'string prefix (subseq text (length prefix)))))))
+
+(defun %percent-decode-uri (str)
+  "Decode percent-escaped UTF-8 octets, preserving literal plus signs."
+  (if (not (find #\% str))
+      str
+      (let* ((bytes (sb-ext:string-to-octets str :external-format :utf-8))
+             (end (length bytes))
+             (out 0))
+        (loop for i from 0 below end
+              for hi = (and (= 37 (aref bytes i)) (< (+ i 2) end)
+                            (digit-char-p (code-char (aref bytes (1+ i))) 16))
+              for lo = (and hi (digit-char-p (code-char (aref bytes (+ i 2))) 16))
+              do (setf (aref bytes out) (if lo (+ (* hi 16) lo) (aref bytes i)))
+                 (when lo (incf i 2))
+                 (incf out))
+        (or (ignore-errors (sb-ext:octets-to-string bytes :end out :external-format :utf-8)) str))))
+
+(defun %html-file-url (path suffix)
+  ;; SIDE2 also runs in generix/base without the optional LSP URI library.
+  (with-output-to-string (out)
+    (write-string "file://" out)
+    (loop for octet across (sb-ext:string-to-octets path :external-format :utf-8)
+          for ch = (code-char octet)
+          do (if (and (< octet 128) (or (alphanumericp ch) (find ch "/-._~")))
+                 (write-char ch out)
+                 (format out "%~2,'0X" octet)))
+    (when suffix (write-string suffix out))))
+
+(defun %html-path-p (path)
+  (member (pathname-type (sb-ext:parse-native-namestring path)) '("html" "htm") :test #'string-equal))
+
+(defun %open-side2-target (target &optional line col suffix)
+  "Dispatch a resolved link from a terminal cell, transcript span or file button."
+  (when target
+    (handler-case
+        (cond ((%web-url target)
+               (and *side2-open-url-fn* (funcall *side2-open-url-fn* target)))
+              ((%html-path-p target)
+               (and *side2-open-url-fn*
+                    (funcall *side2-open-url-fn* (%html-file-url target suffix))))
+              (*side2-open-file-fn* (funcall *side2-open-file-fn* target line col)))
+      (error (e)
+        (push-notification :app-name "SIDE2" :summary "Could not open link"
+                           :body (princ-to-string e))
+        nil))))
 
 (defun %existing-file-path (candidate)
-  (let ((found (ignore-errors (probe-file candidate))))
-    (when found
-      (let* ((ns (namestring found))
-             (is-dir (ignore-errors
-                       (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat ns))))))
-        (unless is-dir
-          (or (ignore-errors (namestring (truename found))) ns))))))
+  (ignore-errors
+    (let ((found (probe-file (sb-ext:parse-native-namestring candidate))))
+      (when (and found (sb-posix:s-isreg (sb-posix:stat-mode (sb-posix:stat found))))
+        (sb-ext:native-namestring found)))))
+
+(defun %resolve-local-file (path base-dir)
+  (when (and (plusp (length path)) (not (some #'%link-control-p path)))
+    (cond ((char= #\/ (char path 0)) (%existing-file-path path))
+          ((uiop:string-prefix-p "~/" path)
+           (%existing-file-path (concatenate 'string (namestring (user-homedir-pathname)) (subseq path 2))))
+          (t
+           (loop for dir in (list base-dir (uiop:getcwd) (asdf:system-source-directory :generix))
+                 thereis (and dir (plusp (length (namestring dir)))
+                              (%existing-file-path
+                               (concatenate 'string (string-right-trim "/" (namestring dir)) "/" path))))))))
+
+(defun %path-number (text start end)
+  (when (and (< start end) (<= (- end start) 10)
+             (loop for i from start below end always (digit-char-p (char text i))))
+    (parse-integer text :start start :end end)))
 
 (defun parse-file-line-token (token &optional base-dir)
-  "Parse TOKEN like apps/side2/side2-ui.lisp:123:4 against BASE-DIR, current
-directory, and the :GENERIX system root. Returns (VALUES resolved-path line col) or NIL."
-  (let* ((trimmed (string-trim '(#\: #\, #\; #\) #\( #\[ #\] #\" #\' #\< #\> #\`) token))
-         (len (length trimmed)))
-    (when (and (> len 1)
-               (not (search "://" trimmed)))
-      (let* ((colon1 (position #\: trimmed :from-end t))
-             (part1 (when colon1 (subseq trimmed (1+ colon1))))
-             (num1 (when (and part1 (plusp (length part1)) (every #'digit-char-p part1))
-                     (parse-integer part1)))
-             (head1 (if num1 (subseq trimmed 0 colon1) trimmed))
-             (colon2 (when num1 (position #\: head1 :from-end t)))
-             (part2 (when colon2 (subseq head1 (1+ colon2))))
-             (num2 (when (and part2 (plusp (length part2)) (every #'digit-char-p part2))
-                     (parse-integer part2)))
-             (raw-path (if num2 (subseq head1 0 colon2) head1))
-             (line (or num2 num1))
-             (col (when num2 num1)))
-        (when (and (plusp (length raw-path))
-                   (or (find #\/ raw-path) (find #\. raw-path)))
-          (let ((expanded
-                  (if (and (>= (length raw-path) 2) (string= "~/" raw-path :end2 2))
-                      (concatenate 'string
-                                   (string-right-trim "/" (or (sb-posix:getenv "HOME")
-                                                              (namestring (user-homedir-pathname))))
-                                   (subseq raw-path 1))
-                      raw-path)))
-            (if (char= (char expanded 0) #\/)
-                (let ((found (%existing-file-path expanded)))
-                  (when found (values found line col)))
-                (let ((dirs (remove-duplicates
-                             (remove nil
-                                     (list (and (stringp base-dir) (plusp (length base-dir)) base-dir)
-                                           (ignore-errors (namestring (uiop:getcwd)))
-                                           (ignore-errors (namestring (asdf:system-source-directory :generix)))))
-                             :test #'string=)))
-                  (loop for dir in dirs
-                        for cand = (format nil "~A/~A" (string-right-trim "/" dir) expanded)
-                        for found = (%existing-file-path cand)
-                        when found return (values found line col))))))))))
+  "Return a local regular file, optional line and column, and any HTML query or fragment."
+  (let* ((end (or (position-if (lambda (ch) (find ch "?#")) token) (length token)))
+         (suffix (when (< end (length token)) (subseq token end)))
+         (file-uri (and (>= end 7) (string-equal token "file://" :end1 7)))
+         (start (cond ((not file-uri) 0)
+                      ((and (> end 7) (char= #\/ (char token 7))) 7)
+                      ((and (> end 16) (string-equal token "localhost/" :start1 7 :end1 17)) 16))))
+    (when (and start (< start end) (not (some #'%link-control-p token)))
+      (let* ((decoded (%percent-decode-uri (subseq token start end)))
+             (colon (position #\: decoded :from-end t))
+             (last-number (and colon (%path-number decoded (1+ colon) (length decoded))))
+             (prev (and last-number (position #\: decoded :end colon :from-end t)))
+             (line (and prev (%path-number decoded (1+ prev) colon)))
+             (path (if last-number (subseq decoded 0 (if line prev colon)) decoded))
+             (anchor (when (and suffix (> (length suffix) 2) (string-equal "#L" suffix :end2 2))
+                       (%path-number suffix 2 (or (position-if-not #'digit-char-p suffix :start 2)
+                                                  (length suffix))))))
+        ;; A colon before the first slash would be an unsupported URI scheme.
+        (unless (position #\: path :end (position #\/ path))
+          (let ((found (%resolve-local-file path base-dir)))
+            (when found
+              (values found (or anchor line last-number) (when line last-number)
+                      (and suffix (%html-path-p found) suffix)))))))))
+
+(defun %resolve-side2-link (token base-dir)
+  (or (%web-url token) (parse-file-line-token token base-dir)))
+
+(defun %side2-path-token-char-p (ch)
+  (or (alphanumericp ch) (find ch "/._-~:+%#?=&@!$;,")))
+
+(defun %link-token-end (text start &key markdown)
+  "Keep balanced parentheses in destinations such as wiki URLs."
+  (loop with depth = 0
+        for i from start below (length text)
+        for ch = (char text i)
+        do (cond ((char= ch #\() (incf depth))
+                 ((char= ch #\)) (if (zerop depth) (return i) (decf depth)))
+                 ((and (not markdown) (not (%side2-path-token-char-p ch))) (return i)))
+        finally (return (unless markdown (length text)))))
+
+(defun %link-candidate-p (text start end)
+  (or (position #\. text :start start :end end)
+      (position #\/ text :start start :end end)
+      (loop for name in '("Makefile" "Dockerfile" "README" "LICENSE")
+            thereis (string-equal name text :start2 start :end2 end))))
+
+(defun %map-side2-links (fn text base-dir &optional at)
+  "Visit recognized tokens, optionally only the token containing terminal column AT."
+  (loop for start = (position-if #'%side2-path-token-char-p text)
+          then (position-if #'%side2-path-token-char-p text :start stop)
+        while start
+        for stop = (%link-token-end text start)
+        for end = (1+ (or (position-if-not (lambda (ch) (find ch ".,;:!?")) text
+                                           :start start :end stop :from-end t)
+                          (1- start)))
+        when (and (< start end) (or (null at) (and (<= start at) (< at end)))
+                  (%link-candidate-p text start end))
+          do (let ((token (subseq text start end)))
+               (multiple-value-bind (target line col suffix) (%resolve-side2-link token base-dir)
+                 (when target (funcall fn start end target line col suffix))))))
 
 (defun %terminal-base-dir (terminal)
   (let ((pane (and terminal (side2-terminal-pane terminal))))
@@ -2371,8 +2554,8 @@ directory, and the :GENERIX system root. Returns (VALUES resolved-path line col)
 
 (defun side2-terminal-path-at-cell (terminal row col &optional fallback-dir)
   "Read characters along ROW of attached TERMINAL via SIDE2-TERMINAL-CELL and
-extract a resolvable path[:line[:col]] token under COL.
-Returns (VALUES resolved-path line col) or NIL."
+extract a web URL or local file under COL.
+Returns (VALUES target line col suffix) or NIL."
   (when (and terminal (side2-terminal-attached-p terminal))
     (multiple-value-bind (cols rows) (side2-terminal-geometry terminal)
       (when (and (< -1 row rows) (< -1 col cols))
@@ -2382,14 +2565,11 @@ Returns (VALUES resolved-path line col) or NIL."
               (when (and (integerp cp) (>= cp 32))
                 (let ((ch (ignore-errors (code-char cp))))
                   (when ch (setf (char line c) ch))))))
-          (when (%side2-path-token-char-p (char line col))
-            (let ((start col) (end col))
-              (loop while (and (> start 0) (%side2-path-token-char-p (char line (1- start))))
-                    do (decf start))
-              (loop while (and (< (1+ end) cols) (%side2-path-token-char-p (char line (1+ end))))
-                    do (incf end))
-              (parse-file-line-token (subseq line start (1+ end))
-                                     (or fallback-dir (%terminal-base-dir terminal))))))))))
+          (%map-side2-links
+           (lambda (start end target ln column suffix)
+             (declare (ignore start end))
+             (return-from side2-terminal-path-at-cell (values target ln column suffix)))
+           line (or fallback-dir (%terminal-base-dir terminal)) col))))))
 
 (defmethod ui-handle-key ((node ui-side2-terminal) kc ks mods state)
   (when (= state 1)
@@ -2472,7 +2652,7 @@ Returns (VALUES resolved-path line col) or NIL."
 
 (defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 272)))
   (declare (ignore node))
-  (values :focus "Ctrl+Shift+E Copy Mode · Ctrl+Shift+Y Copy Screen · Ctrl+Shift+C/V Copy/Paste"))
+  (values :focus "Click link to open · Drag to select · Ctrl+Shift+E Copy Mode · Ctrl+Shift+C/V Copy/Paste"))
 
 (defmethod ui-pointer-action ((node ui-side2-terminal) (button (eql 274)))
   (declare (ignore node))
@@ -2506,14 +2686,15 @@ Returns (VALUES resolved-path line col) or NIL."
           t)
          ((= button 272)
           (when (and terminal (side2-terminal-attached-p terminal))
-            (multiple-value-bind (row col) (%side2-term-point->cell node x y)
+            (multiple-value-bind (row col) (%side2-term-point->cell node x y :clamp nil)
               (when row
-                ;; Ctrl+Click jumps to a file:line token under the cursor.
+                ;; Keep the immediate Ctrl+click shortcut. Plain clicks are
+                ;; disambiguated from selection drags on release.
                 (when (logbitp 2 mods)
-                  (multiple-value-bind (path line col-num)
+                  (multiple-value-bind (target line column suffix)
                       (side2-terminal-path-at-cell terminal row col)
-                    (when (and path *side2-open-file-fn*)
-                      (funcall *side2-open-file-fn* path line col-num)
+                    (when target
+                      (%open-side2-target target line column suffix)
                       (return-from ui-handle-pointer t))))
                 (let* ((now (truncate (* 1000 (get-internal-real-time))
                                       internal-time-units-per-second))
@@ -2572,6 +2753,12 @@ Returns (VALUES resolved-path line col) or NIL."
       ((:release :cancel)
        (when (term-sel-dragging node)
          (setf (term-sel-dragging node) nil)
+         (when (and (eq phase :release) (= button 272) (zerop (logand mods #x4d))
+                    (not (term-sel-active node)) terminal)
+           (multiple-value-bind (row col) (%side2-term-point->cell node x y :clamp nil)
+             (when (and (eql row (term-sel-r0 node)) (eql col (term-sel-c0 node)))
+               (multiple-value-call #'%open-side2-target
+                 (side2-terminal-path-at-cell terminal row col)))))
          t)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -2781,27 +2968,20 @@ is :AUTO or NIL. When currently :AUTO, starts from 13px."
   (status nil))
 
 (defun extract-file-refs (text &optional base-dir)
-  "Extract resolvable file[:line[:col]] references from TEXT.
-Returns a list of (DISPLAY-LABEL RESOLVED-PATH LINE COL) entries."
+  "Return unique (LABEL TARGET LINE COL [HTML-SUFFIX]) references in display order."
   (when (and (stringp text) (plusp (length text)))
-    (let ((refs nil) (seen nil) (len (length text)) (i 0))
-      (loop while (< i len) do
-        (if (%side2-path-token-char-p (char text i))
-            (let ((start i))
-              (loop while (and (< i len) (%side2-path-token-char-p (char text i)))
-                    do (incf i))
-              (let ((token (subseq text start i)))
-                (when (and (> (length token) 2) (or (find #\/ token) (find #\. token)))
-                  (multiple-value-bind (resolved line col) (parse-file-line-token token base-dir)
-                    (when resolved
-                      (let ((key (cons resolved line)))
-                        (unless (member key seen :test #'equal)
-                          (push key seen)
-                          (let ((label (string-trim '(#\: #\, #\; #\) #\( #\[ #\] #\" #\' #\< #\> #\`)
-                                                    token)))
-                            (push (list (display-text label 48) resolved line col) refs)))))))))
-            (incf i)))
+    (let ((refs nil) (seen nil))
+      (%map-side2-links
+       (lambda (start end target line col suffix)
+         (let ((key (list* target line col (when suffix (list suffix)))))
+           (unless (member key seen :test #'equal)
+             (push key seen)
+             (push (cons (display-text (subseq text start end) 48) key) refs))))
+       text base-dir)
       (nreverse refs))))
+
+(defun %reference-button (ref &optional (label (first ref)))
+  (ui-btn label (lambda () (apply #'%open-side2-target (rest ref)))))
 
 (defun %tool-input-detail (input)
   (cond ((hash-table-p input)
@@ -2983,12 +3163,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
                                       88))
                (first-ref (first refs)))
           (if first-ref
-              (destructuring-bind (lbl path line col) first-ref
-                (declare (ignore lbl))
-                (ui-btn caption
-                        (lambda ()
-                          (when *side2-open-file-fn*
-                            (funcall *side2-open-file-fn* path line col)))))
+              (%reference-button first-ref caption)
               (make-instance 'ui-badge :text caption)))
         (let* ((header (ecase role
                          (:user "YOU")
@@ -2999,14 +3174,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
                (body-widgets (%build-chat-text-widgets (chat-message-text msg)))
                (ref-strip
                  (when refs
-                   (apply #'ui-row
-                          (loop for (lbl path line col) in refs
-                                collect
-                                (let ((p path) (ln line) (cl col))
-                                  (ui-btn lbl
-                                          (lambda ()
-                                            (when *side2-open-file-fn*
-                                              (funcall *side2-open-file-fn* p ln cl))))))))))
+                   (apply #'ui-row (mapcar #'%reference-button refs)))))
           (make-instance 'ui-vstack :padding 2
                          :children (append (list (make-instance 'ui-badge :text header))
                                            body-widgets
@@ -3532,6 +3700,9 @@ Visible only in compact chrome / Workbench mode."
     (when (and tabs (typep tabs 'focusable-tab-view))
       (setf (tab-strip-hidden-p tabs) (or focused compact)))
     (when (and outer (typep outer 'collapsible-split))
+      (when (and (typep outer 'side2-nav-split) (nav-drag-start outer)
+                 (or focused (and compact (not nav-open))))
+        (ui-handle-pointer outer :cancel 0 0 272 0))
       (cond
         (focused
          (setf (split-only-child outer) :second
@@ -3675,8 +3846,35 @@ Visible only in compact chrome / Workbench mode."
             (button-elide-text n) (%elide-button-text raw avail (ui-button-font n))))
     (button-elide-text n)))
 
+(defclass side2-terminal-bar (side2-chrome-bar) ()
+  (:documentation "Wrap the terminal controls when the sidebar leaves too little room for one row."))
+
+(defun arrange-terminal-bar (bar w h &optional x y)
+  "Measure and optionally place controls using the same row breaks. The final status fills its row."
+  (let* ((pad (generix.ui::stack-padding bar))
+         (gap (generix.ui::stack-gap bar))
+         (width (max 0 (- w (* 2 pad))))
+         (left 0) (top pad) (row-height 0))
+    (dolist (child (ui-children bar))
+      (when (ui-visible-p child)
+        (multiple-value-bind (cw ch) (ui-measure child width h)
+          (when (and (plusp left) (> (+ left cw) width))
+            (incf top (+ row-height gap))
+            (setf left 0 row-height 0))
+          (let ((extent (if (plusp (ui-weight child)) (- width left) (min cw width))))
+            (when x (ui-layout child (+ x pad left) (+ y top) extent ch))
+            (incf left (+ extent gap))
+            (setf row-height (max row-height ch))))))
+    (values w (+ top row-height pad))))
+
+(defmethod ui-measure ((bar side2-terminal-bar) w h)
+  (arrange-terminal-bar bar w h))
+
+(defmethod ui-layout ((bar side2-terminal-bar) x y w h)
+  (arrange-terminal-bar bar w h x y))
+
 (defun build-terminal (app)
-  "The Terminal tab: single-row header, optional chips strip (classic mode), live grid, and Chat view."
+  "The Terminal tab: responsive header, optional chips strip (classic mode), live grid, and Chat view."
   (let ((view (control app 'ui-side2-terminal :terminal-view
                        :on-focus-toggle (lambda () (toggle-side2-terminal-focus app))
                        :on-zoom (lambda (delta)
@@ -3692,9 +3890,8 @@ Visible only in compact chrome / Workbench mode."
     (control
      app 'ui-vstack :terminal
      :children
-     ;; Controls come first in the header row so a narrow window clips status from the right.
      (append
-      (list (control app 'side2-chrome-bar :term-bar :rule-role :muted :gap 3 :padding 3
+      (list (control app 'side2-terminal-bar :term-bar :rule-role :muted :gap 3 :padding 3
                      :children
                      (list (control app 'term-session-button :term-session :label "NO TERMINAL"
                                     :max-w 130 :hint "Cycle terminal session"
@@ -4573,10 +4770,10 @@ In compact Master-Detail mode:
                               :children (list (control app 'ui-vstack :card))))
          (right (control app 'collapsible-split :right :orientation :vertical :ratio 1/2
                          :children (list main-col card)))
-         (outer (control app 'collapsible-split :outer :ratio 3/10 :weight 1
+         (outer (control app 'side2-nav-split :outer :weight 1
                          :on-reopen (lambda () (set-side2-nav-open app t))
                          :children (list (make-instance
-                                          'ui-vstack :padding 0 :min-w 80
+                                          'ui-vstack :padding 0
                                           :children (list (build-view-selector app)
                                                           (make-instance 'flex-scroll-view
                                                                          :min-w 80 :weight 1
