@@ -412,23 +412,25 @@ Returns NIL or a plist (:content :thinking :done :tok-per-sec :prompt-tokens :co
         (push entry out)))
     (coerce (nreverse out) 'vector)))
 
-(defun %http-get-json (url &key api-key (timeout 6))
-  "Perform bounded curl GET JSON with secret passed only over -K - stdin."
+(defun %http-json (url &key api-key (timeout 6) post)
+  "Bounded GET or JSON POST. Pass credentials only over curl config stdin."
   (let ((cfg (if api-key
                  (format nil "header = \"Authorization: Bearer ~A\"~%" (%curl-escape-config-value api-key))
                  "")))
     (multiple-value-bind (stdout stderr exit-code)
         (async:run-bounded-command
-         (if api-key
-             (list "curl" "-fsSL" "--max-time" (format nil "~D" timeout) "-K" "-" url)
-             (list "curl" "-fsSL" "--max-time" (format nil "~D" timeout) url))
+         (append (list "curl" "-q" "-fsS" "--max-time" (princ-to-string timeout) "-K" "-")
+                 (if post (list "--header" "Content-Type: application/json"
+                                "--data-raw" (llm-json-encode post))
+                     (list "-L"))
+                 (list "--" url))
          :input cfg
          :timeout (+ timeout 2)
          :output-limit (* 8 1024 1024)
          :error-limit 16384)
       (unless (zerop exit-code)
-        (error "HTTP GET failed (exit ~D): ~A"
-               exit-code (subseq stderr 0 (min 160 (length stderr)))))
+        (error "HTTP ~A failed (exit ~D): ~A"
+               (if post "POST" "GET") exit-code (subseq stderr 0 (min 160 (length stderr)))))
       (json:parse-json stdout))))
 
 (defun %write-temp-json-body (json-str)
@@ -530,30 +532,52 @@ Calls LINE-FN for each stdout line, terminating the subprocess immediately if CA
   (:documentation "OpenAI-compatible /v1 backend supporting Avalon llama-server, Open WebUI, and localhost."))
 
 (defun %openai-chat-url (endpoint)
-  (let ((base (%endpoint-base-clean endpoint)))
-    (if (eq (endpoint-kind endpoint) :open-webui)
-        (format nil "~A/chat/completions" base)
-        (format nil "~A/chat/completions" base))))
+  (format nil "~A/chat/completions" (%endpoint-base-clean endpoint)))
 
-(defun %openai-models-url (endpoint)
-  (format nil "~A/models" (%endpoint-base-clean endpoint)))
+(defun %openai-catalog (data)
+  "Return selectable IDs, loaded IDs and IDs still starting on a router."
+  (let ((items (or (json:json-field data "data") (json:json-field data "models") data))
+        (names nil) (loaded nil) (starting nil))
+    (when (typep items 'simple-vector)
+      (loop for item across items
+            for id = (if (stringp item) item
+                         (or (json:json-field item "id") (json:json-field item "name")))
+            for state = (json:json-field (json:json-field item "status") "value")
+            when (and (stringp id) (plusp (length id)) (not (equal state "incomplete")))
+              do (push id names)
+                 (cond ((equal state "loaded") (push id loaded))
+                       ((member state '("loading" "downloading") :test #'equal)
+                        (push id starting)))))
+    (values (nreverse names) (nreverse loaded) (nreverse starting))))
 
 (defmethod llm-list-models ((backend openai-compat-llm-backend))
+  (let ((ep (backend-endpoint backend)))
+    (%openai-catalog
+     (%http-json (format nil "~A/models" (%endpoint-base-clean ep))
+                 :api-key (%read-endpoint-api-key ep) :timeout (backend-timeout backend)))))
+
+(defun %llama-props (backend)
+  (let ((ep (backend-endpoint backend)))
+    (unless (eq (endpoint-kind ep) :open-webui)
+      (%http-json (format nil "~A/props" (%endpoint-root-url ep))
+                  :api-key (%read-endpoint-api-key ep) :timeout (min 4 (backend-timeout backend))))))
+
+(defmethod llm-load-model ((backend t) model)
+  (declare (ignore model))
+  (error "This endpoint does not support preloading."))
+
+(defmethod llm-load-model ((backend openai-compat-llm-backend) model)
+  ;; A /v1/models listing alone does not imply management access. In particular,
+  ;; Avalon's -m launchers serve one alias and have no /models/load route.
+  (unless (equal "router" (json:json-field (%llama-props backend) "role"))
+    (error "Only llama.cpp router mode supports /models/load."))
   (let* ((ep (backend-endpoint backend))
-         (key (%read-endpoint-api-key ep))
-         (data (%http-get-json (%openai-models-url ep) :api-key key :timeout (backend-timeout backend)))
-         (arr (or (and (hash-table-p data) (json:json-field data "data"))
-                  (and (hash-table-p data) (json:json-field data "models"))
-                  (and (vectorp data) data))))
-    (let ((names (when (vectorp arr)
-                   (loop for item across arr
-                         for id = (cond
-                                    ((stringp item) item)
-                                    ((hash-table-p item) (or (json:json-field item "id")
-                                                             (json:json-field item "name"))))
-                         when (and (stringp id) (plusp (length id))) collect id))))
-      (or names
-          (when (endpoint-default-model ep) (list (endpoint-default-model ep)))))))
+         (reply (%http-json (format nil "~A/models/load" (%endpoint-root-url ep))
+                            :api-key (%read-endpoint-api-key ep) :timeout 120
+                            :post (list (cons "model" model)))))
+    (unless (eq t (json:json-field reply "success"))
+      (error "Router rejected the load request."))
+    t))
 
 (defun %format-ctx-k (ctx)
   (cond
@@ -566,41 +590,37 @@ Calls LINE-FN for each stdout line, terminating the subprocess immediately if CA
     (format nil "~,1F GiB" (/ vram-mb 1024.0f0))))
 
 (defmethod llm-probe-telemetry ((backend openai-compat-llm-backend))
-  (let* ((ep (backend-endpoint backend))
-         (key (%read-endpoint-api-key ep))
-         (root (%endpoint-root-url ep))
-         (timeout (min 4 (backend-timeout backend)))
-         (models (ignore-errors (llm-list-models backend)))
-         (props (ignore-errors (%http-get-json (format nil "~A/props" root) :api-key key :timeout timeout)))
-         (slots (ignore-errors (%http-get-json (format nil "~A/slots" root) :api-key key :timeout timeout)))
-         (online (or (not (null models)) (hash-table-p props) (vectorp slots)))
-         (ctx nil)
-         (busy nil))
-    (when (hash-table-p props)
-      (let ((dgs (json:json-field props "default_generation_settings")))
-        (when (hash-table-p dgs)
-          (let ((nc (json:json-field dgs "n_ctx")))
-            (when (integerp nc) (setf ctx nc))))))
-    (when (vectorp slots)
-      (loop for slot across slots
-            when (hash-table-p slot) do
-              (when (and (null ctx) (integerp (json:json-field slot "n_ctx")))
-                (setf ctx (json:json-field slot "n_ctx")))
-              (when (eq t (json:json-field slot "is_processing"))
-                (setf busy t))))
-    (let ((status
-            (cond
-              ((not online) "OFFLINE")
-              (t (let ((parts (remove nil (list (if busy "BUSY" "ONLINE")
-                                                (%format-ctx-k ctx)
-                                                (when models (format nil "~D model~:P" (length models)))))))
-                   (format nil "~{~A~^ · ~}" parts))))))
+  (multiple-value-bind (models loaded starting)
+      (handler-case (llm-list-models backend) (error () nil))
+    (let* ((ep (backend-endpoint backend))
+           (props (ignore-errors (%llama-props backend)))
+           (router (equal "router" (json:json-field props "role")))
+           (alias (json:json-field props "model_alias"))
+           (single (and (not router) (stringp alias) (plusp (length alias))))
+           (slots (when single
+                    (ignore-errors
+                      (%http-json (format nil "~A/slots" (%endpoint-root-url ep))
+                                  :api-key (%read-endpoint-api-key ep)
+                                  :timeout (min 4 (backend-timeout backend))))))
+           (online (or (not (null models)) (hash-table-p props)))
+           (ctx (json:json-field (json:json-field props "default_generation_settings") "n_ctx"))
+           (busy nil))
+      (when (vectorp slots)
+        (loop for slot across slots do
+          (unless ctx (setf ctx (json:json-field slot "n_ctx")))
+          (when (eq t (json:json-field slot "is_processing")) (setf busy t))))
       (list :online-p online
-            :loaded-models models
-            :vram-mb nil
-            :ctx-size ctx
-            :busy-p busy
-            :status-text status))))
+            :available-models (or models (when single (list alias)))
+            :loaded-models (cond (router loaded) (single (list alias)))
+            :loading-models (when router starting)
+            :load-mode (cond (router :router) (single :single) (t :on-send))
+            :ctx-size ctx :busy-p busy
+            :status-text
+            (if online
+                (format nil "~{~A~^ · ~}"
+                        (remove nil (list (if busy "BUSY" "ONLINE") (%format-ctx-k ctx)
+                                          (when models (format nil "~D model~:P" (length models))))))
+                "OFFLINE")))))
 
 (defmethod llm-stream-chat ((backend openai-compat-llm-backend) messages
                             &key model system-prompt (temperature 0.7) (max-tokens 2048)
@@ -672,21 +692,31 @@ Calls LINE-FN for each stdout line, terminating the subprocess immediately if CA
 (defmethod llm-list-models ((backend ollama-llm-backend))
   (let* ((ep (backend-endpoint backend))
          (url (format nil "~A/api/tags" (%endpoint-base-clean ep)))
-         (data (%http-get-json url :timeout (backend-timeout backend)))
+         (data (%http-json url :api-key (%read-endpoint-api-key ep) :timeout (backend-timeout backend)))
          (models (and (hash-table-p data) (json:json-field data "models"))))
     (when (vectorp models)
       (loop for m across models
             for name = (and (hash-table-p m) (json:json-field m "name"))
             when (and (stringp name) (plusp (length name))) collect name))))
 
+(defmethod llm-load-model ((backend ollama-llm-backend) model)
+  ;; An empty, non-streaming generation loads an installed tag without a turn.
+  (let* ((ep (backend-endpoint backend))
+         (reply (%http-json (format nil "~A/api/generate" (%endpoint-base-clean ep))
+                            :api-key (%read-endpoint-api-key ep) :timeout 120
+                            :post (list (cons "model" model) (cons "stream" :false)))))
+    (unless (eq t (json:json-field reply "done"))
+      (error "Ollama did not confirm preloading."))
+    t))
+
 (defmethod llm-probe-telemetry ((backend ollama-llm-backend))
   (let* ((ep (backend-endpoint backend))
          (base (%endpoint-base-clean ep))
          (timeout (min 4 (backend-timeout backend)))
-         (ps (ignore-errors (%http-get-json (format nil "~A/api/ps" base) :timeout timeout)))
-         (tags (unless (hash-table-p ps)
-                 (ignore-errors (%http-get-json (format nil "~A/api/tags" base) :timeout timeout))))
-         (online (or (hash-table-p ps) (hash-table-p tags)))
+         (ps (ignore-errors (%http-json (format nil "~A/api/ps" base)
+                                         :api-key (%read-endpoint-api-key ep) :timeout timeout)))
+         (models (ignore-errors (llm-list-models backend)))
+         (online (or (hash-table-p ps) (not (null models))))
          (loaded nil)
          (vram-bytes 0)
          (ctx nil))
@@ -712,7 +742,7 @@ Calls LINE-FN for each stdout line, terminating the subprocess immediately if CA
                                                (format nil "~D loaded" (length loaded))))))
                   (format nil "~{~A~^ · ~}" parts)))
                (t "ONLINE · idle"))))
-      (list :online-p online
+      (list :online-p online :load-mode :ollama :available-models models
             :loaded-models loaded
             :vram-mb vram-mb
             :ctx-size ctx
@@ -754,6 +784,7 @@ Calls LINE-FN for each stdout line, terminating the subprocess immediately if CA
                         (when on-thinking (funcall on-thinking (getf ev :thinking))))
                       (when (getf ev :content)
                         (%think-filter-feed filter (getf ev :content) on-token on-thinking)))))))
+             :api-key (%read-endpoint-api-key ep)
              :cancel-fn cancel-fn
              :on-error (lambda (err)
                          (setf errored t)

@@ -1,12 +1,12 @@
 ;;;; Generix LLM Studio — Native Motif/CDE + Chroma Lithograph desktop chat studio.
 ;;;;
 ;;;; Features:
-;;;;   - Top Header Strip: Endpoint, Model, and Preset selectors, live VRAM/ctx/tok/s
-;;;;     telemetry pill, Refresh, and New Chat (Ctrl+N)
+;;;;   - Header: Sidebar (Ctrl+Shift+B), New Chat (Ctrl+N), endpoint, model,
+;;;;     optional preload, Refresh and live VRAM/context telemetry
 ;;;;   - Split-Pane Workspace:
 ;;;;       Left:  Searchable saved Conversations (with branch indicator ↳, Fork/Delete)
 ;;;;              + spliced Attachments chip strip
-;;;;       Right: Zero-allocation Transcript Viewport with user/assistant cards,
+;;;;       Right: Preset editor and zero-allocation Transcript Viewport with user/assistant cards,
 ;;;;              collapsible [Thinking ...] drawers, syntax-tinted fenced code blocks
 ;;;;              with clickable [Eval...] [Workbench] [Copy] pills, per-turn metadata
 ;;;;              and [Fork] [Speak] [Illustrate] [Inspect] pills, and multi-line Composer
@@ -100,41 +100,39 @@
 ;;; 2. Text Wrapping Helper (Cold-Path Only — Never Called During UI-RENDER)
 ;;; ---------------------------------------------------------------------------
 
-(defun %wrap-text-line (line max-w font)
-  (let ((limit (max 48 max-w))
-        (len (length line)))
-    (cond
-      ((zerop len) (list ""))
-      ((<= (measure-text line :font font) limit) (list line))
-      (t
-       (loop with start = 0
-             while (< start len)
-             for cut = (loop with last = start
-                             for sp = (position #\Space line :start start)
-                               then (position #\Space line :start (1+ sp))
-                             for seg-end = (or sp len)
-                             when (> (measure-text (subseq line start seg-end) :font font) limit)
-                               return (if (= start last)
-                                          (loop for k from (min len (+ start 6)) to len
-                                                when (> (measure-text (subseq line start k) :font font) limit)
-                                                  return (max (1+ start) (1- k))
-                                                finally (return len))
-                                          last)
-                             unless sp return len
-                             do (setf last sp))
-             collect (subseq line start cut)
-             do (setf start (if (and (< cut len) (char= (char line cut) #\Space))
-                                (1+ cut) cut)))))))
+(defun %wrap-text-line (line max-w font &optional scale)
+  "Split a physical line without losing whitespace. Bound the search for each
+row so even a long URL or minified code line takes linear work at fixed width."
+  (when (zerop (length line)) (return-from %wrap-text-line (list "")))
+  (when (<= (measure-text-at-scale line scale :font font) max-w)
+    (return-from %wrap-text-line (list line)))
+  (loop with limit = (max 1 max-w)
+        with len = (length line)
+        for start = 0 then end
+        while (< start len)
+        for tail = (make-array (- len start) :element-type (array-element-type line)
+                               :displaced-to line :displaced-index-offset start)
+        for fit = (flet ((fits (n) (<= (measure-text-at-scale tail scale :font font :end n) limit)))
+                    (let ((lo 1) (hi (min 64 (length tail))))
+                      (loop while (and (< hi (length tail)) (fits hi))
+                            do (setf lo hi hi (min (length tail) (* hi 2))))
+                      (loop while (< lo hi)
+                            for mid = (ceiling (+ lo hi) 2)
+                            do (if (fits mid) (setf lo mid) (setf hi (1- mid))))
+                      lo))
+        for hard = (+ start fit)
+        for space = (when (< hard len)
+                      (position-if (lambda (c) (or (char= c #\Space) (char= c #\Tab)))
+                                   line :from-end t :start start :end hard))
+        for end = (if (and space (> space start)) (1+ space) hard)
+        collect (subseq line start end)))
 
-(defun %wrap-block-lines (text max-w font)
+(defun %wrap-block-lines (text max-w font &optional scale)
   (if (or (null text) (zerop (length text)))
       #()
-      (let ((out nil))
-        (dolist (raw (uiop:split-string text :separator '(#\Newline)))
-          (let ((clean (string-right-trim '(#\Return) raw)))
-            (dolist (wl (%wrap-text-line clean max-w font))
-              (push wl out))))
-        (coerce (nreverse out) 'simple-vector))))
+      (coerce (loop for raw in (uiop:split-string text :separator '(#\Newline))
+                    append (%wrap-text-line (string-right-trim '(#\Return) raw) max-w font scale))
+              'simple-vector)))
 
 (defun %split-markdown-segments (text)
   "Split TEXT into an ordered list of (:text STRING) and (:code LANG CODE) segments."
@@ -173,16 +171,20 @@
 ;;; 3. Zero-Allocation Conversations Sidebar List (LLM-CONVERSATION-LIST)
 ;;; ---------------------------------------------------------------------------
 
-(defconstant +conv-row-h+ 46)
-
 (defstruct (llm-conv-row (:conc-name crow-))
   conversation
   (title-str "" :type string)
   (meta-str "" :type string)
-  (branch-p nil))
+  (title-lines #() :type simple-vector)
+  (meta-lines #() :type simple-vector)
+  (y 0 :type fixnum)
+  (height 0 :type fixnum))
 
 (defclass llm-conversation-list (ui-node)
   ((rows :initform #() :accessor clist-rows)
+   (scale :initform nil :accessor clist-scale)
+   (title-h :initform 19 :accessor clist-title-h)
+   (meta-h :initform 16 :accessor clist-meta-h)
    (selected-id :initform nil :accessor clist-selected-id)
    (hovered-index :initform -1 :accessor clist-hovered-index)
    (on-select :initarg :on-select :initform nil :accessor clist-on-select))
@@ -208,19 +210,28 @@
                         (conversation-title c)))
              (mcount (length (conversation-messages c)))
              (model (or (conversation-model c) "auto"))
-             (short-model (if (> (length model) 20) (subseq model 0 20) model))
-             (meta (format nil "~D msg~P · ~A" mcount mcount short-model)))
+             (meta (format nil "~D msg~P · ~A" mcount mcount model)))
         (setf (svref vec i)
-              (make-llm-conv-row :conversation c :title-str title :meta-str meta :branch-p branch-p))))
+              (make-llm-conv-row :conversation c :title-str title :meta-str meta))))
     (setf (clist-rows widget) vec
           (clist-selected-id widget) selected-id)
     (ui-invalidate widget :layout t)))
 
 (defmethod ui-measure ((w llm-conversation-list) width height)
   (declare (ignore height))
-  (let ((n (length (clist-rows w))))
-    (values (max (ui-min-w w) width)
-            (max (ui-min-h w) (max 60 (* n +conv-row-h+))))))
+  (let ((y 0) (inner (- width 16)) (scale (clist-scale w)))
+    (setf (clist-title-h w) (max 19 (+ 3 (nth-value 1 (font-metrics :font :ui))))
+          (clist-meta-h w) (max 16 (+ 3 (nth-value 1 (font-metrics :font :mono-small)))))
+    (loop for row across (clist-rows w)
+          for selected = (equal (clist-selected-id w) (conversation-id (crow-conversation row)))
+          for font = (if selected :ui-bold :ui)
+          do (setf (crow-y row) y
+                   (crow-title-lines row) (%wrap-block-lines (crow-title-str row) inner font scale)
+                   (crow-meta-lines row) (%wrap-block-lines (crow-meta-str row) inner :mono-small scale)
+                   (crow-height row) (+ 11 (* (length (crow-title-lines row)) (clist-title-h w))
+                                           (* (length (crow-meta-lines row)) (clist-meta-h w))))
+             (incf y (crow-height row)))
+    (values width y)))
 
 (defmethod ui-render ((w llm-conversation-list) c theme root)
   ;; Strictly 0 B: reads only pre-cached simple-vector rows.
@@ -245,20 +256,24 @@
       (return-from ui-render nil))
     (dotimes (i n)
       (let* ((row (svref rows i))
-             (ry (+ y (* i +conv-row-h+)))
+             (ry (+ y (crow-y row)))
+             (rh (crow-height row))
              (sel-p (and sel-id (equal sel-id (conversation-id (crow-conversation row))))))
-        (when (and (< ry (+ y wh)) (> (+ ry +conv-row-h+) y))
+        (when (and (< ry (+ y wh)) (> (+ ry rh) y))
           (cond
             (sel-p
-             (canvas-fill-rect c x ry ww +conv-row-h+ cur-bg)
-             (canvas-fill-rect c x ry 3 +conv-row-h+ accent))
+             (canvas-fill-rect c x ry ww rh cur-bg)
+             (canvas-fill-rect c x ry 3 rh accent))
             ((= i hov)
-             (canvas-fill-rect c x ry ww +conv-row-h+ dim-bg)))
-          (with-widget-clip (c (+ x 8) (+ ry 4) (max 0 (- ww 14)) 20)
-            (canvas-draw-text c (crow-title-str row) (+ x 8) (+ ry 6) fg :font (if sel-p :ui-bold :ui)))
-          (with-widget-clip (c (+ x 8) (+ ry 24) (max 0 (- ww 14)) 18)
-            (canvas-draw-text c (crow-meta-str row) (+ x 8) (+ ry 25) muted :font :mono-small))
-          (canvas-fill-rect c (+ x 6) (+ ry +conv-row-h+ -1) (max 0 (- ww 12)) 1 hair))))))
+             (canvas-fill-rect c x ry ww rh dim-bg)))
+          (let ((ly (+ ry 6)))
+            (loop for text across (crow-title-lines row)
+                  do (canvas-draw-text c text (+ x 8) ly fg :font (if sel-p :ui-bold :ui))
+                     (incf ly (clist-title-h w)))
+            (loop for text across (crow-meta-lines row)
+                  do (canvas-draw-text c text (+ x 8) ly muted :font :mono-small)
+                     (incf ly (clist-meta-h w))))
+          (canvas-fill-rect c (+ x 6) (+ ry rh -1) (max 0 (- ww 12)) 1 hair))))))
 
 (defmethod ui-pointer-action ((w llm-conversation-list) (button (eql 272)))
   (values :select "Open conversation"))
@@ -268,18 +283,19 @@
 (defmethod ui-handle-pointer ((w llm-conversation-list) phase x y button mods)
   (declare (ignore x mods))
   (let* ((rows (clist-rows w))
-         (n (length rows))
-         (idx (if (plusp n) (floor (- y (ui-y w)) +conv-row-h+) -1))
-         (valid (and (<= 0 idx) (< idx n))))
+         (ry (- y (ui-y w)))
+         (idx (loop for row across rows for i from 0
+                    when (and (<= (crow-y row) ry) (< ry (+ (crow-y row) (crow-height row))))
+                      return i)))
     (case phase
       (:motion
-       (let ((next (if valid idx -1)))
+       (let ((next (or idx -1)))
          (unless (= next (clist-hovered-index w))
            (setf (clist-hovered-index w) next)
            (ui-invalidate w)))
        t)
       (:press
-       (when valid
+       (when idx
          (let ((conv (crow-conversation (svref rows idx))))
            (cond
              ((= button 272)
@@ -324,8 +340,8 @@
   (msg-index 0 :type fixnum)
   (role :user :type keyword)
   (role-str "USER" :type string)
-  (meta-str "" :type string)
-  (attach-str nil)
+  (meta-lines #() :type simple-vector)
+  (attach-lines #() :type simple-vector)
   (has-thinking-p nil)
   (thinking-expanded-p nil)
   (think-hdr-str "" :type string)
@@ -345,20 +361,23 @@
    (streaming-p :initform nil :accessor tv-streaming-p)
    (cached-width :initform -1 :accessor tv-cached-width)
    (cached-gen :initform nil :accessor tv-cached-gen)
+   (scale :initform nil :accessor tv-scale)
+   (font-size :initform nil :accessor tv-font-size)
    (line-h :initform 18 :accessor tv-line-h)
    (mono-h :initform 16 :accessor tv-mono-h)
    (total-h :initform 120 :accessor tv-total-h)
    (on-action :initarg :on-action :initform nil :accessor tv-on-action))
-  (:default-initargs :focusable-p t :min-w 320 :min-h 140)
+  (:default-initargs :focusable-p t :min-w 0 :min-h 140)
   (:documentation "Zero-allocation transcript viewport with message cards, collapsible <think>,
 code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp in the desktop process."))
 
 (defun %pill-width (label)
   (+ 12 (measure-text label :font :mono-small)))
 
-(defun llm-transcript-rebuild (widget &key (width (max 360 (ui-w widget))))
+(defun llm-transcript-rebuild (widget &key (width (if (plusp (ui-w widget)) (ui-w widget) 360)))
   "Pre-compute wrapped lines, card heights, and clickable pill rectangles so UI-RENDER allocates 0 B."
-  (let* ((w (max 280 width))
+  (let* ((w (max 1 width))
+         (scale (tv-scale widget))
          (gen (theme-generation))
          (lh (multiple-value-bind (_cw ch _asc) (font-metrics :font :ui)
                (declare (ignore _cw _asc))
@@ -371,8 +390,8 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
          (cards (make-array n))
          (zones nil)
          (card-x 10)
-         (card-w (max 200 (- w 20)))
-         (inner-w (max 140 (- card-w 28)))
+         (card-w (max 1 (- w 20)))
+         (inner-w (max 1 (- card-w 28)))
          (cur-y 10))
     (loop for m in msgs for idx from 0 do
       (let* ((role (message-role m))
@@ -394,9 +413,10 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                                      (string-upcase (symbol-name (first a)))
                                                      (second a)))
                                            atts))))
-             (cy 26)
-             ;; Optional attachment banner
-             (_att (when attach-str (incf cy 20)))
+             (meta-lines (%wrap-block-lines meta-str (- card-w 116) :mono-small scale))
+             (attach-lines (%wrap-block-lines attach-str (- card-w 34) :mono-small scale))
+             (cy (+ 26 (* mh (max 0 (1- (length meta-lines))))
+                    (if atts (+ 5 (* mh (length attach-lines))) 0)))
              ;; Optional collapsible Thinking block
              (think-txt (or (message-thinking m) ""))
              (has-think (plusp (length think-txt)))
@@ -405,12 +425,11 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                             (format nil "~A Thinking (~D chars)"
                                     (if think-exp "▼" "▶") (length think-txt))
                             ""))
-             (think-lines (if think-exp (%wrap-block-lines think-txt (- inner-w 16) :ui-small) #()))
+             (think-lines (if think-exp (%wrap-block-lines think-txt (- inner-w 16) :ui-small scale) #()))
              (think-y cy)
              (think-h (if has-think
                           (+ 22 (if think-exp (+ 8 (* (length think-lines) mh)) 0))
                           0)))
-        (declare (ignore _att))
         (when has-think
           (push (make-llm-hit-zone
                  :x (+ card-x 12) :y (+ cur-y think-y) :w inner-w :h 22
@@ -424,7 +443,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
           (dolist (seg raw-segs)
             (ecase (first seg)
               (:text
-               (let* ((lines (%wrap-block-lines (second seg) inner-w :ui))
+               (let* ((lines (%wrap-block-lines (second seg) inner-w :ui scale))
                       (sh (max lh (* (length lines) lh))))
                  (push (make-llm-card-seg :kind :text :y-off cy :height sh :lines lines) seg-list)
                  (incf cy (+ sh 6))))
@@ -433,7 +452,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                       (code (or (third seg) ""))
                       (lang-lbl (if (plusp (length lang)) (string-upcase lang) "CODE"))
                       (cb (make-llm-code-block :lang lang :code code :message-id (message-id m)))
-                      (clines (%wrap-block-lines code (max 100 (- inner-w 16)) :mono-small))
+                      (clines (%wrap-block-lines code (- inner-w 16) :mono-small scale))
                       (hdr-h 24)
                       (body-h (+ 10 (* (max 1 (length clines)) mh)))
                       (seg-h (+ hdr-h body-h))
@@ -462,6 +481,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
           ;; If streaming empty assistant reply, show placeholder height
           (when (and (null seg-list) (not has-think))
             (incf cy lh))
+          ;; Reserve a line for the live indicator below the last wrapped row.
+          (when (and (tv-streaming-p widget) (= idx (1- n)) (eq role :assistant))
+            (incf cy mh))
           ;; Per-turn action bar (Fork, Speak, Illustrate, Inspect)
           (let ((action-pills nil)
                 (ax (+ card-x 12))
@@ -483,7 +505,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
               (setf (svref cards idx)
                     (make-llm-msg-card
                      :message m :msg-index idx :role role :role-str role-str
-                     :meta-str meta-str :attach-str attach-str
+                     :meta-lines meta-lines :attach-lines attach-lines
                      :has-thinking-p has-think :thinking-expanded-p think-exp
                      :think-hdr-str think-hdr :think-y-off think-y :think-h think-h
                      :think-lines think-lines
@@ -495,6 +517,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
           (tv-hit-zones widget) (coerce (nreverse zones) 'simple-vector)
           (tv-cached-width widget) w
           (tv-cached-gen widget) gen
+          (tv-font-size widget) *ui-font-size*
           (tv-line-h widget) lh
           (tv-mono-h widget) mh
           (tv-total-h widget) (max 140 (+ cur-y 16)))
@@ -503,12 +526,13 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 (defun llm-transcript-set-messages (widget messages &key streaming-p)
   (setf (tv-messages widget) messages
         (tv-streaming-p widget) (not (null streaming-p)))
-  (llm-transcript-rebuild widget :width (max 360 (ui-w widget))))
+  (llm-transcript-rebuild widget))
 
 (defmethod ui-measure ((w llm-transcript-view) width height)
   (declare (ignore height))
-  (let ((avail (if (plusp width) width (max 360 (ui-min-w w)))))
+  (let ((avail (max 1 width)))
     (when (or (/= avail (tv-cached-width w))
+              (not (eql *ui-font-size* (tv-font-size w)))
               (not (eql (theme-generation) (tv-cached-gen w))))
       (llm-transcript-rebuild w :width avail))
     (values (max (ui-min-w w) avail)
@@ -528,7 +552,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
          (lh (tv-line-h w))
          (mh (tv-mono-h w))
          (card-x (+ x 10))
-         (card-w (max 200 (- ww 20)))
+         (card-w (max 1 (- ww 20)))
          (streaming-p (tv-streaming-p w)))
     (canvas-fill-rect c x y ww wh well-bg)
     (when (zerop n)
@@ -549,15 +573,18 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
             (canvas-fill-rect c card-x cy 4 ch (if is-live-tail (%llm-color theme :stream-accent) cacc))
             ;; Card header: role label + metadata
             (canvas-draw-text c (mcard-role-str card) (+ card-x 12) (+ cy 6) cacc :font :mono-bold)
-            (with-widget-clip (c (+ card-x 102) (+ cy 5) (max 0 (- card-w 114)) 18)
-              (canvas-draw-text c (mcard-meta-str card) (+ card-x 102) (+ cy 7) muted :font :mono-small))
-            ;; Optional attachments line
-            (when (mcard-attach-str card)
-              (let ((ay (+ cy 24)))
-                (canvas-fill-rect c (+ card-x 12) ay (max 20 (- card-w 24)) 17 (%llm-color theme :attach-bg))
-                (with-widget-clip (c (+ card-x 16) ay (max 0 (- card-w 32)) 17)
-                  (canvas-draw-text c (mcard-attach-str card) (+ card-x 16) (+ ay 2)
-                                    (%llm-color theme :attach-fg) :font :mono-small))))
+            (let ((meta (mcard-meta-lines card))
+                  (attachments (mcard-attach-lines card)))
+              (dotimes (j (length meta))
+                (canvas-draw-text c (svref meta j) (+ card-x 102) (+ cy 7 (* j mh))
+                                  muted :font :mono-small))
+              (when (plusp (length attachments))
+                (let ((ay (+ cy 24 (* mh (max 0 (1- (length meta)))))))
+                  (canvas-fill-rect c (+ card-x 12) ay (max 1 (- card-w 24))
+                                    (+ 3 (* mh (length attachments))) (%llm-color theme :attach-bg))
+                  (dotimes (j (length attachments))
+                    (canvas-draw-text c (svref attachments j) (+ card-x 16) (+ ay 2 (* j mh))
+                                      (%llm-color theme :attach-fg) :font :mono-small)))))
             ;; Optional collapsible Thinking block
             (when (mcard-has-thinking-p card)
               (let* ((ty (+ cy (mcard-think-y-off card)))
@@ -657,7 +684,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                      (let* ((id (hzone-payload z))
                             (ht (tv-expanded-think-ids w)))
                        (setf (gethash id ht) (not (gethash id ht)))
-                       (llm-transcript-rebuild w :width (max 360 (ui-w w)))
+                       (llm-transcript-rebuild w)
                        (ui-play-sound :click))
                      (when (tv-on-action w)
                        (funcall (tv-on-action w) (hzone-kind z) (hzone-msg-index z) (hzone-payload z))))
@@ -687,8 +714,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
    (backend :initarg :backend :initform nil :accessor llm-app-backend)
    (models :initform nil :accessor llm-app-models)
    (model :initform nil :accessor llm-app-model)
+   (loading-model :initform nil :accessor %llm-loading-model)
    (preset-name :initform "Default Assistant" :accessor llm-app-preset-name)
-   (telemetry :initform nil :accessor llm-app-telemetry)
+   (telemetry :initform '(:probing-p t :status-text "Probing...") :accessor llm-app-telemetry)
    (conversations :initform nil :accessor llm-app-conversations)
    (conversation :initform nil :accessor llm-app-conversation)
    (pending-attachments :initform nil :accessor llm-app-pending-attachments)
@@ -704,7 +732,10 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
    ;; Widget refs
    (endpoint-btn :accessor %llm-endpoint-btn)
    (model-btn :accessor %llm-model-btn)
+   (load-btn :accessor %llm-load-btn)
    (preset-btn :accessor %llm-preset-btn)
+   (prompt-panel :accessor %llm-prompt-panel)
+   (prompt-input :accessor %llm-prompt-input)
    (telemetry-led :accessor %llm-telemetry-led)
    (telemetry-lbl :accessor %llm-telemetry-lbl)
    (search-input :accessor %llm-search-input)
@@ -720,6 +751,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
    (eval-lbl :accessor %llm-eval-lbl)
    (status-lbl :accessor %llm-status-lbl)
    (composer :accessor %llm-composer)
+   (split :accessor %llm-split)
    (send-btn :accessor %llm-send-btn)
    (stop-btn :accessor %llm-stop-btn))
   (:documentation "Native Generix LLM Studio desktop application."))
@@ -727,6 +759,62 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 (defmethod win:app-title ((app llm-chat-app))
   (declare (ignore app))
   "LLM Studio")
+
+(defclass llm-composer (generix.side2-ui:chat-composer-input)
+  ((scale :initform +canvas-scale-fp-one+ :accessor composer-scale)))
+
+(defun %scaled-input-lines (input width)
+  ;; The shared composer uses (start end slice) rows for both painting and
+  ;; cursor movement. Preserve absolute character positions, including newlines.
+  (let ((pos 0) (rows nil))
+    (dolist (line (uiop:split-string (ui-value input) :separator '(#\Newline)))
+      (dolist (part (%wrap-text-line line width :ui (composer-scale input)))
+        (push (list pos (incf pos (length part)) part) rows))
+      (incf pos))
+    (nreverse rows)))
+
+(defmethod (setf ui-value) :after (value (input llm-composer))
+  (declare (ignore value))
+  ;; A scaled soft wrap can change height even if the 1x row count did not.
+  (when (> (composer-scale input) +canvas-scale-fp-one+)
+    (ui-invalidate input :layout t)))
+
+(defmethod ui-measure ((input llm-composer) width height)
+  ;; HSTACK offers every child the entire row. Reserve Send and Stop before
+  ;; counting soft wraps. The preset editor occupies its whole row.
+  (let* ((parent (ui-parent input))
+         (buttons (when (typep parent 'ui-hstack) (rest (ui-children parent))))
+         (avail (max 65 (- width (loop for button in buttons
+                                       sum (+ 5 (ui-measure button width height)))))))
+    (when (> (composer-scale input) +canvas-scale-fp-one+)
+      ;; Prime the shared input's cache keys and metrics, then substitute rows
+      ;; measured at the actual backing scale before it counts visible rows.
+      (generix.side2-ui::%composer-ensure-wrap input avail)
+      (setf (generix.side2-ui::composer-lines-cache input)
+            (%scaled-input-lines input (generix.side2-ui::composer-cache-w input))))
+    (call-next-method input avail height)))
+
+(defmethod win:app-render :before ((app llm-chat-app) pane)
+  ;; Measure with the same scaled glyph advances that the canvas will paint.
+  (let ((tv (%llm-transcript app))
+        (scale (canvas-scale-fp (win:pane-ctx-canvas pane))))
+    (unless (eql scale (tv-scale tv))
+      (setf (tv-scale tv) scale (tv-cached-width tv) -1
+            (clist-scale (%llm-conv-list app)) scale)
+      (dolist (input (list (%llm-composer app) (%llm-prompt-input app)))
+        (setf (composer-scale input) scale
+              (generix.side2-ui::composer-cache-w input) -1))
+      (ui-invalidate tv :layout t))))
+
+(defun llm-app-toggle-sidebar (app)
+  "Hide or restore the saved conversations pane, preserving its sash and filter."
+  (let ((split (%llm-split app))
+        (root (ui-app-root app)))
+    (setf (split-collapsed-p split) (not (split-collapsed-p split)))
+    (ui-repair-root root)
+    (unless (ui-focused-node root)
+      (ui-focus root (%llm-composer app)))
+    (not (split-collapsed-p split))))
 
 (defun %llm-set-status (app text)
   (setf (ui-label-text (%llm-status-lbl app)) text))
@@ -746,12 +834,47 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                         (second a)))
                               atts))))))
 
+(defun %llm-model-loaded-p (app)
+  (member (llm-app-model app) (getf (llm-app-telemetry app) :loaded-models) :test #'equal))
+
+(defun %llm-update-model-controls (app)
+  (let* ((tel (llm-app-telemetry app))
+         (loading (%llm-loading-model app))
+         (active (and (not loading) (not (llm-app-streaming-p app))))
+         (can-load (and (getf tel :online-p) (member (getf tel :load-mode) '(:ollama :router)))))
+    (setf (ui-button-hint (%llm-model-btn app))
+          (format nil "~A · Click to cycle models, right-click to go back" (or (llm-app-model app) "auto"))
+          (ui-enabled-p (%llm-model-btn app)) (and active (consp (rest (llm-app-models app))))
+          (ui-visible-p (%llm-load-btn app)) (not (null can-load))
+          (ui-enabled-p (%llm-load-btn app))
+          (and active can-load (consp (llm-app-models app)) (not (%llm-model-loaded-p app))
+               (not (member (llm-app-model app) (getf tel :loading-models) :test #'equal)))
+          (ui-enabled-p (%llm-endpoint-btn app)) (not (llm-app-streaming-p app))
+          (ui-enabled-p (%llm-send-btn app)) (not (or loading (getf tel :probing-p))))))
+
+(defun %llm-model-description (app)
+  (let ((tel (llm-app-telemetry app)))
+    (cond ((%llm-loading-model app) "Loading model...")
+          ((getf tel :probing-p) "Checking available models...")
+          ((not (getf tel :online-p)) "Refresh to check available models")
+          ((eq :single (getf tel :load-mode))
+           (if (eq :avalon (endpoint-id (llm-app-endpoint app)))
+               "Single model · switch with llm-switch on chungus2, then Refresh"
+               "Single model · switch on the host, then Refresh"))
+          ((member (llm-app-model app) (getf tel :loading-models) :test #'equal)
+           "Loading · Refresh to check progress")
+          ((%llm-model-loaded-p app) "Loaded")
+          ((eq :router (getf tel :load-mode)) "Use Load to start this model")
+          ((eq :ollama (getf tel :load-mode)) "Load now or send to start this model")
+          (t "Selected for next message"))))
+
 (defun %llm-update-telemetry-ui (app tel)
   (setf (llm-app-telemetry app) tel)
+  (%llm-update-model-controls app)
   (let* ((online (getf tel :online-p))
-         (busy (or (llm-app-streaming-p app) (getf tel :busy-p)))
+         (busy (or (%llm-loading-model app) (llm-app-streaming-p app) (getf tel :busy-p)))
          (text (or (getf tel :status-text) (if online "ONLINE" "OFFLINE"))))
-    (setf (generix.ui::led-state (%llm-telemetry-led app))
+    (setf (led-state (%llm-telemetry-led app))
           (cond (busy :warn) (online :ok) (t :err))
           (ui-label-text (%llm-telemetry-lbl app))
           (if (llm-app-streaming-p app) (format nil "STREAMING · ~A" text) text))))
@@ -764,10 +887,8 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                   (format nil "↳ ~A" (conversation-title c))
                   (conversation-title c))
               (ui-label-text (%llm-chat-sub-lbl app))
-              (format nil "Preset: ~A  ·  Model: ~A  ·  ~D turn~:P"
-                      (conversation-preset-name c)
-                      (or (conversation-model c) (llm-app-model app) "auto")
-                      (length (conversation-messages c))))
+              (format nil "~D message~:P  ·  ~A"
+                      (length (conversation-messages c)) (%llm-model-description app)))
         (setf (ui-label-text (%llm-chat-title-lbl app)) "New Chat"
               (ui-label-text (%llm-chat-sub-lbl app)) ""))))
 
@@ -789,10 +910,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                  :streaming-p (llm-app-streaming-p app))
     (%llm-update-conversation-header app)
     (when scroll-bottom
-      (let* ((sv (%llm-transcript-scroll app))
-             (tv (%llm-transcript app))
-             (target-y (max 0 (- (tv-total-h tv) (max 120 (ui-h sv))))))
-        (ui-scroll-to sv :y target-y)))))
+      ;; The scroll view clamps this to the NEW content height at layout.
+      ;; UI-SCROLL-TO would clamp to the previous (often shorter) transcript.
+      (setf (ui-scroll-y (%llm-transcript-scroll app)) most-positive-fixnum))))
 
 (defun %llm-ensure-conv-in-list (app conv)
   (when conv
@@ -805,51 +925,85 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                 :key (lambda (c) (or (conversation-updated-ut c) 0))))))
 
 (defun %llm-apply-models-and-telemetry (app models telemetry)
-  (let* ((ep (llm-app-endpoint app))
-         (mlist (or models (when (and ep (endpoint-default-model ep))
-                             (list (endpoint-default-model ep)))
-                    '("default"))))
-    (setf (llm-app-models app) mlist)
-    (unless (member (llm-app-model app) mlist :test #'string=)
-      (setf (llm-app-model app)
-            (or (and ep (endpoint-default-model ep)
-                     (find (endpoint-default-model ep) mlist :test #'string=))
-                (first mlist))))
-    (let ((opts (mapcar (lambda (m) (cons m m)) mlist)))
-      (setf (generix.ui::cycle-options (%llm-model-btn app)) opts
-            (ui-value (%llm-model-btn app)) (llm-app-model app)))
+  (let* ((default (endpoint-default-model (llm-app-endpoint app)))
+         (selected (or (find (llm-app-model app) models :test #'equal)
+                       (find default models :test #'equal)
+                       (first models)
+                       (llm-app-model app) default)))
+    ;; Keep a configured fallback for APIs without discovery, but never offer
+    ;; it as an installed model or preload target.
+    (setf (llm-app-models app) models
+          (llm-app-model app) selected
+          (generix.ui::cycle-options (%llm-model-btn app)) models
+          (ui-value (%llm-model-btn app)) (or selected "auto"))
     (when (llm-app-conversation app)
-      (setf (conversation-model (llm-app-conversation app)) (llm-app-model app)))
+      (setf (conversation-model (llm-app-conversation app)) selected))
     (%llm-update-telemetry-ui app telemetry)
-    (%llm-update-conversation-header app)))
+    (%llm-update-conversation-header app)
+    (%llm-refresh-sidebar app)))
+
+(defun %llm-probe (backend seq load-model)
+  ;; Always re-read residency after a request. A router can acknowledge the
+  ;; request before the worker is ready to serve it.
+  (let* ((failure (when load-model
+                    (handler-case (progn (llm-load-model backend load-model) nil)
+                      (error (e) (princ-to-string e)))))
+         (tel (or (ignore-errors (llm-probe-telemetry backend))
+                  (list :online-p nil :status-text "OFFLINE")))
+         (catalog (getf tel :available-models :unknown))
+         (models (if (eq catalog :unknown) (ignore-errors (llm-list-models backend)) catalog)))
+    (list :probe seq models tel load-model failure)))
+
+(defun %llm-finish-probe (app msg)
+  (destructuring-bind (_ seq models tel &optional requested failure) msg
+    (declare (ignore _))
+    (when (= seq (%llm-probe-seq app))
+      (setf (%llm-loading-model app) nil)
+      (%llm-apply-models-and-telemetry app models tel)
+      (%llm-set-status
+       app (cond (failure (format nil "Load failed: ~A" failure))
+                 (requested (format nil "~A ~A"
+                                    (if (member requested (getf tel :loaded-models) :test #'equal)
+                                        "Loaded" "Load requested for")
+                                    requested))
+                 (t (format nil "~A: ~A" (endpoint-name (llm-app-endpoint app))
+                            (or (getf tel :status-text) "ready")))))
+      t)))
+
+(defun %llm-request-probe (app &optional load-model)
+  (let ((backend (llm-app-backend app))
+        (seq (incf (%llm-probe-seq app)))
+        (inbox (llm-app-inbox app)))
+    (setf (%llm-loading-model app) load-model)
+    (%llm-update-model-controls app)
+    (%llm-update-conversation-header app)
+    (%llm-set-status app (if load-model (format nil "Loading ~A..." load-model)
+                             (format nil "Probing ~A..." (endpoint-name (llm-app-endpoint app)))))
+    (if (%llm-sync-backend-p backend)
+        (%llm-finish-probe app (%llm-probe backend seq load-model))
+        (async:submit-async-job
+         (lambda () (async:channel-post inbox (%llm-probe backend seq load-model)))
+         :name "LLM Studio model probe"))))
 
 (defun llm-app-refresh (app)
   "Query available models and live telemetry from the active endpoint backend."
-  (let ((backend (llm-app-backend app))
-        (seq (incf (%llm-probe-seq app))))
-    (if (%llm-sync-backend-p backend)
-        (let ((models (ignore-errors (llm-list-models backend)))
-              (tel (or (ignore-errors (llm-probe-telemetry backend))
-                       (list :online-p nil :status-text "OFFLINE"))))
-          (%llm-apply-models-and-telemetry app models tel)
-          (%llm-set-status app (format nil "Connected: ~A" (endpoint-name (llm-app-endpoint app)))))
-        (let ((inbox (llm-app-inbox app)))
-          (%llm-set-status app (format nil "Probing ~A..." (endpoint-name (llm-app-endpoint app))))
-          (async:submit-async-job
-           (lambda ()
-             (let ((models (ignore-errors (llm-list-models backend)))
-                   (tel (or (ignore-errors (llm-probe-telemetry backend))
-                            (list :online-p nil :status-text "OFFLINE"))))
-               (async:channel-post inbox (list :probe seq models tel))))
-           :name "LLM Studio probe")))))
+  (unless (%llm-loading-model app) (%llm-request-probe app)))
+
+(defun llm-app-load-model (app)
+  "Preload the selected model when supported and no turn or load is in progress."
+  (when (and (ui-enabled-p (%llm-load-btn app))
+             (member (llm-app-model app) (llm-app-models app) :test #'equal))
+    (%llm-request-probe app (llm-app-model app))))
 
 (defun llm-app-select-endpoint (app endpoint-or-id)
   "Switch active endpoint (by LLM-ENDPOINT or ID), rebuild backend, and probe models/telemetry."
   (let ((ep (if (typep endpoint-or-id 'llm-endpoint)
                 endpoint-or-id
                 (find-llm-endpoint endpoint-or-id (llm-app-endpoints app)))))
-    (when ep
-      (setf (llm-app-endpoint app) ep
+    (when (and ep (not (llm-app-streaming-p app)))
+      (setf (%llm-loading-model app) nil
+            (llm-app-model app) nil
+            (llm-app-endpoint app) ep
             (llm-app-backend app) (if (and *initial-llm-backend*
                                            (eq ep (backend-endpoint *initial-llm-backend*)))
                                       *initial-llm-backend*
@@ -857,32 +1011,86 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
             (ui-value (%llm-endpoint-btn app)) (endpoint-id ep))
       (when (llm-app-conversation app)
         (setf (conversation-endpoint-id (llm-app-conversation app)) (endpoint-id ep)))
+      (%llm-apply-models-and-telemetry app nil '(:probing-p t :status-text "Probing..."))
       (llm-app-refresh app)
       ep)))
 
 (defun llm-app-select-model (app model-name)
-  (when (and (stringp model-name) (plusp (length model-name)))
+  "Select a model for subsequent messages, respecting the advertised catalog if present."
+  (when (and (not (%llm-loading-model app)) (not (llm-app-streaming-p app))
+             (stringp model-name) (plusp (length model-name))
+             (or (null (llm-app-models app)) (member model-name (llm-app-models app) :test #'equal)))
     (setf (llm-app-model app) model-name
           (ui-value (%llm-model-btn app)) model-name)
     (when (llm-app-conversation app)
       (setf (conversation-model (llm-app-conversation app)) model-name))
+    (%llm-update-model-controls app)
     (%llm-update-conversation-header app)
+    (%llm-refresh-sidebar app)
+    (%llm-set-status app (format nil "Selected ~A" model-name))
     model-name))
 
+(defun %close-prompt-editor (app)
+  (when (ui-visible-p (%llm-prompt-panel app))
+    (setf (ui-visible-p (%llm-prompt-panel app)) nil)
+    (%llm-set-status app "Prompt editor closed")
+    (ui-focus (ui-app-root app) (%llm-composer app))))
+
+(defun %show-prompt-text (app text)
+  (let ((input (%llm-prompt-input app)))
+    (setf (ui-value input) text)
+    (ui-text-set-caret input 0)
+    (ui-invalidate input :layout t)
+    (ui-focus (ui-app-root app) input)))
+
+(defun %open-prompt-editor (app)
+  (let ((preset (find (llm-app-preset-name app) *llm-presets* :key #'preset-name :test #'string-equal)))
+    (cond ((null preset) (%llm-set-status app "Choose a registered preset to edit."))
+          ((ui-visible-p (%llm-prompt-panel app))
+           (ui-focus (ui-app-root app) (%llm-prompt-input app)))
+          (t
+           (setf (ui-visible-p (%llm-prompt-panel app)) t)
+           (%show-prompt-text app (preset-system-prompt preset))
+           (%llm-set-status app "Save updates this chat and future chats with this preset.")))))
+
 (defun llm-app-select-preset (app preset-name)
-  (let ((preset (find-llm-preset preset-name)))
+  "Apply a registered preset to this chat. Leave other chats' prompts intact."
+  (let* ((preset (find-llm-preset preset-name))
+         (editing (ui-visible-p (%llm-prompt-panel app))))
     (when preset
+      (when (and editing
+                 (not (equal (ui-value (%llm-prompt-input app))
+                             (preset-system-prompt (find-llm-preset (llm-app-preset-name app))))))
+        (setf (ui-value (%llm-preset-btn app)) (llm-app-preset-name app))
+        (%llm-set-status app "Save or cancel the current edit before changing presets.")
+        (return-from llm-app-select-preset nil))
+      (handler-case
+          (when (llm-app-conversation app)
+            (%apply-conversation-preset (llm-app-conversation app) preset))
+        (error (e)
+          (setf (ui-value (%llm-preset-btn app)) (llm-app-preset-name app))
+          (%llm-set-status app (format nil "Could not update chat: ~A" e))
+          (return-from llm-app-select-preset nil)))
       (setf (llm-app-preset-name app) (preset-name preset)
             (ui-value (%llm-preset-btn app)) (preset-name preset))
-      (when (llm-app-conversation app)
-        (setf (conversation-preset-name (llm-app-conversation app)) (preset-name preset)
-              (conversation-system-prompt (llm-app-conversation app)) (preset-system-prompt preset)))
+      (when editing (%show-prompt-text app (preset-system-prompt preset)))
       (%llm-update-conversation-header app)
       (%llm-set-status app (format nil "Preset: ~A" (preset-name preset)))
       preset)))
 
+(defun %save-prompt-editor (app)
+  (let ((preset (find-llm-preset (llm-app-preset-name app))))
+    (handler-case
+        (progn
+          (%save-prompt-override preset (ui-value (%llm-prompt-input app)))
+          (when (llm-app-select-preset app (preset-name preset))
+            (%close-prompt-editor app)
+            (%llm-set-status app (format nil "Saved prompt for ~A" (preset-name preset)))))
+      (error (e) (%llm-set-status app (format nil "Could not save preset: ~A" e))))))
+
 (defun llm-app-new-chat (app)
   "Start a fresh conversation with current endpoint, model, and preset."
+  (%close-prompt-editor app)
   (when (llm-app-streaming-p app)
     (llm-app-cancel-stream app))
   (let* ((preset (find-llm-preset (llm-app-preset-name app)))
@@ -903,15 +1111,19 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 (defun llm-app-select-conversation (app conv)
   "Switch the active transcript viewport to CONV."
   (when conv
+    (%close-prompt-editor app)
     (when (llm-app-streaming-p app)
       (llm-app-cancel-stream app))
-    (setf (llm-app-conversation app) conv)
-    (when (conversation-model conv)
-      (setf (llm-app-model app) (conversation-model conv)))
+    (let ((ep (find-llm-endpoint (conversation-endpoint-id conv) (llm-app-endpoints app)))
+          (model (conversation-model conv)))
+      (setf (llm-app-conversation app) conv)
+      (when (and ep (not (eq ep (llm-app-endpoint app))))
+        (llm-app-select-endpoint app ep))
+      (when model (setf (llm-app-model app) model))
+      (%llm-apply-models-and-telemetry app (llm-app-models app) (llm-app-telemetry app)))
     (when (conversation-preset-name conv)
       (setf (llm-app-preset-name app) (conversation-preset-name conv)
             (ui-value (%llm-preset-btn app)) (conversation-preset-name conv)))
-    (%llm-refresh-sidebar app)
     (%llm-refresh-transcript app :scroll-bottom t)
     (%llm-set-status app (format nil "Opened: ~A" (conversation-title conv)))
     conv))
@@ -937,6 +1149,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
         (llm-app-cancel-stream app))
       (let ((branch (fork-conversation cur message-index)))
         (save-conversation branch)
+        (%close-prompt-editor app)
         (setf (llm-app-conversation app) branch)
         (%llm-ensure-conv-in-list app branch)
         (%llm-refresh-sidebar app)
@@ -1048,6 +1261,11 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 
 (defun llm-app-send-prompt (app &optional explicit-text)
   "Send EXPLICIT-TEXT (or composer text) plus pending attachments to the active LLM backend."
+  ;; Do not submit the previous host's ID or an unverified configured default
+  ;; while the first catalog for this endpoint is still in flight.
+  (when (or (%llm-loading-model app) (getf (llm-app-telemetry app) :probing-p))
+    (%llm-set-status app "Wait for the model check to finish.")
+    (return-from llm-app-send-prompt nil))
   (let* ((raw (or explicit-text (ui-value (%llm-composer app)) ""))
          (text (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
     (when (zerop (length text))
@@ -1096,9 +1314,8 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
       (%llm-refresh-sidebar app)
       (%llm-refresh-transcript app :scroll-bottom t)
       (%llm-set-status app (format nil "Streaming from ~A..." model))
-      (let ((sys-prompt (if (plusp (length (conversation-system-prompt conv)))
-                            (conversation-system-prompt conv)
-                            (if preset (preset-system-prompt preset) "")))
+      ;; An empty saved prompt explicitly disables the system message.
+      (let ((sys-prompt (conversation-system-prompt conv))
             (temp (if preset (preset-temperature preset) 0.7f0))
             (max-tok (if preset (preset-max-tokens preset) 2048)))
         (if (%llm-sync-backend-p backend)
@@ -1233,14 +1450,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
         (dolist (msg (async:channel-drain inbox))
           (case (first msg)
             (:probe
-             (destructuring-bind (_ seq models tel) msg
-               (declare (ignore _))
-               (when (= seq (%llm-probe-seq app))
-                 (%llm-apply-models-and-telemetry app models tel)
-                 (%llm-set-status app (format nil "~A: ~A"
-                                              (endpoint-name (llm-app-endpoint app))
-                                              (or (getf tel :status-text) "ready")))
-                 (setf changed t))))
+             (when (%llm-finish-probe app msg) (setf changed t)))
             (:think
              (destructuring-bind (_ seq chunk) msg
                (declare (ignore _))
@@ -1301,6 +1511,13 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 ;;; 7. App Construction & Keyboard Shortcuts
 ;;; ---------------------------------------------------------------------------
 
+;; Keep Load and Refresh reachable even for long repository-qualified IDs.
+(defclass llm-model-button (ui-cycle-button) ())
+
+(defmethod ui-measure ((button llm-model-button) width height)
+  (multiple-value-bind (w h) (call-next-method)
+    (values (min w (max 100 (floor width 3))) h)))
+
 (defun %endpoint-cycle-options (endpoints)
   (mapcar (lambda (ep) (cons (endpoint-id ep) (endpoint-name ep))) endpoints))
 
@@ -1308,22 +1525,16 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
   (mapcar (lambda (p) (cons (preset-name p) (preset-name p))) (list-llm-presets)))
 
 (defmethod initialize-instance :after ((app llm-chat-app) &key)
-  (unless (llm-app-endpoints app)
-    (setf (llm-app-endpoints app)
-          (or *initial-llm-endpoints* *llm-endpoints*
-              (if (or *initial-llm-backend* *llm-backend*)
-                  (cons (backend-endpoint (or *initial-llm-backend* *llm-backend*))
-                        *default-llm-endpoints*)
-                  *default-llm-endpoints*))))
-  (unless (llm-app-endpoint app)
-    (setf (llm-app-endpoint app)
-          (or (and (or *initial-llm-backend* *llm-backend*)
-                   (backend-endpoint (or *initial-llm-backend* *llm-backend*)))
-              (first (llm-app-endpoints app)))))
-  (unless (llm-app-backend app)
-    (setf (llm-app-backend app)
-          (or *initial-llm-backend* *llm-backend*
-              (make-backend-for-endpoint (llm-app-endpoint app)))))
+  (let* ((backend (or (llm-app-backend app) *initial-llm-backend* *llm-backend*))
+         (ep (or (llm-app-endpoint app) (and backend (backend-endpoint backend)))))
+    (unless (llm-app-endpoints app)
+      (setf (llm-app-endpoints app)
+            (or *initial-llm-endpoints* *llm-endpoints*
+                (if ep (adjoin ep *default-llm-endpoints*) *default-llm-endpoints*))))
+    (setf (llm-app-endpoint app) (or ep (first (llm-app-endpoints app)))
+          (llm-app-backend app) (or backend (make-backend-for-endpoint (llm-app-endpoint app)))))
+  (handler-case (%load-prompt-overrides)
+    (error (e) (warn "LLM Studio: ~A" e)))
   (setf (llm-app-conversations app) (list-saved-conversations))
   (let* ((ep (llm-app-endpoint app))
          (endpoint-btn (make-instance 'ui-cycle-button
@@ -1335,16 +1546,18 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                          :on-change (lambda (btn val)
                                       (declare (ignore btn))
                                       (llm-app-select-endpoint app val))))
-         (model-btn (make-instance 'ui-cycle-button
+         (model-btn (make-instance 'llm-model-button
                       :id :llm-model-btn
                       :prefix "Model: "
-                      :options (list (cons (or (endpoint-default-model ep) "default")
-                                           (or (endpoint-default-model ep) "default")))
+                      :options nil
                       :value (or (endpoint-default-model ep) "default")
                       :hint "Cycle model on active endpoint"
                       :on-change (lambda (btn val)
                                    (declare (ignore btn))
                                    (llm-app-select-model app val))))
+         (load-btn (ui-btn "Load" (lambda () (llm-app-load-model app))
+                           :id :llm-load-btn :visible-p nil :enabled-p nil
+                           :hint "Preload the selected model without sending a message"))
          (preset-btn (make-instance 'ui-cycle-button
                        :id :llm-preset-btn
                        :prefix "Preset: "
@@ -1357,7 +1570,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
          (tel-led (make-instance 'ui-status-led :id :llm-tel-led :state :warn))
          (tel-lbl (make-instance 'ui-label
                     :id :llm-tel-lbl :font :mono-small :color-role :well
-                    :text "Probing..." :weight 1))
+                    :text "Probing..." :shrink-p t :weight 1))
          (tel-strip (make-instance 'ui-readout-strip :padding 3 :gap 5 :min-w 190 :weight 1
                       :children (list tel-led tel-lbl)))
          (refresh-btn (make-instance 'ui-button
@@ -1368,8 +1581,11 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                     :id :llm-new-btn :text "New Chat" :primary t
                     :hint "Start a new conversation [Ctrl+N]"
                     :on-click (lambda () (llm-app-new-chat app))))
+         (sidebar-btn (ui-btn "Sidebar" (lambda () (llm-app-toggle-sidebar app))
+                              :id :llm-sidebar-btn :hint "Show or hide conversations [Ctrl+Shift+B]"
+                              :active-fn (lambda () (not (split-collapsed-p (%llm-split app))))))
          (header-strip (make-instance 'ui-hstack :raised-p t :gap 5 :padding 4
-                         :children (list endpoint-btn model-btn preset-btn tel-strip refresh-btn new-btn)))
+                         :children (list sidebar-btn new-btn endpoint-btn model-btn load-btn refresh-btn tel-strip)))
          ;; Left sidebar: Conversations + Attachments
          (search-in (make-instance 'ui-text-input
                       :id :llm-conv-search :min-w 140 :value ""
@@ -1412,11 +1628,33 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                       attach-box)))
          ;; Right main pane: Chat title bar + transcript + eval strip + composer
          (chat-title (make-instance 'ui-label :id :llm-chat-title :font :ui-bold :color-role :well
-                       :text "New Chat" :weight 1))
-         (chat-sub (make-instance 'ui-label :id :llm-chat-sub :font :mono-small :color-role :num :text ""))
+                       :text "New Chat" :shrink-p t :weight 1))
+         (chat-sub (make-instance 'ui-wrapped-label :id :llm-chat-sub :font :mono-small :color-role :num :text ""))
+         (prompt-input (make-instance 'llm-composer
+                         :id :llm-prompt-input :min-h 56
+                         :placeholder "Empty prompt sends no system message"
+                         :action (lambda (input) (ui-text-insert input (string #\Newline)))))
+         (prompt-panel
+           (ui-col :id :llm-prompt-panel :raised-p t :visible-p nil
+             (ui-row :padding 0
+               (ui-lbl "System prompt" :font :ui-bold :weight 1 :shrink-p t)
+               (ui-btn "Reset" (lambda ()
+                                 (%show-prompt-text
+                                  app (preset-registered-prompt
+                                       (find-llm-preset (llm-app-preset-name app)))))
+                       :id :llm-prompt-reset :hint "Restore the original text for review before saving")
+               (ui-btn "Cancel" (lambda () (%close-prompt-editor app))
+                       :id :llm-prompt-cancel :hint "Discard changes [Esc]")
+               (ui-btn "Save preset" (lambda () (%save-prompt-editor app))
+                       :id :llm-prompt-save :primary t
+                       :hint "Update this chat and future chats with the selected preset [Ctrl+Enter]"))
+             prompt-input))
          (chat-hdr (make-instance 'ui-vstack :well-p t :gap 2 :padding 5
                      :children (list (make-instance 'ui-hstack :gap 6 :padding 0
-                                       :children (list chat-title
+                                       :children (list chat-title preset-btn
+                                                       (ui-btn "Prompt..." (lambda () (%open-prompt-editor app))
+                                                               :id :llm-prompt-btn
+                                                               :hint "View and edit this preset's system prompt")
                                                        (make-instance 'ui-button
                                                          :id :llm-btn-inspect :text "Inspect"
                                                          :hint "Inspect LLM-CONVERSATION presentation"
@@ -1434,7 +1672,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
          (eval-strip (make-instance 'ui-readout-strip :padding 3 :gap 4
                        :children (list eval-lbl)))
          (status-lbl (make-instance 'ui-label :id :llm-status-lbl :font :mono-small :color-role :well
-                       :text "Ready" :weight 1))
+                       :text "Ready" :shrink-p t :weight 1))
          (splice-bar (make-instance 'ui-hstack :gap 4 :padding 0
                        :children (list (make-instance 'ui-button
                                          :id :llm-btn-buf :text "+ Buffer"
@@ -1454,9 +1692,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                                          :on-click (lambda () (llm-app-send-to-agent app)))
                                        (make-instance 'ui-readout-strip :padding 2 :gap 4 :weight 1
                                          :children (list status-lbl)))))
-         (composer (make-instance 'generix.side2-ui:chat-composer-input
+         (composer (make-instance 'llm-composer
                      :id :llm-composer :weight 1 :min-h 42
-                     :placeholder "Message local LLM… (Enter / Ctrl+Enter send · Shift+Enter newline · Esc stop)"
+                     :placeholder "Message…  Enter to send · Shift+Enter for a new line"
                      :action (lambda (inp)
                                (declare (ignore inp))
                                (llm-app-send-prompt app))))
@@ -1473,15 +1711,19 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
          (composer-dock (make-instance 'ui-vstack :raised-p t :gap 4 :padding 5
                           :children (list splice-bar composer-row)))
          (right-pane (make-instance 'ui-vstack :gap 4 :padding 4 :min-w 460
-                       :children (list chat-hdr transcript-scroll eval-strip composer-dock)))
+                       :children (list chat-hdr prompt-panel transcript-scroll eval-strip composer-dock)))
          (split (make-instance 'ui-split-pane :orientation :horizontal
+                  :id :llm-split :collapse-side :first :hide-sash-when-collapsed-p t
                   :ratio 0.25f0 :preserve-ratio-p t :weight 1
                   :children (list left-pane right-pane)))
          (root-stack (make-instance 'ui-vstack :gap 4 :padding 4
                        :children (list header-strip (%llm-confirmation app) split))))
     (setf (%llm-endpoint-btn app) endpoint-btn
           (%llm-model-btn app) model-btn
+          (%llm-load-btn app) load-btn
           (%llm-preset-btn app) preset-btn
+          (%llm-prompt-panel app) prompt-panel
+          (%llm-prompt-input app) prompt-input
           (%llm-telemetry-led app) tel-led
           (%llm-telemetry-lbl app) tel-lbl
           (%llm-search-input app) search-in
@@ -1495,6 +1737,7 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
           (%llm-eval-lbl app) eval-lbl
           (%llm-status-lbl app) status-lbl
           (%llm-composer app) composer
+          (%llm-split app) split
           (%llm-send-btn app) send-btn
           (%llm-stop-btn app) stop-btn)
     (ui-attach (ui-app-root app) root-stack)
@@ -1513,14 +1756,19 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
         ((and (= ks #xff1b) (zerop (logand mods #x4c)) (ui-visible-p (%llm-confirmation app)))
          (banner-close (%llm-confirmation app))
          (return-from win:app-handle-key t))
+        ((and (= ks #xff1b) (zerop (logand mods #x4c)) (ui-visible-p (%llm-prompt-panel app)))
+         (%close-prompt-editor app)
+         (return-from win:app-handle-key t))
         ;; Escape cancels active stream
         ((and (= ks #xff1b) (zerop (logand mods #x4c)))
          (when (llm-app-streaming-p app)
            (llm-app-cancel-stream app)
            (return-from win:app-handle-key t)))
-        ;; Ctrl+Enter sends prompt from anywhere in window
+        ;; Never send the chat draft while accepting an edit.
         ((and ctrl (member ks '(#xff0d #xff8d)))
-         (llm-app-send-prompt app)
+         (if (ui-visible-p (%llm-prompt-panel app))
+             (%save-prompt-editor app)
+             (llm-app-send-prompt app))
          (return-from win:app-handle-key t))
         ;; Ctrl+N -> New Chat
         ((and ctrl (member ks '(#x6e #x4e)))
@@ -1530,6 +1778,9 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
         ;; Ctrl+R -> Refresh models & telemetry
         ((and ctrl (member ks '(#x72 #x52)))
          (llm-app-refresh app)
+         (return-from win:app-handle-key t))
+        ((and ctrl (logbitp 0 mods) (member ks '(#x62 #x42)))
+         (llm-app-toggle-sidebar app)
          (return-from win:app-handle-key t))
         ;; Ctrl+B -> Attach active Workbench buffer
         ((and ctrl (member ks '(#x62 #x42)))

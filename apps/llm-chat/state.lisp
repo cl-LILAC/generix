@@ -146,6 +146,41 @@ Defaults to ~/.local/share/generix/chats/.")
                 (*package* (find-package '#:generix.llm-chat)))
             (read in nil nil)))))))
 
+;;; Store only named prompt overrides. DEFCHAT-PRESET remains the authority for
+;;; sampling parameters, descriptions, order and the Reset text.
+(defun %prompt-overrides-path ()
+  (merge-pathnames "presets.sexp" (resolve-llm-chats-directory)))
+
+(defun %read-prompt-overrides ()
+  (let* ((path (%prompt-overrides-path))
+         (form (%safe-read-sexp path)))
+    (when (probe-file path)
+      (unless (ignore-errors
+                (and (list-length form) (eql 1 (getf form :version))
+                     (list-length (getf form :prompts))
+                     (every (lambda (entry)
+                              (and (consp entry) (stringp (car entry)) (stringp (cdr entry))))
+                            (getf form :prompts))))
+        (error "Cannot read presets.sexp. Check the file before saving."))
+      (getf form :prompts))))
+
+(defun %load-prompt-overrides ()
+  (let ((entries (%read-prompt-overrides)))
+    (dolist (preset *llm-presets*)
+      (setf (preset-system-prompt preset)
+            (or (cdr (assoc (preset-name preset) entries :test #'string-equal))
+                (preset-registered-prompt preset))))))
+
+(defun %save-prompt-override (preset text)
+  ;; Merge with disk on every edit, retaining overrides for temporarily absent
+  ;; REPL-defined presets. Never publish an edit before the atomic rename.
+  (let* ((name (preset-name preset))
+         (entries (remove name (%read-prompt-overrides) :key #'car :test #'string-equal)))
+    (unless (string= text (preset-registered-prompt preset))
+      (push (cons name text) entries))
+    (%atomic-write-sexp (%prompt-overrides-path) (list :version 1 :prompts entries))
+    (setf (preset-system-prompt preset) text)))
+
 (defun %message-to-plist (m)
   (list :id (message-id m)
         :role (message-role m)
@@ -240,6 +275,18 @@ Defaults to ~/.local/share/generix/chats/.")
        :updated-ut (getf form :updated-ut)
        :parent-id (getf form :parent-id)
        :messages (remove nil (mapcar #'%plist-to-message (getf form :messages)))))))
+
+(defun %apply-conversation-preset (conv preset)
+  "Update an existing disk snapshot without committing a draft or stopped turn."
+  (let ((name (preset-name preset))
+        (text (preset-system-prompt preset))
+        (saved (load-conversation (conversation-id conv))))
+    (when saved
+      (setf (conversation-preset-name saved) name
+            (conversation-system-prompt saved) text)
+      (save-conversation saved))
+    (setf (conversation-preset-name conv) name
+          (conversation-system-prompt conv) text)))
 
 (defun list-saved-conversations (&optional (dir (resolve-llm-chats-directory)))
   "Return loaded LLM-CONVERSATION objects sorted newest-first."

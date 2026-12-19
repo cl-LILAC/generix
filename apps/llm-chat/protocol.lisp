@@ -34,7 +34,7 @@
    #:*llm-presets* #:defchat-preset #:find-llm-preset #:list-llm-presets
    ;; Backend protocol & implementations
    #:llm-backend-protocol
-   #:llm-list-models #:llm-probe-telemetry #:llm-stream-chat
+   #:llm-list-models #:llm-load-model #:llm-probe-telemetry #:llm-stream-chat
    #:openai-compat-llm-backend #:ollama-llm-backend #:mock-llm-backend
    #:backend-endpoint #:make-backend-for-endpoint
    #:*llm-backend* #:*llm-endpoints*
@@ -62,8 +62,8 @@
    #:llm-app-models #:llm-app-model #:llm-app-preset-name
    #:llm-app-telemetry #:llm-app-conversations #:llm-app-conversation
    #:llm-app-pending-attachments #:llm-app-streaming-p #:llm-app-last-eval-result
-   #:llm-app-select-endpoint #:llm-app-select-model #:llm-app-select-preset
-   #:llm-app-refresh #:llm-app-new-chat #:llm-app-select-conversation
+   #:llm-app-select-endpoint #:llm-app-select-model #:llm-app-load-model #:llm-app-select-preset
+   #:llm-app-toggle-sidebar #:llm-app-refresh #:llm-app-new-chat #:llm-app-select-conversation
    #:llm-app-delete-conversation #:llm-app-fork-conversation
    #:llm-app-send-prompt #:llm-app-cancel-stream
    #:llm-app-attach-buffer #:llm-app-attach-file #:llm-app-attach-screenshot
@@ -226,6 +226,7 @@ attachments, parsed fenced code blocks, and streaming throughput telemetry."))
 (defstruct (llm-preset (:conc-name preset-))
   (name "Default Assistant" :type string)
   (system-prompt "" :type string)
+  (registered-prompt "" :type string)
   (temperature 0.7f0 :type real)
   (max-tokens 2048 :type integer)
   (description "" :type string))
@@ -237,6 +238,7 @@ attachments, parsed fenced code blocks, and streaming throughput telemetry."))
   "Define or replace a named chat preset in *LLM-PRESETS* and return it."
   (let* ((preset (make-llm-preset :name name
                                   :system-prompt system-prompt
+                                  :registered-prompt system-prompt
                                   :temperature (float temperature 1.0f0)
                                   :max-tokens max-tokens
                                   :description description))
@@ -454,8 +456,10 @@ attachments, parsed fenced code blocks, and streaming throughput telemetry."))
   "Unified protocol for OpenAI-compatible (Avalon/llama.cpp, Open WebUI), Ollama, and Mock LLM backends."
   (:generic llm-list-models (backend)
    "Return a list of model identifier strings available on BACKEND.")
+  (:generic llm-load-model (backend model)
+   "Request an explicit preload of MODEL. Signal an error if unsupported or rejected.")
   (:generic llm-probe-telemetry (backend)
-   "Return a telemetry plist (:online-p :loaded-models :vram-mb :ctx-size :busy-p :status-text).")
+   "Return telemetry including :ONLINE-P, :LOADED-MODELS, :LOAD-MODE and :STATUS-TEXT.")
   (:generic llm-stream-chat (backend messages &key model system-prompt temperature max-tokens
                                                    on-token on-thinking on-done on-error cancel-fn)
    "Stream a chat completion from BACKEND, calling ON-TOKEN / ON-THINKING incrementally,
