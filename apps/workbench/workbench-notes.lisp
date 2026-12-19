@@ -196,6 +196,8 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
    (inbox :initform nil :accessor note-inbox)
    (worker :initform nil :accessor note-worker)
    (listing :initform nil :accessor notes-listing-p)
+   ;; The explicit Reload follows one list job and then its fresh read.
+   (reload-job :initform nil :accessor notes-reload-job)
    (offline :initform nil :accessor notes-offline-p)
    (drafts :initform 0 :accessor draft-count)
    (shown-kind :initform nil :accessor shown-kind)
@@ -328,6 +330,12 @@ SilverBullet space lays them out. Symbolic links and hidden folders are skipped.
 (defun entry-dirty-p (entry)
   (let ((buffer (entry-buffer entry)))
     (and buffer (/= (ed:buffer-revision buffer) (entry-synced entry)))))
+
+(defun entry-has-local-work-p (entry)
+  "Protect unsent edits, including a journal that could replay on restart."
+  (or (entry-dirty-p entry) (entry-sending entry) (entry-conflict-p entry)
+      (entry-journal entry)
+      (and (entry-buffer entry) (ed:buffer-modified-p (entry-buffer entry)))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(register-note-source unregister-note-source list-note-sources)))
@@ -589,7 +597,7 @@ the folder tree, or the flat list of matches while a filter is typed."
           (conflict (values :conflict 0))
           ((plusp queued) (values :queued queued))
           (due (values :edited (max 0 (ceiling (- due (or now (funcall *notes-clock-fn*))) 1000))))
-          ((notes-listing-p state) (values :reading 0))
+          ((or (notes-listing-p state) (notes-reload-job state)) (values :reading 0))
           ((notes-offline-p state) (values :offline 0))
           (t (values :synced 0)))))
 
@@ -780,10 +788,20 @@ the folder tree, or the flat list of matches while a filter is typed."
 
 (defun refresh-notes (app)
   (let ((state (notes-model app)))
-    (unless (notes-listing-p state)
+    (unless (or (notes-listing-p state) (notes-reload-job state))
       (setf (notes-listing-p state) t)
       (enqueue-note-job app :list nil))
     (update-note-status app)))
+
+(defmethod reload-notes ((app workbench-app))
+  "Refresh Switchyard without publishing. Capture the displayed note at click time."
+  (unless (notes-model app) (return-from reload-notes (open-notes app)))
+  (let ((state (notes-model app)))
+    (unless (notes-reload-job state)
+      (setf (notes-reload-job state)
+            (enqueue-note-job app :list nil :entry (current-note-entry app)))
+      (status app "Reloading from Switchyard…")
+      (update-note-status app))))
 
 (defmethod sync-notes-now ((app workbench-app))
   (unless (notes-model app) (open-notes app))
@@ -963,7 +981,7 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
         (status app "Review or reload the server copy."))
       (journal-entry app entry))))
 
-(defun reconcile-notes (app state pages)
+(defun reconcile-notes (app state pages &optional reload-entry)
   "Fold a fresh listing into the cache, keeping each note's page object and local edits."
   (let ((listed nil))
     (setf (remote-pages state)
@@ -978,7 +996,7 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
                               (unless (eq page fresh)
                                 (setf (page-revision page) (page-revision fresh)
                                       (page-description page) (page-description fresh))
-                                (unless (entry-dirty-p entry) (setf (page-title page) (page-title fresh))))
+                                (unless (entry-has-local-work-p entry) (setf (page-title page) (page-title fresh))))
                               page)
                             fresh)))
     ;; A note deleted on Switchyard leaves the cache unless a buffer holds it.
@@ -993,16 +1011,27 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
       (let* ((page (entry-page entry))
              (latest (page-revision page)))
         (check-note-revision app entry latest)
-        (when (and (not (entry-dirty-p entry)) (not (entry-sending entry)))
+        ;; Never install cached text (even briefly) in the explicit Reload target.
+        (unless (or (eq entry reload-entry) (entry-has-local-work-p entry))
           (when (and latest (or (null (entry-content entry)) (not (equal latest (entry-revision entry)))))
             (multiple-value-bind (cached-text cached-rev) (read-cached-note (page-id page) latest)
-              (when cached-text
-                (accept-note-content app entry cached-text cached-rev))))
+              (cond (cached-text (accept-note-content app entry cached-text cached-rev))
+                    ;; Don't serve a previous revision on the next click.
+                    ((null (entry-buffer entry)) (setf (entry-content entry) nil)))))
           (when (and (entry-buffer entry)
                      (or (null (entry-content entry))
                          (and latest (not (equal latest (entry-revision entry))))))
             (fetch-entry app entry)))))
     (trim-note-content-cache state)))
+
+(defun reload-listed-note (app state entry)
+  (cond ((null entry) (status app "Switchyard list refreshed"))
+        ((null (page-id (entry-page entry))) (status app "Kept local draft. List refreshed."))
+        ((entry-has-local-work-p entry) (status app "Kept local edits. List refreshed."))
+        ((not (member (entry-page entry) (remote-pages state)))
+         (status app "Note missing on Switchyard. Kept local copy."))
+        ((entry-fetching-p entry) (status app "Already reading this note."))
+        (t (setf (notes-reload-job state) (fetch-entry app entry :urgent t)))))
 
 (defun accept-note-content (app entry text revision &key reload-buffer-revision)
   (let ((buffer (entry-buffer entry))
@@ -1015,7 +1044,7 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
              (return-from accept-note-content nil))
            ;; Never report a clean reload if the draft would replay at startup.
            (unless (retire-journal app entry) (return-from accept-note-content nil)))
-          ((or (entry-dirty-p entry) (entry-sending entry))
+          ((entry-has-local-work-p entry)
            (check-note-revision app entry revision)
            (setf (entry-wanted-p entry) nil)
            (return-from accept-note-content nil)))
@@ -1030,6 +1059,10 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
            (setf (ed:buffer-modified-p buffer) nil
                  (entry-seen entry) (ed:buffer-revision buffer)
                  (entry-synced entry) (ed:buffer-revision buffer))
+           (unless (equal (ed:buffer-name buffer) (page-title (entry-page entry)))
+             (setf (ed:buffer-name buffer) (page-title (entry-page entry)))
+             (refresh-note-buffer-label app buffer)
+             (when (eq entry (current-note-entry app)) (note-shown app buffer)))
            (when reload-buffer-revision
              (setf (entry-conflict-p entry) nil (entry-reviewed-revision entry) nil
                    (entry-first-dirty-ms entry) nil (entry-last-edit-ms entry) nil
@@ -1041,7 +1074,8 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
           ((and (entry-wanted-p entry) (eq :notes (workbench-mode app)))
            (open-entry app entry)))
     (setf (entry-wanted-p entry) nil)
-    (trim-note-content-cache state entry)))
+    (trim-note-content-cache state entry)
+    t))
 
 (defun conflict-message-p (text)
   (some (lambda (word) (search word text :test #'char-equal)) '("modified elsewhere" "conflict" "revision" "stale")))
@@ -1085,21 +1119,31 @@ An interrupted create, which has no ID to compare, needs an explicit retry."
 
 (defun finish-note-job (app state job reply)
   (destructuring-bind (outcome value &optional revision) reply
-    (let ((entry (note-job-entry job)) (ok (eq outcome :ok)))
+    (let ((entry (note-job-entry job)) (ok (eq outcome :ok))
+          (reload (eq job (notes-reload-job state))))
+      (when reload (setf (notes-reload-job state) nil))
       (ecase (note-job-operation job)
         (:list
-         (setf (notes-listing-p state) nil (notes-offline-p state) (not ok))
-         (if ok
-             (progn (reconcile-notes app state value) (update-note-rows app))
-             (note-problem app value)))
+         (setf (notes-listing-p state) nil)
+         ;; A Reload queued behind an older listing supersedes its results.
+         (unless (notes-reload-job state)
+           (setf (notes-offline-p state) (not ok))
+           (if ok
+               (progn (reconcile-notes app state value entry)
+                      (update-note-rows app)
+                      (when reload (reload-listed-note app state entry)))
+               (note-problem app value))))
         (:read
          (setf (entry-fetching-p entry) nil)
          (cond (ok (setf (notes-offline-p state) nil)
-                   (if (shiftf (entry-reviewing-p entry) nil)
-                       (show-note-review app entry value revision)
-                       (accept-note-content app entry value revision
-                                            :reload-buffer-revision
-                                            (shiftf (entry-reload-buffer-revision entry) nil))))
+                   (cond (reload
+                          (status app (if (accept-note-content app entry value revision)
+                                          "Reloaded from Switchyard" "Note changed. Kept local edits.")))
+                         ((shiftf (entry-reviewing-p entry) nil)
+                          (show-note-review app entry value revision))
+                         (t (accept-note-content app entry value revision
+                                                 :reload-buffer-revision
+                                                 (shiftf (entry-reload-buffer-revision entry) nil)))))
                (t
                 (setf (entry-reviewing-p entry) nil (entry-reload-buffer-revision entry) nil)
                 ;; Do not spend a timeout on every other note that was queued to be read ahead.
