@@ -1110,11 +1110,17 @@ title/artist, and transport buttons. Allocates 0 B on heap."
             (let ((eng (fp::widget-engine ctx))
                   (litho-p (litho-theme-p theme)))
               (when eng
-                (canvas-draw-text canvas (symbol-name (generix.tier1:engine-layout-mode eng))
+                (canvas-draw-text canvas (symbol-name (generix.tier1:engine-output-layout-mode
+                                                       eng (fp::strip-output-id eng)))
                                   (+ x 4) (if litho-p (+ y (max 1 (floor (- h 11) 2))) (+ y 2))
                                   (theme-chrome-accent-fg theme) :font :mono-small))))
-  :click (lambda (widget x y button ctx) (declare (ignore widget x y ctx))
-           (when (= button 272) (invoke-command 'switch-layout-mode :cycle) t)))
+  :click (lambda (widget x y button ctx) (declare (ignore widget x y))
+           (when (= button 272)
+             (let ((session (fp::panel-session ctx)))
+               (if session
+                   (generix.session::switch-output-layout session (fp::strip-output-id (fp::widget-engine ctx)) :cycle)
+                   (invoke-command 'switch-layout-mode :cycle)))
+             t)))
 (define-bar-widget :status-probe :zones :top-strip :width 84 :label "Inspection mode"
   :render (lambda (widget canvas x y w h theme ctx)
             (declare (ignore widget))
@@ -1178,7 +1184,7 @@ title/artist, and transport buttons. Allocates 0 B on heap."
                (funcall fp::*record-box* ax y arrow h item 'presentation-object "Open drawer"
                         (lambda (hud engine) (declare (ignore hud engine))
                           (fp:front-panel-toggle-drawer ctx item
-                            (+ x (round (aref (generix.tier1:engine-top-bar-rect (fp::widget-engine ctx)) 0))))))))))
+                            (+ x (round (aref (fp::strip-rect (fp::widget-engine ctx)) 0))))))))))
         (t (fp:instrument-render item c x y w h (fp::widget-engine ctx) ctx theme))))
 
 (defun top-bar-widgets-width (context)
@@ -1230,12 +1236,12 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
   (let* ((engine (fp::widget-engine context))
          (w (min (top-bar-widgets-width context) width (- (canvas-width canvas) x)))
          (h (min height (- (canvas-height canvas) y)))
-         (cache (fp::top-cache context)))
+         (cache (fp::strip-cache context)))
     (unless (and (not (minusp x)) (not (minusp y)) (plusp w) (plusp h))
       (when engine (fp::prepare-bar context engine :top-strip))
-      (setf (fp::top-cache context) nil (fp::top-widget-boxes context) nil)
+      (setf (fp::strip-cache context) nil (fp::strip-boxes context) nil)
       (return-from render-top-bar-widgets 0))
-    (if (fp::bar-image-valid-p cache engine x y w h)
+    (if (fp::bar-image-valid-p cache engine x y w h canvas)
         (fp::transfer-bar-image cache canvas x y nil)
         (let ((boxes nil) (theme (active-theme)))
           (when engine (fp::prepare-bar context engine :top-strip))
@@ -1248,8 +1254,8 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
                                   (theme-surface-0 theme)
                                   (bevel-ramp-base (theme-chrome-ramp theme))))
             (paint-items :top-strip canvas x y w h theme context))
-          (setf (fp::top-widget-boxes context) boxes
-                (fp::top-cache context) (fp::save-bar-image cache canvas engine x y w h x y))))
+          (setf (fp::strip-boxes context) boxes
+                (fp::strip-cache context) (fp::save-bar-image cache canvas engine x y w h x y))))
     w))
 
 (defun invalidate-panel (ctx)
@@ -1273,9 +1279,9 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
 
 (defun top-bar-widgets-handle-click (context x y button)
   "Dispatch a button press at strip canvas-local X,Y. Returns true if consumed."
-  (or (dispatch-box (fp::%box-hit-test (fp::top-widget-boxes context) x y) context x y button)
+  (or (dispatch-box (fp::%box-hit-test (fp::strip-boxes context) x y) context x y button)
       (loop for mount in (fp::panel-mounts context)
-            when (and (eq (fp::mount-surface mount) :top-strip) (fp::mount-visible-p mount))
+            when (and (fp::same-bar-p mount :top-strip) (fp::mount-visible-p mount))
               do (let* ((root (fp::mount-root mount))
                         (lx (- (floor x) (- (generix.ui:ui-draw-x root root) (generix.ui:ui-x root))))
                         (ly (- (floor y) (- (generix.ui:ui-draw-y root root) (generix.ui:ui-y root))))
@@ -1287,7 +1293,8 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
                      (return t))))))
 
 (defun widget-input (ctx kind sx sy button state dy)
-  (let* ((eng (fp::widget-engine ctx)) (rect (generix.tier1:engine-top-bar-rect eng))
+  (let* ((eng (fp::widget-engine ctx)) (fp::*extra-strip* (fp::extra-strip-at ctx sx sy))
+         (rect (fp::strip-rect eng))
          (tx (- sx (aref rect 0))) (ty (- sy (aref rect 1)))
          (top (fp::top-protocol-box ctx sx sy))
          (box (or top (when (fp::panel-interactive-p ctx)

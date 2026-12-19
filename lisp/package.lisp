@@ -1298,6 +1298,7 @@
            #:review-world-definition #:record-world-definition #:open-world-journal))
 
 (defpackage #:generix.session
+  (:local-nicknames (#:fp #:generix.front-panel))
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
         #:generix.overlay #:generix.windows #:generix.apps

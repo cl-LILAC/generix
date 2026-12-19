@@ -1971,6 +1971,10 @@ presentation pills into scrollback."
   (declare (ignore new-val))
   (%sync-chrome-mode session))
 
+(define-session-setting-handler :top-bar-outputs (session new-val)
+  (declare (ignore new-val))
+  (%sync-chrome-mode session))
+
 (define-session-setting-handler :ui-chrome-finish (session new-val)
   (declare (ignore new-val))
   (%mark-all-native-dirty session))
@@ -2440,6 +2444,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
     (free-desktop-menu-canvas session)
+    (when (session-front-panel session) (%resize-extra-strips session nil))
     (detach-session-bars session)
     (setf (session-running-p session) nil)
     ;; Wake any REPL thread blocked on the main-loop eval mailbox

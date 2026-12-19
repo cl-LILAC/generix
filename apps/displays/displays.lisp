@@ -900,16 +900,22 @@ confirmation: it was kept before. An unknown set is adopted as reported."
 (defvar *display-probe-fn* 'probe-session-outputs
   "Function of no arguments returning the connected outputs, or NIL when unknown.")
 
+(declaim (ftype function sync-arranger-window-layout))
+
 (defun sync-live-window-layouts (manager layout)
   ;; A shortcut can change a pinned layout in between display polls, including
   ;; during a confirmation. Snapshot exactly what is on screen for Keep/Revert.
   (let ((engine (manager-backend manager)))
-    (when (and engine (eq *display-apply-fn* 'apply-session-layout)
+    (when (and engine layout (eq *display-apply-fn* 'apply-session-layout)
                (eq *display-probe-fn* 'probe-session-outputs))
       (dolist (output (profile-outputs layout))
-        (when (output-id output)
-          (setf (output-window-layout output)
-                (or (generix.tier1:engine-output-layout-override engine (output-id output)) :activity))))))
+        (let* ((id (output-id output))
+               (mode (and id (or (generix.tier1:engine-output-layout-override engine id) :activity)))
+               (old (output-window-layout output)))
+          (when (and mode (not (eq old mode)))
+            (setf (output-window-layout output) mode)
+            (when (eq layout (manager-layout manager))
+              (sync-arranger-window-layout manager id old mode)))))))
   layout)
 
 (defun refresh-displays (&key (manager *display-manager*) force)
@@ -918,7 +924,8 @@ confirmation: it was kept before. An unknown set is adopted as reported."
     (let ((eng (generix.session:session-engine generix.session:*active-session*)))
       (unless (eq eng (manager-backend manager)) (setf force t))
       (setf (manager-backend manager) eng
-            (manager-generation manager) (generix.tier1::engine-output-generation eng))))
+            (manager-generation manager) (generix.tier1::engine-output-generation eng))
+      (unless force (sync-live-window-layouts manager (manager-layout manager)))))
   (let ((probed (funcall *display-probe-fn*)))
     (cond ((and probed
                (or force (null (manager-layout manager))
@@ -1061,9 +1068,9 @@ Return NIL when nothing is pending, the milliseconds left while waiting, or
       (let* ((eng (generix.session:session-engine s))
              (generation (generix.tier1::engine-output-generation eng))
              (changed-session (not (eq eng (manager-backend manager)))))
-        (when (or changed-session (/= generation (manager-generation manager)))
-          (setf (manager-backend manager) eng (manager-generation manager) generation)
-          (refresh-displays :manager manager :force changed-session)))))
+        (if (or changed-session (/= generation (manager-generation manager)))
+            (refresh-displays :manager manager :force changed-session)
+            (sync-live-window-layouts manager (manager-layout manager))))))
   (when (eq (manager-state *display-manager*) :pending-confirm)
     (handler-case (tick-display-confirm (funcall *display-clock-fn*))
       (display-apply-error (e) (format *error-output* "~&Display rollback failed: ~A~%" e)))))
@@ -1382,6 +1389,16 @@ drawn touching."
       t)))
 
 ;;; Edits to the draft
+
+(defun sync-arranger-window-layout (manager id old mode)
+  ;; A shortcut updates the running layout. Bring along an untouched control
+  ;; without throwing away an open draft or cancelling an in-progress drag.
+  (dolist (app *arranger-windows*)
+    (when (eq manager (arranger-manager app))
+      (let ((draft (find id (arranger-draft app) :key #'output-id)))
+        (when (and draft (eq old (output-window-layout draft)))
+          (setf (output-window-layout draft) mode))
+        (sync-arranger app)))))
 
 (defun reset-draft (app &key restore)
   (let* ((live (manager-layout (arranger-manager app)))

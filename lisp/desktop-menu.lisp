@@ -584,7 +584,7 @@ Returns true when there was something to run."
            :children (list (item :layout-bsp "BSP" :shortcut "Super+B"
                                  :command "SWITCH-LAYOUT-MODE" :argument :bsp
                                  :checked (layout-checked-p :bsp))
-                           (item :layout-tabbed "Tabbed" :shortcut "Super+W"
+                           (item :layout-tabbed "Tabbed" :shortcut "Super+M"
                                  :command "SWITCH-LAYOUT-MODE" :argument :tabbed
                                  :checked (layout-checked-p :tabbed))
                            (item :layout-floating "Floating" :shortcut "Super+Shift+F"

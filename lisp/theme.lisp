@@ -1408,6 +1408,9 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :front-panel
   "Pure bottom CDE Front Panel (:front-panel) or Front Panel + slim top status strip.")
 
+(define-setting :top-bar-outputs (member :all :panel) :all
+  "When the top strip is enabled, show it on every display or only above the Front Panel.")
+
 (define-setting :ui-font-mode
   (member :sans :mono)
   :sans

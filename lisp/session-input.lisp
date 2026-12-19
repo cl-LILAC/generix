@@ -527,6 +527,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 (defun backdrop-menu-allowed-p (session x y)
   (let ((eng (session-engine session)))
     (and (not (inside-chrome-rect-p (engine-top-bar-texture eng) (engine-top-bar-rect eng) x y))
+         (not (and (session-front-panel session) (fp::extra-strip-at (session-front-panel session) x y)))
          (not (inside-chrome-rect-p (engine-front-panel-texture eng) (engine-front-panel-rect eng) x y))
          (not (inside-chrome-rect-p (engine-subpanel-texture eng) (engine-subpanel-rect eng) x y))
          (not (loop for e in (engine-list-active-surfaces eng)
@@ -786,6 +787,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
        ;; Initial discovery runs before the session has allocated its chrome.
        (when (session-top-bar-canvas session)
          (%resize-top-bar session a)
+         ;; The first layout pass ran before the new head owned its strip.
+         (engine-reconfigure-surfaces eng)
          (%sync-backdrop session)
          (%sync-front-panel session :force t)
          (when (generix.overview:overview-visible-p (session-overview session))
@@ -1015,7 +1018,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                  (when (and fp (or (member box *top-bar-hit-boxes*) (member box *tab-bar-hit-boxes*)))
                    (front-panel-close-drawers fp))
                  (unless (and fp (member box *top-bar-hit-boxes*)
-                              (let ((r (engine-top-bar-rect eng)))
+                              (let* ((fp::*extra-strip* (fp::extra-strip-at fp a b))
+                                     (r (fp::strip-rect eng)))
                                 (generix.bar-widgets:top-bar-widgets-handle-click
                                  fp (- a (aref r 0)) (- b (aref r 1)) c)))
                    (when (functionp (presentation-box-action-fn box))

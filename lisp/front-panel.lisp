@@ -254,6 +254,13 @@ BeOS / Amiga returns 94."
       (if (%litho-show-wholine-p) 64 40)
       94))
 
+;; The strip above the Front Panel retains its public canvas and cache. Other
+;; outputs need their own backing pixels, local hit boxes and retained UI roots.
+(defstruct extra-strip output-id canvas (texture +hal-handle-null+) cache boxes
+  (rect (make-array 4 :element-type 'single-float :initial-element 0f0)))
+
+(defvar *extra-strip* nil "Dynamically bound while painting or routing input to an additional top strip.")
+
 (defclass front-panel-state ()
   ((widget-engine :initform nil :accessor widget-engine)
    (finish :initform nil :accessor panel-finish)
@@ -265,6 +272,7 @@ BeOS / Amiga returns 94."
    (front-cache :initform nil :accessor front-cache)
    (top-cache :initform nil :accessor top-cache)
    (top-widget-boxes :initform nil :accessor top-widget-boxes)
+   (extra-strips :initform nil :accessor extra-strips)
    (rename-target :initform nil :accessor rename-target)
    (rename-text :initform "" :accessor rename-text)
    (panel-interactive :initform t :accessor panel-interactive-p)
@@ -599,6 +607,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   ((item :initarg :item :reader mounted-item)
    (panel :initarg :panel :reader mount-panel)
    (surface :initarg :surface :reader mount-surface)
+   (strip :initarg :strip :initform nil :reader mount-strip)
    (root :initarg :root :reader mount-root)
    (x :initform 0 :accessor mount-x) (y :initform 0 :accessor mount-y)
    (visible :initform nil :accessor mount-visible-p)
@@ -642,8 +651,39 @@ Redefinition replaces live trees and preserves the user's layout preferences."
   (let ((session (panel-session (mount-panel mount))))
     (when session (generix.ui::host-presentation-action session node action))))
 
+(defun strip-cache (fp)
+  (if *extra-strip* (extra-strip-cache *extra-strip*) (top-cache fp)))
+
+(defun (setf strip-cache) (value fp)
+  (if *extra-strip* (setf (extra-strip-cache *extra-strip*) value) (setf (top-cache fp) value)))
+
+(defun strip-boxes (fp)
+  (if *extra-strip* (extra-strip-boxes *extra-strip*) (top-widget-boxes fp)))
+
+(defun (setf strip-boxes) (value fp)
+  (if *extra-strip* (setf (extra-strip-boxes *extra-strip*) value) (setf (top-widget-boxes fp) value)))
+
+(defun strip-rect (engine)
+  (if *extra-strip* (extra-strip-rect *extra-strip*) (engine-top-bar-rect engine)))
+
+(defun strip-output-id (engine)
+  (cond (*extra-strip* (extra-strip-output-id *extra-strip*))
+        ((engine-panel-output engine) (output-entry-id (engine-panel-output engine)))
+        (t (engine-output-id engine))))
+
+(defun extra-strip-at (fp x y)
+  (dolist (strip (extra-strips fp))
+    (let ((r (extra-strip-rect strip)))
+      (when (and (<= (aref r 0) x) (< x (+ (aref r 0) (aref r 2)))
+                 (<= (aref r 1) y) (< y (+ (aref r 1) (aref r 3))))
+        (return strip)))))
+
+(defun same-bar-p (mount surface)
+  (and (eq surface (mount-surface mount))
+       (or (not (eq surface :top-strip)) (eq (mount-strip mount) *extra-strip*))))
+
 (defun bar-mount-for (fp item surface)
-  (or (find-if (lambda (m) (and (eq item (mounted-item m)) (eq surface (mount-surface m))))
+  (or (find-if (lambda (m) (and (eq item (mounted-item m)) (same-bar-p m surface)))
                (panel-mounts fp))
       (let* ((node (funcall (if (eq surface :drawer) (widget-drawer item) (widget-builder item))))
              (root (progn
@@ -653,7 +693,8 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                        (error "The builder for ~S returned an already mounted widget." (instrument-name item)))
                      (if (typep node 'generix.ui:ui-root) node
                          (make-instance 'generix.ui:ui-root :children (list node)))))
-             (mount (make-instance 'bar-mount :item item :panel fp :surface surface :root root)))
+             (mount (make-instance 'bar-mount :item item :panel fp :surface surface :root root
+                                   :strip (and (eq surface :top-strip) *extra-strip*))))
         (setf (generix.ui::root-window root) mount (generix.ui::root-host root) mount)
         (push mount (panel-mounts fp))
         mount)))
@@ -674,7 +715,7 @@ Redefinition replaces live trees and preserves the user's layout preferences."
     (when (front-panel-open-drawer fp) (setf (engine-subpanel-texture engine) +hal-handle-null+))
     (setf (panel-generation fp) (theme-generation)))
   (dolist (mount (panel-mounts fp))
-    (when (eq surface (mount-surface mount)) (setf (mount-visible-p mount) nil)))
+    (when (same-bar-p mount surface) (setf (mount-visible-p mount) nil)))
   (let ((session generix.session:*active-session*))
     (when (and session (eq fp (generix.session:session-front-panel session))
                (eq engine (generix.session:session-engine session))
@@ -705,11 +746,11 @@ Redefinition replaces live trees and preserves the user's layout preferences."
              (when node (return (values m node))))))
 
 (defun top-protocol-box (fp sx sy)
-  (let ((engine (widget-engine fp)))
+  (let ((engine (widget-engine fp)) (*extra-strip* (extra-strip-at fp sx sy)))
     (when (and engine (plusp (engine-top-bar-texture engine)))
-      (let* ((r (engine-top-bar-rect engine)) (x (- sx (aref r 0))) (y (- sy (aref r 1))))
+      (let* ((r (strip-rect engine)) (x (- sx (aref r 0))) (y (- sy (aref r 1))))
         (when (and (<= 0 x) (< x (aref r 2)) (<= 0 y) (< y (aref r 3)))
-          (%box-hit-test (top-widget-boxes fp) x y))))))
+          (%box-hit-test (strip-boxes fp) x y))))))
 
 (defun widget-hit-box (fp surface sx sy)
   (multiple-value-bind (m node) (bar-pick fp sx sy surface)
@@ -860,6 +901,14 @@ Redefinition replaces live trees and preserves the user's layout preferences."
         (generix.ui::root-window (mount-root m)) nil
         (generix.ui::root-host (mount-root m)) nil))
 
+(defun forget-strip-mounts (fp strip)
+  (setf (panel-mounts fp)
+        (delete-if (lambda (m)
+                     (when (and (eq :top-strip (mount-surface m)) (eq strip (mount-strip m)))
+                       (forget-mount fp m)
+                       t))
+                   (panel-mounts fp))))
+
 (defvar *item-mounted-in-zone-p* nil)
 
 (defun bar-definitions-changed ()
@@ -907,14 +956,14 @@ Redefinition replaces live trees and preserves the user's layout preferences."
                 (canvas-fill-rect canvas 0 (1- ch) cw 1 (theme-hairline theme))))
             (generix.ui:paint-bevel canvas 0 0 cw ch
                                     (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp))))
-      (when (and (top-cache fp) (generix.session::session-top-bar-dirty-p s))
-        (setf (bar-image-revision (top-cache fp)) -1))
+      (when (and (strip-cache fp) (generix.session::session-top-bar-dirty-p s))
+        (setf (bar-image-revision (strip-cache fp)) -1))
       (funcall *compose-top-widgets* canvas fp :engine eng :x 4 :y 2 :width (- end 4) :height h)
       (setf generix.apps:*top-bar-hit-boxes*
-            (mapcar #'generix.canvas::copy-presentation-box (top-widget-boxes fp)))
+            (mapcar #'generix.canvas::copy-presentation-box (strip-boxes fp)))
       ;; Session chrome translates canvas-local mount origins after upload.
       (dolist (m (panel-mounts fp))
-        (when (eq (mount-surface m) :top-strip)
+        (when (same-bar-p m :top-strip)
           (let ((root (mount-root m)))
             (setf (mount-x m) (- (generix.ui:ui-draw-x root root) (generix.ui:ui-x root))
                   (mount-y m) (- (generix.ui:ui-draw-y root root) (generix.ui:ui-y root))))))
@@ -960,8 +1009,11 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 (defmethod backend-upload-texture :before (backend texture-id x y w h sap stride)
   (declare (ignore w h sap stride))
   (let* ((fp (gethash backend *backend-panels*)) (s (and fp (panel-session fp))))
-    (when (and s (zerop x) (zerop y) (= texture-id (generix.session::session-top-bar-tex s)))
-      (paint-top-items (generix.session:session-top-bar-canvas s) fp
+    (when (and s (zerop x) (zerop y)
+               (= texture-id (if *extra-strip* (extra-strip-texture *extra-strip*)
+                                 (generix.session::session-top-bar-tex s))))
+      (paint-top-items (if *extra-strip* (extra-strip-canvas *extra-strip*)
+                           (generix.session:session-top-bar-canvas s)) fp
                        (list-bar-items :bar :top-strip :enabled-only t)))))
 
 (defclass bar-customizer-app (generix.ui:ui-window-app)

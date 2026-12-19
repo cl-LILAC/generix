@@ -407,10 +407,17 @@ The HAL handle includes a generation. Only the display profile persists a choice
   "Return OID's effective layout. FALLBACK is the relevant Activity's layout."
   (or (engine-output-layout-override engine oid) (normalize-layout-mode fallback)))
 
+(defun output-top-rect (engine output)
+  "The status strip's logical rectangle on OUTPUT, or NIL when hidden."
+  (when (plusp (engine-top-bar-texture engine))
+    (if (eq output (engine-panel-output engine))
+        (engine-top-bar-rect engine)
+        (and output (third (assoc (output-entry-id output) (getf (engine-ext engine) :extra-top-quads)))))))
+
 (defun output-work-area (engine output)
   (let* ((primary (or (null output) (= (output-entry-id output) (engine-output-id engine))))
-         (top (if (and (eq output (engine-panel-output engine)) (/= (engine-top-bar-texture engine) +hal-handle-null+))
-                  (truncate (aref (engine-top-bar-rect engine) 3)) 0))
+         (top-rect (output-top-rect engine output))
+         (top (if top-rect (truncate (aref top-rect 3)) 0))
          (panel (if (and (not (getf (engine-ext engine) :front-panel-auto-hide))
                          (eq output (engine-panel-output engine))
                          (/= (engine-front-panel-texture engine) +hal-handle-null+))
@@ -568,7 +575,11 @@ Returns T if at least one quad was emitted."
     (when (/= top-tex +hal-handle-null+)
       (let ((r (engine-top-bar-rect engine)))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops top-tex
-                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))
+      (loop for (nil tex rect) in (getf (engine-ext engine) :extra-top-quads) do
+        (let ((r (the (simple-array single-float (4)) rect)))
+          (frame-buffer-emit-textured-quad fbuf-sap off-ops tex
+                                           (aref r 0) (aref r 1) (aref r 2) (aref r 3))))))
   ;; 2px per-Activity Jewel Hybrid accent strip across the top of each non-fullscreen output (0 B GC).
   (when (and (engine-chrome-jewel-p engine) (/= (engine-jewel-accent-rgba engine) 0))
     (let ((fs-id (engine-fullscreen-surface-id engine))
@@ -1738,7 +1749,8 @@ The handle may be waiting for the HAL's output-added event after a display apply
             (t (push (cons oid new) (getf (engine-ext engine) :output-layouts))))
       (dolist (entry (engine-list-all-active-surfaces engine))
         (when (= oid (surface-entry-output-id entry)) (sync-resident-layout engine entry)))
-      (incf (engine-output-generation engine))
+      ;; Monitor geometry has not changed. Avoid a hotplug reprobe and a
+      ;; full repaint of the cached backdrops on every layout shortcut.
       (engine-reconfigure-surfaces engine))
     new))
 

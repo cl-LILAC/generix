@@ -635,18 +635,9 @@ Strictly 0 B GC when SPEC is NIL (already hidden) or OWNER/SPEC are EQ to the la
          (min-y (+ oy 6))
          (max-y (- (+ oy oh) 6)))
     (declare (type fixnum ox oy ow oh right-edge min-y max-y))
-    ;; Respect Top Strip if visible on this output
-    (when (/= (engine-top-bar-texture engine) +hal-handle-null+)
-      (let* ((tr (engine-top-bar-rect engine))
-             (tx (the fixnum (truncate (aref tr 0))))
-             (ty (the fixnum (truncate (aref tr 1))))
-             (th (the fixnum (truncate (aref tr 3)))))
-        (declare (type (simple-array single-float (4)) tr)
-                 (type fixnum tx ty th))
-        (when (and (> th 0) (<= ox tx) (< tx right-edge))
-          (let ((below (+ ty th 6)))
-            (when (> below min-y)
-              (setf min-y below))))))
+    (let ((tr (generix.tier1::output-top-rect engine out)))
+      (when tr
+        (setf min-y (+ oy (truncate (aref (the (simple-array single-float (4)) tr) 3)) 6))))
     ;; Stay strictly above Front Panel if visible on this output (40px, 64px, or 94px)
     (when (/= (engine-front-panel-texture engine) +hal-handle-null+)
       (let* ((fr (engine-front-panel-rect engine))
@@ -988,9 +979,8 @@ Returns (VALUES CARD-W CARD-H TITLE-FIT BODY-LINES SHORTCUT-FIT ACCENT-KW)."
          (fs-id (engine-fullscreen-surface-id engine))
          (n (engine-surface-count engine))
          (win-idx 0)
-         (top-bar-h (if (/= (engine-top-bar-texture engine) +hal-handle-null+)
-                        (max 0 (round (aref (engine-top-bar-rect engine) 3)))
-                        0)))
+         (top-rect (generix.tier1::output-top-rect engine (%find-output-at engine ox oy)))
+         (top-bar-h (if top-rect (max 0 (round (aref top-rect 3))) 0)))
     ;; Per-window compact blueprint label tags at top-left of each visible window
     (dotimes (i n)
       (let ((e (engine-surface-at engine i)))
@@ -1105,18 +1095,17 @@ Returns (VALUES CARD-W CARD-H TITLE-FIT BODY-LINES SHORTCUT-FIT ACCENT-KW)."
                                   :fill-rgba 0
                                   :border-rgba +xray-cyan+
                                   :border-w 1.0f0))))
-    ;; Top Strip structural outline (if visible)
-    (when (/= (engine-top-bar-texture engine) +hal-handle-null+)
-      (let* ((r (engine-top-bar-rect engine))
-             (tw (aref r 2))
-             (th (aref r 3)))
-        (declare (type (simple-array single-float (4)) r)
-                 (type single-float tw th))
-        (when (and (> tw 1.0f0) (> th 1.0f0))
-          (frame-buffer-emit-rect sap off (aref r 0) (aref r 1) tw th
-                                  :fill-rgba 0
-                                  :border-rgba +xray-cyan+
-                                  :border-w 1.0f0)))))
+    ;; Each output may own a differently scaled strip.
+    (let ((outputs (engine-outputs engine)))
+      (declare (type simple-vector outputs))
+      (dotimes (i (engine-output-count engine))
+        (let* ((out (the output-entry (svref outputs i)))
+               (r (and (output-entry-active-p out) (generix.tier1::output-top-rect engine out))))
+          (when r
+            (locally
+                (declare (type (simple-array single-float (4)) r))
+              (frame-buffer-emit-rect sap off (aref r 0) (aref r 1) (aref r 2) (aref r 3)
+                                      :fill-rgba 0 :border-rgba +xray-cyan+ :border-w 1.0f0)))))))
   nil)
 
 (defun %emit-litho-overlays (engine sap off)
