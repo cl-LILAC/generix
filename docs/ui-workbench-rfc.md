@@ -46,7 +46,7 @@
   2. **Supervised Live-Image Evaluator Thread:** Trusted forms needing live Lisp object identities run on a dedicated evaluator thread (never holding UI locks while parked); desktop mutations queue cleanly back to the main thread.
   3. **Compositor / Layout-Hook Faults (`session-step-guarded`):** Install a pre-unwind `handler-bind` *inside* `session-step-guarded` to capture a bounded diagnostic incident snapshot before unwinding; Workbench displays the incident with **new-operation** recovery actions (`Retry Repaint`, `Re-enable Hook`, `Reload Generix`) without pretending an unwound restart is still live.
 - **Guided Tour (`workbench-tour.lisp`):** Curated beginner → power-user cards with `[RUN LIVE]`, `[RUN SANDBOX]`, and honest scoped `[REVERT]` (restoring snippet text, fresh sandbox, or explicitly recorded setting values).
-- **Wiring:** `Super+e` opens Workbench (`open-workbench`), keeping `open-editor` & `edit-source` working seamlessly.
+- **Wiring:** `Super+e` shows or stows Workbench (`toggle-super-workbench`). Use `open-workbench` to always open or focus it. `open-editor` and `edit-source` keep their existing behavior.
 
 ---
 

@@ -549,7 +549,7 @@ Returns true when there was something to run."
     (list
      (item :meta-run "Meta-Run..." :shortcut "Super+Space"
            :command '("OPEN-META-RUN" "OPEN-LAUNCHER"))
-     (item :workbench "Generix Super-Workbench" :shortcut "Super+`"
+     (item :workbench "Generix Super-Workbench" :shortcut "Super+e"
            :command '("TOGGLE-SUPER-WORKBENCH" "OPEN-WORKBENCH"))
      (item :terminal "Terminal" :shortcut "Super+Return" :command "SPAWN-TERMINAL")
      (item :applications "Applications"
@@ -598,6 +598,10 @@ Returns true when there was something to run."
 (let ((legacy (find-desktop-menu-item :agent-desk)))
   (when (and legacy (equal (desktop-menu-item-command legacy) "OPEN-AGENTIC-DESK"))
     (remove-desktop-menu-item :agent-desk)))
+(let ((workbench (find-desktop-menu-item :workbench)))
+  (when (and workbench (equal (desktop-menu-item-shortcut workbench) "Super+`")
+             (equal (desktop-menu-item-command workbench) '("TOGGLE-SUPER-WORKBENCH" "OPEN-WORKBENCH")))
+    (setf (desktop-menu-item-shortcut workbench) "Super+e")))
 (unless *desktop-menu* (desktop-menu-reset-defaults))
 
 ;;; ---------------------------------------------------------------------------
