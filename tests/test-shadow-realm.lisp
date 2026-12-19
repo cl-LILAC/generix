@@ -28,6 +28,9 @@
   (let* ((win (palette:meta-run-open-with-prefix query session))
          (app (native-window-app win))
          (item (first (palette:meta-run-results app))))
+    (when (string-equal query "#shadow realm")
+      (run-check "Meta-Run explains how to recall or leave the selection parked"
+        (search "Recall here" (palette::chooser-hint app))))
     (palette:meta-run-execute-selected app win (session-engine session) :force-raw-p shift)
     (pump session)
     item))
@@ -105,8 +108,23 @@
     (run-check "Super+Shift+P parks an ordinary native window and transfers focus"
       (and (surface-parked-p entry) (native-window-live-p win)
            (eq (window-entry (session-listener-win s)) (session::focused-entry eng))))
+    (engine-set-fullscreen eng (engine-focused-surface-id eng) t)
     (choose s "#object inspector")
-    (run-check "A restored native peer rejoins BSP" (eq entry (session::focused-entry eng)))
+    (run-check "Recall exposes the native peer even over a fullscreen window"
+      (and (eq entry (session::focused-entry eng))
+           (zerop (engine-fullscreen-surface-id eng))
+           (eq entry (engine-surface-at-point eng (+ 5 (surface-entry-x entry))
+                                              (+ 5 (surface-entry-y entry))))))
+    (invoke-command 'session::open-window-menu entry)
+    (let* ((menu (session::menu-items s entry)) (rect (engine-overlay-rect eng))
+           (idx (position :park menu :key #'cdr)) (backend (session-backend s)))
+      (hal-inject-pointer-motion backend (+ 18f0 (aref rect 0)) (+ 17f0 (* idx 26) (aref rect 1)))
+      (hal-inject-pointer-button backend 272 1 0)
+      (hal-inject-pointer-button backend 272 0 0)
+      (pump s)
+      (run-check "The window menu parks its original target"
+        (and (surface-parked-p entry) (null (session::menu-target s)))))
+    (reveal-window win)
     (choose s ">park-in-shadow-realm")
     (run-check "Meta-Run's park command targets the focused window from before dismissal"
       (and (surface-parked-p entry) (not (surface-parked-p (window-entry (session-listener-win s))))))

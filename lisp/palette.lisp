@@ -294,6 +294,12 @@ without overriding native apps on an empty :ALL query."
               (if specific-p 35 10)
               (if specific-p 18 5)))))))
 
+(defun parked-window-candidate-p (item)
+  (and item (eq :win (palette-item-kind item))
+       (let ((entry (palette-item-object item)))
+         (and (typep entry 'surface-entry) (surface-parked-p entry)
+              (eql (candidate-window-sid item) (surface-entry-id entry))))))
+
 (defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties context-ptype category)
   "Return the ITEMS that match TERM, the best first.
 KINDS, when given, admits only those kinds. A PATH executable is matched on the
@@ -315,9 +321,7 @@ commands matching an active hovered/focused presentation object."
                  (detail (palette-item-detail item))
                  ;; Prefer the live parked client to its .desktop launcher, even
                  ;; when the title only names a document.
-                 (s1 (if (and (eq kind :win) (plusp (length needle))
-                              (typep (palette-item-object item) 'surface-entry)
-                              (surface-parked-p (palette-item-object item))
+                 (s1 (if (and (plusp (length needle)) (parked-window-candidate-p item)
                               (string-equal needle (surface-entry-app-id (palette-item-object item))))
                          1100
                          (%fuzzy-score needle (palette-item-label item))))
@@ -917,8 +921,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (execute-candidate app (generix.ui::root-window (ui-app-root app)) (chooser-engine app) nil)))
 
 (defun refresh-candidate-rows (app)
-  (let ((results (chooser-results app)))
-    (setf (ui-label-text (chooser-count-label app)) (format nil "~D matches" (length results))
+  (let* ((results (chooser-results app)) (count (length results)))
+    (setf (ui-label-text (chooser-count-label app)) (format nil "~D ~A" count (if (= count 1) "match" "matches"))
           (ui-scroll-y (chooser-view app)) 0)
     (ui-rebuild-children
      (chooser-rows app)
@@ -1440,6 +1444,8 @@ presentation Target Lighting."))
 (defmethod chooser-hint ((app meta-run-app))
   (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
     (cond
+      ((parked-window-candidate-p sel)
+       "Enter  Recall here   Esc  Leave parked")
       ((litho-theme-p (active-theme))
        (%meta-run-litho-hint-text app))
       ((vault-candidate-p sel)
@@ -1759,8 +1765,15 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
   (and (native-window-live-p win) (typep (native-window-app win) 'meta-run-app)))
 
 (defmethod app-window-closing :before ((app meta-run-app) win)
-  (declare (ignore win))
-  (meta-run-clear-target-lighting app (chooser-engine app)))
+  (let* ((engine (chooser-engine app)) (entry (window-entry win))
+         (sid (getf (surface-entry-ext entry) :meta-run-return-focus)))
+    (meta-run-clear-target-lighting app engine)
+    ;; Restore the original seat before unregistering the dialog. Otherwise
+    ;; Escape can leave the keyboard on the first tile on a different monitor.
+    (when (and engine sid (= (surface-entry-id entry) (engine-focused-surface-id engine)))
+      (let ((old (generix.tier1::%find-surface-entry engine sid)))
+        (when (and old (eq (surface-entry-activity old) (engine-active-activity engine)))
+          (setf (engine-focused-surface-id engine) sid))))))
 
 (defmethod app-render :before ((app meta-run-app) pane)
   (let ((win (pane-ctx-window pane))
@@ -1908,8 +1921,10 @@ session."
         (win (edit-query (native-window-app win) query))
         (t
          ;; Capture hovered presentation object or focused window BEFORE launching Meta-Run.
-         (let ((ctx-obj (%resolve-meta-run-context-object eng)))
+         (let ((ctx-obj (%resolve-meta-run-context-object eng))
+               (previous (engine-focused-surface-id eng)))
            (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
+                 (getf (surface-entry-ext (window-entry win)) :meta-run-return-focus) previous
                  *meta-run-window* win)
            (push win (generix.session:session-native-windows session))
            (let* ((entry (window-entry win))

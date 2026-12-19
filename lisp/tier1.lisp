@@ -614,7 +614,36 @@ Returns T if at least one quad was emitted."
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
   (%emit-overlay engine fbuf-sap off-ops))
 
-(defun %emit-floating-windows (engine fbuf-sap off-ops)
+(defun %modal-chooser-p (entry)
+  (and (eq :native (surface-entry-kind entry))
+       (let ((app-id (surface-entry-app-id entry)))
+         (or (string= app-id "command-palette")
+             (string= app-id "run-launcher")
+             (string= app-id "meta-run")))))
+
+(defun %chooser-over-fullscreen (engine fullscreen focus)
+  ;; A native chooser owns the input grab until dismissal. Keep it above the
+  ;; fullscreen client without making Escape change the client's window state.
+  (and focus (not (eq focus fullscreen)) (%entry-floating-visible-p engine focus)
+       (= (surface-entry-output-id focus) (surface-entry-output-id fullscreen))
+       (%modal-chooser-p focus) focus))
+
+(defun %emit-one-floating-window (engine sap off entry)
+  (declare (type tier1-engine engine) (type surface-entry entry)
+           (type sb-sys:system-area-pointer sap) (type (unsigned-byte 32) off)
+           (optimize (speed 3) (safety 1)))
+  (let* ((offs *floating-shadow-offsets*) (cols *floating-shadow-colors*)
+         (focused (= (surface-entry-id entry) (engine-focused-surface-id engine)))
+         (x (float (surface-entry-x entry) 1f0)) (y (float (surface-render-y entry) 1f0))
+         (w (float (surface-entry-width entry) 1f0)) (h (float (surface-render-height entry) 1f0)))
+    (declare (type (simple-array single-float (4)) offs)
+             (type (simple-array (unsigned-byte 32) (2)) cols)
+             (type single-float x y w h))
+    (frame-buffer-emit-rect sap off (+ x (aref offs (if focused 0 2))) (+ y (aref offs (if focused 1 3))) w h
+                            :fill-rgba (aref cols (if focused 0 1)) :border-rgba 0 :border-w 0f0)
+    (%emit-one-window engine sap off entry x y w h)))
+
+(defun %emit-floating-windows (engine fbuf-sap off-ops &optional defer)
   "Emit visible floating windows in ascending Z-order (shadow + chrome + surface/quad)
 using only per-frame arena scratch (0 GC bytes). Foreign and native windows interleave
 cleanly in true painter's order."
@@ -652,35 +681,11 @@ cleanly in true painter's order."
               (decf b))
             (setf (aref indices (1+ b)) idx-key
                   (aref zvals (1+ b)) z-key)))
-        ;; Emit each floating window with drop shadow + chrome + content in painter's order
-        (let ((sync-fn *floating-shadow-params-fn*)
-              (offs *floating-shadow-offsets*)
-              (cols *floating-shadow-colors*)
-              (foc-id (engine-focused-surface-id engine)))
-          (declare (type (simple-array single-float (4)) offs)
-                   (type (simple-array (unsigned-byte 32) (2)) cols)
-                   (type (unsigned-byte 64) foc-id))
-          (when sync-fn
-            (funcall (the function sync-fn) offs cols))
-          (dotimes (m float-n)
-            (let* ((entry (the surface-entry (svref surfaces (aref indices m))))
-                   (foc-p (= (surface-entry-id entry) foc-id))
-                   (x (float (surface-entry-x entry) 1.0f0))
-                   (y (float (surface-render-y entry) 1.0f0))
-                   (w (float (surface-entry-width entry) 1.0f0))
-                   (h (float (surface-render-height entry) 1.0f0))
-                   (ox (aref offs (if foc-p 0 2)))
-                   (oy (aref offs (if foc-p 1 3)))
-                   (shadow-rgba (aref cols (if foc-p 0 1))))
-              (declare (type single-float x y w h ox oy)
-                       (type (unsigned-byte 32) shadow-rgba))
-              ;; Drop shadow right beneath this floating window (0 B GC)
-              (frame-buffer-emit-rect fbuf-sap off-ops
-                                      (+ x ox) (+ y oy) w h
-                                      :fill-rgba shadow-rgba
-                                      :border-rgba 0
-                                      :border-w 0.0f0)
-              (%emit-one-window engine fbuf-sap off-ops entry x y w h))))))))
+        ;; EMIT-DESKTOP-LAYOUT sampled the shadow parameters before drawing.
+        (dotimes (m float-n)
+          (let ((entry (the surface-entry (svref surfaces (aref indices m)))))
+            (unless (eq entry defer)
+              (%emit-one-floating-window engine fbuf-sap off-ops entry))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Arena Layouts (Tile Foreign + Native Windows, Float Above in Z-Order!)
@@ -729,7 +734,7 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
   (let* ((off (engine-fbuf-off-ops engine)) (n (engine-surface-count engine))
          (focus (%find-surface-entry engine (engine-focused-surface-id engine)))
          (chosen (make-array +max-managed-outputs+ :element-type 'fixnum :initial-element -1))
-         (fs nil))
+         (fs nil) (chooser nil))
     (when (engine-locked-p engine)
       (frame-buffer-emit-clear sap off #x0E1218FF)
       (let ((fallback (engine-lock-texture engine))
@@ -804,7 +809,8 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
         (frame-buffer-emit-textured-quad sap off *tab-bar-texture* (aref r 0) (aref r 1) (aref r 2) (aref r 3))))
     (loop for (texture x y w h) in (getf (engine-ext engine) :tab-quads) do
       (frame-buffer-emit-textured-quad sap off texture x y w h))
-    (%emit-floating-windows engine sap off)
+    (when fs (setf chooser (%chooser-over-fullscreen engine fs focus)))
+    (%emit-floating-windows engine sap off chooser)
     (%emit-bars engine sap off)
     (when fs
       (let ((x (float (surface-entry-x fs) 1f0)) (y (float (surface-entry-y fs) 1f0))
@@ -813,6 +819,7 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
         (if (eq (surface-entry-kind fs) :foreign)
             (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
             (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
+        (when chooser (%emit-one-floating-window engine sap off chooser))
         (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
     (when (plusp *target-light-count*)
       (%emit-target-lights sap off))
@@ -1011,8 +1018,14 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (declare (type fixnum ix iy count best-z)
              (type (unsigned-byte 64) foc-id)
              (type simple-vector surfaces))
-    (let ((entry (fullscreen-at-point engine ix iy)))
-      (when entry (return-from engine-surface-at-point entry)))
+    (let ((fs (fullscreen-at-point engine ix iy)))
+      (when fs
+        (let ((chooser (%chooser-over-fullscreen engine fs (%find-surface-entry engine foc-id))))
+          (return-from engine-surface-at-point
+            (if (and chooser
+                     (<= (surface-entry-x chooser) ix) (< ix (+ (surface-entry-x chooser) (surface-entry-width chooser)))
+                     (<= (surface-entry-y chooser) iy) (< iy (+ (surface-entry-y chooser) (surface-visible-height chooser))))
+                chooser fs)))))
     ;; 1) Topmost floating window covering (ix, iy)
     (loop for i fixnum below count
           for entry = (the surface-entry (svref surfaces i))
@@ -1540,16 +1553,11 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (when (/= target-id +hal-handle-null+)
           (engine-set-fullscreen engine target-id t)))))
 
-(defun %modal-app-id-p (app-id)
-  (or (string= app-id "command-palette")
-      (string= app-id "run-launcher")
-      (string= app-id "meta-run")))
-
 (defun engine-park-window (engine sid)
   "Keep SID mapped without a workspace, output, keyboard focus or visible geometry.
 Return the parked entry, or NIL for a stale handle or a modal chooser."
   (let ((entry (%find-surface-entry engine sid)))
-    (when (and entry (not (%modal-app-id-p (surface-entry-app-id entry))))
+    (when (and entry (not (%modal-chooser-p entry)))
       (unless (surface-parked-p entry)
         (let* ((oid (surface-entry-output-id entry))
                (output (engine-find-output engine oid)))
@@ -1705,7 +1713,7 @@ Return the parked entry, or NIL for a stale handle or a modal chooser."
            (unless (surface-entry-floating-p entry)
              (%spawn-floated-entry engine (surface-entry-id entry) :reconfigure nil)))
           ((and mode (getf (surface-entry-ext entry) :layout-floating)
-                (not (%modal-app-id-p (surface-entry-app-id entry))))
+                (not (%modal-chooser-p entry)))
            (remf (surface-entry-ext entry) :layout-floating)
            (setf (surface-entry-floating-p entry) nil)))))
 
@@ -1774,10 +1782,16 @@ with the BSP manipulation commands retain their splits across layout changes."
 Keep the same native peer or Wayland client. The caller decides whether to focus it."
   (let ((entry (%find-surface-entry engine sid)))
     (when (and entry (surface-parked-p entry))
-      (let ((target (%ensure-activity engine activity)))
+      (let* ((target (%ensure-activity engine activity))
+             (oid (if (and output-id (engine-find-output engine output-id))
+                      output-id (new-window-output-id engine)))
+             (fullscreen (%find-surface-entry engine (engine-fullscreen-surface-id engine))))
+        ;; Explicit recall must actually expose the window. Leave other heads alone.
+        (when (and fullscreen (= oid (surface-entry-output-id fullscreen))
+                   (eq (activity-name target) (surface-entry-activity fullscreen)))
+          (engine-set-fullscreen engine (surface-entry-id fullscreen) nil))
         (setf (surface-entry-activity entry) (activity-name target)
-              (surface-entry-output-id entry) (if (and output-id (engine-find-output engine output-id))
-                                                  output-id (new-window-output-id engine))
+              (surface-entry-output-id entry) oid
               (surface-entry-chrome-dirty-p entry) t
               (getf (surface-entry-ext entry) :unparked) t)
         (remf (surface-entry-ext entry) :shade-height)

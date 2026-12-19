@@ -530,7 +530,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          (not (inside-chrome-rect-p (engine-front-panel-texture eng) (engine-front-panel-rect eng) x y))
          (not (inside-chrome-rect-p (engine-subpanel-texture eng) (engine-subpanel-rect eng) x y))
          (not (loop for e in (engine-list-active-surfaces eng)
-                    thereis (generix.tier1::%modal-app-id-p (surface-entry-app-id e)))))))
+                    thereis (generix.tier1::%modal-chooser-p e))))))
 
 (defun route-desktop-menu-input (session kind a b c d)
   (let ((menu (session-desktop-menu session)))

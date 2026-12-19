@@ -734,6 +734,11 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
   (let* ((desc (row-descriptor row)) (name (setting-name desc)) (type (setting-value-type desc))
          (commit (lambda (node) (write-studio-setting app name (ui-value node)))))
     (cond
+      ((eq name :shadow-realm-apps)
+       (let ((input (make-instance 'ui-text-input :id name :object desc :value (setting-value name)
+                                   :min-w 216 :action commit)))
+         (list (setf (row-control row) input)
+               (studio-button "Apply" desc (lambda () (funcall commit input)) :id :apply-shadow-apps))))
       ((and (consp type) (eq 'integer (first type))
             (integerp (or (second type) 0)) (integerp (or (third type) 1000)))
        (let* ((lo (or (second type) 0)) (hi (or (third type) 1000))
@@ -766,7 +771,10 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
          (buttons (make-instance 'ui-hstack :padding 0 :align :start :children
                     (append (setting-controls app row)
                             (list (studio-button "Reset" desc
-                                    (lambda () (write-studio-setting app name (setting-default-value desc) :default)))
+                                    (lambda ()
+                                      (when (typep (row-control row) 'ui-text-input)
+                                        (setf (ui-value (row-control row)) (setting-default-value desc)))
+                                      (write-studio-setting app name (setting-default-value desc) :default)))
                                   (studio-button "Edit source" desc (lambda () (invoke-command 'edit-source desc))))))))
     (ui-rebuild-children row
       (list heading (make-instance 'ui-label :label (setting-documentation desc)) buttons))
@@ -788,10 +796,13 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
              (summary (format nil "~S   (default ~S, by ~S)" value (setting-display-value desc :default-p t)
                               (setting-modified-by desc)))
              (selection (if (eq name :xkb-options) (car (rassoc value *xkb-presets* :test #'equal)) value)))
-        (unless (equal summary (ui-label-text (row-summary row)))
-          (setf (ui-label-text (row-summary row)) summary))
-        (when (and (row-control row) (not (equal selection (ui-value (row-control row)))))
-          (setf (ui-value (row-control row)) selection))))))
+        (let ((changed (not (equal summary (ui-label-text (row-summary row)))))
+              (control (row-control row)))
+          (when changed (setf (ui-label-text (row-summary row)) summary))
+          ;; Keep an in-progress text edit across repaints until Enter or Apply.
+          (when (and control (or changed (not (typep control 'ui-text-input)))
+                     (not (equal selection (ui-value control))))
+            (setf (ui-value control) selection)))))))
 
 (defun studio-scroll (id &optional content)
   (make-instance 'ui-scroll-view :id id :weight 1
