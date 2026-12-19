@@ -165,6 +165,10 @@ Never signals unhandled errors on transport or daemon failures."
                                 (etype (and (listp err) (getf err :type))))
                            (values nil nil (%format-hostd-error err) (or etype :operation-failed)))))))
             (ignore-errors (sb-bsd-sockets:socket-close socket)))
+        ;; SB-EXT:TIMEOUT is a SERIOUS-CONDITION outside the ERROR hierarchy.
+        ;; A busy daemon must not unwind the compositor during a panel poll.
+        (sb-ext:timeout ()
+          (values nil nil "lilac-hostd request timed out" :transport-error))
         (error (e)
           (values nil nil (format nil "lilac-hostd transport error: ~A" e) :transport-error))))))
 
