@@ -11,6 +11,7 @@ SHADER_SO   := $(BUILD_DIR)/libgenerix_shader.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 TERM_SO     := $(BUILD_DIR)/libgenerix_term.so
+MICROBENCH_SO := $(BUILD_DIR)/libgenerix_microbench.so
 SIDE2_GRID_SO := $(BUILD_DIR)/libgenerix_side2_grid.so
 SIDE2_PAINTER_O := $(BUILD_DIR)/side2_term_painter.o
 SIDE2_GRID_O := $(BUILD_DIR)/side2_grid_cabi.o
@@ -49,9 +50,9 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots shader font install-fonts pty term side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots shader font pty term side2 gbc gamepad ts
+all: mock wlroots shader font pty term microbench side2 gbc gamepad ts
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -155,6 +156,11 @@ term: $(TERM_SO)
 
 $(TERM_SO): c/term_emu.c c/term_emu.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/term_emu.c -lutil && mv -f $@.tmp $@
+
+microbench: $(MICROBENCH_SO)
+
+$(MICROBENCH_SO): c/microbench_serial.c c/microbench_serial.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/microbench_serial.c -lutil && mv -f $@.tmp $@
 
 ifeq ($(CXX_AVAILABLE),yes)
 side2-grid: $(SIDE2_GRID_SO)
@@ -412,6 +418,9 @@ test-irc: mock wlroots font
 
 test-llm-chat: mock wlroots font
 	$(TEST_SBCL) --load tests/test-llm-chat.lisp
+
+test-microbench-core: microbench
+	$(TEST_SBCL) --load tests/test-microbench-core.lisp
 
 test-diffusion-studio: mock wlroots font
 	$(TEST_SBCL) --load tests/test-diffusion-studio.lisp

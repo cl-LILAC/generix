@@ -417,6 +417,18 @@
                  (:file "views")
                  (:file "epoch")))))
 
+(asdf:defsystem "generix/microbench-core"
+  :description "Headless Common Lisp microcontroller lab bench core (serial FFI, USB board discovery, local board locking, toolchain CLOS protocol)"
+  :version "0.1.0"
+  :depends-on ("uiop" "sb-posix")
+  :components
+  ((:module "apps/microbench"
+    :serial t
+    :components ((:file "package")
+                 (:file "protocol")
+                 (:file "serial")
+                 (:file "locks")))))
+
 (asdf:defsystem "generix/service-manager"
   :description "Service Manager for lilac-init and systemd with faults, logs and power controls"
   :version "0.1.0"
