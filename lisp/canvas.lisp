@@ -861,6 +861,47 @@ across [SECONDARY-MIN-VAL, SECONDARY-MAX-VAL] (defaulting to [0, MAX-VAL])."
                      secondary-min-val (or secondary-max-val max-val)))
       (draw-series samples trace-rgba min-val max-val))))
 
+(defun canvas-draw-bar-meter (canvas x y w h value max-val dim-rgba ok-rgba warn-rgba err-rgba hi-rgba
+                              &key (segments 16) (warn-at 70) (crit-at 90) fixed-rgba proportional-p)
+  "Draw a horizontal bar meter inside (X, Y, W, H) with 0 B heap allocation.
+When PROPORTIONAL-P is NIL (default), draws a segmented LED meter using SEGMENTS blocks
+colored by WARN-AT/CRIT-AT thresholds or FIXED-RGBA. When PROPORTIONAL-P is true, draws
+a smooth proportional fill bar suitable for inline table cells."
+  (when (and (> w 2) (> h 2))
+    (let* ((mv (if (and (realp max-val) (plusp max-val)) max-val 1))
+           (val (if (realp value) value 0))
+           (pct (max 0 (min 100 (round (* 100 val) mv)))))
+      (if proportional-p
+          (let* ((fill-w (floor (* w pct) 100))
+                 (col (or fixed-rgba
+                          (cond ((>= pct crit-at) err-rgba)
+                                ((>= pct warn-at) warn-rgba)
+                                (t ok-rgba)))))
+            (canvas-fill-rect canvas x y w h dim-rgba)
+            (when (plusp fill-w)
+              (canvas-fill-rect canvas x y fill-w h col)
+              (when (and hi-rgba (> h 3))
+                (canvas-fill-rect canvas x y fill-w 1 hi-rgba))))
+          (let* ((segs (max 4 (min segments (max 4 (floor w 4)))))
+                 (lit (round (* segs pct) 100))
+                 (gap 1)
+                 (step (max 2 (floor (+ w gap) segs)))
+                 (seg-w (max 1 (- step gap))))
+            (dotimes (i segs)
+              (let* ((sx (+ x (* i step)))
+                     (sw (min seg-w (- (+ x w) sx))))
+                (when (plusp sw)
+                  (if (< i lit)
+                      (let* ((seg-pct (round (* 100 (1+ i)) segs))
+                             (col (or fixed-rgba
+                                      (cond ((>= seg-pct crit-at) err-rgba)
+                                            ((>= seg-pct warn-at) warn-rgba)
+                                            (t ok-rgba)))))
+                        (canvas-fill-rect canvas sx y sw h col)
+                        (when (and hi-rgba (> h 3))
+                          (canvas-fill-rect canvas sx y sw 1 hi-rgba)))
+                      (canvas-fill-rect canvas sx (+ y (floor h 3)) sw (max 1 (floor h 3)) dim-rgba))))))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Built-In 8x8 Fallback Bitmap Font (Used if FreeType2 is unavailable)
 ;;; ---------------------------------------------------------------------------

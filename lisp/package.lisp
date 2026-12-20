@@ -98,6 +98,7 @@
    #:close-window
    #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
+   #:inspect-table
    #:eval-listener
    #:switch-layout-mode
    #:switch-activity
@@ -505,6 +506,7 @@
    #:canvas-fill-disc
    #:canvas-draw-scrollbar
    #:canvas-draw-sparkline
+   #:canvas-draw-bar-meter
    #:canvas-draw-text
    #:measure-text
    #:canvas-scale-fp
@@ -833,6 +835,11 @@
            #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
            #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key
            #:table-sort-ascending #:table-on-sort #:tree-expanded #:table-move-selection
+           #:table-column-widths #:table-column-aligns #:table-column-specs
+           #:table-sticky-header-p #:table-resizable-columns-p #:table-row-height
+           #:table-selected-column #:table-on-cell-select #:table-on-row-activate
+           #:table-cell-renderer #:table-set-indexed-source #:table-auto-fit-column
+           #:table-row-count #:table-row-object-at #:table-find-row-index
            #:label-font #:label-color-role #:theme-role-color
            #:ui-image-viewport #:viewport-image #:viewport-fit-p #:viewport-zoom
            #:viewport-pan-x #:viewport-pan-y #:viewport-grid-p #:viewport-loupe-p
@@ -1397,6 +1404,7 @@
    #:close-window
    #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
+   #:inspect-table
    #:eval-listener
    #:switch-layout-mode
    #:switch-activity

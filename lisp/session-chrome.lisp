@@ -1906,10 +1906,13 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                        (when node
                          (%set-cursor-shape-cached session
                            (if (typep node 'generix.ui:ui-text-input) +hal-cursor-text+ +hal-cursor-pointer+))
-                         (when (%mouse-doc-cache-hit-p session :ui-node surf node probe-p nil)
-                           (generix.litho-overlays:note-pointer-motion sx sy)
-                           (return-from %update-mouse-doc-for-point node))
-                         (%mouse-doc-cache-store session :ui-node surf node probe-p nil)
+                         (let ((sub (when (and (typep node 'generix.ui::data-row)
+                                               (generix.ui:ui-object-bound-p node))
+                                      (generix.ui:ui-object node))))
+                           (when (%mouse-doc-cache-hit-p session :ui-node surf node probe-p sub)
+                             (generix.litho-overlays:note-pointer-motion sx sy)
+                             (return-from %update-mouse-doc-for-point node))
+                           (%mouse-doc-cache-store session :ui-node surf node probe-p sub))
                          (multiple-value-bind (label left mid right) (generix.ui:ui-mouse-doc node)
                            (let* ((uobj (generix.ui:ui-object node))
                                   (uptype (or (generix.ui:ui-ptype node)

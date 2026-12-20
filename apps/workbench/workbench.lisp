@@ -30,7 +30,8 @@
             workbench-mode-icon open-workbench-handbook
             workbench-split-open-p workbench-split-mode workbench-split-direction
             workbench-focused-split workbench-split-open workbench-split-close
-            workbench-split-swap workbench-split-focus-other workbench-split-set-secondary)))
+            workbench-split-swap workbench-split-focus-other workbench-split-set-secondary
+            *tabular-object-predicate* *inspect-table-fn* inspect-table)))
 
 ;;; The Generix Super-Workbench (see docs/UI_GLOSSARY.md).
 ;;; The studio has two zones under one slim header: a mode rail with a single
@@ -1790,10 +1791,17 @@ One column stays free for the cursor after the last character of a row."
              pt
              :object)))))
 
+(defvar *tabular-object-predicate* nil
+  "Optional predicate (LAMBDA (OBJECT)) installed by generix/sheet to enable VIEW TABLE in the Inspector drawer.")
+
+(defvar *inspect-table-fn* nil
+  "Optional handler (LAMBDA (OBJECT &KEY TITLE COLUMNS SPLIT-P APP)) installed by generix/sheet.")
+
 (defun fill-inspector (app)
   (let* ((model (inspector app))
          (obj (tour:inspector-object model))
-         (chip (widget app :inspect-object-chip)))
+         (chip (widget app :inspect-object-chip))
+         (tbl-btn (widget app :inspect-as-table)))
     (when chip
       (let* ((preview (tour:object-preview obj))
              (short (if (> (length preview) 42)
@@ -1803,6 +1811,10 @@ One column stays free for the cursor after the last character of a row."
               (ui-ptype chip) (%presentation-chip-ptype obj)
               (ui-label-text chip) short
               (ui-visible-p chip) t)))
+    (when tbl-btn
+      (setf (ui-visible-p tbl-btn)
+            (not (null (and (functionp *tabular-object-predicate*)
+                            (ignore-errors (funcall *tabular-object-predicate* obj)))))))
     (setf (ui-label-text (widget app :crumbs)) (format nil "~{~A~^ / ~}" (tour:inspector-breadcrumbs model))
           (ui-rows (widget app :slots))
           (loop for row in (tour:inspector-rows obj)
@@ -3071,7 +3083,14 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                                         (show-inspector app))))
                             (control app 'ui-presentation-chip :inspect-pin :label "PIN REF" :ptype :command
                                      :hint "Pin the inspected symbol/object into the left rail"
-                                     :action (lambda (n) (declare (ignore n)) (pin-current-context app))))
+                                     :action (lambda (n) (declare (ignore n)) (pin-current-context app)))
+                            (control app 'ui-button :inspect-as-table :label "VIEW TABLE" :visible-p nil
+                                     :hint "Open this tabular object in Lisp Sheet"
+                                     :on-click (lambda ()
+                                                 (when (and (inspector app) (functionp *inspect-table-fn*))
+                                                   (funcall *inspect-table-fn*
+                                                            (tour:inspector-object (inspector app))
+                                                            :app app)))))
                      (control app 'ui-wrapped-label :crumbs :text "Select a result, a Docs entry or a System row.")
                      (control app 'ui-presentation-chip :inspect-object-chip :label "" :ptype :object
                               :visible-p nil :align :left

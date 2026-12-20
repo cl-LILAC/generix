@@ -346,7 +346,7 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
-.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp
+.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp test-sheet
 .PHONY: test-epoch test-herbarium test-world test-world-workbench test-workbench-splits
 test-world:
 	$(TEST_SBCL) --load tests/test-world.lisp
@@ -387,6 +387,9 @@ test-workbench-palette: mock wlroots font pty term
 
 test-workbench-mcp: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-mcp.lisp
+
+test-sheet: mock font pty term
+	$(TEST_SBCL) --load tests/test-sheet.lisp
 
 .PHONY: test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-screenshot-overlay test-calendar test-weather test-handbook test-smallweb test-hacker-news test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-merge-train test-switchyard-cli-stub
 test-fb-backend:

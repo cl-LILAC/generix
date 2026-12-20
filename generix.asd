@@ -559,6 +559,25 @@
                  (:file "git-view")
                  (:file "git-workbench")))))
 
+(asdf:defsystem "generix/sheet"
+  :description "Lisp Sheet: Structured Data Explorer & Tabular Inspector for Generix Super-Workbench"
+  :version "0.1.0"
+  :depends-on ("generix/core"
+               "generix/agentic"
+               "generix/file-browser"
+               "generix/process-inspector"
+               "generix/switchyard")
+  :components
+  ((:module "apps/sheet"
+    :serial t
+    :components ((:file "package")
+                 (:file "protocol")
+                 (:file "parsers")
+                 (:file "sources")
+                 (:file "query")
+                 (:file "export")
+                 (:file "sheet")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -591,4 +610,5 @@
                "generix/diffusion-studio"
                "generix/epoch"
                "generix/service-manager"
-               "generix/passwords"))
+               "generix/passwords"
+               "generix/sheet"))
