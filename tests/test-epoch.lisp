@@ -28,7 +28,7 @@
           :volumes '((:mount "/home" :subvol "@home" :type "btrfs")
                      (:mount "/var/lib/lilac" :subvol "@lilac-generations" :type "btrfs")
                      (:mount "/boot" :type "vfat"))
-           :approval '(:available t :operations (:os-create :os-activate :os-confirm :os-delete :replica-export))
+           :approval '(:available t :operations (:host-stage :os-create :os-activate :os-confirm :os-delete :replica-export))
           :replication
           (list :available t :peers '("z13") :home t
                 :directory "/var/lib/lilac/replicas/exchange/1000"
@@ -110,6 +110,17 @@
              (click (car page))
              (assert (eq (epoch-view app) (car page)))
              (epoch-capture app (string-downcase (car page))))
+           (let ((row (first (releases app))))
+             (setf (getf row :hosts)
+                   (list (list :id "host-008" :channel "host/x86_64" :compatible t
+                               :sha256 (getf row :sha256)))
+                   (first (releases app)) row)
+             (show-page app :herbarium :release "gen-008")
+             (assert (and (node :update-pair) (node :update-host) (node :pull)))
+             (epoch-capture app "paired")
+             (setf (getf (first (getf row :hosts)) :compatible) nil)
+             (rebuild app)
+             (assert (and (not (ui-find-node root :update-pair)) (node :pull))))
            (show-page app :os :boot "os-world-007")
            (assert (not (ui-find-node root :os-delete)))
            (show-page app :transfer)

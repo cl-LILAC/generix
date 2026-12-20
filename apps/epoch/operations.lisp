@@ -171,7 +171,8 @@
         (setf (seen app) world::*world-revision* (seen-entry app) world::*latest-definition*)
         (refresh-if-needed app)
         (rebuild app))
-      (when (and (ledger app :trial) (not (pending-plan app))
+      (when (and (or (ledger app :trial) (getf (data app :os-state) :trial))
+                 (not (pending-plan app))
                  (null (loading app)) (not world::*pending-job*)
                  (>= (get-internal-real-time) (next-update app)))
         (epoch-refresh app)))))
@@ -366,7 +367,7 @@
                               (registry-status app) "Signed receipt verified")
                         (show-page app :herbarium :release id)))))))
 
-(defun system-plan (app operation title args description)
+(defun system-plan (app operation title args description &key prepare)
   (let ((ops (getf (data app :approval) :operations)))
     (when (and ops (not (member operation ops))) (error "Host policy denies this operation.")))
   (unless (getf (data app :approval) :available)
@@ -382,7 +383,7 @@
              (lambda ()
                (start app title
                       (lambda ()
-                        (host:request-approval operation args expected session
+                        (host:request-approval operation (if prepare (funcall prepare) args) expected session
                           (lambda (info) (async:channel-post *approval-replies* (list world::*pending-job* info))))))))))
 
 
@@ -416,3 +417,45 @@
       (error "The clipboard did not accept the pull command."))
     (feedback app "Copied a digest-pinned pull command. No selection will change.")
     (rebuild app)))
+
+(defun host-release-plan (app row host both)
+  (require-current-channel app)
+  (let* ((reg (registry app)) (channel (channel app)) (id (world::check-id (getf row :id)))
+         (host-id (world::check-id (getf host :id))) (sha (getf host :sha256))
+         (installed (desktop app id)) (box (inbox app))
+         (pin (when both (list :id id :channel channel :sha256 (getf row :sha256)))))
+    (unless (and (eq row (by-id id (releases app))) (member host (getf row :hosts))
+                 (getf host :compatible) (checked-digest-p sha)
+                 (member :host-stage (getf (data app :approval) :operations))
+                 (or (not both) (and (getf row :abi-compatible-p)
+                                     (or (not installed)
+                                         (equal (getf row :sha256) (metadata installed :bundle-sha256))))))
+      (error "Refresh Herbarium and review the release again."))
+    (system-plan app :host-stage (if both "Update host and desktop" "Update host only") nil
+      (append
+       (list (format nil "~A  /  ~A  /  ~A" (getf reg :name) (getf host :channel) host-id) sha
+             "Replace LILAC tools, splash, stock services, policy and hooks. Keep local overrides."
+             (format nil "Reboot once. Sign in on ~A. After 20 seconds of stable login and healthy core services the host is confirmed."
+                     (ledger app :active))
+             (format nil "If health checks fail, reboot to return to ~A." (ledger app :os-snapshot)))
+       (if both
+           (list (format nil "Verify ~A for your account before approval. Try it at the next login after host confirmation." id)
+                 (getf row :sha256))
+           (list "Keep your current desktop.")))
+      :prepare
+      (lambda ()
+        (flet ((progress (s) (async:channel-post box (list :progress world::*pending-job* s))))
+          (progress "Verifying host with the system registry…")
+          (let* ((delivery (world-ctl (list "fetch-host" host-id "--registry" (getf reg :name)
+                                            "--sha256" sha) 1800))
+                 (proof (getf delivery :proof)))
+            (unless (and (equal sha (getf proof :sha256)) (equal host-id (getf proof :id))
+                         (equal (getf host :channel) (getf proof :channel))
+                         (equal (getf reg :name) (getf proof :registry)) (eq :host (getf proof :slot)))
+              (error "Changed host receipt. Refresh and review again."))
+            ;; Cancellation and stock conflicts can leave a sealed download.
+            ;; Refresh on this worker even if the UI is still showing the old
+            ;; inventory. Hostd always checks the exact digest and seal.
+            (when (and both (not (member id (getf (world-ctl '("status")) :ids) :test #'equal)))
+              (herb-pull reg channel row #'progress))
+            (list :bundle-path (getf delivery :bundle-path) :proof proof :desktop pin)))))))

@@ -155,7 +155,8 @@
                   (heading (or (registry-status app) "READING SIGNED CHANNEL")))
             (or (loop for row in (releases app) for id = (getf row :id)
                       collect (entry app :release id :herbarium id (or (getf row :description) "")
-                                     (cond ((desktop app id) "Installed ID")
+                                     (cond ((getf row :hosts) "Host + desktop")
+                                           ((desktop app id) "Installed ID")
                                            ((getf row :latest-p) "Default")
                                            ((getf row :abi-compatible-p) "Available")
                                            (t "Check ABI"))
@@ -448,6 +449,29 @@
                        (slot-state app (getf row :slot) :known-good-p)))
           (action app :slot-rollback "Roll back…" (lambda () (slot-action app row :rollback))))))))
 
+(defun host-release-actions (app row existing)
+  (let* ((host (first (getf row :hosts))) (id (getf host :id))
+         (approval (data app :approval)) (os (data app :os-state)))
+    (ui-well :gap 4
+      (heading "RECOMMENDED PAIR")
+      (datum "Host" id)
+      (datum "Desktop" (getf row :id))
+      (cond
+        ((os-row app (format nil "os-~A" id))
+         (paragraph "Host already installed. Review its boot clone in OS & Btrfs." :muted))
+        ((not (getf host :compatible)) (paragraph "Host ABI is incompatible." :warn))
+        ((not (and (getf approval :available) (member :host-stage (getf approval :operations))))
+         (paragraph (or (getf approval :reason) "Host updates require a bootstrapped LILAC host and local approval.") :warn))
+        ((or (getf os :trial) (ledger app :trial))
+         (paragraph "Finish the current trial before updating the host." :warn))
+        (t
+         (ui-col :padding 0 :gap 3
+           (when (and (getf row :abi-compatible-p) (not (equal (getf row :id) (ledger app :active)))
+                      (or (not existing) (equal (getf row :sha256) (metadata existing :bundle-sha256))))
+             (action app :update-pair "Update host and desktop…"
+                     (lambda () (host-release-plan app row host t)) :primary t))
+           (action app :update-host "Update host only…" (lambda () (host-release-plan app row host nil)))))))))
+
 (defun release-info (app row)
   (if (null row)
       (panel "Herbarium" (paragraph "Choose a signed channel and select an entry to check its origin, digest and compatibility.")
@@ -464,6 +488,7 @@
             (when (getf row :world) (datum "Parent" (getf (getf row :world) :parent)))
             (paragraph (herb-abi row) (if (getf row :abi-compatible-p) :ok :warn))
             (paragraph-lines (list sha)))
+          (when (getf row :hosts) (host-release-actions app row existing))
           (cond
             (existing
              (ui-col :padding 0
@@ -472,7 +497,8 @@
                (action app :open-local "View installed ID" (lambda () (show-page app :local :desktop id)))))
             ((not (personal-p app)) (paragraph "Connect to a LILAC host to install this release."))
             ((getf row :abi-compatible-p)
-             (action app :pull "Pull for me…" (lambda () (pull-release app row)) :primary t)))
+             (action app :pull (if (getf row :hosts) "Pull desktop only…" "Pull for me…")
+                     (lambda () (pull-release app row)) :primary (null (getf row :hosts)))))
           (when (checked-digest-p sha)
             (action app :copy-release "Copy pull command" (lambda () (copy-reference app row :remote t))))
           (paragraph "Older releases may lack the readiness signal for automatic trial confirmation." :muted)))))
@@ -509,6 +535,7 @@
           (action app :os-list "Browse snapshots" (lambda () (show-page app :os))))
         (panel (object-heading kind (if point "RESTORE POINT" "OS BOOT CLONE") id)
           (paragraph path :kw :mono-small)
+          (when (data app :host-update) (paragraph (data app :host-update) :ok))
           (ui-well
             (datum "Mode" (case mode (:writable "Writable") (:read-only "Read-only")
                                 (:missing "Missing") (t "Unverified")))
