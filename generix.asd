@@ -501,6 +501,17 @@
                  (:file "git-diff-parser")
                  (:file "git-plumbing")))))
 
+(asdf:defsystem "generix/git-workbench"
+  :description "Interactive LazyGit x Magit Git & Diff Workbench (Super-Workbench :git mode and standalone window)"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/git-core" "generix/agentic")
+  :components
+  ((:module "apps/git-workbench"
+    :serial t
+    :components ((:file "git-actions")
+                 (:file "git-view")
+                 (:file "git-workbench")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -515,6 +526,7 @@
                "generix/agentic"
                "generix/agent-bus"
                "generix/git-core"
+               "generix/git-workbench"
                "generix/hardware-rack"
                "generix/microbench"
                "generix/gbc-studio"

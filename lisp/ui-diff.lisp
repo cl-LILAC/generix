@@ -350,7 +350,9 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
                  (title-left (if (and old-path (not (string= old-path path)) (eq status :renamed))
                                  (format nil "~A -> ~A" old-path path)
                                  (coerce path 'simple-string)))
-                 (title-right (format nil "~@[STAGED  ~]+~D / -~D" staged-p f-add f-del))
+                 (title-right (if staged-p
+                                  (format nil "STAGED  +~D / -~D" f-add f-del)
+                                  (format nil "+~D / -~D" f-add f-del)))
                  (title-rw (canvas-measure-text canvas title-right :font :mono-small))
                  (syn-engine (unless (eq lang :plain)
                                (generix.syntax:make-syntax-engine lang :backend :pure))))

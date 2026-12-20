@@ -456,6 +456,9 @@ test-git-core:
 test-ui-diff: mock font
 	$(TEST_SBCL) --load tests/test-ui-diff.lisp
 
+test-git-workbench: mock wlroots font
+	$(TEST_SBCL) --load tests/test-git-workbench.lisp
+
 test-input-power: mock wlroots font
 	$(TEST_SBCL) --load tests/test-input-power.lisp
 
