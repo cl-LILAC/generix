@@ -83,6 +83,11 @@
 
 (defgeneric host-repair-input (host root))
 (defgeneric host-presentation-action (host node action))
+(defgeneric host-open-presentation-menu (host node sx sy)
+  (:documentation "Request HOST to open the Presentation Action Menu for presentation chip NODE at screen coordinates (SX, SY)."))
+(defmethod host-open-presentation-menu ((host t) node sx sy)
+  (declare (ignore host node sx sy))
+  nil)
 (defgeneric ui-active-children (node))
 (defmethod ui-active-children ((node ui-node)) nil)
 (defmethod ui-active-children ((node ui-container)) (ui-children node))
@@ -563,9 +568,16 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
       (loop for n = target then (ui-parent n) while n do
         (multiple-value-bind (handled capture) (ui-handle-pointer n phase x y button mods)
           (when handled (return-from app-pointer-button (values t capture)))))
-      (when (and *input-host* (= state 1) (= button 274))
-        (host-presentation-action *input-host* target (ui-pointer-action target button))
-        t))))
+      (when (and *input-host* (= state 1))
+        (cond
+          ((= button 274)
+           (host-presentation-action *input-host* target (ui-pointer-action target button))
+           t)
+          ((and (= button 273)
+                (zerop (logand mods #x40))
+                (eq :action-menu (ui-pointer-action target 273)))
+           (host-open-presentation-menu *input-host* target sx sy)
+           t))))))
 
 (defun traverse-focus (root backwards)
   (let ((order nil))

@@ -53,6 +53,7 @@
      (:file "shader-library"     :pathname "lisp/shader-library"     :depends-on ("shader"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
+     (:file "presentation-menu"  :pathname "lisp/presentation-menu"  :depends-on ("desktop-menu"))
      (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
      (:file "screenshot-overlay" :pathname "lisp/screenshot-overlay" :depends-on ("async-jobs" "sound" "tier1" "image-codec" "theme"))
      ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings

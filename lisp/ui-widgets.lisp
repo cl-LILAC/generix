@@ -755,6 +755,8 @@ deep ink in light themes, elevated surface-2 slate in dark themes."
 (defclass ui-presentation-chip (ui-button) ())
 (defmethod ui-pointer-action ((n ui-presentation-chip) (button (eql 272)))
   (if (ui-action n) (call-next-method) (values :focus "Select")))
+(defmethod ui-pointer-action ((n ui-presentation-chip) (button (eql 273)))
+  (values :action-menu "Actions menu"))
 (defmethod control-label ((n ui-presentation-chip))
   (if (plusp (length (ui-label-text n))) (ui-label-text n)
       (nth-value 1 (present-object (ui-object n)))))
