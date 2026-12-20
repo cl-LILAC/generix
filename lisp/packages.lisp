@@ -504,6 +504,12 @@ or unload an add-on plugin."
                                                      (asdf:system-source-directory :generix))))))
                 (handler-bind ((#+sbcl sb-int:package-at-variance #-sbcl warning #'muffle-warning)
                                (#+sbcl sb-kernel:redefinition-warning #-sbcl style-warning #'muffle-warning))
+                  ;; Dumped generix-desktop images mark built-in systems immutable; clear
+                  ;; this built-in app's immutability entry so :base rollback reloads cleanly.
+                  (let ((tbl (and (find-package :asdf/find-system)
+                                  (find-symbol "*IMMUTABLE-SYSTEMS*" :asdf/find-system))))
+                    (when (and tbl (boundp tbl) (hash-table-p (symbol-value tbl)))
+                      (remhash builtin-sys (symbol-value tbl))))
                   (asdf:clear-system builtin-sys)
                   (when (and base-asd (probe-file base-asd))
                     (asdf:load-asd base-asd))
