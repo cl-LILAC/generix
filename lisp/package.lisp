@@ -857,7 +857,7 @@
            #:*ui-well-context-p*
            #:ui-badge #:ui-badge-caption #:ui-badge-surface #:ui-badge-color-role #:ui-badge-led-role #:ui-badge-hint
            #:ui-status-led #:led-state #:led-shape
-           #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
+           #:ui-rich-text #:map-text-runs #:ui-article-image #:article-image #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
            #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button #:cycle-options
            #:ui-row #:ui-col #:ui-scroll #:ui-well #:ui-toolbar #:ui-status-bar
            #:ui-btn #:ui-lbl))

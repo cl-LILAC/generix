@@ -2,6 +2,8 @@
 
 **Design investigation · 2026-12-20 · Generix `6c6146d` · no implementation**
 
+The [native Folio guide](../apps/smallweb/README.md) covers the subsequent implementation and its current limits. The proposals below record the original investigation.
+
 Give the reader **one inbox for subscriptions and one reading pane for all four protocols**. RSS and Atom create unread entries. Gopher menus, Gemini capsules and NomadNet nodes are places to visit. A bookmark never schedules a fetch. That distinction keeps browsing predictable on a slow radio link and gives “unread” a useful meaning.
 
 Start with **Gopher and RSS/Atom**. They exercise both browsing and subscriptions without new Lisp dependencies. Add Gemini once the client can check a peer key before sending the URL. Add NomadNet as an optional local Reticulum client. Keep HTML browsing in Firefox or Nyxt.
