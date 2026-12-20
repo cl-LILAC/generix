@@ -487,6 +487,23 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
     (maphash (lambda (k v) (setf (gethash k table) (nreverse v))) table)
     (calendar-set-day-markers grid table)))
 
+(defun calendar-iso-week-number (date)
+  "Return the ISO-8601 week number (1..53) for CALENDAR-DATE."
+  (let* ((y (calendar-date-year date))
+         (m (calendar-date-month date))
+         (d (calendar-date-day date))
+         ;; Shift to Thursday of the same ISO week (Monday=1..Sunday=7)
+         (dow0 (calendar-day-of-week y m d))
+         (iso-dow (if (zerop dow0) 7 dow0))
+         (thu (calendar-date-shift date (- 4 iso-dow)))
+         (thu-year (calendar-date-year thu))
+         (jan1 (make-calendar-date thu-year 1 1))
+         (doy (1+ (calendar-date-diff thu jan1))))
+    (1+ (floor (1- doy) 7))))
+
+(defun %format-long-date-with-week (date)
+  (format nil "~A   |   W~2,'0D" (%format-long-date date) (calendar-iso-week-number date)))
+
 (defun %refresh-day-agenda (app)
   (let* ((date (calendar-app-selected-date app))
          (evs (backend-events-in-range (calendar-app-backend app) date date))
@@ -495,7 +512,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
          (tbl (%cal-agenda-table app))
          (previous (ui-value tbl)))
     (setf (calendar-app-events app) evs
-          (ui-label-text (%cal-day-title-label app)) (%format-long-date date)
+          (ui-label-text (%cal-day-title-label app)) (%format-long-date-with-week date)
           (ui-label-text (%cal-day-meta-label app))
           (format nil "~D event~:P   |   Daily/~A.md (~A)"
                   (length evs) (calendar-date-iso date) (if note-exists "exists" "new"))
@@ -932,7 +949,7 @@ Allocates 0 B in headless tests and on non-tick frames."
 
 (defun calendar-package-version ()
   "Return the active Calendar package version string."
-  "0.1.0")
+  "0.1.1")
 
 (defun calendar-package-self-check ()
   "Verify Calendar app instantiation and date/ICS primitives for Tier 2 worker precompile checks."

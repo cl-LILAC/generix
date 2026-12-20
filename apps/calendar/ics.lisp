@@ -105,7 +105,8 @@
    #:calendar-app-delete-selected-event
    #:calendar-app-open-daily-note
    #:calendar-package-version
-   #:calendar-package-self-check))
+   #:calendar-package-self-check
+   #:calendar-iso-week-number))
 
 (in-package #:generix.calendar)
 
