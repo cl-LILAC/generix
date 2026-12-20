@@ -170,7 +170,7 @@
   (check "Core packages across base, workbench, and workbench-ide are live"
     (every #'find-package
            '(:generix.protocol :generix.hal :generix.tier1 :generix.ui
-             :generix.shader :generix.shader-hal
+             :glisp :glisp.egl :generix.shader :generix.shader-hal
              :generix.editor :generix.shell :generix.terminal :generix.palette
              :generix.front-panel :generix.bar-widgets :generix.notifications
              :generix.side2 :generix.side2-ui :generix.workbench
@@ -190,7 +190,7 @@
                              (asdf:component-children wb-mod)
                              (asdf:component-children ide-mod))))
       (check (format nil "All ~D core source files resolve to existing .lisp files" (length all-files))
-        (and (= (length all-files) 72)
+        (and (= (length all-files) 74)
              (every (lambda (c) (probe-file (asdf:component-pathname c))) all-files))))
 
     ;; 2) Non-serial DAG structure and acyclicity
@@ -228,13 +228,13 @@
       ;;   desktop-menu: 34, screenshot-overlay: 32, editor: 27, editor-view: 26,
       ;;   shell: 25, terminal: 24, palette: 23.
       (dolist (spec '(("json"               54 14)
-                      ("async-jobs"         53 26)
+                      ("async-jobs"         53 27)
                       ("brightness"         48  6)
                       ("sound"              46 12)
                       ("motion"             45 10)
                       ("backend-fb"         42  0)
-                      ("icons"              38 25)
-                      ("image-codec"        37 24)
+                      ("icons"              38 26)
+                      ("image-codec"        37 25)
                       ("overview"           35  6)
                       ("desktop-menu"       34 16)
                       ("screenshot-overlay" 32  6)

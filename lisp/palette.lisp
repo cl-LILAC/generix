@@ -672,6 +672,13 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (when (and candidates (fboundp candidates))
       (ignore-errors (funcall candidates)))))
 
+(defun %weather-meta-run-items ()
+  "Cached Weather summary, saved cities, and active alerts for Meta-Run. Zero network I/O."
+  (let* ((pkg (find-package :generix.weather))
+         (candidates (and pkg (find-symbol "WEATHER-META-RUN-CANDIDATES" pkg))))
+    (when (and candidates (fboundp candidates))
+      (ignore-errors (funcall candidates)))))
+
 (defun vault-candidate-p (item)
   "Return T when ITEM is a read-only Passwords vault candidate."
   (and item (eq (palette-item-kind item) :vault)))
@@ -2234,6 +2241,10 @@ header bar casts its shadow, or a framed architectural Command Matrix under Lith
   (declare (ignore engine editor-app))
   (%vault-meta-run-items))
 
+(defun %meta-run-collect-weather (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%weather-meta-run-items))
+
 (defun %meta-run-collect-project-files (engine &key editor-app)
   (declare (ignore engine editor-app))
   (%project-file-items :docs nil))
@@ -2310,6 +2321,11 @@ header bar casts its shadow, or a framed architectural Command Matrix under Lith
   :category :all :priority 90
   :collector '%meta-run-collect-vault
   :documentation "Unlocked Passwords vault metadata rows (Enter/Shift+Enter/Ctrl+Enter copy).")
+
+(define-meta-run-provider :weather
+  :category :all :priority 95
+  :collector '%meta-run-collect-weather
+  :documentation "Cached Weather summary, saved cities, and active alerts. Zero network I/O.")
 
 (define-meta-run-provider :project-files
   :category :files :priority 100

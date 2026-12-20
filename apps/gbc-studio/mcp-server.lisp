@@ -2525,6 +2525,9 @@ Returns the encoded JSON response line, or NIL for notifications/blank lines."
              (error () nil))
         (ignore-errors (sb-bsd-sockets:socket-close client-sock))))))
 
+(defparameter *gbc-mcp-max-clients* 32
+  "Maximum concurrent Unix-socket clients accepted by CHROMA Studio MCP.")
+
 (defun %mcp-accept-loop (server)
   (let ((sock (%mcp-server-socket server)))
     (loop while (mcp-server-running-p server) do
@@ -2537,16 +2540,22 @@ Returns the encoded JSON response line, or NIL for notifications/blank lines."
                                 (sb-bsd-sockets:interrupted-error () nil)
                                 (sb-bsd-sockets:socket-error () nil))))
                   (when client
-                    (let ((th (sb-thread:make-thread
-                               (lambda ()
-                                 (unwind-protect (%serve-mcp-client server client)
-                                   (sb-thread:with-recursive-lock ((%mcp-server-lock server))
-                                     (setf (%mcp-server-client-threads server)
-                                           (delete sb-thread:*current-thread*
-                                                   (%mcp-server-client-threads server))))))
-                               :name "generix-gbc-mcp-client")))
-                      (sb-thread:with-recursive-lock ((%mcp-server-lock server))
-                        (push th (%mcp-server-client-threads server)))))))))
+                    (let ((over-cap
+                            (sb-thread:with-recursive-lock ((%mcp-server-lock server))
+                              (>= (length (%mcp-server-client-threads server))
+                                  *gbc-mcp-max-clients*))))
+                      (if over-cap
+                          (ignore-errors (sb-bsd-sockets:socket-close client))
+                          (let ((th (sb-thread:make-thread
+                                     (lambda ()
+                                       (unwind-protect (%serve-mcp-client server client)
+                                         (sb-thread:with-recursive-lock ((%mcp-server-lock server))
+                                           (setf (%mcp-server-client-threads server)
+                                                 (delete sb-thread:*current-thread*
+                                                         (%mcp-server-client-threads server))))))
+                                     :name "generix-gbc-mcp-client")))
+                            (sb-thread:with-recursive-lock ((%mcp-server-lock server))
+                              (push th (%mcp-server-client-threads server)))))))))))
         (error ()
           (unless (mcp-server-running-p server) (return))
           (sleep 0.02))))))

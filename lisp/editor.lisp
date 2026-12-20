@@ -2220,7 +2220,7 @@ worker has taken it."
                     pos next-pos)
               (when (>= pos len) (return))))
           (let ((entry (generix.world::definition-candidate code pkg-name last-val)))
-            (when entry (setf generix.world::*latest-definition* entry)))
+            (when entry (generix.world::note-live-definition entry)))
           (setf (editor-last-promoted-object app) last-val
                 (%editor-sandbox-state app) :promoted
                 (editor-status-message app) (format nil "PROMOTED LIVE [~A] => ~S"

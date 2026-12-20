@@ -294,6 +294,8 @@ BeOS / Amiga returns 94."
    (last-active :initform nil :accessor last-active)
    (open-drawer       :initarg :open-drawer       :initform nil :accessor front-panel-open-drawer)
    (drawer-anchor-x   :initarg :drawer-anchor-x   :initform 0   :accessor front-panel-drawer-anchor-x)
+   (drawer-anchor-y   :initarg :drawer-anchor-y   :initform nil :accessor front-panel-drawer-anchor-y)
+   (drawer-anchor-zone :initarg :drawer-anchor-zone :initform :front-panel :accessor front-panel-drawer-anchor-zone)
    (hit-boxes         :initarg :hit-boxes         :initform nil :accessor front-panel-hit-boxes)
    (subpanel-hit-boxes :initarg :subpanel-hit-boxes :initform nil :accessor front-panel-subpanel-hit-boxes)
    (dirty-p           :initarg :dirty-p           :initform t   :accessor front-panel-dirty-p :reader panel-needs-paint-p)
@@ -313,6 +315,11 @@ BeOS / Amiga returns 94."
 
 (defun make-front-panel-state (&key (display-name "wayland-0"))
   (make-instance 'front-panel-state :display-name display-name))
+
+(setf (documentation 'front-panel-drawer-anchor-zone 'function)
+      "Return or set the bar zone (:FRONT-PANEL or :TOP-STRIP) anchoring the open subpanel drawer."
+      (documentation 'front-panel-drawer-anchor-y 'function)
+      "Return or set the optional Y coordinate anchoring a top-strip drop-down drawer.")
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export 'front-panel-pulse-lambda-led))
@@ -400,10 +407,13 @@ BeOS / Amiga returns 94."
       (unless (eq old value)
         (generix.ui:ui-play-sound (if value :open :close))))))
 
-(defun front-panel-toggle-drawer (fp drawer-name anchor-x)
+(defun front-panel-toggle-drawer (fp drawer-name anchor-x &key (zone :front-panel) anchor-y)
+  "Toggle subpanel/popover DRAWER-NAME anchored at ANCHOR-X in ZONE (:FRONT-PANEL or :TOP-STRIP)."
   (setf (front-panel-open-drawer fp)
         (if (eq (front-panel-open-drawer fp) drawer-name) nil drawer-name)
         (front-panel-drawer-anchor-x fp) anchor-x
+        (front-panel-drawer-anchor-zone fp) zone
+        (front-panel-drawer-anchor-y fp) anchor-y
         (front-panel-dirty-p fp) t)
   (when (and (panel-session fp) (front-panel-open-drawer fp))
     (setf (engine-subpanel-texture (generix.session:session-engine (panel-session fp))) +hal-handle-null+))
@@ -436,9 +446,45 @@ BeOS / Amiga returns 94."
 ;;; ---------------------------------------------------------------------------
 ;;; Layout records contain only data. Keeping preferences separate from definitions
 ;;; allows config to be loaded before the application which supplies a widget.
+(defgeneric drawer-dimensions (drawer)
+  (:documentation "Return (VALUES WIDTH HEIGHT) in logical pixels for subpanel or popover DRAWER."))
+
+(defgeneric drawer-builder (drawer)
+  (:documentation "Return a nullary UI-NODE builder function for DRAWER's retained popover body, or NIL."))
+
+(defgeneric drawer-title (drawer)
+  (:documentation "Return the title string painted in DRAWER's header bar."))
+
+(defmethod drawer-dimensions (drawer)
+  (declare (ignore drawer))
+  (values 196 140))
+
+(defmethod drawer-dimensions ((drawer (eql :tools)))
+  (values 196 (+ 185 (if *hardware-rack-open-fn* 25 0)
+                 (if (find-command 'open-epoch) 25 0))))
+
+(defmethod drawer-builder (drawer)
+  (declare (ignore drawer))
+  nil)
+
+(defmethod drawer-title (drawer)
+  (format nil "~A DRAWER" drawer))
+
+(defmethod drawer-title ((drawer bar-item))
+  (string-capitalize (substitute #\Space #\- (symbol-name (instrument-name drawer)))))
+
 (defclass bar-widget (bar-item)
   ((builder :initarg :builder :reader widget-builder)
-   (drawer :initarg :drawer-fn :reader widget-drawer)))
+   (drawer :initarg :drawer-fn :reader widget-drawer)
+   (drawer-width :initarg :drawer-width :initform nil :reader widget-drawer-width)
+   (drawer-height :initarg :drawer-height :initform nil :reader widget-drawer-height)))
+
+(defmethod drawer-builder ((item bar-widget))
+  (widget-drawer item))
+
+(defmethod drawer-dimensions ((item bar-widget))
+  (values (or (widget-drawer-width item) 196)
+          (or (widget-drawer-height item) 140)))
 
 (defmethod present-object ((item bar-widget))
   (values 'presentation-object (format nil "Bar widget ~S" (instrument-name item))))
@@ -685,12 +731,13 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 (defun bar-mount-for (fp item surface)
   (or (find-if (lambda (m) (and (eq item (mounted-item m)) (same-bar-p m surface)))
                (panel-mounts fp))
-      (let* ((node (funcall (if (eq surface :drawer) (widget-drawer item) (widget-builder item))))
+      (let* ((node (funcall (if (eq surface :drawer) (drawer-builder item) (widget-builder item))))
              (root (progn
                      (check-type node generix.ui:ui-node)
                      (when (or (generix.ui:ui-parent node)
                                (and (typep node 'generix.ui:ui-root) (generix.ui::root-window node)))
-                       (error "The builder for ~S returned an already mounted widget." (instrument-name item)))
+                       (error "The builder for ~S returned an already mounted widget."
+                              (if (typep item 'bar-item) (instrument-name item) item)))
                      (if (typep node 'generix.ui:ui-root) node
                          (make-instance 'generix.ui:ui-root :children (list node)))))
              (mount (make-instance 'bar-mount :item item :panel fp :surface surface :root root
@@ -911,21 +958,32 @@ Redefinition replaces live trees and preserves the user's layout preferences."
 
 (defvar *item-mounted-in-zone-p* nil)
 
+(defun %mount-item-live-p (m)
+  (let ((item (mounted-item m)))
+    (cond
+      ((typep item 'bar-item)
+       (and (eq item (bar-item (instrument-name item)))
+            (bar-item-enabled-p item)
+            (if *item-mounted-in-zone-p*
+                (if (eq :drawer (mount-surface m))
+                    (or (funcall *item-mounted-in-zone-p* item :front-panel)
+                        (funcall *item-mounted-in-zone-p* item :top-strip))
+                    (funcall *item-mounted-in-zone-p* item (mount-surface m)))
+                (or (eq :drawer (mount-surface m))
+                    (eq (mount-surface m) (bar-item-bar item))))))
+      ((and (eq :drawer (mount-surface m)) *item-mounted-in-zone-p*)
+       (or (funcall *item-mounted-in-zone-p* item :front-panel)
+           (funcall *item-mounted-in-zone-p* item :top-strip)))
+      (t nil))))
+
 (defun bar-definitions-changed ()
   (incf *bar-revision*)
   (loop for fp being the hash-keys of *bar-panels*
         for s = (panel-session fp)
         when (and s (generix.session:session-running-p s)) do
           (setf (panel-mounts fp)
-                (loop for m in (panel-mounts fp) for item = (mounted-item m)
-                      if (and (eq item (bar-item (instrument-name item))) (bar-item-enabled-p item)
-                              (if *item-mounted-in-zone-p*
-                                  (if (eq :drawer (mount-surface m))
-                                      (or (funcall *item-mounted-in-zone-p* item :front-panel)
-                                          (funcall *item-mounted-in-zone-p* item :top-strip))
-                                      (funcall *item-mounted-in-zone-p* item (mount-surface m)))
-                                  (or (eq :drawer (mount-surface m))
-                                      (eq (mount-surface m) (bar-item-bar item)))))
+                (loop for m in (panel-mounts fp)
+                      if (%mount-item-live-p m)
                         collect m else do (forget-mount fp m))
                 (front-panel-dirty-p fp) t
                 (generix.session::session-top-bar-dirty-p s) t)
@@ -2532,11 +2590,9 @@ optional Genera Mouse-Documentation Strip into CANVAS."
                                (bevel-ramp-base ar) (bevel-ramp-hi ar) (bevel-ramp-lo ar)
                                :bevel 1)))
     (with-canvas-clip (canvas 8 4 (max 0 (- w 16)) 20)
-      (canvas-draw-text canvas (if (typep drawer 'bar-item)
-                                   (string-capitalize (substitute #\Space #\- (symbol-name (instrument-name drawer))))
-                                   (format nil "~A DRAWER" drawer))
+      (canvas-draw-text canvas (drawer-title drawer)
                         10 7 (bevel-ramp-fg ar) :font :ui-bold))
-    (when (typep drawer 'bar-widget)
+    (when (drawer-builder drawer)
       (paint-bar-widget fp drawer :drawer canvas 6 y (- w 12) (- h y 6) screen-x screen-y))
     ;; Clickable item buttons
     (loop for (spec . tail) on items do

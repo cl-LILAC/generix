@@ -14,12 +14,28 @@
     (dolist (asd candidates)
       (when (probe-file asd)
         (asdf:load-asd (truename asd))
+        (return))))
+  (let* ((here (or *load-truename* *compile-file-truename*))
+         (root (when here (make-pathname :name nil :type nil :defaults here)))
+         (env-dir (uiop:getenv "GLISP_DIR"))
+         (candidates
+           (remove nil
+                   (list (when (and env-dir (plusp (length env-dir)))
+                           (merge-pathnames "glisp.asd"
+                                            (uiop:ensure-directory-pathname env-dir)))
+                         (when root
+                           (merge-pathnames "../glisp/glisp.asd" root))
+                         (merge-pathnames "Repos/lilac/glisp/glisp.asd"
+                                          (user-homedir-pathname))))))
+    (dolist (asd candidates)
+      (when (probe-file asd)
+        (asdf:load-asd (truename asd))
         (return)))))
 
 (asdf:defsystem "generix/base"
   :description "Generix core foundation: compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, editor/shell/terminal, Side2 client/UI, front panel, Workbench core, and desktop session"
   :version "0.1.0"
-  :depends-on ("cl-side2")
+  :depends-on ("cl-side2" "glisp" "glisp/egl")
   :components
   ((:module "lisp-core"
     :pathname ""
@@ -28,6 +44,7 @@
      (:file "package"            :pathname "lisp/package")
      (:file "local-listener"     :pathname "lisp/local-listener"     :depends-on ("package"))
      (:file "json"               :pathname "lisp/json"               :depends-on ("package"))
+     (:file "mcp-core"           :pathname "lisp/mcp-core"           :depends-on ("json" "local-listener"))
      (:file "async-jobs"         :pathname "lisp/async-jobs"         :depends-on ("package"))
      (:file "lisp-structural"    :pathname "lisp/lisp-structural")
      (:file "syntax-engine"      :pathname "lisp/syntax-engine")
@@ -49,8 +66,7 @@
      (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
      (:file "shader"             :pathname "lisp/shader"             :depends-on ("canvas" "theme"))
-     (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas"))
-     (:file "shader-library"     :pathname "lisp/shader-library"     :depends-on ("shader"))
+     (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas" "shader"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
      (:file "presentation-menu"  :pathname "lisp/presentation-menu"  :depends-on ("desktop-menu"))
@@ -61,8 +77,11 @@
      (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
      (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
+     (:file "ui-rich-text"       :pathname "lisp/ui-rich-text"       :depends-on ("ui-widgets"))
      (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
+     (:file "ui-diff"            :pathname "lisp/ui-diff"            :depends-on ("syntax-engine" "ui-primitives"))
+     (:file "ui-transient"       :pathname "lisp/ui-transient"       :depends-on ("ui-primitives"))
      (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-primitives"))
      (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
@@ -88,11 +107,12 @@
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
      (:file "side2-dialogs"      :pathname "apps/side2/side2-dialogs"          :depends-on ("side2-chat-ui"))
      (:file "side2-workbench"    :pathname "apps/side2/side2-workbench"        :depends-on ("workbench" "side2-dialogs"))
-     ;; Plugins, Litho overlays & desktop session
+     ;; Plugins, Tier 2 Live Packages, Litho overlays & desktop session
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins"))
-     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
+     (:file "packages"           :pathname "lisp/packages"           :depends-on ("worker" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins" "packages"))
+     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))
      (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))
@@ -211,6 +231,15 @@
   ((:module "apps/agentic"
     :serial t
     :components ((:file "agentic")))))
+
+(asdf:defsystem "generix/merge-train"
+  :description "Standalone headless Merge Master worktree queue CLI and optional stdio MCP"
+  :version "0.1.0"
+  :depends-on ("uiop" "sb-posix")
+  :serial t
+  :components ((:file "apps/merge-train/package")
+               (:file "lisp/json")
+               (:file "apps/merge-train/merge-train")))
 
 (asdf:defsystem "generix/agent-bus"
   :description "System MCP endpoint, local agent discovery and Merge Master worktree trains"
@@ -353,8 +382,46 @@
     :components ((:file "ics")
                  (:file "calendar")))))
 
+(asdf:defsystem "generix/relay"
+  :description "Personal phone companion with an isolated KDE Connect v8 worker"
+  :depends-on ("generix/base" "generix/agentic" "generix/file-browser"
+               "generix/image-studio" "generix/firefox-bridge" "generix/nyxt-bridge" "generix/lispamp")
+  :serial t
+  :components ((:module "apps/relay" :serial t
+                :components ((:file "policy") (:file "backend") (:file "model")
+                             (:file "relay") (:static-file "worker.lisp") (:static-file "alpine.png")))))
+
+(asdf:defsystem "generix/weather"
+  :description "Native Weather app & Top Strip/Front Panel instrument with keyless Open-Meteo + NWS backends, popover card, hourly sparkline, alerts, and explicit SilverBullet Daily Note clipping"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/weather"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "widget")
+                 (:file "weather")))))
+
+(asdf:defsystem "generix/smallweb"
+  :description "Folio, a native feed and small-web reader"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
+  :components
+  ((:module "apps/smallweb"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "addresses")
+                 (:file "feeds")
+                 (:file "pages")
+                 (:file "transport")
+                 (:file "library")
+                 (:file "reader")
+                 (:file "folio")))))
+
 (asdf:defsystem "generix/hacker-news"
-  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, Nyxt handoff, and SilverBullet Notes clipping"
+  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, default browser integration, and SilverBullet Notes clipping"
   :version "0.1.0"
   :depends-on ("generix/base" "generix/agentic")
   :components
@@ -482,6 +549,48 @@
                  (:file "backends")
                  (:file "passwords")))))
 
+(asdf:defsystem "generix/git-core"
+  :description "Bounded async Git CLI plumbing, unified diff parser, intraline word-diff, Lisp outline resolver, partial-patch synthesizer, and typed Git presentations"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/git-workbench"
+    :serial t
+    :components ((:file "package")
+                 (:file "git-model")
+                 (:file "git-diff-parser")
+                 (:file "git-plumbing")))))
+
+(asdf:defsystem "generix/git-workbench"
+  :description "Interactive LazyGit x Magit Git & Diff Workbench (Super-Workbench :git mode and standalone window)"
+  :version "0.1.0"
+  :depends-on ("generix/core" "generix/git-core" "generix/agentic")
+  :components
+  ((:module "apps/git-workbench"
+    :serial t
+    :components ((:file "git-actions")
+                 (:file "git-view")
+                 (:file "git-workbench")))))
+
+(asdf:defsystem "generix/sheet"
+  :description "Lisp Sheet: Structured Data Explorer & Tabular Inspector for Generix Super-Workbench"
+  :version "0.1.0"
+  :depends-on ("generix/core"
+               "generix/agentic"
+               "generix/file-browser"
+               "generix/process-inspector"
+               "generix/switchyard")
+  :components
+  ((:module "apps/sheet"
+    :serial t
+    :components ((:file "package")
+                 (:file "protocol")
+                 (:file "parsers")
+                 (:file "sources")
+                 (:file "query")
+                 (:file "export")
+                 (:file "sheet")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -495,6 +604,8 @@
                "generix/displays"
                "generix/agentic"
                "generix/agent-bus"
+               "generix/git-core"
+               "generix/git-workbench"
                "generix/hardware-rack"
                "generix/microbench"
                "generix/gbc-studio"
@@ -503,11 +614,15 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
+               "generix/weather"
+               "generix/relay"
                "generix/handbook"
+               "generix/smallweb"
                "generix/hacker-news"
                "generix/irc"
                "generix/llm-chat"
                "generix/diffusion-studio"
                "generix/epoch"
                "generix/service-manager"
-               "generix/passwords"))
+               "generix/passwords"
+               "generix/sheet"))

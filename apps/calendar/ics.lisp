@@ -1,7 +1,7 @@
 ;;;; Pure Common Lisp RFC 5545 iCalendar (.ics) parser, atomic writer,
 ;;;; recurrence (RRULE) expander, and extensible calendar-backend-protocol.
 
-(defpackage #:generix.calendar
+(uiop:define-package #:generix.calendar
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:export
    ;; Backend protocol & local .ics store
@@ -103,7 +103,10 @@
    #:calendar-app-open-composer
    #:calendar-app-save-composer-event
    #:calendar-app-delete-selected-event
-   #:calendar-app-open-daily-note))
+   #:calendar-app-open-daily-note
+   #:calendar-package-version
+   #:calendar-package-self-check
+   #:calendar-iso-week-number))
 
 (in-package #:generix.calendar)
 

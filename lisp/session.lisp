@@ -14,6 +14,12 @@
 
 (defvar *inspection-mode-p* nil)
 
+(defvar *privacy-hooks* nil
+  "Functions called synchronously on lock and shutdown, before rendering or disposing of SESSION.")
+
+(defun clear-private-state (session)
+  (dolist (fn *privacy-hooks*) (ignore-errors (funcall fn session))))
+
 (defstruct (output-backing (:conc-name ob-))
   "Per-output cached BGRA canvas + GPU texture backing for backdrop, lock screen, or overview."
   (output-id 0 :type (unsigned-byte 64))
@@ -28,6 +34,7 @@
   (seen-p nil :type boolean)
   (shader-name nil)
   (shader-rev -1 :type fixnum)
+  (shader-scale 1.0f0 :type single-float)
   (gpu-target-p nil :type boolean))
 
 (defclass desktop-session ()
@@ -53,6 +60,11 @@
    (egl-shader-cache          :initform nil   :accessor %session-egl-shader-cache)
    (backdrop-shader-name      :initform nil   :accessor %session-backdrop-shader-name)
    (backdrop-shader-rev       :initform -1    :accessor %session-backdrop-shader-rev)
+   (backdrop-shader-scale     :initform 1.0f0 :type single-float :accessor %session-backdrop-shader-scale)
+   (backdrop-shader-prec      :initform :auto :accessor %session-backdrop-shader-prec)
+   (backdrop-uniform-key      :initform nil   :accessor %session-backdrop-uniform-key)
+   (backdrop-uniform-cpu      :initform nil   :accessor %session-backdrop-uniform-cpu)
+   (backdrop-uniform-gpu      :initform nil   :accessor %session-backdrop-uniform-gpu)
    (backdrop-shader-t0        :initform 0     :accessor %session-backdrop-shader-t0)
    (backdrop-shader-next-tick :initform 0     :accessor %session-backdrop-shader-next-tick)
    (backdrop-shader-time      :initform 0.0f0 :accessor %session-backdrop-shader-time)
@@ -532,6 +544,7 @@ leaving unrelated windows across all Activities untouched."
             (%session-lock-input *active-session*) ""
             (%session-lock-status *active-session*) ""
             (%session-lock-dirty-p *active-session*) t)
+      (clear-private-state *active-session*)
       (cancel-ui-capture *active-session*)
       (%end-window-drag *active-session*)
       (sync-input-grab *active-session*)
@@ -2441,19 +2454,15 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                       (fn (and pkg (find-symbol "FIREFOX-START-EVENT-LISTENER" pkg))))
                  (when (and fn (fboundp fn))
                    (ignore-errors (funcall fn :sync-if-present-p t))))
-               ;; Optional subsystem. Leave a manually started bus to its owner.
+               ;; Auto-start the single unified Generix Desktop MCP server (sys_* + wb_*).
+               ;; Leave a manually started listener to its owner.
                (let ((pkg (find-package :generix.agent-bus)))
                  (when (and pkg (fboundp (find-symbol "START-AGENT-BUS-SERVER" pkg))
                             (not (funcall (find-symbol "AGENT-BUS-RUNNING-P" pkg))))
                    (handler-case
                        (progn (funcall (find-symbol "START-AGENT-BUS-SERVER" pkg))
                               (setf (session-bus-stop session) (find-symbol "STOP-AGENT-BUS-SERVER" pkg)))
-                     (error (e) (format *error-output* "~&Agent bus unavailable. ~A~%" e)))))
-               (let* ((wb-pkg (find-package :generix.workbench))
-                      (wb-fn (and wb-pkg (find-symbol "START-WORKBENCH-MCP-SERVER" wb-pkg))))
-                 (when (and wb-fn (fboundp wb-fn))
-                   (handler-case (funcall wb-fn)
-                     (error (e) (format *error-output* "~&Workbench MCP unavailable. ~A~%" e))))))
+                     (error (e) (format *error-output* "~&Generix Desktop MCP unavailable. ~A~%" e))))))
              (setf completed-p t)
              session)
         (unless completed-p
@@ -2461,6 +2470,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
 (defun destroy-desktop-session (session)
   (when session
+    (clear-private-state session)
     (ignore-errors (generix.motion:motion-clear-all))
     (ignore-errors
       (let* ((pkg (find-package :generix.nyxt-bridge))
@@ -2783,6 +2793,24 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
     (error (c)
       (format *error-output* "~&[generix] Warning loading external plugins: ~A~%" c))))
 
+(defun %load-live-packages-safe ()
+  "Load active Tier 2 live packages inside a fail-safe guard (never aborts login)."
+  (handler-case
+      (let ((results (generix.packages:load-active-live-packages)))
+        (when results
+          (let ((ok (remove-if-not (lambda (r) (getf r :ok)) results))
+                (bad (remove-if (lambda (r) (getf r :ok)) results)))
+            (when ok
+              (format t "  Loaded ~D live package~:P: ~{~A~^, ~}~%"
+                      (length ok)
+                      (mapcar (lambda (r) (format nil "~A@~A" (getf r :id) (getf r :version))) ok)))
+            (when bad
+              (format *error-output* "~&[generix] Skipped ~D failing live package~:P: ~{~A~^, ~}~%"
+                      (length bad)
+                      (mapcar (lambda (r) (getf r :id)) bad))))))
+    (error (c)
+      (format *error-output* "~&[generix] Warning loading live packages: ~A~%" c))))
+
 (define-command reload-plugins ((ignored presentation-object))
     (:keybinding nil)
   "Reload all external Generix plugins from :plugin-search-paths."
@@ -2826,6 +2854,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
          (progn
            (%load-user-config-safe)
            (%load-user-plugins-safe)
+           (%load-live-packages-safe)
            (setf *auto-save-config-p* t)
            (generix.sound:play-ui-sound :boot)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
@@ -2873,6 +2902,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
          (progn
            (%load-user-config-safe)
            (%load-user-plugins-safe)
+           (%load-live-packages-safe)
            (setf *auto-save-config-p* t)
            (generix.sound:play-ui-sound :boot)
            (%export-dbus-wayland-env (session-display-name session)

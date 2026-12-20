@@ -153,6 +153,15 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
    (ok-bg             :initform #x163122FF :accessor theme-ok-bg)
    (warn-bg           :initform #x352B14FF :accessor theme-warn-bg)
    (err-bg            :initform #x461A22FF :accessor theme-err-bg)
+   ;; Parametric diff tokens (row washes, intraline highlights, hunk headers)
+   (diff-add-bg       :initform #x183024FF :accessor theme-diff-add-bg)
+   (diff-add-fg       :initform #x7EE29FFF :accessor theme-diff-add-fg)
+   (diff-add-word-bg  :initform #x225638FF :accessor theme-diff-add-word-bg)
+   (diff-del-bg       :initform #x381D24FF :accessor theme-diff-del-bg)
+   (diff-del-fg       :initform #xF7768EFF :accessor theme-diff-del-fg)
+   (diff-del-word-bg  :initform #x622634FF :accessor theme-diff-del-word-bg)
+   (diff-hunk-bg      :initform #x1B2E42FF :accessor theme-diff-hunk-bg)
+   (diff-hunk-fg      :initform #x7ED0E6FF :accessor theme-diff-hunk-fg)
    (hairline          :initform #x12161CFF :accessor theme-hairline))
   (:documentation "Parametric Motif/CDE theme computing 5-tone bevel ramps and syntax tones from 4 base colors."))
 
@@ -166,6 +175,14 @@ Native frames supply :BADGE (possibly NIL). Foreign SSDs supply :FLOATING-P with
                 (theme-ok-bg           . "Subtle positive/OK status pill background matching THEME.")
                 (theme-warn-bg         . "Subtle warning status pill background matching THEME.")
                 (theme-err-bg          . "Subtle error status pill background matching THEME.")
+                (theme-diff-add-bg     . "Subtle row wash background for added diff lines in THEME.")
+                (theme-diff-add-fg     . "Contrast-checked indicator/accent foreground for added diff lines in THEME.")
+                (theme-diff-add-word-bg . "Emphasized intraline highlight background for added diff word spans in THEME.")
+                (theme-diff-del-bg     . "Subtle row wash background for deleted diff lines in THEME.")
+                (theme-diff-del-fg     . "Contrast-checked indicator/accent foreground for deleted diff lines in THEME.")
+                (theme-diff-del-word-bg . "Emphasized intraline highlight background for deleted diff word spans in THEME.")
+                (theme-diff-hunk-bg    . "Header strip background for @@ diff hunk bars in THEME.")
+                (theme-diff-hunk-fg    . "Contrast-checked foreground for @@ diff hunk bars in THEME.")
                 (theme-hairline        . "Crisp 1px structural hairline border color for THEME.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
@@ -491,6 +508,19 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
           (theme-warn-bg theme) (if light-p #xF8E8C2FF #x352B14FF)
           (theme-err-bg theme)  (if light-p #xF7D4DAFF #x461A22FF)
           (theme-hairline theme) (if chrome-light-p #x242A32FF #x0A0D12FF))
+    (let* ((add-bg (mix-rgba well (if light-p #xC4EED0FF #x0C341DFF) (if light-p 0.42f0 0.42f0)))
+           (add-wbg (mix-rgba well (if light-p #x8CE0A6FF #x1C5A34FF) (if light-p 0.58f0 0.62f0)))
+           (del-bg (mix-rgba well (if light-p #xF6C4CCFF #x42121CFF) (if light-p 0.42f0 0.42f0)))
+           (del-wbg (mix-rgba well (if light-p #xEB96A4FF #x6E1F2EFF) (if light-p 0.55f0 0.60f0)))
+           (hunk-bg (mix-rgba well (if light-p #xC8DEF6FF #x102840FF) (if light-p 0.48f0 0.48f0))))
+      (setf (theme-diff-add-bg theme) add-bg
+            (theme-diff-add-fg theme) (%ensure-contrast-on (if light-p #x14642EFF #x7EE29FFF) add-bg 4.5f0)
+            (theme-diff-add-word-bg theme) add-wbg
+            (theme-diff-del-bg theme) del-bg
+            (theme-diff-del-fg theme) (%ensure-contrast-on (if light-p #x9E1E30FF #xF7768EFF) del-bg 4.5f0)
+            (theme-diff-del-word-bg theme) del-wbg
+            (theme-diff-hunk-bg theme) hunk-bg
+            (theme-diff-hunk-fg theme) (%ensure-contrast-on (if light-p #x0E5280FF #x7ED0E6FF) hunk-bg 4.5f0)))
     (%bump-theme-generation)
     theme))
 
@@ -550,6 +580,22 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
           (litho-shadow-inactive-rgba theme) (logior (logand (theme-shadow-rgba theme) #xFFFFFF00) 96)
           (litho-spine-stripe-rgba theme) (mix-rgba chrome ink (if chrome-light-p 0.16f0 0.28f0))
           (litho-spine-stripe-inactive-rgba theme) (mix-rgba chrome (theme-rule-muted theme) 0.45f0))
+    (let* ((add-tint (if light-p jade (adjust-rgba-luma jade -0.62f0)))
+           (del-tint (if light-p err (adjust-rgba-luma err -0.60f0)))
+           (hunk-tint (if light-p cobalt (adjust-rgba-luma cobalt -0.60f0)))
+           (add-bg (mix-rgba well add-tint (if light-p 0.16f0 0.36f0)))
+           (add-wbg (mix-rgba well (if light-p jade (adjust-rgba-luma jade -0.45f0)) (if light-p 0.30f0 0.52f0)))
+           (del-bg (mix-rgba well del-tint (if light-p 0.15f0 0.36f0)))
+           (del-wbg (mix-rgba well (if light-p err (adjust-rgba-luma err -0.42f0)) (if light-p 0.28f0 0.52f0)))
+           (hunk-bg (mix-rgba well hunk-tint (if light-p 0.16f0 0.38f0))))
+      (setf (theme-diff-add-bg theme) add-bg
+            (theme-diff-add-fg theme) (%ensure-contrast-on jade add-bg 4.5f0)
+            (theme-diff-add-word-bg theme) add-wbg
+            (theme-diff-del-bg theme) del-bg
+            (theme-diff-del-fg theme) (%ensure-contrast-on err del-bg 4.5f0)
+            (theme-diff-del-word-bg theme) del-wbg
+            (theme-diff-hunk-bg theme) hunk-bg
+            (theme-diff-hunk-fg theme) (%ensure-contrast-on cobalt hunk-bg 4.5f0)))
     (%bump-theme-generation)
     theme))
 

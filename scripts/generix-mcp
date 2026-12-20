@@ -1,33 +1,236 @@
 #!/usr/bin/env python3
-"""Bridge MCP stdio to the system bus in a running Generix desktop."""
+"""Resilient stdio MCP launcher & harness installer for the unified Generix Desktop MCP.
+
+Exposes the consolidated 18-tool desktop surface (12 sys_* + 6 wb_*) over a single
+Unix socket ($GENERIX_MCP_SOCKET -> $XDG_RUNTIME_DIR/generix/generix-mcp.sock ->
+/tmp/generix-mcp.sock) auto-started by interactive Generix sessions.
+
+Modes:
+  --mode auto (default):
+      Answers initialize / ping / tools/list immediately over stdio (forwarding
+      tools/list to the live desktop socket when running, else serving the built-in
+      18-tool catalog) and opens a fresh socket connection per tools/call so clients
+      stay healthy before Generix starts and recover across desktop restarts.
+  --mode attach:
+      Forwards every JSON-RPC request directly to the live desktop socket.
+  --status:
+      Calls sys_status against the live desktop socket and prints structured JSON.
+  --install {claude,codex,agy,all}:
+      Registers unified 'generix' (--mode auto) and removes duplicate legacy
+      'generix-workbench' entries from local harness configs.
+"""
+
+from __future__ import annotations
 
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import sys
 import tempfile
+from typing import Any
 
 LIMIT = 4 * 1024 * 1024
+PROTOCOL_VERSION = "2025-06-18"
+SERVER_INFO = {"name": "generix", "version": "0.2.0"}
 
 
-def socket_path():
-    override = os.getenv("GENERIX_MCP_SOCKET")
-    runtime = os.getenv("XDG_RUNTIME_DIR")
-    return override or (os.path.join(runtime, "generix", "generix-mcp.sock")
+def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": props,
+        "additionalProperties": False,
+    }
+    if required:
+        schema["required"] = required
+    return schema
+
+
+BUILTIN_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "sys_status",
+        "description": "Inspect Generix desktop status: outputs (geometry, scale, layout_mode), active workspace, window/shadow-realm counts, Workbench status, apps, and merge train summary.",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "sys_list_windows",
+        "description": "List active windows across workspaces with geometry, output_id, kind, focus, floating, and optional Shadow Realm parked windows.",
+        "inputSchema": _obj({"include_parked": {"type": "boolean", "default": False}}),
+    },
+    {
+        "name": "sys_focus_window",
+        "description": "Focus a window by id (or surface_id) or live/base title, switching workspaces or recalling from Shadow Realm.",
+        "inputSchema": _obj({"id": {"type": "integer"}, "title": {"type": "string"}}),
+    },
+    {
+        "name": "sys_notify",
+        "description": "Post a native Generix desktop toast notification.",
+        "inputSchema": _obj({"summary": {"type": "string"}, "body": {"type": "string"}}, ["summary"]),
+    },
+    {
+        "name": "sys_list_apps",
+        "description": "List registered Generix desktop applications.",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "sys_launch_app",
+        "description": "Launch a registered Generix application by name or title.",
+        "inputSchema": _obj({"name": {"type": "string"}}, ["name"]),
+    },
+    {
+        "name": "sys_screenshot",
+        "description": "Capture the live Generix desktop (screen, active/target window, or region) as PNG and return metadata plus an inline MCP image/png block by default.",
+        "inputSchema": _obj({
+            "mode": {"type": "string"},
+            "window_id": {"type": "integer"},
+            "window_title": {"type": "string"},
+            "output_id": {"type": "integer"},
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "path": {"type": "string"},
+            "focus": {"type": "boolean"},
+            "copy_to_clipboard": {"type": "boolean"},
+            "include_image": {"type": "boolean"},
+        }),
+    },
+    {
+        "name": "sys_inspect_ui",
+        "description": "Inspect the retained UI widget tree (node classes, ids, bounds, visibility, labels) of a native Generix window.",
+        "inputSchema": _obj({
+            "window_id": {"type": "integer"},
+            "window_title": {"type": "string"},
+            "max_depth": {"type": "integer", "minimum": 1, "maximum": 16, "default": 8},
+            "include_hidden": {"type": "boolean", "default": False},
+        }),
+    },
+    {
+        "name": "sys_list_commands",
+        "description": "List or search registered Generix presentation commands, arguments, and keybinding hints.",
+        "inputSchema": _obj({
+            "query": {"type": "string"},
+            "presentation_type": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+        }),
+    },
+    {
+        "name": "sys_run_command",
+        "description": "Invoke a safe registered Generix presentation command (0- or 1-arg) by name.",
+        "inputSchema": _obj({
+            "name": {"type": "string", "minLength": 1},
+            "window_id": {"type": "integer"},
+            "window_title": {"type": "string"},
+        }, ["name"]),
+    },
+    {
+        "name": "sys_meta_run",
+        "description": "Search live Generix Meta-Run candidates (commands, apps, windows, Shadow Realm, browser tabs, files) read-only.",
+        "inputSchema": _obj({
+            "query": {"type": "string"},
+            "category": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        }),
+    },
+    {
+        "name": "sys_staged_context",
+        "description": "Read the user's staged Generix desktop object (privacy-redacted serialize-for-agent packet) and pending attention queue items.",
+        "inputSchema": _obj({
+            "detail_level": {"type": "string", "enum": ["brief", "standard", "full"], "default": "standard"},
+            "resolve_attention_id": {"type": "integer"},
+            "resolution": {"type": "string", "enum": ["approve", "deny", "dismiss"]},
+        }),
+    },
+    {
+        "name": "wb_status",
+        "description": "Inspect active Generix Super-Workbench state: mode, layout chrome, font sizes, open buffer count, pins count, active buffer, available modes, and socket path.",
+        "inputSchema": _obj({}),
+    },
+    {
+        "name": "wb_ui",
+        "description": "Read or update Super-Workbench chrome in one call: switch mode, adjust rail_mode/drawer_open/notes_sidebar_open/zen_mode/side2_terminal_focus, update font sizes, or list/pin/unpin left-rail pins.",
+        "inputSchema": _obj({
+            "mode": {"type": "string"},
+            "rail_mode": {"type": "string", "enum": ["full", "slim", "hidden"]},
+            "drawer_open": {"type": "boolean"},
+            "notes_sidebar_open": {"type": "boolean"},
+            "zen_mode": {"type": "boolean"},
+            "side2_terminal_focus": {"type": "boolean"},
+            "fonts": {"type": "object"},
+            "pin_action": {"type": "string", "enum": ["list", "pin", "unpin"]},
+            "pin_kind": {"type": "string", "enum": ["file", "note", "program", "command", "reference"]},
+            "pin_target": {},
+            "pin_label": {"type": "string"},
+        }),
+    },
+    {
+        "name": "wb_eval_lisp",
+        "description": "Evaluate Common Lisp in an isolated off-compositor sandbox worker (default) or in the live Generix SBCL image with bounded timeout.",
+        "inputSchema": _obj({
+            "code": {"type": "string", "minLength": 1},
+            "target": {"type": "string", "enum": ["sandbox", "live"], "default": "sandbox"},
+            "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 5000},
+        }, ["code"]),
+    },
+    {
+        "name": "wb_buffers",
+        "description": "Manage live Super-Workbench Editor buffers (including unsaved edits): action=list|open|read|edit|save. Remote notes are read-only here.",
+        "inputSchema": _obj({
+            "action": {"type": "string", "enum": ["list", "open", "read", "edit", "save"], "default": "list"},
+            "name": {"type": "string"},
+            "path": {"type": "string"},
+            "line": {"type": "integer", "minimum": 1},
+            "start_line": {"type": "integer", "minimum": 1},
+            "end_line": {"type": "integer", "minimum": 0},
+            "text": {"type": "string"},
+            "replacement": {"type": "string"},
+            "save": {"type": "boolean", "default": False},
+            "force": {"type": "boolean", "default": False},
+        }),
+    },
+    {
+        "name": "wb_query_logs",
+        "description": "Query lilac-logd structured logs with optional source/min_level/subsystem/contains filters; returns a clean offline fallback if lilac-logd is not running.",
+        "inputSchema": _obj({
+            "source": {"type": "string", "enum": ["cl-init", "kernel", "app", "service-event", "uevent", "generation"]},
+            "min_level": {"type": "string", "enum": ["debug", "info", "warn", "error"]},
+            "subsystem": {"type": "string"},
+            "contains": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
+        }),
+    },
+    {
+        "name": "wb_handbook",
+        "description": "Read-only lookup over the local Generix Handbook edition: action=info|search|read|reference across chapters, shortcuts, and the reference catalog.",
+        "inputSchema": _obj({
+            "action": {"type": "string", "enum": ["info", "search", "read", "reference"], "default": "search"},
+            "query": {"type": "string"},
+            "chapter_id": {"type": "string"},
+            "depth": {"type": "string", "enum": ["user", "hacker", "designer"], "default": "hacker"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+        }),
+    },
+]
+
+
+def socket_path() -> str:
+    override = os.getenv("GENERIX_MCP_SOCKET", "").strip()
+    runtime = os.getenv("XDG_RUNTIME_DIR", "").strip()
+    return override or (os.path.join(runtime.rstrip("/"), "generix", "generix-mcp.sock")
                         if runtime else "/tmp/generix-mcp.sock")
 
 
-def exchange(path, message):
+def exchange(path: str, message: dict[str, Any], timeout: float = 90.0) -> dict[str, Any] | None:
     # A fresh connection per request survives a desktop restart. Never retry
-    # a partially delivered call, which may already have changed the queue.
+    # a partially delivered mutating call.
     data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode()
     if len(data) > LIMIT:
         raise ValueError("MCP request exceeds 4 MiB")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(90)
+        connection.settimeout(timeout)
         connection.connect(path)
         connection.sendall(data + b"\n")
         if "id" not in message:
@@ -39,26 +242,79 @@ def exchange(path, message):
         return json.loads(line)
 
 
-def error(request_id, code, message):
+def error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def handle(path, line):
+def handle(path: str, line: bytes, mode: str = "auto") -> dict[str, Any] | None:
     try:
         request = json.loads(line)
     except ValueError:
         return error(None, -32700, "Parse error")
     if not isinstance(request, dict) or not isinstance(request.get("method"), str):
         return error(None, -32600, "Invalid request")
+
+    method = request["method"]
+    has_id = "id" in request
+    req_id = request.get("id")
+
+    if not has_id:
+        return None
+
+    if mode == "auto":
+        if method == "initialize":
+            try:
+                live = exchange(path, request, timeout=3.0)
+                if isinstance(live, dict) and "result" in live:
+                    return live
+            except (OSError, ValueError):
+                pass
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            try:
+                live = exchange(path, request, timeout=3.0)
+                if isinstance(live, dict) and "result" in live:
+                    return live
+            except (OSError, ValueError):
+                pass
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": BUILTIN_TOOLS}}
+        if method == "tools/call":
+            try:
+                return exchange(path, request, timeout=90.0)
+            except (OSError, ValueError) as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                f"Generix Desktop MCP is unavailable at {path} ({exc}). "
+                                "Launch Generix interactively (it auto-starts the MCP socket) "
+                                "or start it in Super-Workbench -> Settings -> Generix MCP Server."
+                            ),
+                        }],
+                    },
+                }
+
     try:
         return exchange(path, request)
     except (OSError, ValueError) as exc:
-        if "id" in request:
-            return error(request["id"], -32000, f"Generix MCP unavailable at {path}. {exc}")
-        return None
+        return error(req_id, -32000, f"Generix MCP unavailable at {path}. {exc}")
 
 
-def atomic_write(path, text):
+def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -72,8 +328,9 @@ def atomic_write(path, text):
             os.unlink(tmp)
 
 
-def codex_config(text, command):
-    # Preserve comments, unrelated servers and per-server settings.
+def codex_config(text: str, command: str) -> str:
+    # Remove legacy duplicate [mcp_servers.generix-workbench] section if present.
+    text = re.sub(r'(?ms)^[ \t]*\[mcp_servers\.(?:generix-workbench|"generix-workbench")\][ \t]*\n.*?(?=^[ \t]*\[|\Z)', "", text)
     section = re.compile(r'(?m)^[ \t]*\[mcp_servers\.(?:generix|"generix")\][ \t]*(?:#.*)?$')
     match = section.search(text)
     if match is None:
@@ -83,8 +340,9 @@ def codex_config(text, command):
     following = re.search(r"(?m)^[ \t]*\[", text[start:])
     end = start + following.start() if following else len(text)
     block = text[start:end]
-    for key, value in (("command", json.dumps(command, ensure_ascii=False)), ("args", "[]"),
-                       ("env_vars", '["XDG_RUNTIME_DIR", "GENERIX_MCP_SOCKET"]')):
+    for key, value in (("command", json.dumps(command, ensure_ascii=False)),
+                       ("args", '["--mode", "auto"]'),
+                       ("env_vars", '["XDG_RUNTIME_DIR", "GENERIX_MCP_SOCKET", "GENERIX_MCP_MODE"]')):
         line = f"{key} = {value}"
         option = re.compile(rf"(?m)^[ \t]*{key}[ \t]*=.*$")
         if option.search(block):
@@ -98,10 +356,13 @@ def codex_config(text, command):
     return result
 
 
-def install(target):
+def install(target: str) -> None:
     home = Path.home()
-    files = {"claude": home / ".claude.json", "codex": home / ".codex/config.toml",
-             "agy": home / ".gemini/config/mcp_config.json"}
+    files = {
+        "claude": home / ".claude.json",
+        "codex": home / ".codex/config.toml",
+        "agy": home / ".gemini/config/mcp_config.json",
+    }
     command = str(Path(__file__).resolve())
     for name, path in files.items():
         if target not in ("all", name):
@@ -111,8 +372,10 @@ def install(target):
             new = codex_config(old, command)
         else:
             config = json.loads(old or "{}")
-            server = config.setdefault("mcpServers", {}).setdefault("generix", {})
-            server.update(command=command, args=[])
+            servers = config.setdefault("mcpServers", {})
+            servers.pop("generix-workbench", None)
+            server = servers.setdefault("generix", {})
+            server.update(command=command, args=["--mode", "auto"])
             if name == "claude":
                 server["type"] = "stdio"
             new = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
@@ -121,9 +384,18 @@ def install(target):
         print(f"{name}  {path}")
 
 
-def main():
+def main() -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", default=socket_path())
+    parser.add_argument("--socket", "-s", default=socket_path())
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "attach"),
+        default=os.environ.get("GENERIX_MCP_MODE", "auto"),
+        help="auto (offline-resilient stdio, default) or attach (strict live socket).",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="query the live desktop and exit")
     action.add_argument("--install", choices=("claude", "codex", "agy", "all"))
@@ -134,12 +406,12 @@ def main():
     if args.status:
         reply = exchange(args.socket, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                        "params": {"name": "sys_status", "arguments": {}}})
-        result = reply.get("result", {})
+        result = (reply or {}).get("result", {})
         print(json.dumps(result.get("structuredContent", reply), indent=2))
-        return int("error" in reply or result.get("isError", False))
+        return int("error" in (reply or {}) or result.get("isError", False))
     for line in sys.stdin.buffer:
         if line.strip():
-            response = handle(args.socket, line)
+            response = handle(args.socket, line, mode=args.mode)
             if response is not None:
                 print(json.dumps(response, separators=(",", ":")), flush=True)
     return 0

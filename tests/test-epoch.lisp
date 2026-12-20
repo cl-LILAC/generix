@@ -77,7 +77,27 @@
           (registry-status app) "Signed index  ·  Online"
           (releases app) (list (list :id "gen-008" :description "Generix desktop" :latest-p t
                                :created-at 4006475400 :abi-compatible-p t :size-bytes 144000000
-                               :sha256 (metadata (desktop app) :bundle-sha256))))
+                               :sha256 (metadata (desktop app) :bundle-sha256)))
+          (packages-status app) "Signed packages  ·  herbarium (2)"
+          (packages-storage app) :btrfs
+          (packages-loaded-p app) t
+          (local-packages app)
+          (list (list :id "calendar" :active "0.1.0" :known-good "0.1.0" :previous nil
+                      :installed (list (list :version "0.1.0"
+                                             :path "/var/lib/lilac/generations/pkg/~users/1000/calendar/0.1.0"
+                                             :arch :any :reload-mode :hot
+                                             :tree-sha256 (metadata (desktop app) :bundle-sha256)
+                                             :description "Calendar, Clock & Agenda baseline"
+                                             :git '(:repo "generix" :tag "pkg/calendar/v0.1.0" :sha "b9aee1f")))))
+          (remote-packages app)
+          (list (list :id "calendar-0.1.1" :channel "pkg/calendar" :slot :pkg :arch :any
+                      :latest-p t :size-bytes 28672 :sha256 (metadata (desktop app) :bundle-sha256)
+                      :description "Calendar with ISO week numbers in header"
+                      :git '((:repo "generix" :tag "pkg/calendar/v0.1.1" :sha "d4c5e6f")))
+                (list :id "calendar-0.1.0" :channel "pkg/calendar" :slot :pkg :arch :any
+                      :latest-p nil :size-bytes 27648 :sha256 (metadata (desktop app) :bundle-sha256)
+                      :description "Calendar, Clock & Agenda baseline"
+                      :git '((:repo "generix" :tag "pkg/calendar/v0.1.0" :sha "b9aee1f")))))
     (unwind-protect
          (labels ((node (key) (or (ui-find-node root key) (error "Missing ~A" key)))
                   (click (key) (funcall (generix.ui::button-on-click (node key)))
@@ -110,6 +130,16 @@
              (click (car page))
              (assert (eq (epoch-view app) (car page)))
              (epoch-capture app (string-downcase (car page))))
+           ;; Exercise Tier 2 Packages inspector & live-update review plan
+           (show-page app :packages :pkg-local "calendar")
+           (assert (and (node :pkg-rollback-base) (node :pkg-fork)))
+           (show-page app :packages :pkg-remote "calendar-0.1.1")
+           (assert (node :pkg-install-live))
+           (epoch-capture app "packages-remote")
+           (click :pkg-install-live)
+           (assert (and (pending-plan app) (node :apply) (node :cancel)))
+           (click :cancel)
+           (assert (null (pending-plan app)))
            (let ((row (first (releases app))))
              (setf (getf row :hosts)
                    (list (list :id "host-008" :channel "host/x86_64" :compatible t
@@ -519,8 +549,45 @@
              (epoch-capture app "herbarium-badges")))
       (win:app-window-closing app nil))))
 
+(defun taint-and-op-log-test ()
+  ;; Verify overlay/taint badges and live operation log in Details/Activity views.
+  (let* ((fixture (fixture-inventory))
+         (app (make-instance 'epoch-app :snapshot fixture :auto-load nil)))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (st label role)
+               (row-taint-info '(:taint-status :overlaid
+                                 :taint-reasons ((:pkg "calendar@0.1.1"))
+                                 :overlay-packages ((:id "calendar" :version "0.1.1")))
+                               nil)
+             (assert (and (eq :overlaid st)
+                          (equal "Overlaid (+pkg(calendar@0.1.1))" label)
+                          (eq :kw role))))
+           (multiple-value-bind (short role)
+               (row-taint-short '(:taint-status :overlaid
+                                  :taint-reasons ((:pkg "calendar@0.1.1"))
+                                  :overlay-packages ((:id "calendar" :version "0.1.1")))
+                                nil)
+             (assert (and (equal "+1 pkg" short) (eq :kw role))))
+           (let ((world::*live-definition-count* 1))
+             (multiple-value-bind (st label role)
+                 (row-taint-info '(:taint-status :clean :taint-reasons nil) t)
+               (assert (and (eq :tainted st)
+                            (search "+live" label)
+                            (eq :err role)))))
+           ;; Operation log bounds at 80 lines and renders cleanly in Inspector & Activity
+           (dotimes (i 95)
+             (append-op-log app (format nil "Step ~D output" i) "  "))
+           (assert (= 80 (length (op-log app))))
+           (show-page app :activity)
+           (assert (ui-find-node (ui-app-root app) :clear-op-log))
+           (clear-op-log app)
+           (assert (null (op-log app))))
+      (win:app-window-closing app nil))))
+
 (exercise-epoch)
 (host-banner-and-badges-test)
+(taint-and-op-log-test)
 (two-login-test)
 (registry-config-test)
 (registry-choice-test)

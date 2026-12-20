@@ -372,55 +372,10 @@
 (defun merge-queue-rebase-entry (entry-id) (run-entry-operation entry-id :rebase))
 (defun merge-queue-merge-entry (entry-id) (run-entry-operation entry-id :merge))
 
-;;; The MCP surface can coordinate a train but cannot run Git mutations or
-;;; execute arbitrary gate text. Integration is an explicit local operation.
-(defun merge-tool (name description fields handler)
-  (register-bus-tool name description (apply #'schema fields) handler :namespace "merge"))
-
-(merge-tool "merge_scan_worktrees" "List checkout paths, branch divergence and changed files."
-  '(("repo" "string" t))
-  (lambda (a)
-    (object "worktrees" (map 'vector #'record-json (scan-repo-worktrees (gethash "repo" a))))))
-
-(merge-tool "merge_overlaps" "Find paths touched by more than one checkout."
-  '(("repo" "string" t))
-  (lambda (a)
-    (object "overlaps" (map 'vector #'record-json
-                             (compute-worktree-overlaps (scan-repo-worktrees (gethash "repo" a)))))))
-
-(merge-tool "merge_queue_status" "Read all trains or one repository's train."
-  '(("repo" "string"))
-  (lambda (a) (object "queue" (map 'vector #'record-json (merge-queue-list (gethash "repo" a))))))
-
-(merge-tool "merge_queue_enqueue" "Queue a feature checkout. Gate text is stored without execution."
-  '(("repo" "string" t) ("worktree" "string" t) ("branch" "string" t)
-    ("agent_id" "string") ("gate_command" "string") ("note" "string"))
-  (lambda (a)
-    (record-json (merge-queue-enqueue (gethash "repo" a) (gethash "worktree" a) (gethash "branch" a)
-                                      :agent-id (gethash "agent_id" a) :gate-command (gethash "gate_command" a)
-                                      :note (gethash "note" a)))))
-
-(merge-tool "merge_queue_claim" "Claim the next queued branch if the repository is free."
-  '(("repo" "string" t) ("agent_id" "string"))
-  (lambda (a)
-    (object "entry" (record-json (merge-queue-claim-next (gethash "repo" a) :agent-id (gethash "agent_id" a))))))
-
-(merge-tool "merge_queue_release" "Release an entry with an optional status and note."
-  '(("entry_id" "string" t) ("status" "string") ("note" "string"))
-  (lambda (a)
-    (object "entry" (record-json
-                     (merge-queue-release (gethash "entry_id" a)
-                       :status (choice (gethash "status" a "queued") *train-statuses*) :note (gethash "note" a))))))
-
-(merge-tool "merge_queue_reorder" "Promote, demote, toggle hold or remove an entry."
-  '(("entry_id" "string" t) ("action" "string" t))
-  (lambda (a)
-    (let ((id (gethash "entry_id" a)))
-      (object "changed"
-              (boolean-value
-               (ecase (choice (gethash "action" a) '(:promote :demote :hold :remove))
-                 (:promote (merge-queue-promote id)) (:demote (merge-queue-demote id))
-                 (:hold (merge-queue-toggle-hold id)) (:remove (merge-queue-remove id))))))))
+;;; Merge Master MCP tools now live in the standalone headless
+;;; `scripts/generix-merge-train` CLI / optional `--mcp` server so they work
+;;; without a running Wayland desktop while sharing merge-trains.sexp via flock.
+;;; The Lisp functions above remain exported for the Workbench Ctrl+9 Merge Train UI.
 
 (defun make-demo-agent-bus-state ()
   "Seed an in-memory preview. No real checkouts, commands or train writes."

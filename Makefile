@@ -7,7 +7,7 @@ MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c c/hal_shader.c
 WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
-SHADER_SO   := $(BUILD_DIR)/libgenerix_shader.so
+SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 TERM_SO     := $(BUILD_DIR)/libgenerix_term.so
@@ -31,6 +31,8 @@ CXX         ?= g++
 CXX_AVAILABLE := $(shell command -v $(CXX) >/dev/null 2>&1 && echo yes)
 CL_SIDE2_DETECTED_DIR := $(patsubst %/cl-side2.asd,%,$(firstword $(wildcard $(CURDIR)/../cl-side2/cl-side2.asd $(HOME)/Repos/lilac/cl-side2/cl-side2.asd)))
 CL_SIDE2_DIR ?= $(CL_SIDE2_DETECTED_DIR)
+GLISP_DETECTED_DIR := $(patsubst %/glisp.asd,%,$(firstword $(wildcard $(CURDIR)/../glisp/glisp.asd $(HOME)/Repos/lilac/glisp/glisp.asd)))
+GLISP_DIR ?= $(GLISP_DETECTED_DIR)
 
 # Optional Game Boy Color emulator shim (libsameboy).
 # Hosts without a built SameBoy checkout skip it cleanly; CHROMA Studio
@@ -52,7 +54,28 @@ TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
 .PHONY: all mock wlroots shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots shader font pty term microbench side2 gbc gamepad ts
+all: mock wlroots shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
+
+.PHONY: relay test-relay
+relay: $(BUILD_DIR)/libgenerix_relay.so
+
+$(BUILD_DIR)/libgenerix_relay.so: c/relay_tls.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp $< $$(pkg-config --cflags --libs openssl) && mv -f $@.tmp $@
+
+test-relay: mock wlroots font relay
+	$(TEST_SBCL) --load tests/test-relay.lisp
+	python3 tests/test-relay-wire.py --desktop
+
+.PHONY: folio-tls
+ifneq ($(shell pkg-config --atleast-version=3.0 openssl && echo yes),)
+all: folio-tls
+folio-tls: $(BUILD_DIR)/folio-tls
+$(BUILD_DIR)/folio-tls: c/folio_tls.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --cflags --libs openssl)
+else
+folio-tls:
+	@echo "Skipping optional Gemini transport (OpenSSL development files unavailable)"
+endif
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -127,8 +150,9 @@ $(WLROOTS_SO): $(WLROOTS_OBJ)
 
 shader: $(SHADER_SO)
 
-$(SHADER_SO): c/hal.h c/shader_egl_shim.h c/shader_egl_shim.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(EGL_CFLAGS) $(LDFLAGS) -o $@.tmp c/shader_egl_shim.c $(EGL_LIBS) -lm && mv -f $@.tmp $@
+$(SHADER_SO): $(GLISP_DIR)/c/glisp_egl.h $(GLISP_DIR)/c/glisp_egl.c | $(BUILD_DIR)
+	@test -r "$(GLISP_DIR)/glisp.asd" || { echo "Set GLISP_DIR to the cl-LILAC/glisp checkout" >&2; exit 1; }
+	$(CC) $(CFLAGS) $(EGL_CFLAGS) $(LDFLAGS) -o $@.tmp "$(GLISP_DIR)/c/glisp_egl.c" $(EGL_LIBS) -lm && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
@@ -253,7 +277,7 @@ $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 
 TEST_HOME := $(CURDIR)/$(BUILD_DIR)/test-home
 TEST_PREP := mkdir -p $(TEST_HOME) && rm -rf $(TEST_HOME)/.config $(TEST_HOME)/.local
-TEST_ENV  := HOME=$(TEST_HOME) XDG_CONFIG_HOME=$(TEST_HOME)/.config XDG_CACHE_HOME=$(HOME)/.cache $(if $(CL_SIDE2_DIR),CL_SIDE2_DIR=$(CL_SIDE2_DIR))
+TEST_ENV  := HOME=$(TEST_HOME) XDG_CONFIG_HOME=$(TEST_HOME)/.config XDG_CACHE_HOME=$(HOME)/.cache $(if $(CL_SIDE2_DIR),CL_SIDE2_DIR=$(CL_SIDE2_DIR)) $(if $(GLISP_DIR),GLISP_DIR=$(GLISP_DIR))
 TEST_SBCL := $(TEST_PREP) && $(TEST_ENV) sbcl --noinform --non-interactive
 
 test: mock
@@ -332,7 +356,7 @@ test-ui-toolkit: mock wlroots font
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
-.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp
+.PHONY: test-workbench-core test-workbench test-workbench-dogfood test-workbench-juice test-workbench-settings test-workbench-palette test-workbench-mcp test-sheet
 .PHONY: test-epoch test-herbarium test-world test-world-workbench test-workbench-splits
 test-world:
 	$(TEST_SBCL) --load tests/test-world.lisp
@@ -374,7 +398,10 @@ test-workbench-palette: mock wlroots font pty term
 test-workbench-mcp: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-mcp.lisp
 
-.PHONY: test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-screenshot-overlay test-calendar test-handbook test-hacker-news test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-switchyard-cli-stub
+test-sheet: mock font pty term
+	$(TEST_SBCL) --load tests/test-sheet.lisp
+
+.PHONY: test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-image-studio test-screenshot-overlay test-calendar test-weather test-handbook test-smallweb test-hacker-news test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-merge-train test-switchyard-cli-stub
 test-fb-backend:
 	$(TEST_SBCL) --load tests/test-fb-backend.lisp
 
@@ -402,6 +429,9 @@ test-screenshot-overlay: mock wlroots font
 test-calendar: mock wlroots font
 	$(TEST_SBCL) --load tests/test-calendar.lisp
 
+test-weather: mock wlroots font
+	$(TEST_SBCL) --load tests/test-weather.lisp
+
 test-handbook: mock wlroots font
 	$(TEST_SBCL) --load tests/test-handbook.lisp
 
@@ -412,6 +442,10 @@ stage-handbook:
 	install -d handbook/edition/figures
 	install -m644 "$(HANDBOOK_DIR)"/examples/figures/*.png handbook/edition/figures/
 	install -m644 "$(HANDBOOK_DIR)/examples/handbook.json" handbook/edition/
+
+test-smallweb: mock wlroots font folio-tls
+	$(TEST_SBCL) --load tests/test-smallweb.lisp
+	python3 -B tests/test-folio-transports.py
 
 test-hacker-news: mock wlroots font
 	$(TEST_SBCL) --load tests/test-hacker-news.lisp
@@ -449,6 +483,18 @@ test-service-manager: mock wlroots font
 
 test-passwords: mock wlroots font
 	$(TEST_SBCL) --load tests/test-passwords.lisp
+
+test-git-core:
+	$(TEST_SBCL) --load tests/test-git-core.lisp
+
+test-ui-diff: mock font
+	$(TEST_SBCL) --load tests/test-ui-diff.lisp
+
+test-git-workbench: mock wlroots font
+	$(TEST_SBCL) --load tests/test-git-workbench.lisp
+
+test-git-phase2: mock wlroots font
+	$(TEST_SBCL) --load tests/test-git-phase2.lisp
 
 test-input-power: mock wlroots font
 	$(TEST_SBCL) --load tests/test-input-power.lisp
@@ -507,6 +553,9 @@ test-display-policies: mock wlroots font
 
 test-agent-bus: mock font
 	$(TEST_SBCL) --load tests/test-agent-bus.lisp
+
+test-merge-train:
+	$(TEST_SBCL) --load tests/test-merge-train.lisp
 
 test-agent-bus-ui: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-agent-bus-ui.lisp
@@ -727,7 +776,7 @@ test-perf: mock wlroots font pty term
 		fi; \
 	done
 
-test-all: test-clipboard-selection test-epoch test-herbarium test-world test-world-workbench test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-ergonomics-phase1 test-ergonomics-phase2 test-ergonomics-phase3 test-ergonomics-phase4 test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-microbench-gui test-image-studio test-screenshot-overlay test-calendar test-handbook test-hacker-news test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-all: test-clipboard-selection test-epoch test-herbarium test-world test-world-workbench test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-ergonomics-phase1 test-ergonomics-phase2 test-ergonomics-phase3 test-ergonomics-phase4 test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-microbench-gui test-image-studio test-screenshot-overlay test-calendar test-weather test-handbook test-smallweb test-hacker-news test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-merge-train test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty side2
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

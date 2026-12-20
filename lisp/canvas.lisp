@@ -825,23 +825,29 @@ STRIPE-W every STEP px in STRIPE-RGBA clipped cleanly within (X, Y, W, H) (0 B G
         (canvas-fill-bevel-rect canvas ix thumb-y iw thumb-h base-rgba hi-rgba lo-rgba :bevel 2)))))
 
 (defun canvas-draw-sparkline (canvas x y w h samples max-val bg-rgba grid-rgba trace-rgba
-                              &key secondary-samples secondary-rgba)
-  "Draw a crisp oscilloscope sparkline well for Front Panel hardware instruments."
+                              &key secondary-samples secondary-rgba (min-val 0)
+                                   (secondary-min-val 0) secondary-max-val)
+  "Draw a crisp oscilloscope sparkline well for Front Panel and app telemetry widgets.
+PRIMARY samples scale across [MIN-VAL, MAX-VAL]; optional SECONDARY-SAMPLES scale
+across [SECONDARY-MIN-VAL, SECONDARY-MAX-VAL] (defaulting to [0, MAX-VAL])."
   (when (and (> w 8) (> h 8))
     (canvas-fill-rect canvas x y w h bg-rgba)
     ;; Subtle horizontal scope grid lines
     (canvas-fill-rect canvas x (+ y (truncate h 3)) w 1 grid-rgba)
     (canvas-fill-rect canvas x (+ y (truncate (* h 2) 3)) w 1 grid-rgba)
-    (labels ((draw-series (vec col)
+    (labels ((draw-series (vec col lo-v hi-v)
                (let* ((n (length vec))
-                      (mv (max 1.0f0 (float max-val 1.0f0)))
+                      (lo (float lo-v 1.0f0))
+                      (hi (float hi-v 1.0f0))
+                      (span (max 1.0f0 (- hi lo)))
                       (prev-x nil)
                       (prev-y nil))
                  (when (> n 0)
                    (dotimes (i n)
                      (let* ((sx (+ x 1 (if (= n 1) 0 (truncate (* (- w 3) i) (1- n)))))
-                            (v (max 0.0f0 (min mv (float (aref vec i) 1.0f0))))
-                            (sy (- (+ y h -2) (truncate (* (- h 4) v) mv))))
+                            (raw (float (aref vec i) 1.0f0))
+                            (norm (max 0.0f0 (min span (- raw lo))))
+                            (sy (- (+ y h -2) (truncate (* (- h 4) norm) span))))
                        (when prev-x
                          ;; Connect adjacent points cleanly with vertical + horizontal segments
                          (let ((y0 (min prev-y sy))
@@ -851,8 +857,50 @@ STRIPE-W every STEP px in STRIPE-RGBA clipped cleanly within (X, Y, W, H) (0 B G
                        (canvas-fill-rect canvas sx sy 2 2 col)
                        (setf prev-x sx prev-y sy)))))))
       (when (and secondary-samples secondary-rgba)
-        (draw-series secondary-samples secondary-rgba))
-      (draw-series samples trace-rgba))))
+        (draw-series secondary-samples secondary-rgba
+                     secondary-min-val (or secondary-max-val max-val)))
+      (draw-series samples trace-rgba min-val max-val))))
+
+(defun canvas-draw-bar-meter (canvas x y w h value max-val dim-rgba ok-rgba warn-rgba err-rgba hi-rgba
+                              &key (segments 16) (warn-at 70) (crit-at 90) fixed-rgba proportional-p)
+  "Draw a horizontal bar meter inside (X, Y, W, H) with 0 B heap allocation.
+When PROPORTIONAL-P is NIL (default), draws a segmented LED meter using SEGMENTS blocks
+colored by WARN-AT/CRIT-AT thresholds or FIXED-RGBA. When PROPORTIONAL-P is true, draws
+a smooth proportional fill bar suitable for inline table cells."
+  (when (and (> w 2) (> h 2))
+    (let* ((mv (if (and (realp max-val) (plusp max-val)) max-val 1))
+           (val (if (realp value) value 0))
+           (pct (max 0 (min 100 (round (* 100 val) mv)))))
+      (if proportional-p
+          (let* ((fill-w (floor (* w pct) 100))
+                 (col (or fixed-rgba
+                          (cond ((>= pct crit-at) err-rgba)
+                                ((>= pct warn-at) warn-rgba)
+                                (t ok-rgba)))))
+            (canvas-fill-rect canvas x y w h dim-rgba)
+            (when (plusp fill-w)
+              (canvas-fill-rect canvas x y fill-w h col)
+              (when (and hi-rgba (> h 3))
+                (canvas-fill-rect canvas x y fill-w 1 hi-rgba))))
+          (let* ((segs (max 4 (min segments (max 4 (floor w 4)))))
+                 (lit (round (* segs pct) 100))
+                 (gap 1)
+                 (step (max 2 (floor (+ w gap) segs)))
+                 (seg-w (max 1 (- step gap))))
+            (dotimes (i segs)
+              (let* ((sx (+ x (* i step)))
+                     (sw (min seg-w (- (+ x w) sx))))
+                (when (plusp sw)
+                  (if (< i lit)
+                      (let* ((seg-pct (round (* 100 (1+ i)) segs))
+                             (col (or fixed-rgba
+                                      (cond ((>= seg-pct crit-at) err-rgba)
+                                            ((>= seg-pct warn-at) warn-rgba)
+                                            (t ok-rgba)))))
+                        (canvas-fill-rect canvas sx y sw h col)
+                        (when (and hi-rgba (> h 3))
+                          (canvas-fill-rect canvas sx y sw 1 hi-rgba)))
+                      (canvas-fill-rect canvas sx (+ y (floor h 3)) sw (max 1 (floor h 3)) dim-rgba))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Built-In 8x8 Fallback Bitmap Font (Used if FreeType2 is unavailable)

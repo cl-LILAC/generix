@@ -1077,11 +1077,9 @@ with a Jump to Terminal button that focuses the agent's live PTY."
                                                  :ptype (present-object obj))))
            (ui-lbl (format nil (if q-p "~A asks:" "~A is waiting:") name))
            (make-instance 'ui-wrapped-label
-                          :text (display-text
-                                 (if (plusp (length detail))
-                                     detail
-                                     "Waiting for input in terminal.")
-                                 400))
+                          :text (if (plusp (length detail))
+                                    detail
+                                    "Waiting for input in terminal."))
            (ui-btn "Jump to Terminal"
                    (lambda ()
                      (when target-term
@@ -2540,6 +2538,9 @@ followed by tabs, spaces, and fleet hosts."
     ((and (= state 1) (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
           (fboundp 'toggle-side2-finder))
      (funcall 'toggle-side2-finder (embedded-control view))
+     t)
+    ((and (= state 1) (= (logand mods #x4d) 5) (member ks '(#x51 #x71)))
+     (toggle-prompt-sheet (embedded-control view))
      t)
     ((and (fboundp 'side2-handle-dialog-shortcut)
           (funcall 'side2-handle-dialog-shortcut (embedded-control view) ks mods state))

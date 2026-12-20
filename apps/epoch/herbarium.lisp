@@ -110,9 +110,13 @@
 
 (defun herb-list (registry channel ctl)
   (let* ((arch (and (uiop:string-prefix-p "desktop/" channel) (subseq channel 8)))
+         (common (append (registry-options registry)
+                         (list "--channel" channel) (when arch (list "--arch" arch))))
          (rows (if ctl
-                   (gen-ctl (append '("remote-list" "desktop") (registry-options registry)
-                                    (list "--channel" channel) (when arch (list "--arch" arch))))
+                   (handler-case
+                       (world-ctl (cons "remote-list" common))
+                     (error ()
+                       (gen-ctl (append '("remote-list" "desktop") common))))
                    (herb-standalone registry channel))))
     (dolist (row rows)
       (unless (and (world::check-id (getf row :id)) (checked-digest-p (getf row :sha256))
@@ -219,3 +223,120 @@
                  (if checkout (getf result :signed-p) (and digest (equal digest sha))))
       (error "Unexpected publication result. Check the registry before retrying."))
     (list :digest sha :rows (verify-publication reg channel id sha))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tier 2 Live Packages Transport (`lilac-ctl pkg` + Herbarium /v1/packages/*)
+;;; ---------------------------------------------------------------------------
+
+(defun pkg-id-from-channel (channel)
+  (when (and (stringp channel) (uiop:string-prefix-p "pkg/" channel))
+    (let* ((rest (subseq channel 4))
+           (slash (position #\/ rest)))
+      (if slash (subseq rest 0 slash) rest))))
+
+(defun pkg-version-from-entry (pkg-id entry-id)
+  (let ((prefix (and pkg-id (concatenate 'string pkg-id "-"))))
+    (if (and prefix (stringp entry-id) (> (length entry-id) (length prefix))
+             (uiop:string-prefix-p prefix entry-id))
+        (subseq entry-id (length prefix))
+        entry-id)))
+
+(defun pkg-ctl (args &optional (timeout 30))
+  "Run `lilac-ctl pkg <args...> --sexp` and parse the pure-data response."
+  (sm::%safe-read-cl-init-sexp
+   (epoch-command world::*ctl-program* (append '("pkg") args '("--sexp")) timeout)))
+
+(defun herb-packages-standalone (registry)
+  "Fetch and Ed25519-verify `/v1/packages/index.sexp` + `.sig` directly without requiring lilac-ctl pkg."
+  (let* ((local-p (eq :local-dir (getf registry :kind)))
+         (idx-path (if local-p "packages-index.sexp" "v1/packages/index.sexp"))
+         (sig-path (if local-p "packages-index.sexp.sig" "v1/packages/index.sexp.sig"))
+         (index (herb-fetch registry idx-path))
+         (signature (herb-fetch registry sig-path)))
+    (uiop:with-temporary-file (:stream keys :pathname key-path)
+      (dolist (key (getf registry :trusted-keys))
+        (when (uiop:string-prefix-p "ssh-ed25519 " key)
+          (format keys "herbarium ~A~%" key)))
+      (finish-output keys)
+      (uiop:with-temporary-file (:stream sig :pathname sig-path-tmp)
+        (write-string signature sig)
+        (finish-output sig)
+        (multiple-value-bind (out err code)
+            (async:run-bounded-command
+             (list "ssh-keygen" "-Y" "verify" "-f" (namestring key-path)
+                   "-I" "herbarium" "-n" "lilac-generation-registry" "-s" (namestring sig-path-tmp))
+             :input index :timeout 10)
+          (unless (and (eql code 0) (search "ED25519" out))
+            (error "Package index signature verification failed ~A" err)))))
+    (let ((data (sm::%safe-read-cl-init-sexp index))
+          (rows nil))
+      (unless (eql 1 (getf data :version))
+        (error "Unsupported packages index version"))
+      (dolist (ch (getf data :channels))
+        (when (eq :pkg (getf ch :slot))
+          (dolist (e (getf ch :entries))
+            (push (list* :registry (getf registry :name)
+                         :channel (getf ch :name)
+                         :slot :pkg
+                         :arch (getf ch :arch)
+                         :latest-p (equal (getf e :id) (getf ch :latest))
+                         :abi-compatible-p t
+                         e)
+                  rows))))
+      (nreverse rows))))
+
+(defun read-local-packages-safe ()
+  "Read per-account installed live packages via `lilac-ctl pkg status`, falling back cleanly
+to reading `state.sexp` directly on standalone/older hosts."
+  (let ((have-ctl (sm::%command-in-path-p world::*ctl-program*)))
+    (if have-ctl
+        (handler-case
+            (let ((st (pkg-ctl '("status") 10)))
+              (if (and (listp st) (eql 1 (getf st :format)))
+                  (values (getf st :packages) (getf st :storage) t nil)
+                  (let ((ledger (ignore-errors (pkgs:read-package-ledger))))
+                    (values (and ledger (getf ledger :packages)) nil nil
+                            "Host tools returned unexpected `lilac-ctl pkg` output."))))
+          (error (c)
+            (let ((msg (princ-to-string c))
+                  (ledger (ignore-errors (pkgs:read-package-ledger))))
+              (values (and ledger (getf ledger :packages)) nil nil
+                      (if (search "Unknown command" msg :test #'char-equal)
+                          "Host tools do not support `lilac-ctl pkg` yet (browsing signed catalog only)."
+                          (format nil "Local package store unavailable (~A)." msg))))))
+        (let ((ledger (ignore-errors (pkgs:read-package-ledger))))
+          (values (and ledger (getf ledger :packages)) nil nil nil)))))
+
+(defun read-packages-snapshot (choices)
+  "Fetch local per-account live packages plus signed Herbarium `pkg/*` catalog.
+Degrades gracefully when offline or when host lacks `lilac-ctl pkg`."
+  (multiple-value-bind (local-pkgs storage ctl-ok local-note)
+      (read-local-packages-safe)
+    (let* ((reg (car choices))
+           (remote-pkgs nil)
+           (status (or local-note "Local packages")))
+      (when reg
+        (handler-case
+            (let ((rows (if ctl-ok
+                            (getf (pkg-ctl (append '("remote-list") (registry-options reg)) 15) :packages)
+                            (herb-packages-standalone reg))))
+              (setf remote-pkgs rows
+                    status (format nil "Signed packages  ·  ~A (~D)" (getf reg :name) (length rows))))
+          (error (c)
+            (setf status (format nil "Local packages  ·  ~A unavailable (~A)"
+                                 (getf reg :name) (princ-to-string c))))))
+      (list choices local-pkgs remote-pkgs status storage))))
+
+(defun pkg-pull-and-seal (registry pkg-id version channel progress)
+  "Pull, verify Ed25519 + SHA-256, and seal PKG-ID VERSION into the per-account Btrfs store."
+  (funcall progress (format nil "Pulling & verifying ~A ~A from ~A…" pkg-id version (getf registry :name)))
+  (let* ((args (append (list "pull" pkg-id)
+                       (when version (list "--version" version))
+                       (when channel (list "--channel" channel))
+                       (registry-options registry)))
+         (rec (pkg-ctl args 180))
+         (entry (find version (getf rec :installed)
+                      :key (lambda (v) (getf v :version)) :test #'equal)))
+    (unless (and entry (stringp (getf entry :path)))
+      (error "Sealed package path not returned for ~A ~A" pkg-id version))
+    entry))

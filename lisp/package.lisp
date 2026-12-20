@@ -1,6 +1,7 @@
 (defpackage #:generix.json
   (:use #:cl)
-  (:export #:parse-json #:json-field #:json-records))
+  (:export #:parse-json #:json-field #:json-records
+           #:encode-json #:json-object #:json-array #:json-bool #:json-truthy-p))
 
 (defpackage #:generix.async
   (:use #:cl)
@@ -115,6 +116,7 @@
    #:close-window
    #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
+   #:inspect-table
    #:eval-listener
    #:switch-layout-mode
    #:switch-activity
@@ -523,6 +525,7 @@
    #:canvas-fill-disc
    #:canvas-draw-scrollbar
    #:canvas-draw-sparkline
+   #:canvas-draw-bar-meter
    #:canvas-draw-text
    #:measure-text
    #:canvas-scale-fp
@@ -613,6 +616,14 @@
    #:theme-ok-bg
    #:theme-warn-bg
    #:theme-err-bg
+   #:theme-diff-add-bg
+   #:theme-diff-add-fg
+   #:theme-diff-add-word-bg
+   #:theme-diff-del-bg
+   #:theme-diff-del-fg
+   #:theme-diff-del-word-bg
+   #:theme-diff-hunk-bg
+   #:theme-diff-hunk-fg
    #:theme-hairline
    ;; Chroma Lithograph theme CLOS class, tokens & presentation accents
    #:litho-theme
@@ -838,9 +849,16 @@
            #:chooser-panel-chips #:chooser-panel-badge
            #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
            #:ui-bar-meter #:meter-maximum #:meter-readout #:meter-color-role
-           #:ui-secondary-samples #:spark-maximum #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
+           #:ui-secondary-samples #:spark-minimum #:spark-maximum
+           #:spark-secondary-minimum #:spark-secondary-maximum
+           #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
            #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key
            #:table-sort-ascending #:table-on-sort #:tree-expanded #:table-move-selection
+           #:table-column-widths #:table-column-aligns #:table-column-specs
+           #:table-sticky-header-p #:table-resizable-columns-p #:table-row-height
+           #:table-selected-column #:table-on-cell-select #:table-on-row-activate
+           #:table-cell-renderer #:table-set-indexed-source #:table-auto-fit-column
+           #:table-row-count #:table-row-object-at #:table-find-row-index
            #:label-font #:label-color-role #:theme-role-color
            #:ui-image-viewport #:viewport-image #:viewport-fit-p #:viewport-zoom
            #:viewport-pan-x #:viewport-pan-y #:viewport-grid-p #:viewport-loupe-p
@@ -873,10 +891,27 @@
            #:*ui-well-context-p*
            #:ui-badge #:ui-badge-caption #:ui-badge-surface #:ui-badge-color-role #:ui-badge-led-role #:ui-badge-hint
            #:ui-status-led #:led-state #:led-shape
-           #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
+           #:ui-rich-text #:map-text-runs #:ui-article-image #:article-image #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
            #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button #:cycle-options
            #:ui-row #:ui-col #:ui-scroll #:ui-well #:ui-toolbar #:ui-status-bar
-           #:ui-btn #:ui-lbl))
+           #:ui-btn #:ui-lbl
+           ;; Reusable syntax-highlighted unified & side-by-side diff viewer (0 B idle render)
+           #:ui-diff-view #:ui-diff-coerce-file
+           #:diff-view-files #:diff-view-set-unified-text
+           #:diff-view-mode #:diff-view-toggle-mode
+           #:diff-view-cursor-row #:diff-view-row-count
+           #:diff-view-visual-p #:diff-view-clear-visual
+           #:diff-view-selected-hunk-and-lines
+           #:diff-view-toggle-hunk #:diff-view-toggle-all-hunks
+           #:diff-view-jump-hunk
+           #:diff-view-on-activate #:diff-view-on-stage
+           #:diff-view-on-unstage #:diff-view-on-discard
+           #:diff-view-on-cursor-change #:diff-view-empty-text
+           ;; Reusable Magit-style docked transient command bar (0 B idle render)
+           #:ui-transient-bar #:transient-open #:transient-close
+           #:transient-open-p #:transient-active-flags
+           #:transient-toggle-flag #:transient-trigger-action
+           #:transient-title))
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
@@ -1213,6 +1248,11 @@
    #:make-front-panel-state
    #:front-panel-open-drawer
    #:front-panel-drawer-anchor-x
+   #:front-panel-drawer-anchor-y
+   #:front-panel-drawer-anchor-zone
+   #:drawer-dimensions
+   #:drawer-builder
+   #:drawer-title
    #:front-panel-hit-boxes
    #:front-panel-subpanel-hit-boxes
    #:front-panel-dirty-p
@@ -1407,6 +1447,7 @@
    #:close-window
    #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
+   #:inspect-table
    #:eval-listener
    #:switch-layout-mode
    #:switch-activity

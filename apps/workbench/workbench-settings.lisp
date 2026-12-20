@@ -683,7 +683,7 @@
                                                  (setf *logs-max-rows* (min 2000 (+ *logs-max-rows* 100)))
                                                  (%refresh-settings-ui app))
                                            :id :set-log-rows-inc :min-w 28))
-                                 (%setting-row "Workbench MCP Server"
+                                 (%setting-row "Generix MCP Server"
                                    mcp-lbl
                                    (button "START"
                                            (lambda ()
@@ -692,7 +692,7 @@
                                                        (handler-case
                                                            (progn
                                                              (funcall 'start-workbench-mcp-server :app app)
-                                                             (format nil "Workbench MCP: ~A"
+                                                             (format nil "Generix MCP: ~A"
                                                                      (funcall 'workbench-mcp-socket-path)))
                                                          (error (e) (format nil "MCP start failed: ~A" e)))))
                                                  (%refresh-settings-ui app)
@@ -703,7 +703,7 @@
                                              (when (fboundp 'stop-workbench-mcp-server)
                                                (ignore-errors (funcall 'stop-workbench-mcp-server))
                                                (%refresh-settings-ui app)
-                                               (status app "Workbench MCP stopped")))
+                                               (status app "Generix MCP stopped")))
                                            :id :set-mcp-stop)))))
                        ;; 5. Theme, Motion & Sound section
                        (backdrop-shader-btn

@@ -28,6 +28,8 @@
           *chat-input-max-lines*
           chat-composer-line-count
           chat-composer-visual-lines
+          side2-prompt-custom-input
+          *prompt-custom-input-max-lines*
           project-transcript-stream-entry
           project-transcript-stream-entries
           apply-transcript-stream-entries))
@@ -2626,41 +2628,16 @@ Returns the new expanded state (T or NIL)."
         (set-enabled stop-btn (and working-p terminal (side2-terminal-alive-p terminal)))))))
 
 (defun refresh-moshi-chat-prompt-bar (app)
-  "Render the action-oriented proximity approval card above the composer when an agent has an open prompt."
-  (let* ((bar (widget app :chat-prompt-bar))
-         (prompt (chat-current-prompt app))
-         (key (if prompt (list prompt (side2-prompt-status prompt)) :none)))
+  "Keep the legacy proximity chat prompt bar hidden; the unified content-sized bottom docked prompt sheet serves both PTY and Chat without double-rendering."
+  (let ((bar (widget app :chat-prompt-bar)))
     (when bar
-      (unless (equal key (chat-prompt-key app))
-        (setf (chat-prompt-key app) key)
-        (cond
-          (prompt
-           (let* ((open (eq (side2-prompt-status prompt) :open))
-                  (who (prompt-agent-label prompt))
-                  (q-lbl (make-instance 'ui-wrapped-label
-                                        :text (display-text
-                                               (format nil "APPROVAL · ~A: ~A"
-                                                       who (side2-prompt-question prompt))
-                                               180)
-                                        :font :ui-bold :color-role :warn))
-                  (btn-row
-                    (make-instance
-                     'ui-hstack :padding 0 :gap 4
-                     :children
-                     (append
-                      (loop for opt in (side2-prompt-options prompt) for idx from 0
-                            collect (let ((choice idx))
-                                      (ui-btn (format nil "~D ~A" (1+ idx) (display-text opt 28))
-                                              (lambda () (funcall 'answer app prompt choice t))
-                                              :enabled-p open :primary (zerop idx))))
-                      (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1 t))
-                                    :enabled-p open))))))
-             (ui-rebuild-children bar (list q-lbl btn-row))
-             (setf (ui-visible-p bar) t)))
-          (t
-           (ui-rebuild-children bar nil)
-           (setf (ui-visible-p bar) nil)))
-        (ui-invalidate bar :layout t)))))
+      (unless (eq (chat-prompt-key app) :unified)
+        (setf (chat-prompt-key app) :unified)
+        (when (ui-children bar)
+          (ui-rebuild-children bar nil))
+        (when (ui-visible-p bar)
+          (setf (ui-visible-p bar) nil)
+          (ui-invalidate bar :layout t))))))
 
 (defun refresh-moshi-chat-ui (app &key scroll-to-end)
   (let ((status (widget app :chat-status))
@@ -3317,6 +3294,134 @@ Returns a list of (START END SLICE) triples where indices are into TEXT."
              (thumb-h (max 8 (floor (* track-h vis) total)))
              (thumb-y (+ y 4 (floor (* (- track-h thumb-h) sl) (max 1 (- total vis))))))
         (canvas-fill-rect c (+ x w -4) thumb-y 2 thumb-h (%chat-color theme :rail-thumb))))))
+
+(defparameter *prompt-custom-input-max-lines* 5
+  "Maximum visible wrapped lines SIDE2-PROMPT-CUSTOM-INPUT grows to before scrolling internally.")
+
+(defclass side2-prompt-custom-input (chat-composer-input)
+  ((max-lines :initarg :max-lines :initform *prompt-custom-input-max-lines*
+              :accessor prompt-input-max-lines))
+  (:default-initargs :value "" :font :ui :min-w 80 :min-h 28
+                     :placeholder "Other / custom reply… (Shift+Enter newline · Ctrl+Enter submit)")
+  (:documentation "Multiline auto-wrapping custom reply input for Side2 Prompt V2 sheets (surface-aware tokens, 0 B steady-state render)."))
+
+(defun make-side2-prompt-custom-input (&key (id :prompt-custom-input) (value "")
+                                         placeholder (enabled-p t) on-change action)
+  "Construct a SIDE2-PROMPT-CUSTOM-INPUT pre-populated with VALUE without firing ON-CHANGE."
+  (let* ((ph (if (and (stringp placeholder) (plusp (length placeholder)))
+                 placeholder
+                 "Other / custom reply… (Shift+Enter newline · Ctrl+Enter submit)"))
+         (initial (if (stringp value) value ""))
+         (node (make-instance 'side2-prompt-custom-input
+                              :id id
+                              :value initial
+                              :placeholder ph
+                              :enabled-p (not (null enabled-p))
+                              :on-change on-change
+                              :action action
+                              :weight 1)))
+    (setf (generix.ui::text-cursor node) (length initial)
+          (generix.ui::text-anchor node) (length initial))
+    node))
+
+(defmethod ui-measure :around ((n side2-prompt-custom-input) w h)
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (call-next-method)))
+
+(defmethod ui-layout :around ((n side2-prompt-custom-input) x y w h)
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (call-next-method)))
+
+(defmethod ui-handle-scroll :around ((n side2-prompt-custom-input) dx dy discrete)
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (call-next-method)))
+
+(defmethod ui-handle-pointer :around ((n side2-prompt-custom-input) phase x y button mods)
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (call-next-method)))
+
+(defmethod (setf ui-value) :around (value (n side2-prompt-custom-input))
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (call-next-method)))
+
+(defmethod ui-handle-key :around ((n side2-prompt-custom-input) kc ks mods state)
+  (when (= state 1)
+    (unless (ui-enabled-p n)
+      (return-from ui-handle-key nil))
+    ;; Esc and Tab/Shift+Tab bubble up to SIDE2-PROMPT-SHEET (minimize / step / focus).
+    (when (member ks '(#xff1b #xff09 #xfe20))
+      (return-from ui-handle-key nil))
+    (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+      (call-next-method))))
+
+(defmethod ui-render ((n side2-prompt-custom-input) c theme root)
+  (let ((*chat-input-max-lines* (prompt-input-max-lines n)))
+    (setf (generix.ui::input-last-scale-fp n) (generix.canvas:canvas-scale-fp c))
+    (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+           (w (ui-w n)) (h (ui-h n))
+           (font (generix.ui::text-input-font n))
+           (sfp (generix.canvas:canvas-scale-fp c))
+           (lines (%composer-ensure-wrap n w))
+           (total (max 1 (length lines)))
+           (vis (min *chat-input-max-lines* total))
+           (sl (%composer-first-row n total vis))
+           (lh (composer-line-h n))
+           (enabled (ui-enabled-p n))
+           (focused (and enabled (eq (ui-focused-node root) n)))
+           (val (ui-value n))
+           (pos (generix.ui::text-cursor n))
+           (anc (generix.ui::text-anchor n))
+           (sel-lo (min pos anc))
+           (sel-hi (max pos anc))
+           (pad-x +composer-pad-x+)
+           (pad-y +composer-pad-y+)
+           (r (theme-chrome-ramp theme))
+           (muted-fg (theme-semantic-fg theme :muted :surface :well))
+           (text-fg (if enabled (theme-well-fg theme) muted-fg)))
+      (canvas-fill-rect c x y w h (theme-well-base theme))
+      (if (litho-theme-p theme)
+          (canvas-stroke-rect c x y w h (if focused 2 1)
+                              (if focused (theme-signal-accent theme) (theme-rule-muted theme)))
+          (generix.ui::paint-bevel c x y w h (theme-well-base theme)
+                                   (bevel-ramp-lo r) (bevel-ramp-hi r) :bevel 1))
+      (generix.ui::with-widget-clip (c (+ x 3) (+ y 3) (max 0 (- w 8)) (max 0 (- h 6)))
+        (if (zerop (length val))
+            (progn
+              (canvas-draw-text c (composer-placeholder n) (+ x pad-x) (+ y pad-y)
+                                muted-fg :font font)
+              (when focused
+                (canvas-fill-rect c (+ x pad-x) (+ y pad-y) 2 (max 12 (- lh 3))
+                                  (theme-well-fg theme))))
+            (let ((tail (nthcdr sl lines)))
+              (loop for entry in tail for vi from 0 below vis
+                    for st = (first entry)
+                    for en = (second entry)
+                    for slice = (third entry)
+                    for ly = (+ y pad-y (* vi lh)) do
+                      (when (and (/= sel-lo sel-hi) (< sel-lo en) (> sel-hi st))
+                        (let* ((a (max 0 (- sel-lo st)))
+                               (b (min (length slice) (- sel-hi st)))
+                               (x0 (if (zerop a) 0
+                                       (measure-text-at-scale slice sfp :font font :end a)))
+                               (x1 (if (zerop b) 0
+                                       (measure-text-at-scale slice sfp :font font :end b))))
+                          (canvas-fill-rect c (+ x pad-x x0) ly (max 2 (- x1 x0)) (max 12 (- lh 2))
+                                            (theme-search-bg theme))))
+                      (when (plusp (length slice))
+                        (canvas-draw-text c slice (+ x pad-x) ly text-fg :font font)))
+              (when focused
+                (multiple-value-bind (li _st _en px) (%composer-cursor-line-and-x n pos c)
+                  (declare (ignore _st _en))
+                  (when (<= sl li (+ sl vis -1))
+                    (let ((cy (+ y pad-y (* (- li sl) lh))))
+                      (canvas-fill-rect c (+ x pad-x px) cy 2 (max 12 (- lh 3))
+                                        (theme-well-fg theme)))))))))
+      (when (> total vis)
+        (let* ((track-h (max 8 (- h 8)))
+               (thumb-h (max 8 (floor (* track-h vis) total)))
+               (thumb-y (+ y 4 (floor (* (- track-h thumb-h) sl) (max 1 (- total vis))))))
+          (canvas-fill-rect c (+ x w -4) thumb-y 2 thumb-h
+                            (if (litho-theme-p theme) (theme-rule-muted theme) (bevel-ramp-lo r))))))))
 
 (defun build-moshi-chat-pane (app)
   "Build the elevated Moshi-inspired Chat view inside :TERMINAL."

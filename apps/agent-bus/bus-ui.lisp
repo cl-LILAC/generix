@@ -1505,12 +1505,12 @@ Allocates strictly 0 B in headless tests and on non-tick frames."
   (generix.workbench::open-mode target :agent-bus))
 
 (generix.workbench:define-workbench-mode :agent-bus
-  :label "Agent Bus"
+  :label "Merge Train"
   :order 42
   :key-chord "Ctrl+9"
   :icon :fleet
   :badge-fn #'agent-bus-rail-badge
-  :description "Ctrl+9 · Global MCP Switchboard, Agents & Merge Master Worktree Train"
+  :description "Ctrl+9 · Merge Master Worktree Train & Generix Desktop MCP Call Tap"
   :header-builder #'build-agent-bus-header
   :body-builder   #'build-agent-bus-body
   :on-enter       #'enter-agent-bus-mode

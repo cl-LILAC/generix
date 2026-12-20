@@ -545,6 +545,11 @@
 ;;; outside *ICONS* so LIST-ICONS preserves the exact 10-icon core registry).
 (defparameter *app-icon-files*
   '((:listener              . "assets/icons/apps/listener.png")
+    (:relay                 . "assets/icons/apps/relay.png")
+    (:relay-photo           . "assets/icons/apps/relay-photo.png")
+    (:relay-chat            . "assets/icons/apps/relay-chat.png")
+    (:relay-link            . "assets/icons/apps/relay-link.png")
+    (:relay-clip            . "assets/icons/apps/relay-clip.png")
     (:presentation-listener . "assets/icons/apps/listener.png")
     (:inspector             . "assets/icons/apps/inspector.png")
     (:object-inspector      . "assets/icons/apps/inspector.png")

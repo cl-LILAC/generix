@@ -210,9 +210,46 @@ loads a definition journal over potentially newer LIVE definitions."
 (defstruct definition name package binding text)
 (defstruct review entry root previous replacement-p)
 (defvar *latest-definition* nil)
+(defvar *live-definition-count* 0)
 (defvar *pending-review* nil)
 (defvar *journal-lock* (sb-thread:make-mutex :name "World journal writer"))
 (defvar *journal-relative* ".lilac/changes.lisp")
+
+(defun world-live-marker-path ()
+  (let ((runtime (uiop:getenvp "XDG_RUNTIME_DIR")))
+    (when (and (stringp runtime) (plusp (length runtime)) (char= #\/ (char runtime 0)))
+      (format nil "~A/lilac/world-live.sexp" (string-right-trim "/" runtime)))))
+
+(defun sync-world-live-marker (&optional (count *live-definition-count*))
+  "Write or remove $XDG_RUNTIME_DIR/lilac/world-live.sexp so lilac-ctl world
+can flag an unsaved live-evaluated session as tainted(+live)."
+  (let ((path (world-live-marker-path)))
+    (when path
+      (ignore-errors
+        (if (and (integerp count) (plusp count))
+            (let ((tmp (concatenate 'string path ".tmp")))
+              (ensure-directories-exist (pathname path))
+              (with-open-file (out tmp :direction :output :if-exists :supersede
+                                   :if-does-not-exist :create)
+                (let ((*print-readably* nil) (*print-pretty* nil))
+                  (prin1 (list :generation (ignore-errors (generation-id))
+                               :definitions count
+                               :journal-p (not (null *latest-definition*)))
+                         out)
+                  (terpri out)))
+              (rename-file tmp path))
+            (when (probe-file path)
+              (delete-file path)))))))
+
+(defun note-live-definition (entry)
+  (setf *latest-definition* entry)
+  (incf *live-definition-count*)
+  (sync-world-live-marker *live-definition-count*)
+  entry)
+
+(defun clear-live-marker ()
+  (setf *live-definition-count* 0)
+  (sync-world-live-marker 0))
 
 (defun definition-readtable ()
   ;; Use standard syntax and reject dispatch that can hide alternate forms,
