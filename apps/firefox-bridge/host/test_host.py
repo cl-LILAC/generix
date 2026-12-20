@@ -64,6 +64,30 @@ class TestFirefoxNativeHost(unittest.TestCase):
             hostmod.parse_sexp('("sync-theme" ("frame" "#FDFBF5" "toolbar" "#F4F1E8") "litho-stone")'),
             ["sync-theme", ["frame", "#FDFBF5", "toolbar", "#F4F1E8"], "litho-stone"],
         )
+        self.assertEqual(
+            hostmod.command_sexp_to_request(hostmod.parse_sexp('("navigate-tab" "https://clhs.lisp.se/" NIL)')),
+            {"op": "navigate-tab", "url": "https://clhs.lisp.se/", "tabId": None},
+        )
+        self.assertEqual(
+            hostmod.command_sexp_to_request(hostmod.parse_sexp('("tab-step" "prev")')),
+            {"op": "tab-step", "direction": "prev"},
+        )
+        self.assertEqual(
+            hostmod.command_sexp_to_request(hostmod.parse_sexp('("reopen-tab")')),
+            {"op": "reopen-tab"},
+        )
+        self.assertEqual(
+            hostmod.command_sexp_to_request(hostmod.parse_sexp('("detach-tab" "42")')),
+            {"op": "detach-tab", "tabId": "42"},
+        )
+        self.assertEqual(
+            hostmod.event_json_to_sexp({"event": "open-meta-run", "mode": "open-current", "prefill": ""}),
+            '("open-meta-run" "open-current" "")',
+        )
+        self.assertEqual(
+            hostmod.event_json_to_sexp({"event": "set-clipboard", "text": "https://example.com"}),
+            '("set-clipboard" "https://example.com")',
+        )
         for bad in (
             '#.(sb-ext:quit)',
             '("open-url" #.(+ 1 2))',

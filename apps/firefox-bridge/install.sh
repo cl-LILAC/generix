@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_SRC="$SCRIPT_DIR/host/generix-firefox-host.py"
 EXT_DIR="$SCRIPT_DIR/extension"
 CHROME_CSS_SRC="$SCRIPT_DIR/chrome/userChrome.css"
+CONTENT_CSS_SRC="$SCRIPT_DIR/chrome/userContent.css"
 DIST_DIR="$SCRIPT_DIR/dist"
 
 HOST_DEST="$HOME/.local/libexec/generix-firefox-host.py"
@@ -12,6 +13,7 @@ HOST_NAME="generix_browser_bridge"
 EXT_ID="generix-bridge@lilac.local"
 
 INSTALL_USERCHROME=0
+KEEP_TABS=0
 PACKAGE_XPI=0
 SIGN_XPI=0
 EXPLICIT_PROFILE=""
@@ -25,8 +27,9 @@ Installs the Generix <-> Firefox Native Messaging host and manifests into both
 ~/.mozilla/native-messaging-hosts/ (legacy fallback).
 
 Options:
-  --userchrome          Install flat Chroma Lithograph userChrome.css and enable
-                        toolkit.legacyUserProfileCustomizations.stylesheets
+  --userchrome          Install minimal single-bar Chroma Lithograph userChrome.css
+                        + userContent.css and enable legacy stylesheets
+  --keep-tabs           With --userchrome, keep Firefox's horizontal tab strip visible
   --profile <dir>       Explicit Firefox profile directory (used with --userchrome)
   --package-xpi         Build unsigned dist/generix-bridge.xpi
   --sign                Sign an unlisted self-distributed .xpi via web-ext
@@ -38,6 +41,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --userchrome) INSTALL_USERCHROME=1; shift ;;
+    --keep-tabs) KEEP_TABS=1; shift ;;
     --profile) EXPLICIT_PROFILE="${2:?missing profile dir}"; shift 2 ;;
     --package-xpi) PACKAGE_XPI=1; shift ;;
     --sign) SIGN_XPI=1; shift ;;
@@ -131,7 +135,20 @@ install_userchrome() {
     echo "Backed up existing userChrome.css -> $backup"
   fi
   cp "$CHROME_CSS_SRC" "$profile/chrome/userChrome.css"
+  if [[ "$KEEP_TABS" -eq 1 ]]; then
+    sed -i 's/^#TabsToolbar,$/\/* #TabsToolbar kept visible via --keep-tabs *\//' "$profile/chrome/userChrome.css"
+    sed -i 's/^#TabsToolbar-customization-target,$/\/* #TabsToolbar-customization-target *\//' "$profile/chrome/userChrome.css"
+  fi
   echo "Installed userChrome.css -> $profile/chrome/userChrome.css"
+  if [[ -f "$CONTENT_CSS_SRC" ]]; then
+    if [[ -f "$profile/chrome/userContent.css" ]]; then
+      local cbackup="$profile/chrome/userContent.css.bak-$(date +%Y%m%d-%H%M%S)"
+      cp "$profile/chrome/userContent.css" "$cbackup"
+      echo "Backed up existing userContent.css -> $cbackup"
+    fi
+    cp "$CONTENT_CSS_SRC" "$profile/chrome/userContent.css"
+    echo "Installed userContent.css -> $profile/chrome/userContent.css"
+  fi
 
   local pref_line='user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);'
   local user_js="$profile/user.js"

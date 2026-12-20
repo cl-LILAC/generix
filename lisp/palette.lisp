@@ -233,7 +233,7 @@
     (:blend (case kind
               (:app 80) (:win 70) (:cmd 60) (:buf 50) (:vault 45) (:desk 40)
               (:firefox-tab 38) (:nyxt-tab 35)
-              ((:firefox-bookmark :nyxt-bookmark) 30) (:file 20)
+              ((:firefox-bookmark :nyxt-bookmark) 30) (:firefox-history 24) (:file 20)
               ((:doc :proto :setting :keymap) 10) (t 0)))))
 
 (defun %command-target-ptype (cmd-desc)
@@ -414,7 +414,8 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
 
 (defparameter *palette-prefix-kinds*
   '((#\> :cmd :app) (#\! :desk) (#\@ :file) (#\# :win :buf :nyxt-tab :firefox-tab)
-    (#\% :nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark) (#\? :proto :setting :keymap))
+    (#\% :nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark :firefox-history)
+    (#\? :proto :setting :keymap))
   "The Command Palette's prefix characters and the candidate kinds each admits.")
 
 (defparameter *palette-result-limit* 120
@@ -843,7 +844,7 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
   "The bracketed category badge shown before a candidate of KIND."
   (case kind
     ((:app :desk :bin) "[APP]") (:cmd "[CMD]") ((:win :buf) "[WIN]") (:file "[FILE]")
-    ((:firefox-tab :firefox-bookmark) "[FF]")
+    ((:firefox-tab :firefox-bookmark :firefox-history) "[FF]")
     ((:nyxt-tab :nyxt-bookmark :bookmark) "[NYXT]") (:vault "[VAULT]") (:setting "[SET]")
     ((:doc :proto :keymap) "[DOC]") (otherwise "[ITEM]")))
 
@@ -852,7 +853,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
   (case kind
     ((:app :desk :bin) (theme-syn-str theme)) (:cmd (theme-syn-kw theme))
     ((:win :buf) (theme-syn-def theme)) (:file (theme-syn-num theme))
-    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-err-fg theme))
+    ((:firefox-tab :firefox-bookmark :firefox-history :nyxt-tab :nyxt-bookmark :bookmark)
+     (theme-err-fg theme))
     (:vault (theme-ok-fg theme))
     (:setting (theme-well-fg theme))
     (otherwise (theme-muted-fg theme))))
@@ -864,7 +866,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (:cmd (theme-chrome-accent-fg theme))
     ((:win :buf) (theme-semantic-fg theme :def :surface :chrome))
     (:file (theme-chrome-warn-fg theme))
-    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) (theme-chrome-err-fg theme))
+    ((:firefox-tab :firefox-bookmark :firefox-history :nyxt-tab :nyxt-bookmark :bookmark)
+     (theme-chrome-err-fg theme))
     (:vault (theme-chrome-ok-fg theme))
     (:setting (bevel-ramp-fg (theme-chrome-ramp theme)))
     (otherwise (theme-chrome-muted-fg theme))))
@@ -878,7 +881,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (:cmd #'theme-syn-kw)
     ((:win :buf) #'theme-syn-def)
     (:file #'theme-syn-num)
-    ((:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark :bookmark) #'theme-err-fg)
+    ((:firefox-tab :firefox-bookmark :firefox-history :nyxt-tab :nyxt-bookmark :bookmark)
+     #'theme-err-fg)
     (:vault #'theme-ok-fg)
     (:setting #'theme-well-fg)
     (otherwise #'theme-muted-fg)))
@@ -1062,7 +1066,7 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (:cmds  "Cmds"  #\> (:cmd))
     (:wins  "Wins"  #\# (:win :buf))
     (:files "Files" #\@ (:file))
-    (:nyxt  "Web"   #\% (:nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark))
+    (:nyxt  "Web"   #\% (:nyxt-tab :nyxt-bookmark :firefox-tab :firefox-bookmark :firefox-history))
     (:docs  "Docs"  #\? (:doc :proto :setting :keymap)))
   "Meta-Run's filters in chip order: key, chip label, prefix character and the
 candidate kinds it admits. :ALL has no prefix and admits every kind.")
@@ -1754,6 +1758,23 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
         (when (plusp (meta-run-lit-target-count app))
           (meta-run-clear-target-lighting app eng))))))
 
+(defun %firefox-web-connected-p ()
+  (let* ((pkg (find-package :generix.firefox-bridge))
+         (fn (and pkg (find-symbol "FIREFOX-CONNECTED-P" pkg))))
+    (and fn (fboundp fn) (ignore-errors (funcall fn)))))
+
+(defun %firefox-reset-meta-run-target ()
+  (let* ((pkg (find-package :generix.firefox-bridge))
+         (sym (and pkg (find-symbol "*FIREFOX-META-RUN-TARGET*" pkg))))
+    (when (and sym (boundp sym))
+      (setf (symbol-value sym) :new-tab))))
+
+(defun %firefox-execute-web-query (term &key (new-tab-p :auto))
+  (let* ((pkg (find-package :generix.firefox-bridge))
+         (fn (and pkg (find-symbol "FIREFOX-EXECUTE-WEB-QUERY" pkg))))
+    (when (and fn (fboundp fn))
+      (funcall fn term :new-tab-p new-tab-p))))
+
 (defun dismiss-meta-run (win eng)
   (when (and (meta-run-window-p win) generix.session:*active-session*
              (eq eng (generix.session:session-engine generix.session:*active-session*)))
@@ -1774,14 +1795,17 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
 (defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p)
   "Run the highlighted candidate and close the dialog. In All and Apps, a query
 with arguments that matched only a program name, a query nothing matches, or
-FORCE-RAW-P runs the typed text as a shell command. For a window-backed row,
-FORCE-RAW-P brings the window to the current Activity instead. For a Passwords
-vault row, Enter invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P)
-invokes SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes
-CTRL-ACTION-FN (copy TOTP). Returns the candidate, the command line, or NIL
-when there was nothing to run and the dialog stays open."
+FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
+connected, an unmatched query or Shift+Enter on a raw query opens or searches
+the typed text in Firefox. For a window-backed row, FORCE-RAW-P brings the
+window to the current Activity instead. For a Passwords vault row, Enter
+invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P) invokes
+SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes CTRL-ACTION-FN
+(copy TOTP). Returns the candidate, the command line, or NIL when there was
+nothing to run and the dialog stays open."
   (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
     (let* ((runnable (member category '(:all :apps)))
+           (web-omnibox-p (and (eq category :nyxt) (plusp (length term)) (%firefox-web-connected-p)))
            (results (meta-run-results app))
            (index (meta-run-selected-index app))
            (item (and results (< index (length results)) (nth index results)))
@@ -1795,12 +1819,14 @@ when there was nothing to run and the dialog stays open."
                             (and (not (eq kind :bin))
                                  (%search-ci term (palette-item-label item))))
                         item))
-           (raw (and (not chosen) runnable (plusp (length term)) term)))
-      (when (or chosen raw)
+           (raw (and (not chosen) runnable (plusp (length term)) term))
+           (web-raw (and (not chosen) web-omnibox-p term)))
+      (when (or chosen raw web-raw)
         ;; Capture the receiving Activity before dismissal restores focus.
         (let ((here (engine-active-activity eng)))
           (dismiss-meta-run win eng)
           (when window-p
+            (%firefox-reset-meta-run-target)
             (return-from meta-run-execute-selected
               (activate-window-item item (and force-raw-p here)))))
         (cond (chosen
@@ -1813,7 +1839,13 @@ when there was nothing to run and the dialog stays open."
                  (when (functionp fn)
                    (funcall fn)))
                chosen)
-              (t (%spawn-raw-command raw (%meta-run-display-name app) (%meta-run-xdisplay-name app))
+              (web-raw
+               (%firefox-execute-web-query
+                web-raw
+                :new-tab-p (if force-raw-p t :auto))
+               web-raw)
+              (t (%firefox-reset-meta-run-target)
+                 (%spawn-raw-command raw (%meta-run-display-name app) (%meta-run-xdisplay-name app))
                  raw))))))
 
 (defmethod execute-candidate ((app meta-run-app) win engine raw-p)

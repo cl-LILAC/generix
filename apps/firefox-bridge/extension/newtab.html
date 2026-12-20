@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>New Tab — Generix</title>
+  <style>
+    :root {
+      --bg: #fdfbf5;
+      --surface: #efece3;
+      --fg: #161614;
+      --muted: #5f5c52;
+      --accent: #d44d28;
+      --on-accent: #fdfbf5;
+      --rule: #d6d0c2;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.5 "Generix CADR Mono", "JetBrains Mono", monospace;
+      display: flex;
+      justify-content: center;
+      padding: 64px 24px 40px;
+    }
+    main {
+      width: 100%;
+      max-width: 820px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 14px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    .status {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .keys {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 28px;
+    }
+    .keybtn {
+      display: inline-flex;
+      gap: 8px;
+      align-items: center;
+      padding: 6px 10px;
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--rule);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .keybtn:hover {
+      border-color: var(--accent);
+    }
+    .k {
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .cols {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 24px;
+    }
+    section h2 {
+      margin: 0 0 10px;
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+      border-bottom: 1px solid var(--rule);
+      padding-bottom: 4px;
+    }
+    ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    li {
+      border-bottom: 1px solid var(--rule);
+    }
+    a.row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 6px;
+      color: var(--fg);
+      text-decoration: none;
+    }
+    a.row:hover {
+      background: var(--surface);
+      color: var(--accent);
+    }
+    .row-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .row-host {
+      color: var(--muted);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Generix  /  Web</h1>
+      <div id="status" class="status">Connecting to Generix...</div>
+    </header>
+    <div class="keys">
+      <button class="keybtn" data-mode="open-current"><span class="k">o</span><span>Open URL / Search</span></button>
+      <button class="keybtn" data-mode="open-new"><span class="k">O</span><span>New Tab</span></button>
+      <button class="keybtn" data-mode="tabs"><span class="k">T</span><span>Switch Tab</span></button>
+      <button class="keybtn" data-mode="bookmarks"><span class="k">b</span><span>Bookmarks</span></button>
+      <button class="keybtn" data-action="open-desk"><span class="k">SPC g d</span><span>Browser Desk</span></button>
+      <button class="keybtn" data-action="cycle-theme"><span class="k">SPC g t</span><span>Cycle Theme</span></button>
+    </div>
+    <div class="cols">
+      <section>
+        <h2>Open Tabs</h2>
+        <ul id="tabs-list"></ul>
+      </section>
+      <section>
+        <h2>Recent Bookmarks</h2>
+        <ul id="bookmarks-list"></ul>
+      </section>
+    </div>
+  </main>
+  <script src="content.js"></script>
+  <script src="newtab.js"></script>
+</body>
+</html>
