@@ -3,6 +3,7 @@
 ;;;; as Lisp, intern its names or run an example.
 (defpackage #:generix.handbook
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
+  (:import-from #:generix.ui #:passage-style #:passage-parts #:span-ref #:span-x #:span-y #:spans)
   (:import-from #:generix.json #:json-field #:json-records)
   (:export #:handbook-app #:open-handbook #:handbook-path #:reload-handbook))
 (in-package #:generix.handbook)

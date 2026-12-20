@@ -75,6 +75,7 @@
      (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
      (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
+     (:file "ui-rich-text"       :pathname "lisp/ui-rich-text"       :depends-on ("ui-widgets"))
      (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
      (:file "ui-diff"            :pathname "lisp/ui-diff"            :depends-on ("syntax-engine" "ui-primitives"))
@@ -390,6 +391,22 @@
                  (:file "widget")
                  (:file "weather")))))
 
+(asdf:defsystem "generix/smallweb"
+  :description "Folio, a native feed and small-web reader"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
+  :components
+  ((:module "apps/smallweb"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "addresses")
+                 (:file "feeds")
+                 (:file "pages")
+                 (:file "transport")
+                 (:file "library")
+                 (:file "reader")
+                 (:file "folio")))))
+
 (asdf:defsystem "generix/hacker-news"
   :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, default browser integration, and SilverBullet Notes clipping"
   :version "0.1.0"
@@ -567,6 +584,7 @@
                "generix/calendar"
                "generix/weather"
                "generix/handbook"
+               "generix/smallweb"
                "generix/hacker-news"
                "generix/irc"
                "generix/llm-chat"
