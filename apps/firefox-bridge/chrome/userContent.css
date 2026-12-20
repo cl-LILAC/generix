@@ -1,0 +1,16 @@
+/* Generix Firefox userContent.css — clean typography for internal pages & Reader Mode. */
+
+@-moz-document url-prefix("about:reader") {
+  body {
+    font-family: "Generix CADR UI", Georgia, serif !important;
+    line-height: 1.65 !important;
+  }
+  code, pre {
+    font-family: "Generix CADR Mono", monospace !important;
+  }
+}
+
+/* Subtle flat scrollbars across web pages. */
+:root {
+  scrollbar-width: thin;
+}

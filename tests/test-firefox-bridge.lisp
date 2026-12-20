@@ -57,7 +57,11 @@
           (list "ok" (third row) (second row))))
        (:close (list "ok"))
        (:open (list "ok" "300" (second parsed)))
-       (:theme (list "ok"))
+       (:navigate (list "ok" *active-id* (second parsed)))
+       (:tab-step (list "ok" "Wayland Protocols" "7"))
+       (:reopen (list "ok" "301" "Reopened Tab"))
+       (:detach (list "ok" "Generix Architecture Notes" "12"))
+       ((:history-step :reload :toggle-pin :toggle-mute :duplicate :theme) (list "ok"))
        (:splice (list "splice" (first *tab-rows*)))))))
 
 (defun wait-idle (&optional (limit 200))
@@ -96,6 +100,20 @@
               (not (f::safe-http-url-p "javascript:alert(1)"))
               (not (f::safe-http-url-p "file:///etc/passwd"))
               (not (f::safe-http-url-p (format nil "https://example.com/bad~Cline" #\Newline)))))
+
+  ;; 2b. URL and search engine resolution for Meta-Run Web omnibox.
+  (check "firefox-resolve-url-or-search handles URLs, bare domains, local hosts, prefixes, and searches"
+         (and (equal "https://example.com/path" (f:firefox-resolve-url-or-search "https://example.com/path"))
+              (equal "https://github.com/cl-LILAC/generix"
+                     (f:firefox-resolve-url-or-search "github.com/cl-LILAC/generix"))
+              (equal "http://localhost:8712/#artifacts"
+                     (f:firefox-resolve-url-or-search "localhost:8712/#artifacts"))
+              (equal "http://switchyard.watson.lan:8712/"
+                     (f:firefox-resolve-url-or-search "switchyard.watson.lan:8712/"))
+              (equal "https://github.com/search?q=wlroots+sbcl"
+                     (f:firefox-resolve-url-or-search "gh wlroots sbcl"))
+              (equal "https://duckduckgo.com/?q=common+lisp+loop"
+                     (f:firefox-resolve-url-or-search "common lisp loop"))))
 
   ;; 3. Theme palette generation across all Litho and Motif themes.
   (let ((stone (f:firefox-theme-colors :litho-stone))
@@ -151,17 +169,22 @@
                                 (= 1 (length (f:firefox-history)))
                                 (equal "101" (f:firefox-id (f:active-firefox-tab)))))
 
-                    ;; Meta-Run surfacing (the white whale!).
+                    ;; Meta-Run surfacing (tabs, bookmarks, history + Shift/Ctrl actions).
                     (let* ((cands (f:firefox-palette-candidates))
                            (tab-cand (find "Generix Architecture Notes" cands
                                            :key #'p:palette-item-label :test #'search))
                            (bm-cand (find "SBCL Manual" cands
-                                          :key #'p:palette-item-label :test #'search)))
-                      (check "Meta-Run candidates surface Firefox tabs and bookmarks with [FF] badge"
-                             (and tab-cand bm-cand
+                                          :key #'p:palette-item-label :test #'search))
+                           (hist-cand (find "Cliki" cands
+                                            :key #'p:palette-item-label :test #'search)))
+                      (check "Meta-Run candidates surface Firefox tabs, bookmarks, and history with [FF] badge"
+                             (and tab-cand bm-cand hist-cand
                                   (eq :firefox-tab (p:palette-item-kind tab-cand))
                                   (eq :firefox-bookmark (p:palette-item-kind bm-cand))
-                                  (equal "[FF]" (p::candidate-badge (p:palette-item-kind tab-cand)))))
+                                  (eq :firefox-history (p:palette-item-kind hist-cand))
+                                  (equal "[FF]" (p::candidate-badge (p:palette-item-kind tab-cand)))
+                                  (functionp (p:palette-item-shift-action-fn tab-cand))
+                                  (functionp (p:palette-item-ctrl-action-fn tab-cand))))
 
                       ;; Check Meta-Run query filtering both unprefixed and % Web prefix.
                       (let ((mr (make-instance 'p:meta-run-app)))
@@ -175,8 +198,35 @@
                                (and (plusp (length (p:meta-run-results mr)))
                                     (every (lambda (it)
                                              (member (p:palette-item-kind it)
-                                                     '(:firefox-tab :firefox-bookmark :nyxt-tab :nyxt-bookmark)))
+                                                     '(:firefox-tab :firefox-bookmark :firefox-history
+                                                       :nyxt-tab :nyxt-bookmark)))
                                            (p:meta-run-results mr)))))
+
+                      ;; Shift+Enter on a tab candidate detaches it; Ctrl+Enter closes it.
+                      (setf *calls* nil)
+                      (funcall (p:palette-item-shift-action-fn tab-cand))
+                      (wait-idle)
+                      (check "Shift+Enter on Firefox tab detaches tab to a new window"
+                             (find-if (lambda (c)
+                                        (and (eq (first c) :detach)
+                                             (equal '("detach-tab" "205") (second c))))
+                                      *calls*))
+
+                      ;; Inbound open-meta-run sets :CURRENT-TAB for 'o' and navigates active tab on query.
+                      (setf *calls* nil)
+                      (send-unix-event events-sock (wire '("open-meta-run" "open-current" "")))
+                      (wait-idle)
+                      (check "Inbound open-meta-run open-current arms :CURRENT-TAB target"
+                             (eq :current-tab f:*firefox-meta-run-target*))
+                      (f:firefox-execute-web-query "gh sbcl")
+                      (wait-idle)
+                      (check "Executing omnibox query in :CURRENT-TAB mode calls navigate-tab and resets target"
+                             (and (eq :new-tab f:*firefox-meta-run-target*)
+                                  (find-if (lambda (c)
+                                             (and (eq (first c) :navigate)
+                                                  (equal "https://github.com/search?q=sbcl"
+                                                         (second (second c)))))
+                                           *calls*)))
 
                       ;; Execute Meta-Run candidate for tab 205 on :web activity!
                       (setf *calls* nil)
@@ -190,6 +240,19 @@
                       (check "Focusing tab 205 reveals and raises the matching Firefox window across Activities"
                              (and (eq :web (engine-active-activity engine))
                                   (= win-b-id (engine-focused-surface-id engine)))))
+
+                    ;; Outbound tab-step, reopen-tab, toggle-pin, toggle-mute.
+                    (setf *calls* nil)
+                    (f:firefox-tab-next nil)
+                    (f:firefox-reopen-tab nil)
+                    (f:firefox-toggle-pin nil)
+                    (f:firefox-toggle-mute nil)
+                    (wait-idle)
+                    (check "Vimium+ browser commands dispatch tab-step, reopen, toggle-pin, toggle-mute"
+                           (and (find :tab-step *calls* :key #'first)
+                                (find :reopen *calls* :key #'first)
+                                (find :toggle-pin *calls* :key #'first)
+                                (find :toggle-mute *calls* :key #'first)))
 
                     ;; Live theme sync triggered on hello event.
                     (setf *calls* nil)

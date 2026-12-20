@@ -230,6 +230,12 @@ def event_json_to_sexp(msg: dict[str, Any]) -> str | None:
         return to_sexp([ev, format_tab_row_sexp(row)])
     if ev in ("open-desk", "cycle-theme"):
         return to_sexp([ev])
+    if ev == "open-meta-run":
+        mode = sanitize_str(msg.get("mode", "open-new"), 32)
+        prefill = sanitize_str(msg.get("prefill", ""), 2048)
+        return to_sexp(["open-meta-run", mode, prefill])
+    if ev == "set-clipboard":
+        return to_sexp(["set-clipboard", sanitize_str(msg.get("text", ""), 32768)])
     if ev == "hello":
         return to_sexp(["hello", sanitize_str(msg.get("version", "1.0"), 64)])
     return None
@@ -258,6 +264,32 @@ def command_sexp_to_request(parsed: Any) -> dict[str, Any]:
         if not (url.startswith("http://") or url.startswith("https://")) or len(url) > 4096:
             raise SexpParseError("open-url requires http(s) URL")
         return {"op": "open-url", "url": url}
+    if op == "navigate-tab":
+        if len(parsed) < 2 or not isinstance(parsed[1], str):
+            raise SexpParseError("navigate-tab requires url string")
+        url = parsed[1]
+        if not (url.startswith("http://") or url.startswith("https://")) or len(url) > 4096:
+            raise SexpParseError("navigate-tab requires http(s) URL")
+        tab_id = sanitize_str(parsed[2], 64) if len(parsed) >= 3 and parsed[2] is not None else None
+        return {"op": "navigate-tab", "url": url, "tabId": tab_id}
+    if op == "tab-step":
+        direction = sanitize_str(parsed[1], 16) if len(parsed) >= 2 else "next"
+        if direction not in ("next", "prev"):
+            raise SexpParseError("tab-step direction must be next or prev")
+        return {"op": "tab-step", "direction": direction}
+    if op == "reopen-tab":
+        return {"op": "reopen-tab"}
+    if op == "history-step":
+        direction = sanitize_str(parsed[1], 16) if len(parsed) >= 2 else "back"
+        if direction not in ("back", "forward"):
+            raise SexpParseError("history-step direction must be back or forward")
+        return {"op": "history-step", "direction": direction}
+    if op == "reload-tab":
+        bypass = bool(parsed[1]) if len(parsed) >= 2 else False
+        return {"op": "reload-tab", "bypassCache": bypass}
+    if op in ("toggle-pin", "toggle-mute", "duplicate-tab", "detach-tab"):
+        tab_id = sanitize_str(parsed[1], 64) if len(parsed) >= 2 and parsed[1] is not None else None
+        return {"op": op, "tabId": tab_id}
     if op == "splice-tab":
         tab_id = sanitize_str(parsed[1], 64) if len(parsed) >= 2 and parsed[1] is not None else None
         return {"op": "splice-tab", "tabId": tab_id}
@@ -284,7 +316,7 @@ def response_json_to_sexp(op: str, resp: dict[str, Any]) -> str:
         return to_sexp(["error", sanitize_str(resp.get("error", "failed"), 256)])
     if op == "snapshot":
         return format_snapshot_sexp(resp)
-    if op == "focus-tab":
+    if op in ("focus-tab", "tab-step", "detach-tab"):
         return to_sexp(
             [
                 "ok",
@@ -292,7 +324,7 @@ def response_json_to_sexp(op: str, resp: dict[str, Any]) -> str:
                 sanitize_str(resp.get("windowId", ""), 64),
             ]
         )
-    if op == "open-url":
+    if op in ("open-url", "navigate-tab", "reopen-tab"):
         return to_sexp(
             [
                 "ok",

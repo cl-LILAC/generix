@@ -12,6 +12,8 @@
                     (#:wb #:generix.workbench) (#:fp #:generix.front-panel))
   (:export #:*firefox-socket-path* #:*firefox-endpoint* #:*firefox-transport* #:*firefox-timeout*
            #:*firefox-events-socket-path*
+           #:*firefox-search-engines* #:*firefox-default-search-url*
+           #:*firefox-meta-run-target*
            #:firefox-connected-p #:refresh-firefox #:poll-firefox #:firefox-busy-p
            #:firefox-start-event-listener #:firefox-stop-event-listener
            #:firefox-event-listener-running-p #:firefox-handle-event
@@ -20,9 +22,13 @@
            #:firefox-mode #:firefox-excerpt
            #:firefox-tabs #:firefox-bookmarks #:firefox-history #:active-firefox-tab
            #:firefox-palette-candidates #:on-generix-theme-switched #:firefox-theme-colors
-           #:firefox-bridge-app #:open-firefox-bridge #:firefox-open-url
-           #:firefox-focus-tab #:firefox-close-tab #:firefox-sync-theme
-           #:firefox-splice-tab-to-workbench))
+           #:firefox-resolve-url-or-search #:firefox-execute-web-query #:firefox-open-meta-run
+           #:firefox-bridge-app #:open-firefox-bridge #:firefox-open-url #:firefox-navigate-tab
+           #:firefox-focus-tab #:firefox-close-tab #:firefox-reopen-tab
+           #:firefox-tab-next #:firefox-tab-prev
+           #:firefox-history-back #:firefox-history-forward #:firefox-reload-tab
+           #:firefox-toggle-pin #:firefox-toggle-mute #:firefox-duplicate-tab #:firefox-detach-tab
+           #:firefox-sync-theme #:firefox-splice-tab-to-workbench))
 
 (in-package #:generix.firefox-bridge)
 
@@ -39,6 +45,18 @@
 (defconstant +reply-limit+ 524288)
 (defvar *firefox-event-max-bytes* +reply-limit+
   "Maximum bytes accepted for a single reverse Firefox event line.")
+(defvar *firefox-default-search-url* "https://duckduckgo.com/?q=~A"
+  "Format control string taking a URL-encoded query for unprefixed Meta-Run web searches.")
+(defvar *firefox-search-engines*
+  '(("ddg" . "https://duckduckgo.com/?q=~A")
+    ("g"   . "https://www.google.com/search?q=~A")
+    ("k"   . "https://kagi.com/search?q=~A")
+    ("gh"  . "https://github.com/search?q=~A")
+    ("cl"  . "https://duckduckgo.com/?q=site%3Alispworks.com%2Fdocumentation%2FHyperSpec+~A")
+    ("w"   . "https://en.wikipedia.org/w/index.php?search=~A"))
+  "Alist of short search engine prefixes (e.g. \"gh\", \"cl\", \"g\") to URL format templates.")
+(defvar *firefox-meta-run-target* :new-tab
+  "Target mode (:NEW-TAB or :CURRENT-TAB) for the next Meta-Run Web omnibox execution.")
 
 (define-condition oversized-reply (error) ()
   (:report "Firefox reply exceeds the 512 KiB limit."))
@@ -187,12 +205,12 @@
                     (valid-tab-row-p (second data)))
          (error "Invalid Firefox splice"))
        data)
-      ((:focus :open)
+      ((:focus :open :navigate :tab-step :reopen :detach)
        (unless (and (>= (length data) 1) (equal "ok" (first data))
                     (every #'stringp (rest data)))
          (error "Firefox command failed"))
        data)
-      ((:close :theme)
+      ((:close :theme :history-step :reload :toggle-pin :toggle-mute :duplicate)
        (unless (equal '("ok") data) (error "Firefox command failed"))
        data))))
 
@@ -210,6 +228,15 @@
        data)
       ((member tag '("open-desk" "cycle-theme") :test #'equal)
        (unless (= (length data) 1) (error "Invalid Firefox action event"))
+       data)
+      ((equal tag "open-meta-run")
+       (unless (and (= (length data) 3)
+                    (stringp (second data)) (stringp (third data)))
+         (error "Invalid Firefox open-meta-run event"))
+       data)
+      ((equal tag "set-clipboard")
+       (unless (and (= (length data) 2) (stringp (second data)))
+         (error "Invalid Firefox clipboard event"))
        data)
       ((equal tag "hello")
        (unless (and (= (length data) 2) (stringp (second data)))
@@ -520,6 +547,14 @@
        (inspect-row-in-desktop (second event)))
       ((equal tag "open-desk")
        (invoke-command 'open-firefox-bridge nil))
+      ((equal tag "open-meta-run")
+       (firefox-open-meta-run (second event) (third event)))
+      ((equal tag "set-clipboard")
+       (let ((backend (and session:*active-session*
+                           (session:session-backend session:*active-session*)))
+             (text (second event)))
+         (when backend
+           (ignore-errors (generix.hal:copy-clipboard-text backend text)))))
       ((equal tag "cycle-theme")
        (let* ((pkg (find-package :generix.theme))
               (cmd (and pkg (find-symbol "SWITCH-THEME" pkg))))
@@ -682,11 +717,16 @@ Zero allocation when idle; never blocks."
                                (request-expected-title job))))
                 (focus-firefox-window title)
                 (refresh-firefox)))
-             (:open
+             ((:tab-step :detach)
+              (let ((title (and (stringp (second result)) (second result))))
+                (focus-firefox-window title)
+                (refresh-firefox)))
+             ((:open :navigate :reopen)
               (let ((title (and (stringp (third result)) (third result))))
                 (focus-firefox-window title)
                 (refresh-firefox)))
-             (:close (refresh-firefox))
+             ((:close :toggle-pin :toggle-mute :duplicate) (refresh-firefox))
+             ((:history-step :reload) nil)
              (:theme (setf *message* "Theme applied in Firefox"))
              (:splice (workbench-note (second result))))))
         (mapc #'update-desk *desks*)
@@ -842,11 +882,152 @@ Zero allocation when idle; never blocks."
     (when id
       (submit :close (wire-sexp (list "close-tab" id))))))
 
+(defun %url-encode (text)
+  (let ((bytes (sb-ext:string-to-octets text :external-format :utf-8)))
+    (with-output-to-string (out)
+      (loop for b across bytes do
+        (let ((ch (code-char b)))
+          (cond
+            ((or (<= #x30 b #x39) (<= #x41 b #x5a) (<= #x61 b #x7a)
+                 (member ch '(#\- #\_ #\. #\~)))
+             (write-char ch out))
+            ((= b #x20) (write-char #\+ out))
+            (t (format out "%~2,'0X" b))))))))
+
+(defun %looks-like-host-p (text)
+  (and (plusp (length text))
+       (not (find #\Space text))
+       (not (find #\Tab text))
+       (every (lambda (c) (> (char-code c) 32)) text)
+       (or (uiop:string-prefix-p "localhost" text)
+           (position #\. text)
+           (position #\: text))))
+
+(defun %local-host-p (text)
+  (let* ((slash (position #\/ text))
+         (hostport (if slash (subseq text 0 slash) text))
+         (colon (position #\: hostport))
+         (host (if colon (subseq hostport 0 colon) hostport)))
+    (or (string-equal host "localhost")
+        (uiop:string-suffix-p (string-downcase host) ".lan")
+        (uiop:string-suffix-p (string-downcase host) ".local")
+        (and (plusp (length host))
+             (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host)))))
+
+(defun firefox-resolve-url-or-search (query)
+  "Resolve QUERY into a validated HTTP(S) URL via direct URL, search prefix, bare domain, or default search."
+  (let ((trimmed (and (stringp query)
+                      (string-trim '(#\Space #\Tab #\Return #\Newline) query))))
+    (when (and trimmed (plusp (length trimmed)))
+      (cond
+        ((safe-http-url-p trimmed) trimmed)
+        (t
+         (let* ((sp (position #\Space trimmed))
+                (prefix (and sp (subseq trimmed 0 sp)))
+                (rest (and sp (string-left-trim '(#\Space #\Tab) (subseq trimmed (1+ sp)))))
+                (engine (and prefix rest (plusp (length rest))
+                             (assoc prefix *firefox-search-engines* :test #'string-equal))))
+           (cond
+             (engine (format nil (cdr engine) (%url-encode rest)))
+             ((%looks-like-host-p trimmed)
+              (let ((candidate (format nil "~A://~A"
+                                       (if (%local-host-p trimmed) "http" "https")
+                                       trimmed)))
+                (when (safe-http-url-p candidate) candidate)))
+             (t (format nil *firefox-default-search-url* (%url-encode trimmed))))))))))
+
 (define-command firefox-open-url ((target firefox-resource)) ()
-  "Open a validated HTTP(S) URL or presented Firefox location in Firefox."
+  "Open a validated HTTP(S) URL or presented Firefox location in a new Firefox tab."
   (let ((url (if (typep target 'firefox-resource) (firefox-url target) target)))
     (when (safe-http-url-p url)
       (submit :open (wire-sexp (list "open-url" url))))))
+
+(define-command firefox-navigate-tab ((target firefox-resource)) ()
+  "Navigate the active Firefox tab to a validated HTTP(S) URL or presented location."
+  (let ((url (if (typep target 'firefox-resource) (firefox-url target) target)))
+    (when (safe-http-url-p url)
+      (submit :navigate (wire-sexp (list "navigate-tab" url nil))))))
+
+(define-command firefox-tab-next ((ignored presentation-object)) ()
+  "Switch to the next tab in the active Firefox window."
+  (declare (ignore ignored))
+  (submit :tab-step (wire-sexp '("tab-step" "next"))))
+
+(define-command firefox-tab-prev ((ignored presentation-object)) ()
+  "Switch to the previous tab in the active Firefox window."
+  (declare (ignore ignored))
+  (submit :tab-step (wire-sexp '("tab-step" "prev"))))
+
+(define-command firefox-reopen-tab ((ignored presentation-object)) ()
+  "Reopen the most recently closed Firefox tab."
+  (declare (ignore ignored))
+  (submit :reopen (wire-sexp '("reopen-tab"))))
+
+(define-command firefox-history-back ((ignored presentation-object)) ()
+  "Navigate the active Firefox tab backward in history."
+  (declare (ignore ignored))
+  (submit :history-step (wire-sexp '("history-step" "back"))))
+
+(define-command firefox-history-forward ((ignored presentation-object)) ()
+  "Navigate the active Firefox tab forward in history."
+  (declare (ignore ignored))
+  (submit :history-step (wire-sexp '("history-step" "forward"))))
+
+(define-command firefox-reload-tab ((bypass-cache presentation-object)) ()
+  "Reload the active Firefox tab. Pass non-NIL to bypass cache."
+  (submit :reload (wire-sexp (list "reload-tab" (not (null bypass-cache))))))
+
+(define-command firefox-toggle-pin ((item firefox-tab)) ()
+  "Toggle pinned state on a Firefox tab (or the active tab when NIL)."
+  (multiple-value-bind (id win-id title) (tab-key item)
+    (declare (ignore win-id title))
+    (submit :toggle-pin (wire-sexp (list "toggle-pin" id)))))
+
+(define-command firefox-toggle-mute ((item firefox-tab)) ()
+  "Toggle muted audio state on a Firefox tab (or the active tab when NIL)."
+  (multiple-value-bind (id win-id title) (tab-key item)
+    (declare (ignore win-id title))
+    (submit :toggle-mute (wire-sexp (list "toggle-mute" id)))))
+
+(define-command firefox-duplicate-tab ((item firefox-tab)) ()
+  "Duplicate a Firefox tab (or the active tab when NIL)."
+  (multiple-value-bind (id win-id title) (tab-key item)
+    (declare (ignore win-id title))
+    (submit :duplicate (wire-sexp (list "duplicate-tab" id)))))
+
+(define-command firefox-detach-tab ((item firefox-tab)) ()
+  "Detach a Firefox tab into its own new browser window."
+  (multiple-value-bind (id win-id title) (tab-key item)
+    (declare (ignore win-id title))
+    (submit :detach (wire-sexp (list "detach-tab" id)))))
+
+(defun firefox-execute-web-query (query &key (new-tab-p :auto))
+  "Resolve QUERY as a URL or search engine query and open or navigate in Firefox.
+When NEW-TAB-P is :AUTO, honors *FIREFOX-META-RUN-TARGET* and resets it to :NEW-TAB."
+  (let* ((open-new (if (eq new-tab-p :auto)
+                       (not (eq *firefox-meta-run-target* :current-tab))
+                       (not (null new-tab-p))))
+         (url (firefox-resolve-url-or-search query)))
+    (setf *firefox-meta-run-target* :new-tab)
+    (when url
+      (if open-new
+          (firefox-open-url url)
+          (firefox-navigate-tab url))
+      url)))
+
+(defun firefox-open-meta-run (&optional (mode "open-new") (prefill ""))
+  "Open Generix Meta-Run in Web omnibox mode for Firefox (summoned by o/O/go/T/b)."
+  (setf *firefox-meta-run-target*
+        (if (member mode '("open-current" "edit-url") :test #'string-equal)
+            :current-tab
+            :new-tab))
+  (let* ((pkg (find-package :generix.palette))
+         (fn (and pkg (find-symbol "META-RUN-OPEN-WITH-PREFIX" pkg)))
+         (query (if (and (stringp prefill) (plusp (length prefill)))
+                    (format nil "%~A" prefill)
+                    "%")))
+    (when (and fn (fboundp fn))
+      (funcall fn query))))
 
 (define-command firefox-sync-theme ((theme-name presentation-object)) ()
   "Push a Generix theme palette to Firefox via browser.theme.update(). NIL uses the active theme."
@@ -872,23 +1053,67 @@ Zero allocation when idle; never blocks."
       (submit :splice (wire-sexp (list "splice-tab" id))))))
 
 (defun firefox-palette-candidates ()
-  "Return Meta-Run fuzzy candidates for all live Firefox tabs and bookmarks with zero network wait."
-  (loop for resource in (append *tabs* *bookmarks*)
-        collect
-        (let* ((item resource)
-               (tabp (typep item 'firefox-tab))
-               (command (if tabp 'firefox-focus-tab 'firefox-open-url)))
-          (make-instance 'generix.palette:palette-item
-                         :kind (if tabp :firefox-tab :firefox-bookmark)
-                         :label (if tabp
-                                    (format nil "~A~A" (display-title item)
-                                            (cond ((eq item *active*) "  [active]")
-                                                  ((equal (firefox-mode item) "pinned") "  [pinned]")
-                                                  (t "")))
-                                    (format nil "~A  [bookmark]" (display-title item)))
-                         :detail (firefox-url item)
-                         :object item
-                         :action-fn (lambda () (invoke-command command item))))))
+  "Return Meta-Run fuzzy candidates for live Firefox tabs, bookmarks, and history with zero wait.
+Tabs: Enter focuses, Shift+Enter detaches to a new window, Ctrl+Enter closes.
+Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Enter flips current/new tab."
+  (let ((seen-urls (make-hash-table :test 'equal)))
+    (dolist (tab *tabs*) (setf (gethash (firefox-url tab) seen-urls) t))
+    (append
+     (loop for resource in *tabs*
+           collect
+           (let ((item resource))
+             (make-instance 'generix.palette:palette-item
+                            :kind :firefox-tab
+                            :label (format nil "~A~A" (display-title item)
+                                           (cond ((eq item *active*) "  [active]")
+                                                 ((equal (firefox-mode item) "pinned") "  [pinned]")
+                                                 (t "")))
+                            :detail (firefox-url item)
+                            :object item
+                            :action-fn (lambda ()
+                                         (setf *firefox-meta-run-target* :new-tab)
+                                         (invoke-command 'firefox-focus-tab item))
+                            :shift-action-fn (lambda ()
+                                               (setf *firefox-meta-run-target* :new-tab)
+                                               (invoke-command 'firefox-detach-tab item))
+                            :ctrl-action-fn (lambda ()
+                                              (setf *firefox-meta-run-target* :new-tab)
+                                              (invoke-command 'firefox-close-tab item)))))
+     (loop for resource in *bookmarks*
+           collect
+           (let ((item resource))
+             (setf (gethash (firefox-url item) seen-urls) t)
+             (make-instance 'generix.palette:palette-item
+                            :kind :firefox-bookmark
+                            :label (format nil "~A  [bookmark]" (display-title item))
+                            :detail (firefox-url item)
+                            :object item
+                            :action-fn (lambda ()
+                                         (let ((cur (eq *firefox-meta-run-target* :current-tab)))
+                                           (setf *firefox-meta-run-target* :new-tab)
+                                           (invoke-command (if cur 'firefox-navigate-tab 'firefox-open-url) item)))
+                            :shift-action-fn (lambda ()
+                                               (let ((cur (eq *firefox-meta-run-target* :current-tab)))
+                                                 (setf *firefox-meta-run-target* :new-tab)
+                                                 (invoke-command (if cur 'firefox-open-url 'firefox-navigate-tab) item))))))
+     (loop for resource in *history*
+           unless (gethash (firefox-url resource) seen-urls)
+             collect
+             (let ((item resource))
+               (setf (gethash (firefox-url item) seen-urls) t)
+               (make-instance 'generix.palette:palette-item
+                              :kind :firefox-history
+                              :label (format nil "~A  [history]" (display-title item))
+                              :detail (firefox-url item)
+                              :object item
+                              :action-fn (lambda ()
+                                           (let ((cur (eq *firefox-meta-run-target* :current-tab)))
+                                             (setf *firefox-meta-run-target* :new-tab)
+                                             (invoke-command (if cur 'firefox-navigate-tab 'firefox-open-url) item)))
+                              :shift-action-fn (lambda ()
+                                                 (let ((cur (eq *firefox-meta-run-target* :current-tab)))
+                                                   (setf *firefox-meta-run-target* :new-tab)
+                                                   (invoke-command (if cur 'firefox-open-url 'firefox-navigate-tab) item)))))))))
 
 ;;; Retained Firefox Browser Desk.
 (defclass firefox-bridge-app (ui-window-app)

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Generix Desktop Bridge",
-  "version": "1.0.0",
-  "description": "Live Firefox tab/bookmark surfacing in Generix Meta-Run, bidirectional tab focusing, live Generix theme sync, and Workbench/Notes/Agent splicing.",
+  "version": "1.1.0",
+  "description": "Minimal keyboard-first Firefox bridge for Generix: built-in Vimium+ hints/navigation, Meta-Run Vomnibar & live tab surfacing, live theme sync, and Workbench/Notes/Agent splicing.",
   "browser_specific_settings": {
     "gecko": {
       "id": "generix-bridge@lilac.local",
@@ -20,6 +20,8 @@
     "tabs",
     "bookmarks",
     "history",
+    "sessions",
+    "storage",
     "theme",
     "nativeMessaging",
     "activeTab",
@@ -28,6 +30,17 @@
   "background": {
     "scripts": ["background.js"],
     "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
   },
   "browser_action": {
     "default_title": "Generix Desktop Bridge",

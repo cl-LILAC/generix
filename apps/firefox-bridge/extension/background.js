@@ -1,7 +1,9 @@
-/* Generix Desktop Bridge — Firefox persistent background script.
+/* Generix Desktop Bridge — Firefox persistent background script (v1.1.0).
  * Keeps a native messaging channel open to generix-firefox-host.py, pushes
  * debounced tab/bookmark/history snapshots to Generix Meta-Run, applies live
- * Generix theme palettes, and executes focus/open/close/splice commands.
+ * Generix theme palettes (and caches them for content.js / newtab.html),
+ * displays live tab count on the toolbar badge, and handles both Generix
+ * outbound commands and built-in Vimium+ content script actions.
  */
 
 const HOST_NAME = "generix_browser_bridge";
@@ -20,6 +22,7 @@ const bridgeState = {
   lastError: null,
   lastPushAt: null,
   lastThemeName: null,
+  lastThemeColors: null,
   tabCount: 0,
 };
 
@@ -44,6 +47,42 @@ function postNative(message) {
     nativePort = null;
     scheduleReconnect();
     return false;
+  }
+}
+
+function updateToolbarBadge(count) {
+  if (!browser.browserAction) return;
+  try {
+    const text = count > 0 ? String(count) : "";
+    browser.browserAction.setBadgeText({ text });
+    const colors = bridgeState.lastThemeColors || {};
+    const bg = colors.tab_line || colors.icons_attention || "#D44D28";
+    const fg = colors.popup_highlight_text || "#FDFBF5";
+    browser.browserAction.setBadgeBackgroundColor({ color: bg });
+    if (browser.browserAction.setBadgeTextColor) {
+      browser.browserAction.setBadgeTextColor({ color: fg });
+    }
+  } catch (_) {
+    // Ignore badge errors during startup/shutdown.
+  }
+}
+
+async function broadcastThemeToTabs(colors, themeName) {
+  try {
+    const tabs = await browser.tabs.query({});
+    for (const tab of tabs) {
+      if (tab.id !== undefined) {
+        browser.tabs
+          .sendMessage(tab.id, {
+            type: "generix-theme",
+            colors,
+            themeName,
+          })
+          .catch(() => {});
+      }
+    }
+  } catch (_) {
+    // Ignore broadcast failures on privileged tabs.
   }
 }
 
@@ -76,6 +115,7 @@ async function collectTabs() {
     if (fallback) activeId = String(fallback.id);
   }
   bridgeState.tabCount = rows.length;
+  updateToolbarBadge(rows.length);
   return { activeId, tabs: rows };
 }
 
@@ -138,29 +178,36 @@ async function pushSnapshotNow() {
 }
 
 function scheduleSnapshot() {
-  if (!bridgeState.connected) return;
   if (snapshotTimer !== null) clearTimeout(snapshotTimer);
-  snapshotTimer = setTimeout(() => {
+  snapshotTimer = setTimeout(async () => {
     snapshotTimer = null;
-    pushSnapshotNow();
+    if (bridgeState.connected) {
+      await pushSnapshotNow();
+    } else {
+      await collectTabs().catch(() => {});
+    }
   }, SNAPSHOT_DEBOUNCE_MS);
 }
 
-async function extractTabRow(tabId) {
-  let tab = null;
+async function getTargetTab(tabId) {
   if (tabId !== null && tabId !== undefined && tabId !== "") {
     const numericId = Number(tabId);
     if (Number.isFinite(numericId)) {
-      tab = await browser.tabs.get(numericId).catch(() => null);
+      const found = await browser.tabs.get(numericId).catch(() => null);
+      if (found) return found;
     }
   }
-  if (!tab) {
-    const activeTabs = await browser.tabs.query({
-      active: true,
-      lastFocusedWindow: true,
-    });
-    tab = activeTabs[0] || (await browser.tabs.query({ active: true }))[0] || null;
-  }
+  const activeTabs = await browser.tabs.query({
+    active: true,
+    lastFocusedWindow: true,
+  });
+  return (
+    activeTabs[0] || (await browser.tabs.query({ active: true }))[0] || null
+  );
+}
+
+async function extractTabRow(tabId) {
+  const tab = await getTargetTab(tabId);
   if (!tab) return null;
 
   let excerpt = "";
@@ -201,6 +248,50 @@ async function pushTabAction(eventName, tabId = null) {
   return postNative({ type: "event", event: eventName, row });
 }
 
+async function stepTab(direction) {
+  const win = await browser.windows.getLastFocused({ populate: true });
+  const tabs = (win && win.tabs) || [];
+  if (tabs.length === 0) return { ok: false, error: "no-tabs" };
+  const curIdx = Math.max(
+    0,
+    tabs.findIndex((t) => t.active)
+  );
+  const delta = direction === "prev" ? -1 : 1;
+  const nextTab = tabs[(curIdx + delta + tabs.length) % tabs.length];
+  await browser.tabs.update(nextTab.id, { active: true });
+  scheduleSnapshot();
+  return {
+    ok: true,
+    title: nextTab.title || nextTab.url || "",
+    windowId: String(nextTab.windowId ?? ""),
+  };
+}
+
+async function reopenLastClosedTab() {
+  if (!browser.sessions || !browser.sessions.getRecentlyClosed) {
+    return { ok: false, error: "sessions-unavailable" };
+  }
+  const closed = await browser.sessions.getRecentlyClosed({ maxResults: 1 });
+  if (!closed || closed.length === 0) {
+    return { ok: false, error: "nothing-to-reopen" };
+  }
+  const entry = closed[0];
+  const sessionId =
+    (entry.tab && entry.tab.sessionId) ||
+    (entry.window && entry.window.sessionId);
+  if (!sessionId) return { ok: false, error: "missing-session-id" };
+  const restored = await browser.sessions.restore(sessionId);
+  const tab =
+    (restored && restored.tab) ||
+    (restored && restored.window && restored.window.tabs && restored.window.tabs[0]);
+  scheduleSnapshot();
+  return {
+    ok: true,
+    id: String((tab && tab.id) ?? ""),
+    title: (tab && (tab.title || tab.url)) || "",
+  };
+}
+
 async function handleRequest(msg) {
   const reqId = msg.reqId;
   const op = msg.op;
@@ -234,12 +325,12 @@ async function handleRequest(msg) {
     }
 
     if (op === "close-tab") {
-      const tabId = Number(msg.tabId);
-      if (!Number.isFinite(tabId)) {
+      const tab = await getTargetTab(msg.tabId ?? null);
+      if (!tab) {
         reply({ ok: false, error: "invalid-tab-id" });
         return;
       }
-      await browser.tabs.remove(tabId);
+      await browser.tabs.remove(tab.id);
       reply({ ok: true });
       scheduleSnapshot();
       return;
@@ -274,6 +365,121 @@ async function handleRequest(msg) {
       return;
     }
 
+    if (op === "navigate-tab") {
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!/^https?:\/\//i.test(url)) {
+        reply({ ok: false, error: "invalid-url" });
+        return;
+      }
+      const tab = await getTargetTab(msg.tabId ?? null);
+      let updated;
+      if (tab) {
+        updated = await browser.tabs.update(tab.id, { url, active: true });
+        await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      } else {
+        const win = await browser.windows.create({ url, focused: true });
+        updated = (win.tabs && win.tabs[0]) || { id: "", title: url };
+      }
+      reply({
+        ok: true,
+        id: String(updated.id ?? ""),
+        title: updated.title || url,
+      });
+      scheduleSnapshot();
+      return;
+    }
+
+    if (op === "tab-step") {
+      reply(await stepTab(msg.direction || "next"));
+      return;
+    }
+
+    if (op === "reopen-tab") {
+      reply(await reopenLastClosedTab());
+      return;
+    }
+
+    if (op === "history-step") {
+      const tab = await getTargetTab(null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      if (msg.direction === "forward") {
+        await browser.tabs.goForward(tab.id);
+      } else {
+        await browser.tabs.goBack(tab.id);
+      }
+      reply({ ok: true });
+      return;
+    }
+
+    if (op === "reload-tab") {
+      const tab = await getTargetTab(null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      await browser.tabs.reload(tab.id, {
+        bypassCache: Boolean(msg.bypassCache),
+      });
+      reply({ ok: true });
+      return;
+    }
+
+    if (op === "toggle-pin") {
+      const tab = await getTargetTab(msg.tabId ?? null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      await browser.tabs.update(tab.id, { pinned: !tab.pinned });
+      reply({ ok: true });
+      scheduleSnapshot();
+      return;
+    }
+
+    if (op === "toggle-mute") {
+      const tab = await getTargetTab(msg.tabId ?? null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      const muted = Boolean(tab.mutedInfo && tab.mutedInfo.muted);
+      await browser.tabs.update(tab.id, { muted: !muted });
+      reply({ ok: true });
+      scheduleSnapshot();
+      return;
+    }
+
+    if (op === "duplicate-tab") {
+      const tab = await getTargetTab(msg.tabId ?? null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      await browser.tabs.duplicate(tab.id);
+      reply({ ok: true });
+      scheduleSnapshot();
+      return;
+    }
+
+    if (op === "detach-tab") {
+      const tab = await getTargetTab(msg.tabId ?? null);
+      if (!tab) {
+        reply({ ok: false, error: "no-active-tab" });
+        return;
+      }
+      const win = await browser.windows.create({ tabId: tab.id, focused: true });
+      reply({
+        ok: true,
+        title: tab.title || tab.url || "",
+        windowId: String(win.id ?? ""),
+      });
+      scheduleSnapshot();
+      return;
+    }
+
     if (op === "splice-tab") {
       const row = await extractTabRow(msg.tabId ?? null);
       if (!row) {
@@ -289,9 +495,23 @@ async function handleRequest(msg) {
       if (colors && typeof colors === "object" && Object.keys(colors).length > 0) {
         await browser.theme.update({ colors });
         bridgeState.lastThemeName = msg.themeName || "custom";
+        bridgeState.lastThemeColors = colors;
+        if (browser.storage && browser.storage.local) {
+          browser.storage.local
+            .set({
+              generixTheme: {
+                themeName: bridgeState.lastThemeName,
+                colors,
+              },
+            })
+            .catch(() => {});
+        }
+        updateToolbarBadge(bridgeState.tabCount);
+        broadcastThemeToTabs(colors, bridgeState.lastThemeName);
       } else {
         await browser.theme.reset();
         bridgeState.lastThemeName = "default";
+        bridgeState.lastThemeColors = null;
       }
       reply({ ok: true });
       return;
@@ -383,11 +603,25 @@ if (browser.commands) {
   });
 }
 
-// Popup UI message channel.
-browser.runtime.onMessage.addListener((msg) => {
+// Popup, New Tab, and Vimium+ content script message channel.
+browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return undefined;
+  const senderTabId = sender && sender.tab ? sender.tab.id : null;
+
   if (msg.action === "get-status") {
     return Promise.resolve({ ...bridgeState });
+  }
+  if (msg.action === "get-newtab-data") {
+    return Promise.all([collectTabs(), collectBookmarks()]).then(
+      ([{ tabs }, bookmarks]) => ({
+        connected: bridgeState.connected,
+        themeName: bridgeState.lastThemeName,
+        colors: bridgeState.lastThemeColors,
+        tabCount: tabs.length,
+        tabs: tabs.slice(0, 12),
+        bookmarks: bookmarks.slice(0, 16),
+      })
+    );
   }
   if (msg.action === "sync-now") {
     if (!nativePort) connectNativeHost();
@@ -397,15 +631,113 @@ browser.runtime.onMessage.addListener((msg) => {
     const ok = postNative({ type: "event", event: msg.action });
     return Promise.resolve({ ok });
   }
+  if (msg.action === "open-meta-run") {
+    const ok = postNative({
+      type: "event",
+      event: "open-meta-run",
+      mode: msg.mode || "open-new",
+      prefill: msg.prefill || "",
+    });
+    return Promise.resolve({ ok });
+  }
+  if (msg.action === "set-clipboard") {
+    const ok = postNative({
+      type: "event",
+      event: "set-clipboard",
+      text: String(msg.text || ""),
+    });
+    return Promise.resolve({ ok });
+  }
+  if (msg.action === "open-link-tab") {
+    const url = typeof msg.url === "string" ? msg.url : "";
+    if (!/^https?:\/\//i.test(url)) return Promise.resolve({ ok: false });
+    return browser.tabs
+      .create({ url, active: msg.active !== false })
+      .then(() => ({ ok: true }))
+      .catch(() => ({ ok: false }));
+  }
+  if (msg.action === "focus-tab") {
+    const tabId = Number(msg.tabId);
+    if (!Number.isFinite(tabId)) return Promise.resolve({ ok: false });
+    return browser.tabs
+      .update(tabId, { active: true })
+      .then((t) => browser.windows.update(t.windowId, { focused: true }).catch(() => {}))
+      .then(() => ({ ok: true }))
+      .catch(() => ({ ok: false }));
+  }
+  if (msg.action === "tab-step") {
+    return stepTab(msg.direction || "next");
+  }
+  if (msg.action === "close-tab") {
+    return getTargetTab(senderTabId).then((t) =>
+      t ? browser.tabs.remove(t.id).then(() => ({ ok: true })) : { ok: false }
+    );
+  }
+  if (msg.action === "reopen-tab") {
+    return reopenLastClosedTab();
+  }
+  if (msg.action === "reload-tab") {
+    return getTargetTab(senderTabId).then((t) =>
+      t
+        ? browser.tabs
+            .reload(t.id, { bypassCache: Boolean(msg.bypassCache) })
+            .then(() => ({ ok: true }))
+        : { ok: false }
+    );
+  }
+  if (msg.action === "toggle-pin") {
+    return getTargetTab(senderTabId).then((t) =>
+      t
+        ? browser.tabs
+            .update(t.id, { pinned: !t.pinned })
+            .then(() => ({ ok: true, pinned: !t.pinned }))
+        : { ok: false }
+    );
+  }
+  if (msg.action === "toggle-mute") {
+    return getTargetTab(senderTabId).then((t) => {
+      if (!t) return { ok: false };
+      const muted = Boolean(t.mutedInfo && t.mutedInfo.muted);
+      return browser.tabs
+        .update(t.id, { muted: !muted })
+        .then(() => ({ ok: true, muted: !muted }));
+    });
+  }
+  if (msg.action === "duplicate-tab") {
+    return getTargetTab(senderTabId).then((t) =>
+      t ? browser.tabs.duplicate(t.id).then(() => ({ ok: true })) : { ok: false }
+    );
+  }
+  if (msg.action === "detach-tab") {
+    return getTargetTab(senderTabId).then((t) =>
+      t
+        ? browser.windows.create({ tabId: t.id, focused: true }).then(() => ({ ok: true }))
+        : { ok: false }
+    );
+  }
   if (
     msg.action === "splice-workbench" ||
     msg.action === "splice-notes" ||
     msg.action === "present-agent" ||
     msg.action === "inspect-tab"
   ) {
-    return pushTabAction(msg.action).then((ok) => ({ ok }));
+    return pushTabAction(msg.action, senderTabId).then((ok) => ({ ok }));
   }
   return undefined;
 });
+
+// Restore cached theme colors for the toolbar badge on startup.
+if (browser.storage && browser.storage.local) {
+  browser.storage.local
+    .get("generixTheme")
+    .then((res) => {
+      if (res && res.generixTheme && res.generixTheme.colors) {
+        bridgeState.lastThemeColors = res.generixTheme.colors;
+        bridgeState.lastThemeName = res.generixTheme.themeName || null;
+        updateToolbarBadge(bridgeState.tabCount);
+      }
+    })
+    .catch(() => {});
+}
 
 connectNativeHost();
