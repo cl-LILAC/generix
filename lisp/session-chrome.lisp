@@ -202,6 +202,101 @@ widget placements use the unified zone ordering, including multi-zone items."
     (sync-desktop-menu session)
     (sync-input-grab session)))
 
+(defun free-presentation-menu-canvas (session)
+  (when (session-presentation-menu-canvas session)
+    (destroy-rgba-canvas (session-presentation-menu-canvas session))
+    (backend-destroy-texture (session-backend session) (session-presentation-menu-texture session))
+    (setf (session-presentation-menu-canvas session) nil
+          (session-presentation-menu-texture session) +hal-handle-null+)))
+
+(defun sync-presentation-menu (session &optional force)
+  "Render or clear the compositor overlay surface for the Presentation Action Menu (0 B when closed)."
+  (let ((menu (session-presentation-menu session))
+        (eng (session-engine session)))
+    (cond
+      ((generix.presentation-menu:presentation-menu-open-p menu)
+       (when (or force (generix.presentation-menu:presentation-menu-dirty-p menu))
+         (multiple-value-bind (x y w h) (generix.presentation-menu:presentation-menu-bounds menu)
+           (let ((backend (session-backend session))
+                 (sfp (%output-scale-fp-at eng x y)))
+             (multiple-value-bind (canvas tex recreated-p)
+                 (ensure-overlay-surface backend
+                                         (session-presentation-menu-canvas session)
+                                         (session-presentation-menu-texture session)
+                                         w h sfp)
+               (when recreated-p
+                 (setf (session-presentation-menu-canvas session) canvas
+                       (session-presentation-menu-texture session) tex))
+               (generix.presentation-menu:presentation-menu-render menu canvas (active-theme))
+               (upload-overlay-surface backend tex canvas)
+               (let ((r (engine-overlay-rect eng)))
+                 (setf (aref r 0) (float x 1f0) (aref r 1) (float y 1f0)
+                       (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
+               (setf (engine-overlay-texture eng) tex
+                     (getf (engine-ext eng) :switcher) t)
+               (engine-mark-dirty eng))))))
+      ((and (plusp (session-presentation-menu-texture session))
+            (= (engine-overlay-texture eng) (session-presentation-menu-texture session)))
+       (setf (engine-overlay-texture eng) +hal-handle-null+
+             (getf (engine-ext eng) :switcher) nil)
+       (engine-mark-dirty eng)))))
+
+(defun close-presentation-menu (session)
+  "Close SESSION's Presentation Action Menu overlay if open and reconcile input grabs."
+  (when (generix.presentation-menu:presentation-menu-close (session-presentation-menu session))
+    (sync-presentation-menu session)
+    (sync-input-grab session)
+    t))
+
+(defun open-presentation-menu (session x y object ptype &key label)
+  "Open the compositor Presentation Action Menu at screen (X, Y) for live CLOS OBJECT of type PTYPE."
+  (let* ((engine (session-engine session))
+         (output (or (find-if (lambda (o)
+                                (and (<= (output-entry-x o) x)
+                                     (< x (+ (output-entry-x o) (output-entry-width o)))
+                                     (<= (output-entry-y o) y)
+                                     (< y (+ (output-entry-y o) (output-entry-height o)))))
+                              (engine-list-outputs engine))
+                     (engine-panel-output engine))))
+    (when (and output (not (engine-locked-p engine)) (not (quit-confirmation-p session)))
+      (close-desktop-menu session)
+      (when (session-front-panel session)
+        (front-panel-close-drawers (session-front-panel session)))
+      (%disarm-key-repeat session)
+      (generix.presentation-menu:presentation-menu-open-at
+       (session-presentation-menu session) x y object ptype
+       :label label
+       :screen-w (output-entry-width output)
+       :screen-h (output-entry-height output)
+       :screen-x (output-entry-x output)
+       :screen-y (output-entry-y output)
+       :on-inspect (lambda (obj pt lbl)
+                     (%presentation-action session obj pt lbl :inspect))
+       :on-splice (lambda (obj pt lbl)
+                    (%presentation-action session obj pt lbl :splice))
+       :on-copy (lambda (text obj pt lbl)
+                  (declare (ignore obj pt lbl))
+                  (copy-clipboard-text (session-backend session) text)
+                  (let ((fp (session-front-panel session)))
+                    (when fp
+                      (front-panel-set-mouse-doc fp (format nil "Copied: ~A" (truncate-text text 48))
+                                                 nil nil nil nil)
+                      (%invalidate-mouse-doc-cache session))))
+       :on-stage (lambda (obj pt lbl)
+                   (declare (ignore pt))
+                   (let* ((pkg (find-package :generix.agentic))
+                          (sym (and pkg (find-symbol "STAGE-FOR-AGENT" pkg))))
+                     (when (and sym (fboundp sym))
+                       (funcall (fdefinition sym) obj)
+                       (let ((fp (session-front-panel session)))
+                         (when fp
+                           (front-panel-set-mouse-doc fp (format nil "Staged for Agent: ~A" (truncate-text (or lbl "") 42))
+                                                      nil nil nil nil)
+                           (%invalidate-mouse-doc-cache session)))))))
+      (sync-input-grab session)
+      (sync-presentation-menu session t)
+      (session-presentation-menu session))))
+
 (defun open-desktop-menu (session x y &optional panel-top)
   (let* ((engine (session-engine session))
          (output (find-if (lambda (o)
@@ -209,6 +304,7 @@ widget placements use the unified zone ordering, including multi-zone items."
                                  (<= (output-entry-y o) y) (< y (+ (output-entry-y o) (output-entry-height o)))))
                           (engine-list-outputs engine))))
     (when (and output (not (engine-locked-p engine)) (not (quit-confirmation-p session)))
+      (close-presentation-menu session)
       (front-panel-close-drawers (session-front-panel session))
       (%disarm-key-repeat session)
       (generix.desktop-menu:desktop-menu-open-at (session-desktop-menu session) x y
@@ -1910,6 +2006,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (unless (and entry (eq (engine-active-activity eng) (surface-entry-activity entry)))
         (close-window-menu session))))
   (sync-desktop-menu session force)
+  (sync-presentation-menu session force)
   (validate-input-owners session)
   (%poll-workers session)
   (%sync-side2 session)

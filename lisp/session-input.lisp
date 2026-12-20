@@ -25,6 +25,8 @@
   (let* ((eng (session-engine session)) (entry (focused-entry eng))
          (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
          (modal (or locked (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
+                    (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session))
+                    (generix.palette:meta-run-target-pick-active-p)
                     (quit-confirmation-p session) (menu-target session) (switcher-ids session)
                     (generix.overview:overview-active-p (session-overview session))
                     (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
@@ -86,6 +88,12 @@
 (defmethod generix.ui::host-presentation-action ((session desktop-session) node action)
   (%presentation-action session (generix.ui:ui-object node) (generix.ui:ui-ptype node)
                         (nth-value 0 (generix.ui:ui-mouse-doc node)) action))
+
+(defmethod generix.ui::host-open-presentation-menu ((session desktop-session) node sx sy)
+  (open-presentation-menu session sx sy
+                          (generix.ui:ui-object node)
+                          (generix.ui:ui-ptype node)
+                          :label (nth-value 0 (generix.ui:ui-mouse-doc node))))
 
 (defun remember-focus (session entry)
   ;; Store generation-bearing handles, never the recyclable SURFACE-ENTRY slots.
@@ -554,6 +562,50 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
           (sync-input-grab session)))
       t)))
 
+(defun route-presentation-menu-input (session kind a b c d)
+  "Give the Presentation Action Menu overlay first refusal on pointer & keyboard events while open."
+  (let ((menu (session-presentation-menu session)))
+    (when (and (generix.presentation-menu:presentation-menu-open-p menu)
+               (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe)))
+      (unwind-protect
+           (case kind
+             (:key
+              (when (= d +hal-key-pressed+)
+                (generix.presentation-menu:presentation-menu-handle-key menu b c)))
+             (:pointer-motion
+              (generix.presentation-menu:presentation-menu-handle-pointer-motion menu a b))
+             (:pointer-button
+              (generix.presentation-menu:presentation-menu-handle-button menu a b c (plusp d))
+              (when (and (plusp d) (not (generix.presentation-menu:presentation-menu-open-p menu)))
+                (pushnew c (cancelled-buttons session)))))
+        (sync-presentation-menu session)
+        (unless (generix.presentation-menu:presentation-menu-open-p menu)
+          (sync-input-grab session)
+          (%mark-bar-dirty session)))
+      t)))
+
+(defun route-target-pick-input (session kind a b c d)
+  "Give Meta-Run Target-Pick Mode first refusal on pointer & keyboard events while active."
+  (when (and (generix.palette:meta-run-target-pick-active-p)
+             (not (engine-locked-p (session-engine session)))
+             (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe)))
+    (unwind-protect
+         (case kind
+           (:pointer-motion
+            (let ((hit (generix.palette:meta-run-target-pick-handle-pointer-motion session a b)))
+              (%set-cursor-shape-cached session (if hit +hal-cursor-pointer+ +hal-cursor-probe+))))
+           (:pointer-button
+            (generix.palette:meta-run-target-pick-handle-button session a b c (plusp d))
+            (when (and (plusp d) (not (generix.palette:meta-run-target-pick-active-p)))
+              (pushnew c (cancelled-buttons session))))
+           (:key
+            (generix.palette:meta-run-target-pick-handle-key session b c d)))
+      (unless (generix.palette:meta-run-target-pick-active-p)
+        (%set-cursor-shape-cached session +hal-cursor-default+)
+        (sync-input-grab session)
+        (%mark-bar-dirty session)))
+    t))
+
 (defun %fresh-activity-keyword (eng)
   "Return the next unused :ACTIVITY-N keyword for ENG."
   (let ((taken (engine-activities eng)))
@@ -629,6 +681,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (cancel-ui-capture session)
       (%end-window-drag session)
       (close-desktop-menu session)
+      (close-presentation-menu session)
+      (generix.palette:meta-run-cancel-target-pick eng)
       (when (menu-target session) (close-window-menu session))
       (when (switcher-ids session) (finish-switcher session nil))
       (when (session-front-panel session)
@@ -743,7 +797,11 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (setf (%session-pointer-moved-p session) t))
     (when (route-screenshot-overlay-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
+    (when (route-presentation-menu-input session kind a b c d)
+      (return-from %dispatch-workspace-input t))
     (when (route-desktop-menu-input session kind a b c d)
+      (return-from %dispatch-workspace-input t))
+    (when (route-target-pick-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
     (when (route-overview-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
@@ -781,6 +839,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (:output-changed
        (sync-session-xwayland-scaling session)
        (close-desktop-menu session)
+       (close-presentation-menu session)
+       (generix.palette:meta-run-cancel-target-pick eng)
        (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
          (close-screenshot-overlay session :cancel-p t))
        (when (quit-confirmation-p session) (draw-quit-confirmation session))

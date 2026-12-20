@@ -1079,6 +1079,19 @@
    #:meta-run-provider-source-location #:meta-run-provider-last-error
    #:register-meta-run-provider #:define-meta-run-provider #:remove-meta-run-provider
    #:find-meta-run-provider #:list-meta-run-providers
+   #:meta-run-lit-target-count #:meta-run-target-ptype
+   #:meta-run-context-object #:meta-run-context-ptype
+   #:meta-run-update-target-lighting #:meta-run-clear-target-lighting
+   #:target-pick-candidate #:target-pick-candidate-x #:target-pick-candidate-y
+   #:target-pick-candidate-w #:target-pick-candidate-h #:target-pick-candidate-object
+   #:target-pick-candidate-ptype #:target-pick-candidate-label
+   #:target-pick-state #:target-pick-active-p #:target-pick-command
+   #:target-pick-ptype #:target-pick-candidates #:target-pick-hovered
+   #:collect-matching-presentation-targets #:meta-run-target-pick-state
+   #:meta-run-target-pick-active-p #:meta-run-enter-target-pick
+   #:meta-run-cancel-target-pick #:meta-run-target-pick-hit-test
+   #:meta-run-target-pick-handle-pointer-motion #:meta-run-target-pick-handle-button
+   #:meta-run-target-pick-handle-key
    #:palette-item
    #:palette-item-kind
    #:palette-item-label
@@ -1339,7 +1352,8 @@
    #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
-   #:session-desktop-menu #:session-overview #:toggle-mission-control
+   #:session-desktop-menu #:session-presentation-menu #:open-presentation-menu #:close-presentation-menu
+   #:session-overview #:toggle-mission-control
    #:session-screenshot-overlay #:screenshot-region-overlay
    #:sync-session-xwayland-scaling
    #:screenshot-active-window #:screenshot-full-screen

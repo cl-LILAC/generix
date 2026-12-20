@@ -12,6 +12,16 @@
             meta-run-lit-target-count meta-run-target-ptype
             meta-run-context-object meta-run-context-ptype
             meta-run-update-target-lighting meta-run-clear-target-lighting
+            target-pick-candidate target-pick-candidate-x target-pick-candidate-y
+            target-pick-candidate-w target-pick-candidate-h target-pick-candidate-object
+            target-pick-candidate-ptype target-pick-candidate-label
+            target-pick-state target-pick-active-p target-pick-command
+            target-pick-ptype target-pick-candidates target-pick-hovered
+            collect-matching-presentation-targets meta-run-target-pick-state
+            meta-run-target-pick-active-p meta-run-enter-target-pick
+            meta-run-cancel-target-pick meta-run-target-pick-hit-test
+            meta-run-target-pick-handle-pointer-motion meta-run-target-pick-handle-button
+            meta-run-target-pick-handle-key
             open-command-palette open-run-launcher
             *meta-run-categories* *meta-run-result-limit* *palette-result-limit*
             *project-files-cache-ttl-sec* invalidate-project-files-cache
@@ -1615,6 +1625,342 @@ Handles both screen-space hit-boxes (from PAINT-FRONT-PANEL) and panel-local coo
             (incf count))))))
   count)
 
+;;; ---------------------------------------------------------------------------
+;;; Native UI-PRESENTATION-CHIP Target Discovery & Target-Pick Mode (Phase 2)
+;;; ---------------------------------------------------------------------------
+
+(defclass target-pick-candidate ()
+  ((x      :initarg :x      :initform 0   :reader target-pick-candidate-x)
+   (y      :initarg :y      :initform 0   :reader target-pick-candidate-y)
+   (w      :initarg :w      :initform 0   :reader target-pick-candidate-w)
+   (h      :initarg :h      :initform 0   :reader target-pick-candidate-h)
+   (object :initarg :object :initform nil :reader target-pick-candidate-object)
+   (ptype  :initarg :ptype  :initform nil :reader target-pick-candidate-ptype)
+   (label  :initarg :label  :initform ""  :reader target-pick-candidate-label)
+   (node   :initarg :node   :initform nil :reader %target-pick-candidate-node)
+   (window :initarg :window :initform nil :reader %target-pick-candidate-window))
+  (:documentation "One live screen presentation target illuminated for Target-Pick Mode."))
+
+(defclass target-pick-state ()
+  ((active-p   :initform nil :accessor target-pick-active-p)
+   (command    :initform nil :accessor target-pick-command)
+   (ptype      :initform nil :accessor target-pick-ptype)
+   (candidates :initform nil :accessor target-pick-candidates)
+   (hovered    :initform nil :accessor target-pick-hovered)
+   (engine     :initform nil :accessor %target-pick-engine))
+  (:documentation "Live CLOS state holder for Meta-Run click-to-supply Target-Pick Mode."))
+
+(dolist (pair '((target-pick-candidate-x . "Return the screen X coordinate of a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-y . "Return the screen Y coordinate of a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-w . "Return the clipped screen width of a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-h . "Return the clipped screen height of a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-object . "Return the live CLOS presentation object held by a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-ptype . "Return the resolved presentation type symbol of a TARGET-PICK-CANDIDATE.")
+                (target-pick-candidate-label . "Return the concise display label of a TARGET-PICK-CANDIDATE.")
+                (target-pick-active-p . "Return or set whether TARGET-PICK-STATE is actively picking a target.")
+                (target-pick-command . "Return or set the command symbol awaiting a picked argument.")
+                (target-pick-ptype . "Return or set the presentation type required by the pending command.")
+                (target-pick-candidates . "Return or set the list of illuminated TARGET-PICK-CANDIDATEs.")
+                (target-pick-hovered . "Return or set the currently hovered TARGET-PICK-CANDIDATE, or NIL.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
+(defvar *target-pick-state* (make-instance 'target-pick-state)
+  "Singleton CLOS TARGET-PICK-STATE for compositor-wide click-to-supply argument picking.")
+
+(defun meta-run-target-pick-state ()
+  "Return the active singleton TARGET-PICK-STATE instance."
+  *target-pick-state*)
+
+(defun meta-run-target-pick-active-p ()
+  "Return T when Meta-Run Target-Pick Mode is actively awaiting a clicked presentation (0 B GC)."
+  (target-pick-active-p *target-pick-state*))
+
+(defun %command-target-pick-ptype (item)
+  "Return the presentation type accepted by ITEM for Target-Pick Mode, or NIL if ITEM
+is not a 1-arg typed command taking a live presentation target."
+  (when (and (typep item 'palette-item) (eq (palette-item-kind item) :cmd))
+    (let ((cd (palette-item-object item)))
+      (when (and (typep cd 'command-descriptor)
+                 (= 1 (length (command-arg-specs cd))))
+        (let ((ptype (%command-target-ptype cd))
+              (cname (command-name cd)))
+          (cond
+            ((and ptype (not (eq ptype 'presentation-object)) (not (eq ptype t)))
+             ptype)
+            ((member cname '(inspect-anything stage-for-agent present-to-agent))
+             'presentation-object)
+            (t nil)))))))
+
+(defun %walk-window-presentation-chips (surf target-ptype visitor)
+  "Walk all visible UI-PRESENTATION-CHIP nodes in native UI-WINDOW-APP SURF whose resolved
+presentation type is a subtype of TARGET-PTYPE, calling (VISITOR X Y W H OBJ PTYPE LABEL NODE WIN)."
+  (let* ((win (surface-entry-peer surf))
+         (app (and (native-window-live-p win) (native-window-app win))))
+    (when (and app (typep app 'ui-window-app) (not (surface-shaded-p surf)))
+      (let* ((root (ui-app-root app))
+             (sw (max 64 (surface-entry-width surf)))
+             (sh (max 64 (surface-visible-height surf))))
+        (multiple-value-bind (cx cy cw ch) (frame-content-geometry (active-theme) sw sh)
+          (when (or (zerop (ui-w root)) (zerop (ui-h root)) (generix.ui::root-layout-dirty-p root))
+            (setf (generix.ui::root-window root) win
+                  (generix.ui::root-origin-x root) cx
+                  (generix.ui::root-origin-y root) cy)
+            (generix.ui::ensure-layout root cw ch))
+          (let* ((ox (+ (surface-entry-x surf) (generix.ui::root-origin-x root)))
+                 (oy (+ (surface-entry-y surf) (generix.ui::root-origin-y root)))
+                 (clip-x0 ox)
+                 (clip-y0 oy)
+                 (clip-x1 (+ ox (max 0 (ui-w root))))
+                 (clip-y1 (+ oy (max 0 (ui-h root)))))
+            (labels ((walk (node vx0 vy0 vx1 vy1)
+                       (when (and (ui-visible-p node) (< vx0 vx1) (< vy0 vy1))
+                         (let* ((nx0 (+ ox (ui-x node)))
+                                (ny0 (+ oy (ui-y node)))
+                                (nx1 (+ nx0 (ui-w node)))
+                                (ny1 (+ ny0 (ui-h node)))
+                                (rx0 (max vx0 nx0))
+                                (ry0 (max vy0 ny0))
+                                (rx1 (min vx1 nx1))
+                                (ry1 (min vy1 ny1)))
+                           (when (and (typep node 'ui-presentation-chip)
+                                      (< rx0 rx1) (< ry0 ry1))
+                             (let* ((obj (ui-object node))
+                                    (nptype (generix.presentation-menu:presentation-menu-resolve-ptype
+                                             obj (ui-ptype node))))
+                               (when (and nptype (presentation-subtypep nptype target-ptype))
+                                 (let ((lbl (or (nth-value 0 (ui-mouse-doc node)) "")))
+                                   (funcall visitor rx0 ry0 (- rx1 rx0) (- ry1 ry0)
+                                            obj nptype lbl node win)))))
+                           (let ((child-vx0 vx0) (child-vy0 vy0) (child-vx1 vx1) (child-vy1 vy1))
+                             (when (typep node 'ui-scroll-view)
+                               (setf child-vx0 (max vx0 nx0)
+                                     child-vy0 (max vy0 ny0)
+                                     child-vx1 (min vx1 (+ nx0 (generix.ui::viewport-width node)))
+                                     child-vy1 (min vy1 (+ ny0 (generix.ui::viewport-height node)))))
+                             (dolist (ch (ui-active-children node))
+                               (walk ch child-vx0 child-vy0 child-vx1 child-vy1)))))))
+              (walk root clip-x0 clip-y0 clip-x1 clip-y1))))))))
+
+(defun %ordered-visible-surfaces (eng)
+  "Return active non-chooser surfaces on ENG's current Activity, floating front-to-back first."
+  (when eng
+    (let ((floats '())
+          (tiled '()))
+      (dolist (surf (engine-list-active-surfaces eng))
+        (unless (member (surface-entry-app-id surf) *chooser-app-ids* :test #'string=)
+          (if (surface-entry-floating-p surf)
+              (push surf floats)
+              (push surf tiled))))
+      (append (sort floats #'> :key #'surface-entry-z-order)
+              (nreverse tiled)))))
+
+(defun %emit-native-chip-lights (eng target-ptype accent count)
+  "Emit Tier 1 target-light rects for all matching visible UI-PRESENTATION-CHIPs across native windows."
+  (when (and eng target-ptype (< count +target-light-max-rects+))
+    (dolist (surf (%ordered-visible-surfaces eng))
+      (when (>= count +target-light-max-rects+)
+        (return))
+      (when (eq (surface-entry-kind surf) :native)
+        (%walk-window-presentation-chips
+         surf target-ptype
+         (lambda (x y w h obj ptype lbl node win)
+           (declare (ignore obj ptype lbl node win))
+           (when (< count +target-light-max-rects+)
+             (%tier1-add-target-light-rect x y w h accent)
+             (incf count)))))))
+  count)
+
+(defun collect-matching-presentation-targets (engine target-ptype &key (limit +target-light-max-rects+))
+  "Collect up to LIMIT live TARGET-PICK-CANDIDATEs matching TARGET-PTYPE across all visible
+native UI-PRESENTATION-CHIPs, visible windows (when DESKTOP-WINDOW matches), and Front Panel hit-boxes."
+  (when (and engine target-ptype)
+    (let ((targets '())
+          (count 0))
+      ;; 1. Visible native ui-presentation-chips (highest click priority)
+      (dolist (surf (%ordered-visible-surfaces engine))
+        (when (>= count limit) (return))
+        (when (eq (surface-entry-kind surf) :native)
+          (%walk-window-presentation-chips
+           surf target-ptype
+           (lambda (x y w h obj ptype lbl node win)
+             (when (< count limit)
+               (push (make-instance 'target-pick-candidate
+                                    :x x :y y :w w :h h
+                                    :object obj :ptype ptype :label lbl
+                                    :node node :window win)
+                     targets)
+               (incf count))))))
+      ;; 2. Visible windows when DESKTOP-WINDOW is compatible
+      (when (and (< count limit) (presentation-subtypep 'desktop-window target-ptype))
+        (dolist (surf (%ordered-visible-surfaces engine))
+          (when (>= count limit) (return))
+          (let ((w (surface-entry-width surf))
+                (h (surface-visible-height surf)))
+            (when (and (surface-entry-active-p surf) (plusp w) (plusp h))
+              (push (make-instance 'target-pick-candidate
+                                   :x (surface-entry-x surf) :y (surface-entry-y surf)
+                                   :w w :h h
+                                   :object surf :ptype 'desktop-window
+                                   :label (surface-entry-title surf))
+                    targets)
+              (incf count)))))
+      ;; 3. Front Panel presentation hit-boxes
+      (let ((fp (and generix.session:*active-session*
+                     (generix.session:session-front-panel generix.session:*active-session*))))
+        (when (and fp (< count limit))
+          (let* ((fp-rect (engine-front-panel-rect engine))
+                 (fp-x (if fp-rect (truncate (aref fp-rect 0)) 0))
+                 (fp-y (if fp-rect (truncate (aref fp-rect 1)) 0))
+                 (fp-h (if fp-rect (truncate (aref fp-rect 3)) 0)))
+            (dolist (box (generix.front-panel:front-panel-hit-boxes fp))
+              (when (>= count limit) (return))
+              (let ((bptype (presentation-box-ptype box)))
+                (when (and bptype (presentation-subtypep bptype target-ptype))
+                  (let* ((bx (presentation-box-x box))
+                         (by (presentation-box-y box))
+                         (bw (presentation-box-w box))
+                         (bh (presentation-box-h box))
+                         (local-p (and (plusp fp-h) (plusp fp-y) (>= by 0) (< by fp-h) (< by fp-y)))
+                         (sx (if local-p (+ fp-x bx) bx))
+                         (sy (if local-p (+ fp-y by) by)))
+                    (when (and (plusp bw) (plusp bh))
+                      (push (make-instance 'target-pick-candidate
+                                           :x sx :y sy :w bw :h bh
+                                           :object (presentation-box-object box)
+                                           :ptype bptype
+                                           :label (or (presentation-box-label box) ""))
+                            targets)
+                      (incf count)))))))))
+      (nreverse targets))))
+
+(defun meta-run-enter-target-pick (cmd-name &key ptype (session generix.session:*active-session*))
+  "Enter click-to-supply Target-Pick Mode for 1-arg typed command CMD-NAME: dismisses Meta-Run,
+illuminates all matching presentations across visible native windows & chrome via Tier 1 Target
+Lighting, and waits for a click on a lit target (or Esc to cancel)."
+  (let* ((cd (or (find-command cmd-name)
+                 (error "Unknown command for Target-Pick Mode: ~S" cmd-name)))
+         (resolved-ptype (or ptype (%command-target-ptype cd) 'presentation-object))
+         (eng (and session (generix.session:session-engine session))))
+    ;; Dismiss Meta-Run first so it yields focus and clears its preview lights.
+    (let ((mr (meta-run-window)))
+      (when mr (meta-run-close-if-open (native-window-app mr))))
+    (let* ((targets (collect-matching-presentation-targets eng resolved-ptype))
+           (theme (active-theme))
+           (accent (if (litho-theme-p theme)
+                       (theme-signal-accent theme)
+                       (theme-chrome-accent-fg theme)))
+           (st *target-pick-state*))
+      (%tier1-clear-target-light-rects)
+      (dolist (cand targets)
+        (%tier1-add-target-light-rect (target-pick-candidate-x cand)
+                                      (target-pick-candidate-y cand)
+                                      (target-pick-candidate-w cand)
+                                      (target-pick-candidate-h cand)
+                                      accent))
+      (setf (target-pick-active-p st) t
+            (target-pick-command st) cmd-name
+            (target-pick-ptype st) resolved-ptype
+            (target-pick-candidates st) targets
+            (target-pick-hovered st) nil
+            (%target-pick-engine st) eng)
+      (when session
+        (let ((fp (generix.session:session-front-panel session)))
+          (when fp
+            (generix.front-panel:front-panel-set-mouse-doc
+             fp
+             (format nil "PICK ~A for ~(~A~) (~D lit)"
+                     (symbol-name resolved-ptype) cmd-name (length targets))
+             "Click lit target" "—" "Esc: cancel" nil)))
+        (when (fboundp 'generix.session::sync-input-grab)
+          (funcall 'generix.session::sync-input-grab session))
+        (when (fboundp 'generix.session::%set-cursor-shape-cached)
+          (funcall 'generix.session::%set-cursor-shape-cached session +hal-cursor-probe+)))
+      (when eng (engine-mark-dirty eng))
+      st)))
+
+(defun meta-run-cancel-target-pick (&optional engine)
+  "Cancel Meta-Run Target-Pick Mode if active and clear all Tier 1 target-lighting rects (0 B when inactive)."
+  (let ((st *target-pick-state*))
+    (when (target-pick-active-p st)
+      (let ((eng (or engine (%target-pick-engine st))))
+        (setf (target-pick-active-p st) nil
+              (target-pick-command st) nil
+              (target-pick-ptype st) nil
+              (target-pick-candidates st) nil
+              (target-pick-hovered st) nil
+              (%target-pick-engine st) nil)
+        (%tier1-clear-target-light-rects)
+        (when eng (engine-mark-dirty eng))
+        t))))
+
+(defun meta-run-target-pick-hit-test (x y)
+  "Return the topmost lit TARGET-PICK-CANDIDATE covering screen coordinates (X, Y), or NIL."
+  (when (target-pick-active-p *target-pick-state*)
+    (let ((ix (truncate x))
+          (iy (truncate y)))
+      (dolist (c (target-pick-candidates *target-pick-state*))
+        (let ((cx (target-pick-candidate-x c))
+              (cy (target-pick-candidate-y c)))
+          (when (and (<= cx ix) (< ix (+ cx (target-pick-candidate-w c)))
+                     (<= cy iy) (< iy (+ cy (target-pick-candidate-h c))))
+            (return-from meta-run-target-pick-hit-test c))))
+      nil)))
+
+(defun meta-run-target-pick-handle-pointer-motion (session x y)
+  "Update hovered Target-Pick target and Front Panel mouse-doc for pointer at (X, Y)."
+  (let* ((st *target-pick-state*)
+         (hit (meta-run-target-pick-hit-test x y)))
+    (unless (eq hit (target-pick-hovered st))
+      (setf (target-pick-hovered st) hit)
+      (let ((fp (and session (generix.session:session-front-panel session))))
+        (when fp
+          (if hit
+              (generix.front-panel:front-panel-set-mouse-doc
+               fp
+               (format nil "TARGET: ~A (~A)"
+                       (truncate-text (target-pick-candidate-label hit) 36)
+                       (symbol-name (target-pick-candidate-ptype hit)))
+               (format nil "Run ~(~A~)" (target-pick-command st))
+               "—" "Esc: cancel" nil)
+              (generix.front-panel:front-panel-set-mouse-doc
+               fp
+               (format nil "PICK ~A for ~(~A~) (~D lit)"
+                       (symbol-name (target-pick-ptype st))
+                       (target-pick-command st)
+                       (length (target-pick-candidates st)))
+               "Click lit target" "—" "Esc: cancel" nil)))))
+    hit))
+
+(defun meta-run-target-pick-handle-button (session x y button pressed)
+  "Handle a pointer button during Target-Pick Mode. Left-click on a lit target supplies
+its live CLOS object to the pending command; clicking elsewhere or right-clicking cancels."
+  (let ((st *target-pick-state*))
+    (when (and (target-pick-active-p st) pressed)
+      (let ((eng (and session (generix.session:session-engine session))))
+        (if (= button 272)
+            (let ((hit (meta-run-target-pick-hit-test x y)))
+              (if hit
+                  (let ((cmd (target-pick-command st))
+                        (obj (target-pick-candidate-object hit)))
+                    (meta-run-cancel-target-pick eng)
+                    (invoke-command cmd obj)
+                    obj)
+                  (progn
+                    (meta-run-cancel-target-pick eng)
+                    :cancelled)))
+            (progn
+              (meta-run-cancel-target-pick eng)
+              :cancelled))))))
+
+(defun meta-run-target-pick-handle-key (session keysym mods state)
+  "Handle a key event during Target-Pick Mode. Esc cancels and clears target lights."
+  (declare (ignore mods))
+  (when (and (target-pick-active-p *target-pick-state*)
+             (= state +hal-key-pressed+)
+             (= keysym #xFF1B))
+    (meta-run-cancel-target-pick (and session (generix.session:session-engine session)))
+    :cancelled))
+
 (defun meta-run-update-target-lighting (app)
   "Refresh live desktop Presentation Target Lighting rects for APP's highlighted candidate.
 Active only under LITHO-THEME-P; returns the count of lit desktop targets."
@@ -1649,15 +1995,19 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
                    (%tier1-add-target-light-rect (surface-entry-x surf) (surface-entry-y surf) w h accent)
                    (setf count 1))))))
           ((and cmd-ptype (presentation-subtypep cmd-ptype 'desktop-window))
+           (setf count (%emit-native-chip-lights eng cmd-ptype accent count))
            (setf count (%emit-visible-window-lights eng accent count)))
           ((and cmd-ptype (presentation-subtypep cmd-ptype 'desktop-activity))
+           (setf count (%emit-native-chip-lights eng cmd-ptype accent count))
            (setf count (%emit-front-panel-box-lights
                         eng fp (lambda (box) (eq (presentation-box-ptype box) 'desktop-activity))
                         accent count)))
           ((eq cmd-ptype 'presentation-object)
+           (setf count (%emit-native-chip-lights eng cmd-ptype accent count))
            (setf count (%emit-visible-window-lights eng accent count))
            (setf count (%emit-front-panel-box-lights eng fp (constantly t) accent count)))
           (cmd-ptype
+           (setf count (%emit-native-chip-lights eng cmd-ptype accent count))
            (setf count (%emit-front-panel-box-lights
                         eng fp (lambda (box)
                                  (let ((bptype (presentation-box-ptype box)))
@@ -1697,14 +2047,31 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
       (unless (eq category (meta-run-category app))
         (setf (slot-value app 'category) category)
         (mapc #'ui-invalidate (%meta-run-chips app)))
-      (setf (meta-run-results app)
-            (%rank-candidates (%meta-run-all-items app) term
-                              :kinds (fourth (assoc category cats))
-                              :bonus :blend :strict-detail t :limit *meta-run-result-limit*
-                              :context-ptype (meta-run-context-ptype app)
-                              :category category
-                              :filter-category-p t)
-            (meta-run-selected-index app) 0))))
+      (let ((ranked (%rank-candidates (%meta-run-all-items app) term
+                                      :kinds (fourth (assoc category cats))
+                                      :bonus :blend :strict-detail t :limit *meta-run-result-limit*
+                                      :context-ptype (meta-run-context-ptype app)
+                                      :category category
+                                      :filter-category-p t)))
+        ;; When a specific 1-arg typed command tops a non-empty query, offer an explicit
+        ;; "Pick target on screen…" row right beneath it (in addition to Tab).
+        (when (and (plusp (length term)) ranked)
+          (let* ((top (first ranked))
+                 (pick-ptype (%command-target-pick-ptype top)))
+            (when pick-ptype
+              (let* ((cname (command-name (palette-item-object top)))
+                     (pick-item (make-palette-item
+                                 :kind :cmd
+                                 :badge "[PICK]"
+                                 :label "Pick target on screen…"
+                                 :detail (format nil "Click any lit ~A for ~(~A~)"
+                                                 (symbol-name pick-ptype) cname)
+                                 :object (cons :pick-target cname)
+                                 :action-fn (lambda ()
+                                              (meta-run-enter-target-pick cname :ptype pick-ptype)))))
+                (setf ranked (list* top pick-item (rest ranked)))))))
+        (setf (meta-run-results app) ranked
+              (meta-run-selected-index app) 0)))))
 
 (defmethod select-candidate ((app meta-run-app) index)
   (setf (meta-run-selected-index app) index))
@@ -2135,14 +2502,30 @@ nothing to run and the dialog stays open."
             (return-from meta-run-execute-selected
               (activate-window-item item (and force-raw-p here) output-id))))
         (cond (chosen
-               (let ((fn (cond
-                           ((and ctrl-p (functionp (palette-item-ctrl-action-fn chosen)))
-                            (palette-item-ctrl-action-fn chosen))
-                           ((and force-raw-p (functionp (palette-item-shift-action-fn chosen)))
-                            (palette-item-shift-action-fn chosen))
-                           (t (palette-item-action-fn chosen)))))
-                 (when (functionp fn)
-                   (funcall fn)))
+               (let* ((pick-ptype (and (not ctrl-p) (not force-raw-p)
+                                       (%command-target-pick-ptype chosen)))
+                      (ctx-obj (meta-run-context-object app))
+                      (ctx-ptype (meta-run-context-ptype app))
+                      (ctx-compatible-p
+                        (and pick-ptype ctx-obj ctx-ptype
+                             (presentation-subtypep ctx-ptype pick-ptype)
+                             (or (not (typep ctx-obj 'surface-entry))
+                                 (surface-entry-active-p ctx-obj)))))
+                 (cond
+                   (ctx-compatible-p
+                    (let ((arg (if (typep ctx-obj 'presentation-box)
+                                   (presentation-box-object ctx-obj)
+                                   ctx-obj)))
+                      (invoke-command (command-name (palette-item-object chosen)) arg)))
+                   (t
+                    (let ((fn (cond
+                                ((and ctrl-p (functionp (palette-item-ctrl-action-fn chosen)))
+                                 (palette-item-ctrl-action-fn chosen))
+                                ((and force-raw-p (functionp (palette-item-shift-action-fn chosen)))
+                                 (palette-item-shift-action-fn chosen))
+                                (t (palette-item-action-fn chosen)))))
+                      (when (functionp fn)
+                        (funcall fn))))))
                chosen)
               (web-raw
                (%firefox-execute-web-query
@@ -2174,9 +2557,18 @@ nothing to run and the dialog stays open."
               ((or (and plain (member ks '(#xff0d #xff8d))) (and ctrl (member ks '(#x6a #x6d))))
                (execute-candidate app win eng shift)
                t)
-              ;; Tab and Shift+Tab walk the category chips.
+              ;; Tab enters Target-Pick Mode when a pickable 1-arg typed command is highlighted
+              ;; on a non-empty query with live matching targets; otherwise Tab / Shift+Tab walk chips.
               ((and plain (member ks '(#xff09 #xfe20)))
-               (meta-run-cycle-category app (or shift (= ks #xfe20)))
+               (let* ((backwards (or shift (= ks #xfe20)))
+                      (sel (and (not backwards) (< index count) (nth index (meta-run-results app))))
+                      (pick-ptype (and sel (%command-target-pick-ptype sel)))
+                      (term (nth-value 1 (meta-run-parse-query (meta-run-query app)))))
+                 (if (and pick-ptype (plusp (length term))
+                          (collect-matching-presentation-targets eng pick-ptype :limit 1))
+                     (meta-run-enter-target-pick (command-name (palette-item-object sel))
+                                                 :ptype pick-ptype)
+                     (meta-run-cycle-category app backwards)))
                t)
               ((or (and plain (= ks #xff54)) (and ctrl (= ks #x6e))) (select (1+ index) t))
               ((or (and plain (= ks #xff52)) (and ctrl (= ks #x70))) (select (1- index) t))
