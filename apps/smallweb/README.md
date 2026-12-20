@@ -24,6 +24,65 @@ Choose **My library** to leave the samples. Opening Folio never starts a fetch.
 | `c` / `i` | Preview a clip / inspect |
 | `?` / Escape | Help / dismiss or cancel |
 
+## Hacker News
+
+In the full desktop choose **Sources → Hacker News**, run `OPEN-HACKER-NEWS` or call
+`(generix.hacker-news:open-hacker-news :feed :best)`. The optional `generix/folio-hn`
+system depends on `generix/smallweb` and `generix/hacker-news`. Each reader still
+loads on its own. The Lisp entry point accepts the existing `:backend` argument
+and `*hn-backend*` override. For an offline demo, pass a fresh
+`(make-instance 'generix.hacker-news:mock-hn-backend)` while Folio is Online.
+The fixture makes no requests to HN. Selecting Offline blocks even fixture requests.
+
+Browsing is read-only. Choose **Top**, **New**, **Best**, **Ask**, **Show** or
+**Jobs**, or type a query and press Enter. Folio loads up to 30 stories per
+request. The list honors `*hn-mute-domains*` and `*hn-boost-predicates*`.
+Public lists never subscribe you to a feed or add to Unread. Highlighting
+another story leaves the open discussion in place until you click or press Enter.
+
+- **Story** shows the submitted text or an explicit link to the publisher.
+- **Discussion** shows up to 120 loaded replies, through depth eight. **Submitter** looks up the poster. **Profile** looks up the selected commenter.
+- **Source** offers the HN permalink, the default browser, and Folio’s Firefox / Nyxt handoff.
+- **Save** keeps the submission, including available self-text. **Save reply** keeps the chosen comment with its ancestor chain. Open either through **Saved → Stories** or **Saved → Replies**, even offline. A save does not archive a linked website or the whole thread.
+- **Clip** previews exactly what goes into a new file in `Clippings/HN/`. **Agent** explicitly sends the selected typed object to Agent Desk.
+
+| Key | Action in Hacker News |
+| --- | --- |
+| `/` | Search |
+| `h` / `l` or Tab | Focus list / discussion |
+| `j` / `k` | Move in the focused pane |
+| Enter | Open highlighted story or fold selected reply |
+| `z` / `Z` | Fold one reply or toggle all |
+| `n` / `p` | Next / previous top-level reply |
+| `f` | Boosted Only in the list, numbered links in Story |
+| `s` / `r` | Toggle list / reload focused pane |
+| `o` / `O` | Open the article / discussion in the default browser |
+| `b` / `c` / `i` / `a` | Save submission / preview clip / inspect / send to Agent Desk |
+
+### Import and rollback
+
+First use reads `~/.local/share/generix/hn-state.sexp` and validates its version,
+read IDs, seen counts and saved submissions. Folio atomically commits its own
+`$XDG_DATA_HOME/generix/smallweb/hacker-news.json` (default data root
+`~/.local/share`). A valid empty file imports as empty. A missing legacy file
+requires no import. A malformed file stops the operation and remains available
+for recovery. A completed import wins on later launches. Back up the files
+before attempting any manual recovery.
+
+To use the original standalone reader, evaluate the following in the running image.
+
+```lisp
+(setf generix.hacker-news:*standalone-hacker-news-p* t)
+(generix.hacker-news:open-hacker-news)
+```
+
+Set the switch to `nil` to restore Folio routing. The standalone reader alone
+writes the legacy file. Edits made there after migration do not sync into
+Folio. New Folio saves remain in its JSON store during rollback.
+
+Run `make test-folio-hn` for offline integration, migration, cancellation,
+navigation and paint checks. The fixture captures are under `build/folio-hn*.png`.
+
 ## Runtime
 
 The `generix/smallweb` ASDF system is included in `generix`. Gopher uses SBCL TCP sockets. Feed retrieval requires `curl`. These clients and Gemini accept public IPv4 endpoints with ASCII hostnames. Use public addresses without credentials or secret query strings. Feed URLs and links can appear in history and state. Gopher traffic is plaintext.
@@ -37,7 +96,7 @@ The `generix/smallweb` ASDF system is included in `generix`. Gopher uses SBCL TC
 `$XDG_DATA_HOME/generix/smallweb/` contains `library.json` and `gemini-pins.json`.
 `$XDG_CACHE_HOME/generix/smallweb/cache.json` contains disposable decoded documents with validators, bounded to 64 MiB in most-recently-fetched order. There is one writer per desktop. JSON files use private permissions and same-directory replacement. Recover an unreadable library or pin file before making durable changes.
 
-Refresh is manual. One worker handles requests per window and coalesces new navigation to the last pending destination. The feed reader supports UTF-8 RSS 2.0 and Atom with bounded XML, a limited HTML text extractor and XHTML links. It rejects DTDs, custom entities and oversized documents. The reader accepts Gopher types 0, 1 and 7 and browser links in type h. Binary documents, arbitrary HTML rendering and private-network origins are unsupported. These are the current limits of the [design investigation](../../docs/smallweb-reader-design.md).
+Refresh is manual. One worker handles requests per window. Folio keeps the latest queued list and detail requests, prioritizing the visible discussion. The feed reader supports UTF-8 RSS 2.0 and Atom with bounded XML, a limited HTML text extractor and XHTML links. It rejects DTDs, custom entities and oversized documents. The reader accepts Gopher types 0, 1 and 7 and browser links in type h. Binary documents, arbitrary HTML rendering and private-network origins are unsupported. These are the current limits of the [design investigation](../../docs/smallweb-reader-design.md).
 
 Trusted local predicates run on the desktop when rebuilding the list. Keep them fast. Set `generix.smallweb:*smallweb-mute-predicates*` to a list of functions or names and `generix.smallweb:*smallweb-boost-predicates*` to an alist of labels and predicates. Each receives a document. Choose **Reapply** after editing a rule.
 

@@ -549,9 +549,9 @@ canvas of their own: the rest of the desktop may call these functions directly."
                      (multiple-value-bind (wx wy) (desktop-menu-item-rect state :workbench)
                        (and (equal (sort (list :meta-run :workbench :terminal :layout :workspaces
                                               :theme :reload :quit :files :calendar :docs-examiner
-                                              :hacker-news :irc :llm-chat :diffusion-studio :side2 :nyxt-bridge
-                                              :displays :lispcalc :lispamp :hardware-rack :epoch
-                                              :service-manager :process-inspector :settings) #'string<)
+                                              :sun :relay :docs-examiner :irc :llm-chat :diffusion-studio :side2 :nyxt-bridge
+                                              :displays :lispcalc :lispamp :hardware-rack :hardware-rack :epoch
+                                              :service-manager :passwords :process-inspector :settings) #'string<)
                                    (sort (mapcar #'first icons) #'string<))
                             (every (lambda (call) (= 16 (keyword-argument :size (nthcdr 3 call)))) icons)
                             (equal (list :workbench (- (+ wx 3) x) (- (+ wy 4) y))

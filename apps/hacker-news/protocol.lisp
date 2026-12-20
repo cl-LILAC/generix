@@ -44,7 +44,7 @@
    #:*hn-notes-directory* #:*hn-open-url-fn* #:*hn-open-note-fn*
    #:hn-format-story-markdown #:hn-clip-story-to-notes
    ;; Desktop application & commands
-   #:hacker-news #:hacker-news-app #:open-hacker-news #:poll-hacker-news
+   #:hacker-news #:hacker-news-app #:*standalone-hacker-news-p* #:open-hacker-news #:poll-hacker-news
    #:hn-app-backend #:hn-app-state #:hn-app-feed #:hn-app-stories
    #:hn-app-selected-story #:hn-app-comments #:hn-app-selected-comment
    #:hn-app-boosted-only-p #:hn-app-search-query #:hn-app-focus-pane

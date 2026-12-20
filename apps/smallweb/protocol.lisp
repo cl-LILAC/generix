@@ -82,8 +82,8 @@
       (dolist (run (runs block)) (write-string (if (stringp run) run (first run)) out))
       (terpri out))))
 
-(defstruct request url kind validators pin (cancelled (list nil)) private)
-(defstruct result (status :ok) data meta validators lifetime)
+(defstruct request url kind lane validators pin (cancelled (list nil)) private)
+(defstruct result (status :ok) data meta validators lifetime no-store)
 (defclass backend () ())
 (defclass gopher (backend) ())
 (defclass feed (backend) ())

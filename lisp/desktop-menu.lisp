@@ -564,7 +564,6 @@ Returns true when there was something to run."
                            (item :relay "Generix Relay" :command "OPEN-RELAY")
                            (item :handbook "Handbook" :command "OPEN-HANDBOOK")
                            (item :folio "Folio" :command "OPEN-SMALLWEB")
-                           (item :hacker-news "Hacker News" :command "OPEN-HACKER-NEWS")
                            (item :irc "IRC" :command "OPEN-IRC")
                            (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
                            (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")

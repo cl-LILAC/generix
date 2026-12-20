@@ -21,7 +21,7 @@ The Linux hardware abstraction layer connects SBCL to `wlroots`. The [compositor
 
 ## Documents
 
-- [Folio](apps/smallweb/README.md) — Read RSS and Atom, browse Gopher, Gemini and NomadNet, and keep local copies.
+- [Folio](apps/smallweb/README.md) — Read RSS, Atom and Hacker News, save replies offline, and browse Gopher, Gemini and NomadNet.
 - [Native Handbook](apps/handbook/README.md) — Read by question, open a live definition and stage an offline edition.
 - [Generix Relay](docs/relay.md) — Try the phone inbox, pair an Android device and share an annotated screenshot.
 - [Generix Epoch](docs/EPOCH.md) — Manage desktop generations, Herbarium, private transfers and OS recovery.

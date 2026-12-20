@@ -157,6 +157,11 @@
     (write-records (storage "gemini-pins") (loop for (k . v) in pins collect (vector k v)))
     (setf (shelf-pins s) pins)))
 
+(defun escape-markdown (text out)
+  (loop for c across text do
+    (if (find c "\\`*_{}[]()<>#$!~|&=^") (format out "&#~D;" (char-code c))
+        (write-char c out))))
+
 (defun clip-text (doc)
   (required (not (private-p doc)) "Cannot clip private pages.")
   ;; Fixed frontmatter only. Escape Markdown, wiki links and live Lua even
@@ -164,9 +169,7 @@
   (with-output-to-string (out)
     (format out "---~%tags: [clipping, smallweb]~%---~%")
     (flet ((escaped (text)
-             (loop for c across text do
-               (if (find c "\\`*_{}[]()<>#$!~|&=^") (format out "&#~D;" (char-code c))
-                   (write-char c out)))))
+             (escape-markdown text out)))
       (write-string "# " out) (escaped (safe-label (document-title doc))) (terpri out)
       (escaped (document-source doc)) (write-string " · " out)
       (escaped (substitute #\Space #\- (string-capitalize (symbol-name (type-of doc)))))

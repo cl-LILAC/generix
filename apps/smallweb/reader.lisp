@@ -40,12 +40,26 @@
            '(:heading "Pine Ridge · log 08") '(:body "08:42   Heard you from the valley.")
            '(:body "View route" "sample:map") '(:caption "Sample page · no radio connection")))))
 
-(defstruct location doc (offset 0))
+;; A provider owns its native values. History retains data, never a live widget.
+(defstruct location doc source (offset 0) (list-y 0) filter tab selection demo)
+(defstruct post-key provider instance item parent)
+(defvar *sources* nil)
+(defun register-source (id label open &key saved)
+  (setf *sources* (acons id (list label open saved) (remove id *sources* :key #'first))))
+(defgeneric source-install (view app))
+(defgeneric source-body (view app hinting))
+(defgeneric source-sync (view app))
+(defgeneric source-key (view app key))
+(defgeneric source-refresh (view app))
+(defgeneric source-focus (view app pane))
+(defgeneric source-deliver (view app operation result))
 (defclass folio-app (ui-window-app)
   ((shelf :initform (restore-shelf) :reader library-of)
    (samples :initform (samples) :reader examples)
    (demo :initform nil :accessor demo-p)
    (current :initform nil :accessor current)
+   (article-index :initform (make-hash-table :test 'equal) :reader article-index)
+   (source-data :initform (make-hash-table) :reader source-data)
    (past :initform nil :accessor past)
    (future :initform nil :accessor future)
    (rows :initform nil :accessor rows)
@@ -78,6 +92,7 @@
 (defun example-p (d) (prefix "sample:" (document-url d)))
 (defun member-doc (d docs) (find (doc-id d) docs :key #'doc-id :test #'equal))
 (defun read-p (app doc) (member (doc-id doc) (shelf-read (library-of app)) :test #'equal))
+(defun source (app) (when (current app) (location-source (current app))))
 (defun shown (app) (when (current app) (location-doc (current app))))
 (defun offset (app) (ui-scroll-y (widget app :scroll)))
 
@@ -114,11 +129,15 @@
           (ui-layout address (+ x nw 4) y (max 1 (- w nw 4)) height)))))
 
 (defclass reader-panel (ui-vstack)
-  ((sidebar :initform :auto :accessor sidebar)))
+  ((sidebar :initform :auto :accessor sidebar)
+   (rail :initform :auto :accessor rail)))
 (defun narrow-p (panel) (< (ui-w panel) (* 53 *ui-font-size*)))
 (defmethod ui-layout :before ((panel reader-panel) x y w h)
   (declare (ignore x y h))
-  (let* ((small (narrow-p panel)) (nav (ui-find-node panel :library))
+  (let* ((small (< w (* 53 *ui-font-size*)))
+         (rail (and *sources* (case (rail panel) (:show t) (:auto (>= w (* 76 *ui-font-size*))))))
+         (drawer (and rail (< w (* 67 *ui-font-size*))))
+         (nav (ui-find-node panel :library))
          (visible (case (sidebar panel) (:auto (not small)) (:show t)))
          (width (if small 36 (max 236 (min (floor w 10/3) (* 26 *ui-font-size*))))))
     (flet ((show (id flag)
@@ -126,13 +145,58 @@
                (unless (eq flag (ui-visible-p n)) (setf (ui-visible-p n) flag)))))
       (unless (= width (ui-min-w nav)) (setf (ui-min-w nav) width))
       (unless (= (ui-weight nav) (if small 1 0)) (setf (ui-weight nav) (if small 1 0)))
+      (show :sources rail)
+      (show :panes (not drawer))
       (show :library visible)
       (show :right (not (and small visible)))
       (show :keys (not small))
       (show :forward (>= w 280))
-      (show :reload (>= w 320))
+      (show :reload (>= w 340))
       (show :inspect (>= w 410))
       (show :sample-tag (>= w 550)))))
+
+(defun toggle-list (app)
+  (let ((panel (widget app :panel)))
+    (setf (sidebar panel) (if (ui-visible-p (widget app :library)) :hide :show))
+    (when (source app) (source-focus (source app) app (if (eq (sidebar panel) :show) :list :reader)))
+    (ui-invalidate panel :layout t)))
+
+(defun sources-pane (app)
+  (flet ((local (tab)
+           (let ((last (find-if-not #'location-source (cons (current app) (past app)))))
+             (when (or (source app) (modal-p app))
+               (visit app (and last (location-doc last)) :position (if last (location-offset last) 0)))
+             (setf (ui-value (widget app :tabs)) tab
+                   (ui-value (widget app :filter)) "")
+             (refresh-list app)
+             (setf (rail (widget app :panel)) :auto)
+             (setf (sidebar (widget app :panel)) :show)
+             (ui-invalidate (widget app :panel) :layout t))))
+    (ui-scroll
+      (ui-col :gap 5 :padding 4
+        (ui-lbl "LIBRARY" :font :ui-bold :color-role :muted)
+        (ui-btn "Inbox" (lambda () (local :all)) :id :inbox)
+        (ui-btn "Unread" (lambda () (local :unread)))
+        (ui-btn "Saved" (lambda () (local :saved)))
+        (ui-lbl "NETWORKS" :font :ui-bold :color-role :muted)
+        (ui-col :padding 0 :children
+          (loop for (id label open) in *sources*
+                collect (let ((fn open))
+                          (ui-btn label (lambda () (safely app (funcall fn app))) :id id
+                                  :active-fn (let ((name id))
+                                               (lambda () (eq name (gethash :selected (source-data app)))))))))
+        (ui-lbl "SMALL WEB" :font :ui-bold :color-role :muted)
+        (ui-col :padding 0 :children
+          (loop for (label scheme) in '(("RSS / Atom" "https://") ("Gopher" "gopher://")
+                                        ("Gemini" "gemini://") ("NomadNet" ""))
+                collect (let ((prefix scheme))
+                          (ui-btn label (lambda ()
+                                          (local :all)
+                                          (let ((field (widget app :address)))
+                                            (setf (ui-value field) prefix)
+                                            (ui-text-set-caret field (length prefix))
+                                            (focus app :address))))))))
+      :id :sources :auto-hide-p t :weight 0 :min-w 150 :visible-p nil)))
 
 (defun reveal-article (app)
   (let ((panel (widget app :panel)))
@@ -200,7 +264,13 @@
                                                :unread new :tag tag :tooltip (document-title d)) items))))))))
       (group "FEED ENTRIES" (all-entries app) t)
       (case mode
-        (:saved (group "SAVED COPIES" (shelf-saved s)))
+        (:saved
+         (dolist (source *sources*)
+           (let ((saved (fourth source)))
+             (when saved
+               (push (ui-lbl (string-upcase (second source)) :font :ui-bold :color-role :muted) items)
+               (push (funcall saved app) items))))
+         (group "SAVED COPIES" (shelf-saved s)))
         (:all (group "BOOKMARKS" (all-bookmarks app))
               (unless (demo-p app) (group "SUBSCRIPTIONS" (shelf-sources s))))))
     (setf (rows app) (nreverse docs)
@@ -251,7 +321,7 @@
          (entry (typep d 'feed-entry)))
     (flet ((enable (id flag) (setf (ui-enabled-p (widget app id)) (not (null flag))))
            (label (id text) (setf (ui-label-text (widget app id)) text)))
-      (enable :back (or (past app) (modal-p app))) (enable :forward (future app))
+      (enable :back (or (past app) (modal-p app) (source app))) (enable :forward (future app))
       (enable :read (and ok entry)) (enable :save ok) (enable :clip ok) (enable :inspect ok)
       (enable :bookmark (and ok (not entry) (not (example-p d))))
       (enable :reload (and d (not (private-p d)) (not (example-p d)) (not (offline-p app))))
@@ -265,7 +335,10 @@
       (label :sample-tag (cond ((and d (private-p d)) "Private")
                                ((and d (example-p d)) "Sample")
                                ((and d (member-doc d (shelf-saved s))) "Saved")
-                               (t "Local copy"))))))
+                               (t "Local copy")))
+      (when (source app)
+        (enable :reload (not (offline-p app)))
+        (source-sync (source app) app)))))
 
 (defun draw-page (app &optional hinting (position 0))
   (clear-prompt app)
@@ -273,10 +346,11 @@
     (setf (ui-value input) (if (and d (not (private-p d))) (document-url d) ""))
     (ui-text-set-caret input 0)
     (ui-rebuild-children (widget app :article)
-      (if d (article-nodes app d hinting)
-          (list (text-block "Your library" :title)
-                (text-block "Enter a Gopher or Gemini address, or a NomadNet destination. Use Subscribe with the address of an RSS or Atom feed.")
-                (ui-btn "Open gopher://chate.io/1" (lambda () (follow-link app "gopher://chate.io/1"))))))
+      (cond ((source app) (source-body (source app) app hinting))
+            (d (article-nodes app d hinting))
+            (t (list (text-block "Your library" :title)
+                     (text-block "Enter a Gopher or Gemini address, or a NomadNet destination. Use Subscribe with the address of an RSS or Atom feed.")
+                     (ui-btn "Open gopher://chate.io/1" (lambda () (follow-link app "gopher://chate.io/1")))))))
     (setf (jump (widget app :scroll)) position)
     (sync-controls app)
     (reveal-article app)))
@@ -287,10 +361,12 @@
                     :action (lambda (node) (declare (ignore node)) (change-address app nil))))
          (nav (make-instance 'address-toolbar :children
                 (list (ui-toolbar :padding 0
-                       (ui-btn "Library" (lambda ()
-                                           (let ((panel (widget app :panel)))
-                                             (setf (sidebar panel) (if (ui-visible-p (widget app :library)) :hide :show))
-                                             (ui-invalidate panel :layout t))) :id :toggle)
+                       (when *sources*
+                         (ui-btn "Sources" (lambda ()
+                                             (let ((p (widget app :panel)))
+                                               (setf (rail p) (if (ui-visible-p (widget app :sources)) :hide :show))
+                                               (ui-invalidate p :layout t))) :id :source-toggle))
+                       (ui-btn "List" (lambda () (toggle-list app)) :id :toggle)
                        (ui-btn "Back" (lambda () (move-history app t)) :id :back :hint "Alt+Left")
                        (ui-btn "Fwd" (lambda () (move-history app nil)) :id :forward :hint "Alt+Right")
                        (ui-btn "Reload" (lambda () (reload-page app)) :id :reload))
@@ -298,7 +374,7 @@
                        (ui-btn "Open" (lambda () (change-address app nil)) :id :go)
                        (ui-btn "Subscribe" (lambda () (change-address app t)) :id :subscribe)
                        (ui-btn "Online" (lambda () (toggle-offline app)) :id :network :hint "Toggle offline mode")))))
-         (left (ui-col :id :library :gap 5 :padding 0
+         (local-list (ui-col :id :local-list :weight 1 :gap 5 :padding 0
                  (make-instance 'ui-segmented-bar :id :tabs :value :all
                    :options '((:all "All") (:unread "Unread") (:saved "Saved"))
                    :on-change (lambda (n v) (declare (ignore n v)) (refresh-list app)))
@@ -306,13 +382,17 @@
                          (make-instance 'ui-text-input :id :filter :weight 1 :min-w 36
                            :on-change (lambda (n v) (declare (ignore n v)) (refresh-list app))
                            :action (lambda (n) (declare (ignore n)) (when (rows app) (open-row app (first (rows app)))))))
-                 (ui-scroll (ui-col :id :items :gap 0 :padding 3) :id :sidebar-scroll
-                            :auto-hide-p t :shrink-p t :well-p t)
+                 (make-instance 'reading-scroll :id :sidebar-scroll :weight 1
+                    :children (list (ui-col :id :items :gap 0 :padding 3))
+                    :auto-hide-p t :shrink-p t :well-p t)
                  (ui-row :padding 0
                          (ui-btn "Samples" (lambda () (toggle-demo app)) :id :demo :weight 1)
                          (ui-btn "Reapply" (lambda () (refresh-list app)) :hint "Reapply Lisp filters"))))
+         (left (ui-col :id :library :padding 0 local-list
+                       (ui-col :id :source-list :weight 1 :padding 0 :visible-p nil)))
          (right (ui-col :id :right :weight 1 :gap 5 :padding 0
-                  (ui-toolbar :padding 0
+                  (ui-col :id :source-actions :padding 0 :visible-p nil)
+                  (ui-toolbar :id :local-actions :padding 0
                     (ui-lbl "" :id :sample-tag :shrink-p t :weight 1 :color-role :muted)
                     (ui-btn "Mark unread" (lambda () (toggle-read app)) :id :read)
                     (ui-btn "Bookmark" (lambda () (toggle-bookmark app)) :id :bookmark)
@@ -325,7 +405,8 @@
                       (list (make-instance 'reading-column :children
                                            (list (ui-col :id :article :gap 10 :padding 24))))))))
     (make-instance 'reader-panel :id :panel :padding 6 :gap 6
-      :children (list nav (ui-row :weight 1 :gap 7 :padding 0 left right)
+      :children (list nav (ui-row :weight 1 :gap 7 :padding 0 (sources-pane app)
+                                  (ui-row :id :panes :weight 1 :gap 7 :padding 0 left right))
                       (ui-row :padding 0
                         (ui-btn "?" (lambda () (show-help app)) :hint "Shortcuts")
                         (ui-lbl "j/k Move    Enter Open    f Links    b Save    c Clip" :id :keys :color-role :muted)

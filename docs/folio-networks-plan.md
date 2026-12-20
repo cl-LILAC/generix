@@ -2,7 +2,7 @@
 
 **Bring Hacker News into Folio first.** Keep the standalone reader available until its users can switch without losing saved stories, keyboard habits or comment history. Prove the same discussion view works with Lobsters before adding the two federated services.
 
-The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. This plan was prepared on 20 December 2026 against Generix `a59358c`. No native functionality or user files change in this design branch.
+The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. This plan was prepared on 20 December 2026 against Generix `a59358c`. The [native Phase 1 guide](../apps/smallweb/README.md#hacker-news) covers browsing, offline saves, migration and rollback. Later milestones remain proposals.
 
 ## Try the reading loop
 

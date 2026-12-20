@@ -352,6 +352,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
     (:new "newstories")
     (:ask "askstories")
     (:show "showstories")
+    (:jobs "jobstories")
     (otherwise "topstories")))
 
 (defun %firebase-fetch-feed (backend feed limit)
@@ -361,7 +362,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
       (loop for i from 0 below (min limit (length ids))
             for id = (aref ids i)
             for item = (ignore-errors (hn-fetch-item backend id))
-            when (typep item 'hn-story)
+            when (and (typep item 'hn-story) (eql id (story-id item)))
               do (setf (story-feed item) feed)
               and collect item))))
 
@@ -428,7 +429,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                                    :story-author story-author)))
           ;; Deleted leaves and JSON null have no visible row. A failed
           ;; request also has no row, but cannot prove the thread is empty.
-          (when (and (typep item 'hn-comment)
+          (when (and (typep item 'hn-comment) (eql kid (comment-id item))
                      (not (and (comment-deleted-p item) (null (comment-kids item)))))
             (vector-push-extend item acc)
             (let ((nested (%firebase-fetch-comments-rec backend (comment-kids item) story-id story-author
@@ -724,6 +725,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
              (:new (sort (copy-list all) #'> :key #'story-time))
              (:ask (remove-if-not (lambda (s) (eq (story-kind s) :ask)) all))
              (:show (remove-if-not (lambda (s) (eq (story-kind s) :show)) all))
+             (:jobs (remove-if-not (lambda (s) (eq (story-kind s) :job)) all))
              (:saved nil)
              (otherwise all))))
     (loop for s in selected repeat limit collect (%copy-story s))))

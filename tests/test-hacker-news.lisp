@@ -180,9 +180,11 @@
            (search "14820" (ag:packet-markdown p-user)))))
 
   ;; 6. Desktop Menu Applications drawer registration
-  (check "Desktop Menu Applications drawer registers Hacker News -> OPEN-HACKER-NEWS"
-    (let ((item (dm:find-desktop-menu-item :hacker-news)))
-      (and item (string-equal "OPEN-HACKER-NEWS" (dm:desktop-menu-item-command item))))))
+  (check "Folio owns the menu entry and the old command remains registered"
+    (let ((item (dm:find-desktop-menu-item :folio)))
+      (and item (string-equal "OPEN-SMALLWEB" (dm:desktop-menu-item-command item))
+           (null (dm:find-desktop-menu-item :hacker-news))
+           (generix.protocol:find-command 'generix.front-panel::open-hacker-news)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Headless wlroots Compositor UI, Keybinds, Folding, Screenshot & 0 B Gate
@@ -485,7 +487,8 @@
       (hn:save-hn-state seed hn:*hn-state-path*))
 
     ;; 1. Launch Hacker News app with mock backend
-    (let* ((win (hn:open-hacker-news :backend backend :feed :top))
+    (let* ((hn:*standalone-hacker-news-p* t)
+           (win (hn:open-hacker-news :backend backend :feed :top))
            (app (and win (native-window-app win))))
       (pump s 6)
       (check "Hacker News window opens live with mock stories, boost tags, +N new delta, and comment tree"

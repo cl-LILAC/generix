@@ -430,7 +430,18 @@
     :components ((:file "protocol")
                  (:file "backends")
                  (:file "state")
+                 (:file "widgets")
                  (:file "hacker-news")))))
+
+(asdf:defsystem "generix/folio-hn"
+  :description "Read Hacker News discussions in Folio"
+  :depends-on ("generix/smallweb" "generix/hacker-news")
+  :components
+  ((:module "apps/folio-hn"
+    :serial t
+    :components ((:file "store")
+                 (:file "provider")
+                 (:file "reader")))))
 
 (asdf:defsystem "generix/irc"
   :description "Native IRC messaging with verified TLS, channel and direct-message buffers, and offline demo"
@@ -618,7 +629,7 @@
                "generix/relay"
                "generix/handbook"
                "generix/smallweb"
-               "generix/hacker-news"
+               "generix/folio-hn"
                "generix/irc"
                "generix/llm-chat"
                "generix/diffusion-studio"

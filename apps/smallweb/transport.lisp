@@ -59,6 +59,9 @@
 (defun clean-header (s)
   (and (stringp s) (<= (length s) 4096) (every (lambda (c) (<= 32 (char-code c) 126)) s)))
 
+(define-condition rate-limited (error) ()
+  (:report (lambda (c s) (declare (ignore c)) (write-string "Rate limited. Try again later." s))))
+
 (defun http-result (bytes url validators)
   (loop with marker = (utf8 (crlf (crlf ""))) with start = 0
         for end = (required (search marker bytes :start2 start :end2 (min 65536 (length bytes)))
@@ -85,8 +88,12 @@
                                 "Excessive or compressed feed.")
                       (make-result :status (if (= status 304) :unchanged :ok)
                         :data (subseq bytes start) :meta url :lifetime (when no-store 0)
+                        :no-store (loop for (k . v) in headers
+                                        thereis (and (string-equal k "cache-control")
+                                                     (search "no-store" v :test #'char-equal)))
                         :validators (list url (or etag (and (= status 304) (second validators)) "")
                                          (or last-modified (and (= status 304) (third validators)) ""))))
+                     (429 (error 'rate-limited))
                      (otherwise (error "Feed returned HTTP ~D." status)))))))))
 
 (defmethod sw-fetch ((b feed) req)
