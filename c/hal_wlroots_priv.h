@@ -148,14 +148,24 @@ struct hal_texture_slot {
     bool                   gpu_dirty;       /* Set by hal_shader_render; cleared on refresh */
 };
 
+#define HAL_SHADER_MAX_CACHED_UNIFS 32u
+
+struct hal_shader_unif_cache_entry {
+    const char *ptr_hint;
+    char        name[64];
+    int32_t     loc;
+};
+
 struct hal_shader_slot {
-    bool         in_use;
-    uint32_t     gen;
-    hal_handle_t handle;
-    uint32_t     program;      /* GLuint shader program (Tier 0 only) */
-    int32_t      u_resolution;
-    int32_t      u_time;
-    int32_t      u_scale;
+    bool                               in_use;
+    uint32_t                           gen;
+    hal_handle_t                       handle;
+    uint32_t                           program;      /* GLuint shader program (Tier 0 only) */
+    int32_t                            u_resolution;
+    int32_t                            u_time;
+    int32_t                            u_scale;
+    uint32_t                           unif_cache_count;
+    struct hal_shader_unif_cache_entry unif_cache[HAL_SHADER_MAX_CACHED_UNIFS];
 };
 
 typedef enum hal_shader_op {
@@ -412,7 +422,7 @@ struct hal_ctx {
     pthread_cond_t               shader_cond;
     struct hal_shader_req       *shader_req;      /* Protected by shader_lock */
     uint32_t                     shader_quad_vbo; /* GLuint VBO (Tier 0 only) */
-    bool                         shader_gles3;    /* GLES >= 3.0 detected on Tier 0 */
+    _Atomic bool                 shader_gles3;    /* GLES >= 3.0 detected on Tier 0 */
     struct hal_shader_slot       shaders[MAX_SHADERS];
 };
 

@@ -37,6 +37,7 @@ static const char k_vert_es300[] =
     "}\n";
 
 static const char k_vert_es100[] =
+    "#version 100\n"
     "attribute vec2 a_pos;\n"
     "varying vec2 v_uv;\n"
     "void main() {\n"
@@ -169,6 +170,29 @@ static struct hal_shader_slot *find_shader(hal_ctx_t *ctx, hal_handle_t h) {
     return slot;
 }
 
+static GLint slot_get_uniform_loc(struct hal_shader_slot *slot, const char *name) {
+    if (!slot || !name || !name[0]) return -1;
+    for (uint32_t i = 0; i < slot->unif_cache_count; i++) {
+        if (slot->unif_cache[i].ptr_hint == name) {
+            return (GLint)slot->unif_cache[i].loc;
+        }
+    }
+    for (uint32_t i = 0; i < slot->unif_cache_count; i++) {
+        if (strcmp(slot->unif_cache[i].name, name) == 0) {
+            slot->unif_cache[i].ptr_hint = name;
+            return (GLint)slot->unif_cache[i].loc;
+        }
+    }
+    GLint loc = glGetUniformLocation((GLuint)slot->program, name);
+    if (slot->unif_cache_count < HAL_SHADER_MAX_CACHED_UNIFS) {
+        struct hal_shader_unif_cache_entry *e = &slot->unif_cache[slot->unif_cache_count++];
+        e->ptr_hint = name;
+        snprintf(e->name, sizeof(e->name), "%s", name);
+        e->loc = (int32_t)loc;
+    }
+    return loc;
+}
+
 static GLuint compile_stage(GLenum stage, const char *src, char *err_buf, uint32_t err_cap) {
     GLuint sh = glCreateShader(stage);
     if (sh == 0) {
@@ -254,6 +278,21 @@ static struct wlr_buffer *alloc_gpu_buffer(hal_ctx_t *ctx, uint32_t width, uint3
         GLuint fbo = 0;
         if (egl_enter(dpy, egl_ctx, &saved)) {
             fbo = wlr_gles2_renderer_get_buffer_fbo(ctx->renderer, buf);
+            if (fbo != 0) {
+                GLint prev_fbo = 0;
+                GLint prev_vp[4] = {0, 0, 0, 0};
+                GLboolean prev_sc = glIsEnabled(GL_SCISSOR_TEST);
+                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+                glGetIntegerv(GL_VIEWPORT, prev_vp);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glViewport(0, 0, (GLsizei)width, (GLsizei)height);
+                glDisable(GL_SCISSOR_TEST);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (prev_sc) glEnable(GL_SCISSOR_TEST);
+                glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+                glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+            }
             egl_leave(dpy, &saved);
         }
         if (fbo != 0) return buf;
@@ -275,6 +314,21 @@ static struct wlr_buffer *alloc_gpu_buffer(hal_ctx_t *ctx, uint32_t width, uint3
         GLuint fbo = 0;
         if (egl_enter(dpy, egl_ctx, &saved)) {
             fbo = wlr_gles2_renderer_get_buffer_fbo(ctx->renderer, buf);
+            if (fbo != 0) {
+                GLint prev_fbo = 0;
+                GLint prev_vp[4] = {0, 0, 0, 0};
+                GLboolean prev_sc = glIsEnabled(GL_SCISSOR_TEST);
+                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+                glGetIntegerv(GL_VIEWPORT, prev_vp);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glViewport(0, 0, (GLsizei)width, (GLsizei)height);
+                glDisable(GL_SCISSOR_TEST);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                if (prev_sc) glEnable(GL_SCISSOR_TEST);
+                glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+                glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+            }
             egl_leave(dpy, &saved);
         }
         if (fbo != 0) return buf;
@@ -332,6 +386,7 @@ static void exec_shader_create(hal_ctx_t *ctx, struct hal_shader_req *req) {
     slot->u_resolution = (int32_t)loc_res;
     slot->u_time = (int32_t)loc_time;
     slot->u_scale = (int32_t)loc_scale;
+    slot->unif_cache_count = 0;
     req->out_handle = slot->handle;
 }
 
@@ -515,13 +570,14 @@ static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
             const hal_shader_uniform_t *u = &req->uniforms[i];
             if (!u->name || !u->name[0]) continue;
             if (u->kind == HAL_UNIFORM_TEX) continue;
-            GLint loc = glGetUniformLocation((GLuint)ss->program, u->name);
+            GLint loc = slot_get_uniform_loc(ss, u->name);
             if (loc < 0) continue;
             switch (u->kind) {
             case HAL_UNIFORM_FLOAT:
                 glUniform1f(loc, u->v.f[0]);
                 break;
             case HAL_UNIFORM_INT:
+            case HAL_UNIFORM_BOOL:
                 glUniform1i(loc, u->v.i[0]);
                 break;
             case HAL_UNIFORM_VEC2:
@@ -533,6 +589,15 @@ static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
             case HAL_UNIFORM_VEC4:
                 glUniform4f(loc, u->v.f[0], u->v.f[1], u->v.f[2], u->v.f[3]);
                 break;
+            case HAL_UNIFORM_IVEC2:
+                glUniform2i(loc, u->v.i[0], u->v.i[1]);
+                break;
+            case HAL_UNIFORM_IVEC3:
+                glUniform3i(loc, u->v.i[0], u->v.i[1], u->v.i[2]);
+                break;
+            case HAL_UNIFORM_IVEC4:
+                glUniform4i(loc, u->v.i[0], u->v.i[1], u->v.i[2], u->v.i[3]);
+                break;
             default:
                 break;
             }
@@ -541,7 +606,7 @@ static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
 
     for (uint32_t k = 0; k < n_tex; k++) {
         const hal_shader_uniform_t *u = &req->uniforms[tex_uniform_map[k]];
-        GLint loc = glGetUniformLocation((GLuint)ss->program, u->name);
+        GLint loc = slot_get_uniform_loc(ss, u->name);
         if (loc < 0) continue;
         glActiveTexture((GLenum)(GL_TEXTURE0 + k));
         glBindTexture(tex_gl_targets[k], tex_gl_ids[k]);
@@ -607,8 +672,8 @@ static void exec_req_on_wlr_thread(hal_ctx_t *ctx, struct hal_shader_req *req) {
 void hal_priv_shader_init(hal_ctx_t *ctx) {
     if (!ctx) return;
     atomic_store_explicit(&ctx->shader_supported, false, memory_order_release);
+    atomic_store_explicit(&ctx->shader_gles3, false, memory_order_release);
     ctx->shader_quad_vbo = 0;
-    ctx->shader_gles3 = false;
 
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLContext egl_ctx = EGL_NO_CONTEXT;
@@ -623,7 +688,7 @@ void hal_priv_shader_init(hal_ctx_t *ctx) {
 
     const char *ver = (const char *)glGetString(GL_VERSION);
     if (ver && strstr(ver, "OpenGL ES 3.") != NULL) {
-        ctx->shader_gles3 = true;
+        atomic_store_explicit(&ctx->shader_gles3, true, memory_order_release);
     }
 
     GLint prev_vbo = 0;
@@ -728,6 +793,13 @@ static bool shader_submit_req(hal_ctx_t *ctx, struct hal_shader_req *req) {
 int hal_shader_supported(hal_ctx_t *ctx) {
     if (!ctx) return 0;
     return atomic_load_explicit(&ctx->shader_supported, memory_order_acquire) ? 1 : 0;
+}
+
+int hal_shader_gles_version(hal_ctx_t *ctx) {
+    if (!ctx || !atomic_load_explicit(&ctx->shader_supported, memory_order_acquire)) {
+        return 0;
+    }
+    return atomic_load_explicit(&ctx->shader_gles3, memory_order_acquire) ? 3 : 2;
 }
 
 hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,

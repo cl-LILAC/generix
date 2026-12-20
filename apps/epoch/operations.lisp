@@ -47,9 +47,26 @@
           (pending-plan app) nil (selection app) nil)
     (read-in-background app :registry "Epoch signed channel" (channel-query app ch reload))))
 
+(defun fetch-packages (app &key reload)
+  (when (or (member (loading app) '(:registry :config :packages)) world::*pending-job*)
+    (error "Wait for the current operation to finish."))
+  (when (eq :local (loading app)) (setf (pending-local app) t))
+  (let ((name (or (registry-name app) (retry-registry app)))
+        (choices (unless reload (registries app))))
+    (setf (packages-status app) "Reading live packages…"
+          (pending-plan app) nil)
+    (read-in-background
+     app :packages "Epoch live packages"
+     (lambda ()
+       (let ((regs (or choices
+                       (ignore-errors (registry-order (herb-registries) name)))))
+         (read-packages-snapshot regs))))))
+
 (defun refresh-if-needed (app)
   (when (and (auto-load-p app) (not (loading app)) (not world::*pending-job*))
     (cond ((pending-local app) (epoch-refresh app))
+          ((and (eq (epoch-view app) :packages) (not (packages-loaded-p app)))
+           (fetch-packages app))
           ((and (member (epoch-view app) '(:herbarium :transfer))
                 (null (registries app)) (null (registry-status app)) (null (retry-registry app)))
            ;; Opening Transfer never contacts a registry. Only load the pinned configuration.
@@ -117,8 +134,19 @@
         ((eq kind :error)
          (case task
            (:local (setf (snapshot app) nil (pending-plan app) nil))
+           (:packages (setf (packages-status app) "Packages unavailable" (packages-loaded-p app) t))
            (otherwise (setf (registry-status app) "Unavailable" (releases app) nil)))
          (feedback app result t))
+        ((eq task :packages)
+         (destructuring-bind (choices local-pkgs remote-pkgs status storage) result
+           (when choices (setf (registries app) choices))
+           (setf (local-packages app) local-pkgs
+                 (remote-packages app) remote-pkgs
+                 (packages-status app) status
+                 (packages-storage app) storage
+                 (packages-loaded-p app) t)
+           (feedback app (format nil "~D installed live package~:P, ~D available on Herbarium."
+                                 (length local-pkgs) (length remote-pkgs)))))
         ((eq task :config)
          (setf (registries app) result)
          (when (retry-registry app)
@@ -459,3 +487,140 @@
             (when (and both (not (member id (getf (world-ctl '("status")) :ids) :test #'equal)))
               (herb-pull reg channel row #'progress))
             (list :bundle-path (getf delivery :bundle-path) :proof proof :desktop pin)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tier 2 Live Package Actions (Pull -> Worker Precompile -> UI-Thread Hot-Load)
+;;; ---------------------------------------------------------------------------
+
+(defun install-live-package-plan (app row)
+  (let* ((reg (registry app))
+         (channel (getf row :channel))
+         (entry-id (getf row :id))
+         (pkg-id (pkg-id-from-channel channel))
+         (ver (pkg-version-from-entry pkg-id entry-id))
+         (sha (getf row :sha256))
+         (arch (getf row :arch))
+         (git (first (getf row :git)))
+         (tag (and git (getf git :tag)))
+         (box (inbox app)))
+    (unless (and reg pkg-id ver (checked-digest-p sha))
+      (error "Refresh Packages and select a signed package release."))
+    (preview app
+      (format nil "Install & live-load ~A ~A" pkg-id ver)
+      (list (format nil "~A  /  ~A  (~(~A~))" (getf reg :name) channel arch)
+            (if tag (format nil "Git tag   ~A" tag) (format nil "Entry   ~A" entry-id))
+            (format nil "SHA-256   ~A" sha)
+            "1. Pull & verify Ed25519 signature + SHA-256 into a sealed read-only Btrfs subvolume."
+            "2. Precompile FASLs & run self-check in an isolated worker (live desktop untouched on failure)."
+            "3. Hot-load live in this session without logging out or rebooting.")
+      "Install & Load Live"
+      (lambda ()
+        (start app (format nil "Live update ~A ~A" pkg-id ver)
+               (lambda ()
+                 (flet ((progress (s) (async:channel-post box (list :progress world::*pending-job* s))))
+                   (let* ((sealed (pkg-pull-and-seal reg pkg-id ver channel #'progress))
+                          (pkg-path (getf sealed :path)))
+                     (progress (format nil "Precompiling ~A ~A in isolated worker…" pkg-id ver))
+                     (multiple-value-bind (ok detail)
+                         (pkgs:precompile-live-package pkg-path)
+                       (unless ok
+                         (error "Worker precompile failed (live session untouched): ~A" detail)))
+                     (progress (format nil "Activating ~A ~A in per-account ledger…" pkg-id ver))
+                     (pkg-ctl (list "activate" pkg-id ver "--known-good") 30)
+                     (list :pkg-id pkg-id :version ver :path pkg-path))))
+               (lambda (res)
+                 ;; Runs on the compositor UI thread after worker precompile succeeded!
+                 (multiple-value-bind (ok detail)
+                     (pkgs:hot-load-live-package (getf res :path) :precompile-p nil :notify-p t)
+                   (unless ok
+                     (feedback app (format nil "Hot-load failed for ~A ~A: ~A"
+                                           (getf res :pkg-id) (getf res :version) detail) t))
+                   (when ok
+                     (setf (packages-loaded-p app) nil)
+                     (feedback app (format nil "Loaded ~A ~A live in this session."
+                                           (getf res :pkg-id) (getf res :version)))
+                     (fetch-packages app)))))))))
+
+(defun activate-local-package-plan (app pkg-id ver pkg-path)
+  (let ((box (inbox app)))
+    (preview app
+      (format nil "Activate ~A ~A live" pkg-id ver)
+      (list (format nil "Sealed tree   ~A" pkg-path)
+            "Precompile FASLs in an isolated worker, hot-load live in this session, and update your package ledger.")
+      "Activate Live"
+      (lambda ()
+        (start app (format nil "Activate ~A ~A" pkg-id ver)
+               (lambda ()
+                 (async:channel-post box (list :progress world::*pending-job*
+                                               (format nil "Precompiling ~A ~A in worker…" pkg-id ver)))
+                 (multiple-value-bind (ok detail)
+                     (pkgs:precompile-live-package pkg-path)
+                   (unless ok
+                     (error "Worker precompile failed: ~A" detail)))
+                 (pkg-ctl (list "activate" pkg-id ver "--known-good") 30)
+                 (list :pkg-id pkg-id :version ver :path pkg-path))
+               (lambda (res)
+                 (multiple-value-bind (ok detail)
+                     (pkgs:hot-load-live-package (getf res :path) :precompile-p nil :notify-p t)
+                   (if ok
+                       (progn
+                         (setf (packages-loaded-p app) nil)
+                         (feedback app (format nil "Activated ~A ~A live." pkg-id ver))
+                         (fetch-packages app))
+                       (feedback app (format nil "Hot-load failed: ~A" detail) t)))))))))
+
+(defun rollback-package-plan (app pkg-id target-version target-path)
+  (let* ((to-base (or (null target-version) (eq target-version :base)))
+         (label (if to-base "base generation" target-version)))
+    (preview app
+      (format nil "Roll back ~A to ~A" pkg-id label)
+      (list (if to-base
+                (format nil "Revert ~A to the base desktop generation's bundled implementation live." pkg-id)
+                (format nil "Switch ~A back to sealed version ~A live in this session." pkg-id target-version))
+            "No logout or reboot required.")
+      "Roll Back Live"
+      (lambda ()
+        (start app (format nil "Roll back ~A" pkg-id)
+               (lambda ()
+                 (let ((rec (pkg-ctl (if to-base
+                                         (list "rollback" pkg-id "base")
+                                         (list "rollback" pkg-id target-version))
+                                     30)))
+                   (unless to-base
+                     (multiple-value-bind (ok detail)
+                         (pkgs:precompile-live-package target-path)
+                       (unless ok (error "Worker precompile failed: ~A" detail))))
+                   (list :pkg-id pkg-id :target (if to-base :base target-path) :rec rec)))
+               (lambda (res)
+                 (multiple-value-bind (ok detail)
+                     (pkgs:rollback-live-package (getf res :pkg-id)
+                                                 :target-dir (getf res :target)
+                                                 :precompile-p nil :notify-p t)
+                   (if ok
+                       (progn
+                         (setf (packages-loaded-p app) nil)
+                         (feedback app (format nil "Rolled back ~A to ~A live." pkg-id label))
+                         (fetch-packages app))
+                       (feedback app (format nil "Rollback failed: ~A" detail) t)))))))))
+
+(defun fork-package-op (app pkg-id &optional version)
+  (start app (format nil "Fork package ~A" pkg-id)
+         (lambda ()
+           (pkg-ctl (append (list "fork" pkg-id) (when version (list version))) 30))
+         (lambda (res)
+           (feedback app (format nil "Forked ~A to ~A" pkg-id (getf res :path))))))
+
+(defun remove-package-plan (app pkg-id version)
+  (preview app
+    (format nil "Remove sealed ~A ~A" pkg-id version)
+    (list (format nil "Delete inactive sealed subvolume for ~A ~A from your account." pkg-id version)
+          "The active version and base generation remain untouched.")
+    "Remove Version"
+    (lambda ()
+      (start app (format nil "Remove ~A ~A" pkg-id version)
+             (lambda () (pkg-ctl (list "remove" pkg-id version) 30))
+             (lambda (res)
+               (declare (ignore res))
+               (setf (packages-loaded-p app) nil)
+               (feedback app (format nil "Removed ~A ~A." pkg-id version))
+               (fetch-packages app))))))

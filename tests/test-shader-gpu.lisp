@@ -1,7 +1,7 @@
 ;;;; GPU Shader Pipeline Tests (Tier 0 wlroots FBO ABI + Headless EGL/GLES3 Shim)
 ;;;;
 ;;;; Run via: make test-shader-gpu
-;;;; Requires: build/libhal_mock.so, build/libhal_wlroots.so, build/libgenerix_shader.so
+;;;; Requires: build/libhal_mock.so, build/libhal_wlroots.so, build/libglisp_egl.so
 
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 
@@ -93,8 +93,10 @@ void main() {
       (unwind-protect
            (progn
              (backend-start be)
-             (run-check "wlroots Pixman reports hal-shader-supported-p = NIL"
-               (null (hal-shader-supported-p be)))
+             (run-check "wlroots Pixman reports hal-shader-supported-p = NIL and gles-version = 0"
+               (and (null (hal-shader-supported-p be))
+                    (= 0 (hal-shader-gles-version be))
+                    (null (hal-shader-glsl-version be))))
              (run-check "wlroots Pixman hal-shader-compile fails cleanly with diagnostic"
                (multiple-value-bind (handle err)
                    (hal-shader-compile be *gradient-frag-es300*)
@@ -228,6 +230,41 @@ void main() {
         (destroy-rgba-canvas src)
         (destroy-rgba-canvas dst)))
 
+    ;; 4c. In-place glTexSubImage2D canvas update, GL_NEAREST, offscreen FBO target & keyword uniform names
+    (let ((tex (egl-shader-create-texture 16 16 :filter :nearest))
+          (tgt (egl-shader-target-create 16 16 :filter :nearest))
+          (prog nil)
+          (src (make-rgba-canvas 16 16))
+          (dst (make-rgba-canvas 16 16)))
+      (unwind-protect
+           (progn
+             (canvas-fill-rect src 0 0 16 16 #x20D040FF)
+             (multiple-value-bind (p err) (egl-shader-compile *sampler-invert-frag-es300*)
+               (declare (ignore err))
+               (setf prog p))
+             (let* ((u-norm (shader-uniform-value :u-tex :sampler2d tex))
+                    (upd-ok (and tex (egl-shader-update-canvas tex src)))
+                    (ren-ok (and prog tgt upd-ok
+                                 (egl-shader-render-to-target prog tgt 0.0f0 1.0f0 (list u-norm))))
+                    (rb-ok  (and ren-ok (egl-shader-readback-to-canvas tgt dst))))
+               (run-check "egl-shader-create-texture + update-canvas + target render + readback + :u-tex normalization"
+                 (and (string= (first u-norm) "u_tex")
+                      (egl-shader-gles3-p)
+                      (eq (egl-shader-glsl-version) :es300)
+                      (integerp (egl-shader-target-texture tgt))
+                      (plusp (egl-shader-target-texture tgt))
+                      upd-ok ren-ok rb-ok
+                      (multiple-value-bind (r g b a) (canvas-pixel-rgba dst 8 8)
+                        (and (near-u8-p r 223 4)
+                             (near-u8-p g 47 4)
+                             (near-u8-p b 191 4)
+                             (= a 255)))))))
+        (when tex (egl-shader-destroy-texture tex))
+        (when tgt (egl-shader-target-destroy tgt))
+        (when prog (egl-shader-destroy-program prog))
+        (destroy-rgba-canvas src)
+        (destroy-rgba-canvas dst)))
+
     ;; Shutdown + clean lazy re-init check
     (run-check "egl-shader-shutdown and lazy re-init succeed"
       (and (egl-shader-shutdown)
@@ -240,8 +277,10 @@ void main() {
       (unwind-protect
            (progn
              (backend-start mock-be)
-             (run-check "mock HAL reports hal-shader-supported-p = NIL"
-               (null (hal-shader-supported-p mock-be)))
+             (run-check "mock HAL reports hal-shader-supported-p = NIL and gles-version = 0"
+               (and (null (hal-shader-supported-p mock-be))
+                    (= 0 (hal-shader-gles-version mock-be))
+                    (null (hal-shader-glsl-version mock-be))))
              (run-check "mock HAL hal-shader-compile returns (VALUES NIL ERR)"
                (multiple-value-bind (handle err)
                    (hal-shader-compile mock-be *gradient-frag-es300*)

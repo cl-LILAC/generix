@@ -28,6 +28,7 @@
   (seen-p nil :type boolean)
   (shader-name nil)
   (shader-rev -1 :type fixnum)
+  (shader-scale 1.0f0 :type single-float)
   (gpu-target-p nil :type boolean))
 
 (defclass desktop-session ()
@@ -53,6 +54,11 @@
    (egl-shader-cache          :initform nil   :accessor %session-egl-shader-cache)
    (backdrop-shader-name      :initform nil   :accessor %session-backdrop-shader-name)
    (backdrop-shader-rev       :initform -1    :accessor %session-backdrop-shader-rev)
+   (backdrop-shader-scale     :initform 1.0f0 :type single-float :accessor %session-backdrop-shader-scale)
+   (backdrop-shader-prec      :initform :auto :accessor %session-backdrop-shader-prec)
+   (backdrop-uniform-key      :initform nil   :accessor %session-backdrop-uniform-key)
+   (backdrop-uniform-cpu      :initform nil   :accessor %session-backdrop-uniform-cpu)
+   (backdrop-uniform-gpu      :initform nil   :accessor %session-backdrop-uniform-gpu)
    (backdrop-shader-t0        :initform 0     :accessor %session-backdrop-shader-t0)
    (backdrop-shader-next-tick :initform 0     :accessor %session-backdrop-shader-next-tick)
    (backdrop-shader-time      :initform 0.0f0 :accessor %session-backdrop-shader-time)
@@ -2736,6 +2742,24 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
     (error (c)
       (format *error-output* "~&[generix] Warning loading external plugins: ~A~%" c))))
 
+(defun %load-live-packages-safe ()
+  "Load active Tier 2 live packages inside a fail-safe guard (never aborts login)."
+  (handler-case
+      (let ((results (generix.packages:load-active-live-packages)))
+        (when results
+          (let ((ok (remove-if-not (lambda (r) (getf r :ok)) results))
+                (bad (remove-if (lambda (r) (getf r :ok)) results)))
+            (when ok
+              (format t "  Loaded ~D live package~:P: ~{~A~^, ~}~%"
+                      (length ok)
+                      (mapcar (lambda (r) (format nil "~A@~A" (getf r :id) (getf r :version))) ok)))
+            (when bad
+              (format *error-output* "~&[generix] Skipped ~D failing live package~:P: ~{~A~^, ~}~%"
+                      (length bad)
+                      (mapcar (lambda (r) (getf r :id)) bad))))))
+    (error (c)
+      (format *error-output* "~&[generix] Warning loading live packages: ~A~%" c))))
+
 (define-command reload-plugins ((ignored presentation-object))
     (:keybinding nil)
   "Reload all external Generix plugins from :plugin-search-paths."
@@ -2779,6 +2803,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
          (progn
            (%load-user-config-safe)
            (%load-user-plugins-safe)
+           (%load-live-packages-safe)
            (setf *auto-save-config-p* t)
            (generix.sound:play-ui-sound :boot)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
@@ -2826,6 +2851,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
          (progn
            (%load-user-config-safe)
            (%load-user-plugins-safe)
+           (%load-live-packages-safe)
            (setf *auto-save-config-p* t)
            (generix.sound:play-ui-sound :boot)
            (%export-dbus-wayland-env (session-display-name session)

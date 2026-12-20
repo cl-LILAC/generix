@@ -1,11 +1,11 @@
-;;;; Generix GPU Shader HAL & Headless EGL FFI Bindings
+;;;; Generix GPU Shader HAL & glisp/egl Runtime Bridge
 ;;;;
 ;;;; Provides two clean execution paths for compiled GLSL ES shaders:
-;;;;   1. Tier 0 zero-copy GPU-resident FBOs inside libhal_wlroots.so (GLES2-gated),
+;;;;   1. Tier 0 zero-copy GPU-resident FBOs inside libhal_wlroots.so (GLES2/3-gated),
 ;;;;      dynamically probed so older libhal_wlroots.so images never fail on reload.
-;;;;   2. Standalone headless surfaceless EGL/GLES3 offscreen rendering shim
-;;;;      (build/libgenerix_shader.so), independent of wlroots and safe under
-;;;;      libhal_mock.so, headless Mesa llvmpipe containers, and live sessions.
+;;;;   2. Standalone headless surfaceless EGL/GLES offscreen rendering backed by
+;;;;      cl-LILAC/glisp (glisp/egl -> build/libglisp_egl.so), safe under
+;;;;      libhal_mock.so, headless Mesa containers, and live sessions.
 
 (defpackage #:generix.shader-hal
   (:nicknames #:gx.shader-hal)
@@ -13,17 +13,29 @@
   (:export
    ;; Tier 0 wlroots GPU-resident shader pipeline
    #:hal-shader-supported-p
+   #:hal-shader-gles-version
+   #:hal-shader-glsl-version
    #:hal-shader-compile
    #:hal-shader-destroy
    #:hal-shader-target-create
    #:hal-shader-render
-   ;; Standalone headless surfaceless EGL/GLES3 offscreen shim
+   ;; Standalone headless surfaceless EGL/GLES shim (backed by glisp/egl)
    #:egl-shader-available-p
    #:egl-shader-renderer-info
+   #:egl-shader-gles3-p
+   #:egl-shader-glsl-version
    #:egl-shader-compile
    #:egl-shader-destroy-program
+   #:egl-shader-create-texture
+   #:egl-shader-update-canvas
+   #:egl-shader-set-texture-filter
    #:egl-shader-upload-canvas
    #:egl-shader-destroy-texture
+   #:egl-shader-target-create
+   #:egl-shader-target-destroy
+   #:egl-shader-target-texture
+   #:egl-shader-render-to-target
+   #:egl-shader-readback-to-canvas
    #:egl-shader-render-to-canvas
    #:egl-shader-shutdown
    ;; Uniform marshaling helper
@@ -42,15 +54,14 @@
   (defconstant +hal-uniform-vec3+  4)
   (defconstant +hal-uniform-vec4+  5)
   (defconstant +hal-uniform-tex+   6)
+  (defconstant +hal-uniform-bool+  7)
+  (defconstant +hal-uniform-ivec2+ 8)
+  (defconstant +hal-uniform-ivec3+ 9)
+  (defconstant +hal-uniform-ivec4+ 10)
 
   (defconstant +uniform-struct-size+ 32)
   (defconstant +max-shader-uniforms+ 64)
   (defconstant +err-scratch-cap+     4096))
-
-(defparameter *source-directory*
-  (let ((file '#.(or *compile-file-truename* *load-truename*)))
-    (and file (make-pathname :name nil :type nil :version nil :defaults file)))
-  "Directory containing lisp/shader-hal.lisp, captured at compile or load time.")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Compile-Time-Typed Dynamic Foreign Call Macro (0-dispatch overhead)
@@ -73,7 +84,7 @@ SB-ALIEN signature."
 ;;; ---------------------------------------------------------------------------
 
 (defvar *shader-ffi-lock* (sb-thread:make-mutex :name "Generix Shader FFI")
-  "Serializes foreign scratch buffers and lazy EGL shim initialization.")
+  "Serializes foreign scratch buffers for Tier 0 HAL shader FFI calls.")
 
 (defvar *uniform-scratch-alien* nil)
 (defvar *uniform-scratch-sap* (sb-sys:int-sap 0))
@@ -114,15 +125,19 @@ SB-ALIEN signature."
   (ecase kind
     (:float            +hal-uniform-float+)
     (:int              +hal-uniform-int+)
+    (:bool             +hal-uniform-bool+)
     (:vec2             +hal-uniform-vec2+)
     (:vec3             +hal-uniform-vec3+)
     (:vec4             +hal-uniform-vec4+)
+    (:ivec2            +hal-uniform-ivec2+)
+    (:ivec3            +hal-uniform-ivec3+)
+    (:ivec4            +hal-uniform-ivec4+)
     ((:sampler2d :tex) +hal-uniform-tex+)))
 
 (defun %normalize-uniform-name (name)
   (etypecase name
     (string name)
-    (symbol (string-downcase (symbol-name name)))))
+    (symbol (glisp:shader-glsl-identifier name :avoid-reserved nil))))
 
 (defun %uniform-name-sap (name)
   (let ((key (%normalize-uniform-name name)))
@@ -138,28 +153,21 @@ SB-ALIEN signature."
                 (setf (gethash key *uniform-name-cache*) sap)))))))
 
 (defun shader-uniform-value (spec-or-name &optional (kind nil kind-p) value)
-  "Construct or normalize shader uniform specifications for HAL-SHADER-RENDER and
-EGL-SHADER-RENDER-TO-CANVAS.
+  "Construct or normalize shader uniform specifications for HAL-SHADER-RENDER,
+EGL-SHADER-RENDER-TO-CANVAS, and EGL-SHADER-RENDER-TO-TARGET.
 
 With three arguments (GLSL-NAME KIND VALUE), returns a normalized uniform entry
-\(GLSL-NAME KIND VALUE) where KIND is one of :FLOAT, :INT, :VEC2, :VEC3, :VEC4,
-or :SAMPLER2D.
+\(GLSL-NAME KIND VALUE) where KIND is one of :FLOAT, :INT, :BOOL, :VEC2, :VEC3,
+:VEC4, :IVEC2, :IVEC3, :IVEC4, :SAMPLER2D, or :TEX.
 
 With one argument (an alist/sequence of (GLSL-NAME KIND VALUE) entries),
 validates each entry's KIND and returns a normalized list suitable for passing
 directly as the UNIFORMS argument."
   (if kind-p
-      (progn
-        (%uniform-kind-code kind)
-        (list (%normalize-uniform-name spec-or-name) kind value))
-      (map 'list
-           (lambda (entry)
-             (destructuring-bind (name k val) entry
-               (%uniform-kind-code k)
-               (list (%normalize-uniform-name name) k val)))
-           spec-or-name)))
+      (glisp.egl:normalize-uniform spec-or-name kind value)
+      (glisp.egl:normalize-uniform spec-or-name)))
 
-(declaim (inline %seq-float))
+(declaim (inline %seq-float %seq-int))
 (defun %seq-float (val idx)
   (declare (type fixnum idx))
   (cond
@@ -170,7 +178,27 @@ directly as the UNIFORMS argument."
     ((consp val)
      (let ((elt (nth idx val)))
        (if elt (float elt 1.0f0) 0.0f0)))
+    ((numberp val)
+     (float val 1.0f0))
     (t 0.0f0)))
+
+(defun %seq-int (val idx)
+  (declare (type fixnum idx))
+  (cond
+    ((typep val '(simple-array fixnum (*)))
+     (if (< idx (length val)) (aref val idx) 0))
+    ((vectorp val)
+     (if (< idx (length val))
+         (let ((e (aref val idx)))
+           (cond ((integerp e) e) ((numberp e) (truncate e)) (e 1) (t 0)))
+         0))
+    ((consp val)
+     (let ((elt (nth idx val)))
+       (cond ((integerp elt) elt) ((numberp elt) (truncate elt)) (elt 1) (t 0))))
+    ((integerp val) val)
+    ((numberp val) (truncate val))
+    (val 1)
+    (t 0)))
 
 (defun %pack-uniform-entry (base off name kind value)
   (declare (type sb-sys:system-area-pointer base)
@@ -191,6 +219,11 @@ directly as the UNIFORMS argument."
              (sb-sys:sap-ref-32 base (+ off 20)) 0
              (sb-sys:sap-ref-32 base (+ off 24)) 0
              (sb-sys:sap-ref-32 base (+ off 28)) 0))
+      (#.+hal-uniform-bool+
+       (setf (sb-sys:signed-sap-ref-32 base (+ off 16)) (if (and value (not (eql value 0))) 1 0)
+             (sb-sys:sap-ref-32 base (+ off 20)) 0
+             (sb-sys:sap-ref-32 base (+ off 24)) 0
+             (sb-sys:sap-ref-32 base (+ off 28)) 0))
       (#.+hal-uniform-vec2+
        (setf (sb-sys:sap-ref-single base (+ off 16)) (%seq-float value 0)
              (sb-sys:sap-ref-single base (+ off 20)) (%seq-float value 1)
@@ -206,6 +239,21 @@ directly as the UNIFORMS argument."
              (sb-sys:sap-ref-single base (+ off 20)) (%seq-float value 1)
              (sb-sys:sap-ref-single base (+ off 24)) (%seq-float value 2)
              (sb-sys:sap-ref-single base (+ off 28)) (%seq-float value 3)))
+      (#.+hal-uniform-ivec2+
+       (setf (sb-sys:signed-sap-ref-32 base (+ off 16)) (%seq-int value 0)
+             (sb-sys:signed-sap-ref-32 base (+ off 20)) (%seq-int value 1)
+             (sb-sys:sap-ref-32 base (+ off 24)) 0
+             (sb-sys:sap-ref-32 base (+ off 28)) 0))
+      (#.+hal-uniform-ivec3+
+       (setf (sb-sys:signed-sap-ref-32 base (+ off 16)) (%seq-int value 0)
+             (sb-sys:signed-sap-ref-32 base (+ off 20)) (%seq-int value 1)
+             (sb-sys:signed-sap-ref-32 base (+ off 24)) (%seq-int value 2)
+             (sb-sys:sap-ref-32 base (+ off 28)) 0))
+      (#.+hal-uniform-ivec4+
+       (setf (sb-sys:signed-sap-ref-32 base (+ off 16)) (%seq-int value 0)
+             (sb-sys:signed-sap-ref-32 base (+ off 20)) (%seq-int value 1)
+             (sb-sys:signed-sap-ref-32 base (+ off 24)) (%seq-int value 2)
+             (sb-sys:signed-sap-ref-32 base (+ off 28)) (%seq-int value 3)))
       (#.+hal-uniform-tex+
        (setf (sb-sys:sap-ref-64 base (+ off 16))
              (if (and (integerp value) (>= value 0)) value 0)
@@ -244,6 +292,7 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 
 (defvar *hal-shader-lib-tag* :unprobed)
 (defvar *addr-hal-shader-supported* nil)
+(defvar *addr-hal-shader-gles-version* nil)
 (defvar *addr-hal-shader-create* nil)
 (defvar *addr-hal-shader-destroy* nil)
 (defvar *addr-hal-shader-target-create* nil)
@@ -260,6 +309,7 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
   (let ((cur (%current-hal-lib-tag)))
     (unless (and (equal cur *hal-shader-lib-tag*) *addr-hal-shader-supported*)
       (let ((a-sup (%lookup-foreign-sym "hal_shader_supported"))
+            (a-ver (%lookup-foreign-sym "hal_shader_gles_version"))
             (a-cre (%lookup-foreign-sym "hal_shader_create"))
             (a-des (%lookup-foreign-sym "hal_shader_destroy"))
             (a-tgt (%lookup-foreign-sym "hal_shader_target_create"))
@@ -267,11 +317,13 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
         (setf *hal-shader-lib-tag* cur)
         (if (and a-sup a-cre a-des a-tgt a-ren)
             (setf *addr-hal-shader-supported* a-sup
+                  *addr-hal-shader-gles-version* a-ver
                   *addr-hal-shader-create* a-cre
                   *addr-hal-shader-destroy* a-des
                   *addr-hal-shader-target-create* a-tgt
                   *addr-hal-shader-render* a-ren)
             (setf *addr-hal-shader-supported* nil
+                  *addr-hal-shader-gles-version* nil
                   *addr-hal-shader-create* nil
                   *addr-hal-shader-destroy* nil
                   *addr-hal-shader-target-create* nil
@@ -287,7 +339,7 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 
 (defun hal-shader-supported-p (backend)
   "Return T when BACKEND exposes the Tier 0 GPU shader pipeline and its active
-wlroots renderer supports GLES2 FBO rendering, or NIL otherwise. Safe to call
+wlroots renderer supports GLES FBO rendering, or NIL otherwise. Safe to call
 against mock backends, Pixman renderers, or older libhal_wlroots.so builds."
   (let ((ctx (%backend-ctx-sap backend)))
     (and ctx
@@ -295,8 +347,30 @@ against mock backends, Pixman renderers, or older libhal_wlroots.so builds."
          (not (zerop (%foreign-call *addr-hal-shader-supported* sb-alien:int
                                     (sb-sys:system-area-pointer ctx)))))))
 
+(defun hal-shader-gles-version (backend)
+  "Return the OpenGL ES major version (3 or 2) supported by BACKEND's Tier 0
+shader pipeline, or 0 if Tier 0 GPU shaders are unavailable."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (cond
+      ((or (null ctx) (not (%probe-hal-shader-syms))) 0)
+      (*addr-hal-shader-gles-version*
+       (%foreign-call *addr-hal-shader-gles-version* sb-alien:int
+                      (sb-sys:system-area-pointer ctx)))
+      ((not (zerop (%foreign-call *addr-hal-shader-supported* sb-alien:int
+                                  (sb-sys:system-area-pointer ctx))))
+       3)
+      (t 0))))
+
+(defun hal-shader-glsl-version (backend)
+  "Return the recommended glisp GLSL target keyword (:ES300 or :ES100) for
+BACKEND's Tier 0 shader pipeline, or NIL if Tier 0 GPU shaders are unavailable."
+  (let ((v (hal-shader-gles-version backend)))
+    (cond ((>= v 3) :es300)
+          ((= v 2)  :es100)
+          (t nil))))
+
 (defun hal-shader-compile (backend frag-glsl)
-  "Compile fragment shader source FRAG-GLSL on BACKEND's Tier 0 GLES2 renderer.
+  "Compile fragment shader source FRAG-GLSL on BACKEND's Tier 0 GLES renderer.
 Returns (VALUES HANDLE NIL) on success, or (VALUES NIL ERROR-STRING) on failure."
   (let ((ctx (%backend-ctx-sap backend)))
     (cond
@@ -368,215 +442,122 @@ matching scene quads dirty. Returns T on success or NIL on failure."
                                 ((sb-alien:unsigned 32) u-count))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Standalone Headless Surfaceless EGL/GLES3 Shim (build/libgenerix_shader.so)
+;;; Standalone Headless Surfaceless EGL/GLES Shim (backed by cl-LILAC/glisp)
 ;;; ---------------------------------------------------------------------------
 
-(defvar *egl-lib-loaded* nil)
-(defvar *egl-lib-rejected* nil)
-(defvar *egl-last-error* nil)
-(defvar *egl-ctx* nil)
-
-(defvar *addr-egl-create* nil)
-(defvar *addr-egl-destroy* nil)
-(defvar *addr-egl-info* nil)
-(defvar *addr-egl-compile* nil)
-(defvar *addr-egl-program-destroy* nil)
-(defvar *addr-egl-upload-texture* nil)
-(defvar *addr-egl-texture-destroy* nil)
-(defvar *addr-egl-render-bgra* nil)
-
-(defun %egl-library-candidates ()
-  (remove nil
-          (list (let ((env (sb-ext:posix-getenv "GENERIX_SHADER_LIB")))
-                  (and env (plusp (length env)) (sb-ext:parse-native-namestring env)))
-                (merge-pathnames "build/libgenerix_shader.so")
-                (and *source-directory*
-                     (merge-pathnames "../build/libgenerix_shader.so" *source-directory*)))))
-
-(defun %egl-try-load-library (path)
-  (let* ((truename (ignore-errors (probe-file path)))
-         (stamp (and truename (cons truename (ignore-errors (file-write-date truename))))))
-    (when (and truename (not (equal stamp *egl-lib-rejected*)))
-      (handler-case
-          (progn
-            (sb-alien:load-shared-object (namestring truename) :dont-save t)
-            (let ((a-cre (%lookup-foreign-sym "gx_shader_egl_create"))
-                  (a-des (%lookup-foreign-sym "gx_shader_egl_destroy"))
-                  (a-inf (%lookup-foreign-sym "gx_shader_egl_info"))
-                  (a-cmp (%lookup-foreign-sym "gx_shader_egl_compile"))
-                  (a-pde (%lookup-foreign-sym "gx_shader_egl_program_destroy"))
-                  (a-upl (%lookup-foreign-sym "gx_shader_egl_upload_texture"))
-                  (a-tde (%lookup-foreign-sym "gx_shader_egl_texture_destroy"))
-                  (a-ren (%lookup-foreign-sym "gx_shader_egl_render_bgra")))
-              (unless (and a-cre a-des a-inf a-cmp a-pde a-upl a-tde a-ren)
-                (error "Missing gx_shader_egl_* symbols in ~A" truename))
-              (setf *addr-egl-create* a-cre
-                    *addr-egl-destroy* a-des
-                    *addr-egl-info* a-inf
-                    *addr-egl-compile* a-cmp
-                    *addr-egl-program-destroy* a-pde
-                    *addr-egl-upload-texture* a-upl
-                    *addr-egl-texture-destroy* a-tde
-                    *addr-egl-render-bgra* a-ren
-                    *egl-lib-loaded* truename
-                    *egl-lib-rejected* nil
-                    *egl-last-error* nil)
-              truename))
-        (error (c)
-          (setf *egl-lib-rejected* stamp
-                *egl-last-error* (princ-to-string c))
-          nil)))))
-
-(defun %ensure-egl-ctx ()
-  (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-    (when (and *egl-ctx*
-               (sb-sys:system-area-pointer-p *egl-ctx*)
-               (not (sb-sys:sap= *egl-ctx* (sb-sys:int-sap 0))))
-      (return-from %ensure-egl-ctx *egl-ctx*))
-    (unless *egl-lib-loaded*
-      (some #'%egl-try-load-library (%egl-library-candidates)))
-    (when (and *egl-lib-loaded* *addr-egl-create*)
-      (%ensure-scratch-buffers)
-      (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
-      (let ((ctx (%foreign-call *addr-egl-create* sb-sys:system-area-pointer
-                                (sb-sys:system-area-pointer *err-scratch-sap*)
-                                ((sb-alien:unsigned 32) +err-scratch-cap+))))
-        (if (and (sb-sys:system-area-pointer-p ctx)
-                 (not (sb-sys:sap= ctx (sb-sys:int-sap 0))))
-            (progn
-              (setf *egl-ctx* ctx
-                    *egl-last-error* nil)
-              ctx)
-            (progn
-              (setf *egl-last-error*
-                    (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+))
-              nil))))))
-
 (defun egl-shader-available-p ()
-  "Return T if the standalone surfaceless EGL/GLES3 shim (build/libgenerix_shader.so)
+  "Return T if the standalone surfaceless EGL/GLES shim (glisp/egl -> libglisp_egl.so)
 can be loaded and initialized, or NIL if unavailable (caller should fall back to CPU)."
-  (not (null (%ensure-egl-ctx))))
+  (glisp.egl:egl-available-p))
 
 (defun egl-shader-renderer-info ()
   "Return a string describing the standalone EGL shim's GL_RENDERER and GL_VERSION,
 or NIL if the standalone EGL shader shim is unavailable."
-  (let ((ctx (%ensure-egl-ctx)))
-    (when (and ctx *addr-egl-info*)
-      (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-        (%ensure-scratch-buffers)
-        (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
-        (let ((n (%foreign-call *addr-egl-info* sb-alien:int
-                                (sb-sys:system-area-pointer ctx)
-                                (sb-sys:system-area-pointer *err-scratch-sap*)
-                                ((sb-alien:unsigned 32) +err-scratch-cap+))))
-          (when (plusp n)
-            (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+)))))))
+  (glisp.egl:egl-renderer-info))
+
+(defun egl-shader-gles3-p ()
+  "Return T if the standalone EGL context supports OpenGL ES 3.x (#version 300 es),
+or NIL if it is GLES 2.0 (#version 100) or unavailable."
+  (glisp.egl:egl-gles3-p))
+
+(defun egl-shader-glsl-version ()
+  "Return the recommended glisp GLSL target keyword (:ES300 or :ES100) for the
+standalone EGL shim, or NIL if the EGL shim is unavailable."
+  (when (glisp.egl:egl-available-p)
+    (if (glisp.egl:egl-gles3-p) :es300 :es100)))
 
 (defun egl-shader-compile (frag-glsl)
   "Compile fragment shader source FRAG-GLSL using the standalone surfaceless
-EGL/GLES3 shim. Returns (VALUES PROG-ID NIL) on success, or (VALUES NIL ERROR-STRING)
+EGL/GLES shim. Returns (VALUES PROG-ID NIL) on success, or (VALUES NIL ERROR-STRING)
 containing the real Mesa/GLES compiler or linker diagnostic on failure."
-  (cond
-    ((not (stringp frag-glsl))
-     (values nil "Fragment shader source must be a string"))
-    (t
-     (let ((ctx (%ensure-egl-ctx)))
-       (if (null ctx)
-           (values nil (or *egl-last-error* "Standalone EGL shader shim unavailable"))
-           (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-             (%ensure-scratch-buffers)
-             (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
-             (let ((prog (%foreign-call *addr-egl-compile* (sb-alien:unsigned 32)
-                                        (sb-sys:system-area-pointer ctx)
-                                        ((sb-alien:c-string :external-format :utf-8) frag-glsl)
-                                        (sb-sys:system-area-pointer *err-scratch-sap*)
-                                        ((sb-alien:unsigned 32) +err-scratch-cap+))))
-               (if (plusp prog)
-                   (values prog nil)
-                   (let ((err (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+)))
-                     (values nil (if (plusp (length err))
-                                     err
-                                     "EGL shader compilation failed")))))))))))
+  (glisp.egl:egl-compile frag-glsl))
 
 (defun egl-shader-destroy-program (prog-id)
   "Delete a compiled GL program PROG-ID previously returned by EGL-SHADER-COMPILE."
-  (when (and (integerp prog-id) (plusp prog-id) *egl-ctx* *addr-egl-program-destroy*)
-    (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-      (when *egl-ctx*
-        (%foreign-call *addr-egl-program-destroy* sb-alien:void
-                       (sb-sys:system-area-pointer *egl-ctx*)
-                       ((sb-alien:unsigned 32) prog-id)))))
-  (values))
+  (glisp.egl:egl-destroy-program prog-id))
 
-(defun egl-shader-upload-canvas (canvas)
+(defun egl-shader-create-texture (width height &key (filter :linear))
+  "Allocate an empty persistent WIDTH x HEIGHT GL_TEXTURE_2D with FILTER
+\(:LINEAR or :NEAREST) for zero-allocation in-place updates via EGL-SHADER-UPDATE-CANVAS."
+  (glisp.egl:egl-create-texture width height :filter filter))
+
+(defun egl-shader-update-canvas (tex-id canvas)
+  "Update an existing GL texture TEX-ID in place (via glTexSubImage2D, zero malloc)
+from Generix RGBA-CANVAS at its physical HiDPI pixel dimensions. Returns T or NIL."
+  (when (and tex-id canvas)
+    (glisp.egl:egl-update-bgra-sap tex-id
+                                   (generix.canvas:canvas-sap canvas)
+                                   (generix.canvas:canvas-pixel-width canvas)
+                                   (generix.canvas:canvas-pixel-height canvas)
+                                   (generix.canvas:canvas-stride canvas))))
+
+(defun egl-shader-set-texture-filter (tex-id filter)
+  "Set the GL texture filtering mode (:NEAREST or :LINEAR) on TEX-ID."
+  (glisp.egl:egl-set-texture-filter tex-id filter))
+
+(defun egl-shader-upload-canvas (canvas &key (filter :linear))
   "Upload Generix RGBA-CANVAS (premultiplied BGRA8888 backing buffer at full
 physical HiDPI pixel dimensions) as a GL_TEXTURE_2D in the standalone EGL shim.
-Returns a positive texture ID for :SAMPLER2D uniforms, or NIL on failure."
-  (let ((ctx (%ensure-egl-ctx)))
-    (when (and ctx canvas *addr-egl-upload-texture*)
-      (let ((w (generix.canvas:canvas-pixel-width canvas))
-            (h (generix.canvas:canvas-pixel-height canvas))
-            (stride (generix.canvas:canvas-stride canvas))
-            (sap (generix.canvas:canvas-sap canvas)))
-        (when (and (plusp w) (plusp h)
-                   (sb-sys:system-area-pointer-p sap)
-                   (not (sb-sys:sap= sap (sb-sys:int-sap 0))))
-          (let ((tex (%foreign-call *addr-egl-upload-texture* (sb-alien:unsigned 32)
-                                    (sb-sys:system-area-pointer ctx)
-                                    ((sb-alien:unsigned 32) w)
-                                    ((sb-alien:unsigned 32) h)
-                                    (sb-sys:system-area-pointer sap)
-                                    ((sb-alien:unsigned 32) stride))))
-            (when (plusp tex) tex)))))))
+FILTER may be :LINEAR (default) or :NEAREST. Returns a positive texture ID, or NIL."
+  (when canvas
+    (let ((tex (glisp.egl:egl-upload-bgra-sap (generix.canvas:canvas-sap canvas)
+                                              (generix.canvas:canvas-pixel-width canvas)
+                                              (generix.canvas:canvas-pixel-height canvas)
+                                              (generix.canvas:canvas-stride canvas))))
+      (when (and tex (eq filter :nearest))
+        (glisp.egl:egl-set-texture-filter tex :nearest))
+      tex)))
 
 (defun egl-shader-destroy-texture (tex-id)
-  "Delete a GL texture TEX-ID previously returned by EGL-SHADER-UPLOAD-CANVAS."
-  (when (and (integerp tex-id) (plusp tex-id) *egl-ctx* *addr-egl-texture-destroy*)
-    (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-      (when *egl-ctx*
-        (%foreign-call *addr-egl-texture-destroy* sb-alien:void
-                       (sb-sys:system-area-pointer *egl-ctx*)
-                       ((sb-alien:unsigned 32) tex-id)))))
-  (values))
+  "Delete a GL texture TEX-ID previously returned by EGL-SHADER-UPLOAD-CANVAS or
+EGL-SHADER-CREATE-TEXTURE."
+  (glisp.egl:egl-destroy-texture tex-id))
+
+(defun egl-shader-target-create (width height &key (filter :linear))
+  "Allocate an offscreen FBO render target of WIDTH x HEIGHT pixels in the
+standalone EGL shim for multi-pass or ping-pong feedback rendering."
+  (glisp.egl:egl-target-create width height :filter filter))
+
+(defun egl-shader-target-destroy (target-id)
+  "Destroy an offscreen FBO render target TARGET-ID allocated by EGL-SHADER-TARGET-CREATE."
+  (glisp.egl:egl-target-destroy target-id))
+
+(defun egl-shader-target-texture (target-id)
+  "Return the GL texture ID backing offscreen FBO target TARGET-ID so it can be
+passed as a :SAMPLER2D uniform to subsequent shader passes."
+  (glisp.egl:egl-target-texture target-id))
+
+(defun egl-shader-render-to-target (prog-id target-id time-sec scale &optional uniforms)
+  "Render compiled shader PROG-ID into offscreen FBO target TARGET-ID without
+CPU readback. Returns T on success or NIL on failure."
+  (glisp.egl:egl-render-to-target prog-id target-id time-sec scale :uniforms uniforms))
+
+(defun egl-shader-readback-to-canvas (target-id canvas)
+  "Read pixels from offscreen FBO target TARGET-ID into Generix RGBA-CANVAS
+\(premultiplied BGRA8888). Returns T on success or NIL on failure."
+  (when (and target-id canvas)
+    (glisp.egl:egl-readback-target-sap target-id
+                                       (generix.canvas:canvas-sap canvas)
+                                       (generix.canvas:canvas-stride canvas)
+                                       :format :bgra-premul)))
 
 (defun egl-shader-render-to-canvas (prog-id canvas time-sec scale &optional uniforms)
   "Render compiled shader PROG-ID into Generix RGBA-CANVAS (premultiplied BGRA8888
-at CANVAS's physical pixel dimensions) using the standalone EGL/GLES3 shim.
+at CANVAS's physical pixel dimensions) using the standalone EGL/GLES shim.
 Passes TIME-SEC, SCALE, and optional UNIFORMS (list or vector of (GLSL-NAME KIND VALUE)).
 Returns T on success or NIL on failure."
-  (let ((ctx (%ensure-egl-ctx)))
-    (when (and ctx
-               (integerp prog-id) (plusp prog-id)
-               canvas
-               *addr-egl-render-bgra*)
-      (let ((w (generix.canvas:canvas-pixel-width canvas))
-            (h (generix.canvas:canvas-pixel-height canvas))
-            (stride (generix.canvas:canvas-stride canvas))
-            (sap (generix.canvas:canvas-sap canvas)))
-        (when (and (plusp w) (plusp h)
-                   (sb-sys:system-area-pointer-p sap)
-                   (not (sb-sys:sap= sap (sb-sys:int-sap 0))))
-          (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-            (multiple-value-bind (u-sap u-count) (%pack-uniforms uniforms)
-              (zerop (%foreign-call *addr-egl-render-bgra* sb-alien:int
-                                    (sb-sys:system-area-pointer ctx)
-                                    ((sb-alien:unsigned 32) prog-id)
-                                    ((sb-alien:unsigned 32) w)
-                                    ((sb-alien:unsigned 32) h)
-                                    (sb-alien:single-float (float (or time-sec 0.0f0) 1.0f0))
-                                    (sb-alien:single-float (float (or scale 1.0f0) 1.0f0))
-                                    (sb-sys:system-area-pointer u-sap)
-                                    ((sb-alien:unsigned 32) u-count)
-                                    (sb-sys:system-area-pointer sap)
-                                    ((sb-alien:unsigned 32) stride))))))))))
+  (when (and prog-id canvas)
+    (glisp.egl:egl-render-to-sap prog-id
+                                 (generix.canvas:canvas-sap canvas)
+                                 (generix.canvas:canvas-pixel-width canvas)
+                                 (generix.canvas:canvas-pixel-height canvas)
+                                 (generix.canvas:canvas-stride canvas)
+                                 time-sec scale
+                                 :uniforms uniforms
+                                 :format :bgra-premul)))
 
 (defun egl-shader-shutdown ()
-  "Destroy the standalone surfaceless EGL/GLES3 context and release its GPU
+  "Destroy the standalone surfaceless EGL/GLES context and release its GPU
 resources. Safe to call repeatedly; subsequent EGL-SHADER-* calls lazily
 re-create a fresh context."
-  (sb-thread:with-recursive-lock (*shader-ffi-lock*)
-    (when (and *egl-ctx* *addr-egl-destroy*)
-      (%foreign-call *addr-egl-destroy* sb-alien:void
-                     (sb-sys:system-area-pointer *egl-ctx*))
-      (setf *egl-ctx* nil)))
-  t)
+  (glisp.egl:egl-shutdown))

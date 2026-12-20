@@ -40,7 +40,7 @@
    #:load-hn-state #:save-hn-state
    #:hn-mark-story-read #:hn-toggle-story-saved
    #:hn-decorate-story-with-state #:hn-saved-stories-list
-   ;; Notes clipping & Nyxt handoff hooks
+   ;; Notes clipping & browser hooks
    #:*hn-notes-directory* #:*hn-open-url-fn* #:*hn-open-note-fn*
    #:hn-format-story-markdown #:hn-clip-story-to-notes
    ;; Desktop application & commands

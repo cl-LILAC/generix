@@ -507,24 +507,51 @@ Returns (VALUES KEPT REAPED-P)."
       (when (hash-table-p hal-cache)
         (maphash (lambda (k entry)
                    (declare (ignore k))
-                   (when (and backend (consp entry) (integerp (cdr entry)) (plusp (cdr entry)))
-                     (ignore-errors (gx.shader-hal:hal-shader-destroy backend (cdr entry)))))
+                   (let ((h (and (consp entry) (fourth entry))))
+                     (when (and backend (integerp h) (plusp h))
+                       (ignore-errors (gx.shader-hal:hal-shader-destroy backend h)))))
                  hal-cache)
         (clrhash hal-cache)
         (setf (%session-hal-shader-cache session) nil))
       (when (hash-table-p egl-cache)
         (maphash (lambda (k entry)
                    (declare (ignore k))
-                   (when (and (consp entry) (integerp (cdr entry)) (plusp (cdr entry)))
-                     (ignore-errors (gx.shader-hal:egl-shader-destroy-program (cdr entry)))))
+                   (let ((pid (and (consp entry) (fourth entry))))
+                     (when (and (integerp pid) (plusp pid))
+                       (ignore-errors (gx.shader-hal:egl-shader-destroy-program pid)))))
                  egl-cache)
         (clrhash egl-cache)
-        (setf (%session-egl-shader-cache session) nil))))
+        (setf (%session-egl-shader-cache session) nil))
+      (setf (%session-backdrop-uniform-key session) nil
+            (%session-backdrop-uniform-cpu session) nil
+            (%session-backdrop-uniform-gpu session) nil)))
   (values))
+
+(defun %shader-resolve-precision (glsl-version)
+  "Resolve :SHADER-PRECISION setting (:auto | :mediump | :highp) for GLSL-VERSION."
+  (let ((pref (setting-value :shader-precision)))
+    (case pref
+      (:mediump :mediump)
+      (:highp   :highp)
+      (otherwise
+       (if (or (eq glsl-version :es100)
+               #+arm64 t #-arm64 nil)
+           :mediump
+           :highp)))))
+
+(defun %backdrop-render-scale ()
+  "Return the active :BACKDROP-SHADER-SCALE as a clamped single-float in [0.25, 1.0] (0 B when already single-float)."
+  (let ((raw (setting-value :backdrop-shader-scale)))
+    (cond
+      ((typep raw 'single-float)
+       (if (< raw 0.25f0) 0.25f0 (if (> raw 1.0f0) 1.0f0 raw)))
+      ((realp raw)
+       (max 0.25f0 (min 1.0f0 (float raw 1.0f0))))
+      (t 1.0f0))))
 
 (defun %shader-build-backdrop-uniforms (sh theme)
   "Build theme-synced uniform bindings for shader SH on THEME.
-Returns (VALUES CPU-ALIST GPU-UNIFORM-LIST)."
+Returns (VALUES CPU-ALIST GPU-UNIFORM-VECTOR)."
   (let* ((surface (if (eq (gx.shader:shader-kind sh) :finish) :chrome :backdrop))
          (theme-alist (gx.shader:shader-theme-uniforms theme :surface surface))
          (cpu-alist nil)
@@ -537,59 +564,110 @@ Returns (VALUES CPU-ALIST GPU-UNIFORM-LIST)."
              (val (if tpair (cdr tpair) (gx.shader:shader-uniform-default spec))))
         (push (cons uname val) cpu-alist)
         (push (list gname utype val) gpu-list)))
-    (values (nreverse cpu-alist) (nreverse gpu-list))))
+    (values (nreverse cpu-alist) (coerce (nreverse gpu-list) 'simple-vector))))
+
+(defun %session-backdrop-uniforms (session sh theme tgen)
+  "Retrieve or rebuild cached backdrop uniforms for (SH, REV, TGEN) with 0 B allocation on animated frames."
+  (let* ((name (gx.shader:shader-name sh))
+         (rev (gx.shader:shader-revision sh))
+         (key (%session-backdrop-uniform-key session)))
+    (if (and (consp key)
+             (eq (first key) name)
+             (= (the fixnum (second key)) (the fixnum rev))
+             (= (the fixnum (third key)) (the fixnum tgen)))
+        (values (%session-backdrop-uniform-cpu session)
+                (%session-backdrop-uniform-gpu session))
+        (multiple-value-bind (cpu-alist gpu-vec) (%shader-build-backdrop-uniforms sh theme)
+          (setf (%session-backdrop-uniform-key session) (list name rev tgen)
+                (%session-backdrop-uniform-cpu session) cpu-alist
+                (%session-backdrop-uniform-gpu session) gpu-vec)
+          (values cpu-alist gpu-vec)))))
 
 (defun %session-get-hal-shader (session backend sh)
-  "Compile or retrieve the cached Tier 0 GPU shader handle for SH on SESSION, preserving last-good on error."
+  "Compile or retrieve the cached Tier 0 GPU shader handle for SH on SESSION,
+auto-selecting GLSL ES 3.00 vs ES 1.00 and precision, preserving last-good on error."
   (let* ((cache (or (%session-hal-shader-cache session)
                     (setf (%session-hal-shader-cache session) (make-hash-table :test #'eq))))
          (key (gx.shader:shader-name sh))
          (rev (gx.shader:shader-revision sh))
+         (ver (or (gx.shader-hal:hal-shader-glsl-version backend) :es300))
+         (prec (%shader-resolve-precision ver))
          (entry (gethash key cache)))
-    (if (and entry (= (car entry) rev) (integerp (cdr entry)) (plusp (cdr entry)))
-        (cdr entry)
-        (multiple-value-bind (handle err)
-            (gx.shader-hal:hal-shader-compile backend (gx.shader:shader-glsl sh))
-          (cond
-            ((and handle (plusp handle))
-             (when (and entry (integerp (cdr entry)) (plusp (cdr entry)))
-               (ignore-errors (gx.shader-hal:hal-shader-destroy backend (cdr entry))))
-             (setf (gethash key cache) (cons rev handle))
-             handle)
-            (t
-             (format *error-output* "~&[generix] Tier 0 shader compile failed for ~S: ~A~%" key err)
-             (and entry (integerp (cdr entry)) (plusp (cdr entry)) (cdr entry))))))))
+    (if (and (consp entry)
+             (= (the fixnum (first entry)) (the fixnum rev))
+             (eq (second entry) ver)
+             (eq (third entry) prec)
+             (integerp (fourth entry)) (plusp (fourth entry)))
+        (fourth entry)
+        (progn
+          (let ((glsl (handler-case
+                          (gx.shader:shader-glsl-for sh :version ver :precision prec :premultiply t)
+                        (error (e)
+                          (format *error-output* "~&[generix] Tier 0 shader lowering (~S ~S) failed for ~S: ~A~%"
+                                  ver prec key e)
+                          nil))))
+            (when glsl
+              (multiple-value-bind (handle err)
+                  (gx.shader-hal:hal-shader-compile backend glsl)
+                (cond
+                  ((and handle (plusp handle))
+                   (when (and (consp entry) (integerp (fourth entry)) (plusp (fourth entry)))
+                     (ignore-errors (gx.shader-hal:hal-shader-destroy backend (fourth entry))))
+                   (setf (gethash key cache) (list rev ver prec handle))
+                   (return-from %session-get-hal-shader handle))
+                  (t
+                   (format *error-output* "~&[generix] Tier 0 shader compile failed for ~S: ~A~%" key err))))))
+          (and (consp entry) (integerp (fourth entry)) (plusp (fourth entry)) (fourth entry))))))
 
 (defun %session-get-egl-shader (session sh)
-  "Compile or retrieve the cached standalone EGL/GLES3 program handle for SH on SESSION, preserving last-good on error."
+  "Compile or retrieve the cached standalone EGL/GLES program handle for SH on SESSION,
+auto-selecting GLSL ES 3.00 vs ES 1.00 and precision, preserving last-good on error."
   (let* ((cache (or (%session-egl-shader-cache session)
                     (setf (%session-egl-shader-cache session) (make-hash-table :test #'eq))))
          (key (gx.shader:shader-name sh))
          (rev (gx.shader:shader-revision sh))
+         (ver (or (gx.shader-hal:egl-shader-glsl-version) :es300))
+         (prec (%shader-resolve-precision ver))
          (entry (gethash key cache)))
-    (if (and entry (= (car entry) rev) (integerp (cdr entry)) (plusp (cdr entry)))
-        (cdr entry)
-        (multiple-value-bind (prog-id err)
-            (gx.shader-hal:egl-shader-compile (gx.shader:shader-glsl sh))
-          (cond
-            ((and prog-id (plusp prog-id))
-             (when (and entry (integerp (cdr entry)) (plusp (cdr entry)))
-               (ignore-errors (gx.shader-hal:egl-shader-destroy-program (cdr entry))))
-             (setf (gethash key cache) (cons rev prog-id))
-             prog-id)
-            (t
-             (format *error-output* "~&[generix] EGL shader compile failed for ~S: ~A~%" key err)
-             (and entry (integerp (cdr entry)) (plusp (cdr entry)) (cdr entry))))))))
+    (if (and (consp entry)
+             (= (the fixnum (first entry)) (the fixnum rev))
+             (eq (second entry) ver)
+             (eq (third entry) prec)
+             (integerp (fourth entry)) (plusp (fourth entry)))
+        (fourth entry)
+        (progn
+          (let ((glsl (handler-case
+                          (gx.shader:shader-glsl-for sh :version ver :precision prec :premultiply t)
+                        (error (e)
+                          (format *error-output* "~&[generix] EGL shader lowering (~S ~S) failed for ~S: ~A~%"
+                                  ver prec key e)
+                          nil))))
+            (when glsl
+              (multiple-value-bind (prog-id err)
+                  (gx.shader-hal:egl-shader-compile glsl)
+                (cond
+                  ((and prog-id (plusp prog-id))
+                   (when (and (consp entry) (integerp (fourth entry)) (plusp (fourth entry)))
+                     (ignore-errors (gx.shader-hal:egl-shader-destroy-program (fourth entry))))
+                   (setf (gethash key cache) (list rev ver prec prog-id))
+                   (return-from %session-get-egl-shader prog-id))
+                  (t
+                   (format *error-output* "~&[generix] EGL shader compile failed for ~S: ~A~%" key err))))))
+          (and (consp entry) (integerp (fourth entry)) (plusp (fourth entry)) (fourth entry))))))
 
-(defun %render-shader-to-output-backing (session backend ob sh th pw ph sfp dim-changed-p empty-p is-primary)
-  "Render procedural shader SH into output-backing OB via Tier 0 GPU FBO, standalone EGL/GLES3,
-or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND*. Returns (VALUES CANVAS TEX)."
-  (let* ((scale (/ (float (if (> sfp +output-scale-fp-one+) sfp +output-scale-fp-one+) 1.0f0) 65536.0f0))
+(defun %render-shader-to-output-backing (session backend ob sh th tgen pw ph sfp render-scale dim-changed-p empty-p is-primary)
+  "Render procedural shader SH into output-backing OB via Tier 0 GPU FBO, standalone EGL/GLES,
+or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND* and RENDER-SCALE. Returns (VALUES CANVAS TEX)."
+  (let* ((rscale (if (typep render-scale 'single-float) render-scale (float render-scale 1.0f0)))
+         (rw (if (< rscale 0.999f0) (max 64 (round (* pw rscale))) pw))
+         (rh (if (< rscale 0.999f0) (max 64 (round (* ph rscale))) ph))
+         (scale (* (/ (float (if (> sfp +output-scale-fp-one+) sfp +output-scale-fp-one+) 1.0f0) 65536.0f0)
+                   rscale))
          (time-sec (%session-backdrop-shader-time session))
          (want-hal (member *shader-backdrop-backend* '(:auto :hal)))
          (want-egl (member *shader-backdrop-backend* '(:auto :egl))))
-    (multiple-value-bind (cpu-alist gpu-list) (%shader-build-backdrop-uniforms sh th)
-      ;; Path 1: Tier 0 GPU-resident FBO (zero CPU pixel copy)
+    (multiple-value-bind (cpu-alist gpu-vec) (%session-backdrop-uniforms session sh th tgen)
+      ;; Path 1: Tier 0 GPU-resident FBO (zero CPU pixel copy; GPU scales rw x rh -> output rect)
       (when (and want-hal (gx.shader-hal:hal-shader-supported-p backend))
         (let ((hal-prog (%session-get-hal-shader session backend sh)))
           (when hal-prog
@@ -606,25 +684,25 @@ or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND*. Returns (VALUES 
               (when (/= (ob-texture ob) +hal-handle-null+)
                 (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
                 (setf (ob-texture ob) +hal-handle-null+))
-              (let ((gpu-tex (gx.shader-hal:hal-shader-target-create backend pw ph)))
+              (let ((gpu-tex (gx.shader-hal:hal-shader-target-create backend rw rh)))
                 (when (and gpu-tex (plusp gpu-tex))
                   (setf (ob-texture ob) gpu-tex
                         (ob-gpu-target-p ob) t))))
             (when (and (ob-gpu-target-p ob) (/= (ob-texture ob) +hal-handle-null+))
-              (if (gx.shader-hal:hal-shader-render backend hal-prog (ob-texture ob) time-sec scale gpu-list)
+              (if (gx.shader-hal:hal-shader-render backend hal-prog (ob-texture ob) time-sec scale gpu-vec)
                   (return-from %render-shader-to-output-backing (values nil (ob-texture ob)))
                   (progn
                     (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
                     (setf (ob-texture ob) +hal-handle-null+
                           (ob-gpu-target-p ob) nil)))))))
-      ;; Path 2 & 3: Off-heap RGBA canvas via headless EGL/GLES3 or pure-CL CPU fallback
+      ;; Path 2 & 3: Off-heap RGBA canvas via headless EGL/GLES or pure-CL CPU fallback
       (when (ob-gpu-target-p ob)
         (when (/= (ob-texture ob) +hal-handle-null+)
           (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
           (setf (ob-texture ob) +hal-handle-null+))
         (setf (ob-gpu-target-p ob) nil))
       (multiple-value-bind (cur-c btex recreated-p)
-          (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) pw ph)
+          (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) rw rh)
         (when recreated-p
           (setf (ob-canvas ob) cur-c
                 (ob-texture ob) btex))
@@ -633,21 +711,22 @@ or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND*. Returns (VALUES 
             (let ((egl-prog (%session-get-egl-shader session sh)))
               (when egl-prog
                 (setf rendered-p
-                      (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-list)))))
+                      (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-vec)))))
           (unless rendered-p
             (gx.shader:shader-render-to-canvas sh cur-c
                                                :time time-sec
                                                :uniforms cpu-alist
-                                               :downsample (if (> pw 640) 2 1)))
-          (when (and empty-p is-primary)
+                                               :downsample (if (> rw 640) 2 1)))
+          (when (and empty-p is-primary (>= rw 320) (>= rh 200))
             (%etch-empty-desktop-crest cur-c th))
           (upload-overlay-surface backend btex cur-c)
           (values cur-c btex))))))
 
-(defun %backdrop-cache-current-p (session eng tgen ogen empty-p sh-name sh-rev)
+(defun %backdrop-cache-current-p (session eng tgen ogen empty-p sh-name sh-rev sh-scale sh-prec)
   "True when every active output already has an up-to-date backdrop backing (0 B GC)."
   (declare (type tier1-engine eng)
            (type fixnum tgen ogen sh-rev)
+           (type single-float sh-scale)
            (optimize (speed 3) (safety 1)))
   (let ((backings (%session-backdrop-outputs session)))
     (when (and backings
@@ -656,7 +735,9 @@ or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND*. Returns (VALUES 
                (= (%session-backdrop-gen session) tgen)
                (eq (%session-backdrop-empty-p session) empty-p)
                (eq (%session-backdrop-shader-name session) sh-name)
-               (= (%session-backdrop-shader-rev session) sh-rev))
+               (= (%session-backdrop-shader-rev session) sh-rev)
+               (= (the single-float (%session-backdrop-shader-scale session)) sh-scale)
+               (eq (%session-backdrop-shader-prec session) sh-prec))
       (let ((outputs (engine-outputs eng))
             (btexs (engine-output-backdrop-textures eng))
             (n (engine-output-count eng))
@@ -680,7 +761,8 @@ or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND*. Returns (VALUES 
                              (= (ob-scale-fp (the output-backing ob)) (output-entry-scale-fp o))
                              (eq (ob-primary-p (the output-backing ob)) (= oid primary-id))
                              (eq (ob-shader-name (the output-backing ob)) sh-name)
-                             (= (ob-shader-rev (the output-backing ob)) sh-rev))
+                             (= (ob-shader-rev (the output-backing ob)) sh-rev)
+                             (= (ob-shader-scale (the output-backing ob)) sh-scale))
                   (return-from %backdrop-cache-current-p nil))))))
         (and (> active-n 0)
              (= active-n (length backings)))))))
@@ -698,10 +780,12 @@ transition (0 B GC steady state)."
          (raw-sh-name (setting-value :backdrop-shader))
          (sh (and raw-sh-name (gx.shader:find-shader raw-sh-name)))
          (sh-name (and sh (gx.shader:shader-name sh)))
-         (sh-rev (if sh (the fixnum (gx.shader:shader-revision sh)) -1)))
+         (sh-rev (if sh (the fixnum (gx.shader:shader-revision sh)) -1))
+         (sh-scale (if sh (%backdrop-render-scale) 1.0f0))
+         (sh-prec (setting-value :shader-precision)))
     (setf (engine-clear-rgba eng) (theme-backdrop-base th))
     (when (and (not force)
-               (%backdrop-cache-current-p session eng tgen ogen empty-p sh-name sh-rev))
+               (%backdrop-cache-current-p session eng tgen ogen empty-p sh-name sh-rev sh-scale sh-prec))
       (return-from %sync-backdrop nil))
     ;; Migrate away any pre-reload single-output backdrop backing cleanly.
     (when (null (%session-backdrop-outputs session))
@@ -744,20 +828,22 @@ transition (0 B GC steady state)."
                (setf (ob-seen-p ob) t)
                (let* ((dim-changed-p (or (/= (ob-logical-w ob) ow)
                                          (/= (ob-logical-h ob) oh)
-                                         (/= (ob-scale-fp ob) sfp)))
+                                         (/= (ob-scale-fp ob) sfp)
+                                         (/= (ob-shader-scale ob) sh-scale)))
                       (need-render (or force shader-dirty dim-changed-p
                                        (= (ob-texture ob) +hal-handle-null+)
                                        (/= (ob-theme-gen ob) tgen)
                                        (not (eq (ob-empty-p ob) empty-p))
                                        (not (eq (ob-primary-p ob) is-primary))
                                        (not (eq (ob-shader-name ob) sh-name))
-                                       (/= (ob-shader-rev ob) sh-rev))))
+                                       (/= (ob-shader-rev ob) sh-rev)
+                                       (not (eq (%session-backdrop-shader-prec session) sh-prec)))))
                  (cond
                    (sh
                     (multiple-value-bind (cur-c btex)
                         (if need-render
-                            (%render-shader-to-output-backing session backend ob sh th
-                                                              pw ph sfp dim-changed-p empty-p is-primary)
+                            (%render-shader-to-output-backing session backend ob sh th tgen
+                                                              pw ph sfp sh-scale dim-changed-p empty-p is-primary)
                             (values (ob-canvas ob) (ob-texture ob)))
                       (when need-render
                         (setf (ob-logical-w ob) ow
@@ -768,6 +854,7 @@ transition (0 B GC steady state)."
                               (ob-primary-p ob) is-primary
                               (ob-shader-name ob) sh-name
                               (ob-shader-rev ob) sh-rev
+                              (ob-shader-scale ob) sh-scale
                               changed t))
                       (setf (aref btexs i) btex)
                       (when (or is-primary (= primary-tex +hal-handle-null+))
@@ -797,6 +884,7 @@ transition (0 B GC steady state)."
                               (ob-primary-p ob) is-primary
                               (ob-shader-name ob) nil
                               (ob-shader-rev ob) -1
+                              (ob-shader-scale ob) 1.0f0
                               changed t))
                       (setf (aref btexs i) btex)
                       (when (or is-primary (= primary-tex +hal-handle-null+))
@@ -811,12 +899,13 @@ transition (0 B GC steady state)."
                          (push fresh backings)
                          fresh)))
                (dim-changed-p (or (/= (ob-logical-w ob) ow)
-                                  (/= (ob-logical-h ob) oh))))
+                                  (/= (ob-logical-h ob) oh)
+                                  (/= (ob-shader-scale ob) sh-scale))))
           (setf (ob-seen-p ob) t)
           (if sh
               (multiple-value-bind (cur-c btex)
-                  (%render-shader-to-output-backing session backend ob sh th
-                                                    ow oh +output-scale-fp-one+ dim-changed-p empty-p t)
+                  (%render-shader-to-output-backing session backend ob sh th tgen
+                                                    ow oh +output-scale-fp-one+ sh-scale dim-changed-p empty-p t)
                 (setf (ob-logical-w ob) ow
                       (ob-logical-h ob) oh
                       (ob-scale-fp ob) +output-scale-fp-one+
@@ -825,6 +914,7 @@ transition (0 B GC steady state)."
                       (ob-primary-p ob) t
                       (ob-shader-name ob) sh-name
                       (ob-shader-rev ob) sh-rev
+                      (ob-shader-scale ob) sh-scale
                       primary-canvas cur-c
                       primary-tex btex
                       changed t))
@@ -851,6 +941,7 @@ transition (0 B GC steady state)."
                         (ob-primary-p ob) t
                         (ob-shader-name ob) nil
                         (ob-shader-rev ob) -1
+                        (ob-shader-scale ob) 1.0f0
                         primary-canvas cur-c
                         primary-tex btex
                         changed t))))))
@@ -865,6 +956,8 @@ transition (0 B GC steady state)."
               (%session-backdrop-empty-p session) empty-p
               (%session-backdrop-shader-name session) sh-name
               (%session-backdrop-shader-rev session) sh-rev
+              (%session-backdrop-shader-scale session) sh-scale
+              (%session-backdrop-shader-prec session) sh-prec
               (%session-backdrop-shader-dirty-p session) nil))
       (when changed
         (engine-mark-dirty eng)
@@ -1407,10 +1500,7 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
              t)))))))
 
 (defun drawer-height (drawer)
-  (if (eq drawer :tools)
-      (+ 185 (if *hardware-rack-open-fn* 25 0)
-         (if (find-command 'generix.front-panel::open-epoch) 25 0))
-      140))
+  (nth-value 1 (generix.front-panel:drawer-dimensions drawer)))
 
 (defun panel-reveal-height (session fp left bottom width height)
   (let* ((eng (session-engine session)) (auto (setting-value :front-panel-auto-hide))
@@ -1419,7 +1509,8 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
          (x (engine-pointer-x eng)) (y (engine-pointer-y eng))
          (inside (and (<= left x) (< x (+ left width)) (< y bottom)))
          (edge (and inside (>= y (- bottom 4))))
-         (drawer (front-panel-open-drawer fp))
+         (drawer (and (eq :front-panel (generix.front-panel:front-panel-drawer-anchor-zone fp))
+                      (front-panel-open-drawer fp)))
          (in-bay (and inside (>= y (- bottom height (if drawer (+ 2 (drawer-height drawer)) 0)))))
          (hover (and in-bay (or edge (generix.front-panel::edge-revealed-p fp)
                                 (and drawer (generix.front-panel::panel-interactive-p fp)))))
@@ -1512,33 +1603,41 @@ and any open pop-up subpanel drawer."
             (render-motif-front-panel cur-c eng fp fp-x fp-y)
             (upload-overlay-surface backend fp-tex cur-c)
             (engine-mark-dirty eng))
-          ;; Pop-up subpanel drawer above Front Panel
+          ;; Pop-up / drop-down subpanel drawer (anchored to Top Strip or Front Panel)
           (let ((drawer (front-panel-open-drawer fp)))
             (if drawer
-                (let* ((sw 196)
-                       (sh (drawer-height drawer))
-                       (sx (max (+ fp-x 8) (min (- (+ fp-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
-                       (sy (max (+ (if output (output-entry-y output) 0) 8) (- fp-y sh 2))))
-                  (multiple-value-bind (sc stex sub-resized)
-                      (ensure-overlay-surface backend
-                                              (%session-subpanel-canvas session)
-                                              (%session-subpanel-tex session)
-                                              sw sh sfp)
-                    (when sub-resized
-                      (setf (%session-subpanel-canvas session) sc
-                            (%session-subpanel-tex session) stex
-                            (engine-subpanel-texture eng) +hal-handle-null+))
-                    (when (or force size-changed sub-resized moved (generix.front-panel::panel-needs-paint-p fp)
-                              (= (engine-subpanel-texture eng) +hal-handle-null+))
-                      (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
-                      (upload-overlay-surface backend stex sc)
-                      (setf (engine-subpanel-texture eng) stex)
-                      (let ((r (engine-subpanel-rect eng)))
-                        (setf (aref r 0) (float sx 1.0f0)
-                              (aref r 1) (float sy 1.0f0)
-                              (aref r 2) (float sw 1.0f0)
-                              (aref r 3) (float sh 1.0f0)))
-                      (engine-mark-dirty eng))))
+                (multiple-value-bind (sw sh) (generix.front-panel:drawer-dimensions drawer)
+                  (let* ((out-x (if output (output-entry-x output) 0))
+                         (out-y (if output (output-entry-y output) 0))
+                         (top-p (eq :top-strip (generix.front-panel:front-panel-drawer-anchor-zone fp)))
+                         (sx (max (+ out-x 8) (min (- (+ out-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
+                         (sy (if top-p
+                                 (min (max (+ out-y 26)
+                                           (+ (or (generix.front-panel:front-panel-drawer-anchor-y fp)
+                                                  (+ out-y 24))
+                                              2))
+                                      (max (+ out-y 8) (- (+ out-y out-h) sh 8)))
+                                 (max (+ out-y 8) (- fp-y sh 2)))))
+                    (multiple-value-bind (sc stex sub-resized)
+                        (ensure-overlay-surface backend
+                                                (%session-subpanel-canvas session)
+                                                (%session-subpanel-tex session)
+                                                sw sh sfp)
+                      (when sub-resized
+                        (setf (%session-subpanel-canvas session) sc
+                              (%session-subpanel-tex session) stex
+                              (engine-subpanel-texture eng) +hal-handle-null+))
+                      (when (or force size-changed sub-resized moved (generix.front-panel::panel-needs-paint-p fp)
+                                (= (engine-subpanel-texture eng) +hal-handle-null+))
+                        (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
+                        (upload-overlay-surface backend stex sc)
+                        (setf (engine-subpanel-texture eng) stex)
+                        (let ((r (engine-subpanel-rect eng)))
+                          (setf (aref r 0) (float sx 1.0f0)
+                                (aref r 1) (float sy 1.0f0)
+                                (aref r 2) (float sw 1.0f0)
+                                (aref r 3) (float sh 1.0f0)))
+                        (engine-mark-dirty eng)))))
                 (when (/= (engine-subpanel-texture eng) +hal-handle-null+)
                   (setf (engine-subpanel-texture eng) +hal-handle-null+
                         (front-panel-subpanel-hit-boxes fp) nil)

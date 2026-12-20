@@ -16,6 +16,10 @@
   "Show window titlebars and decorator bars at the top of windows (NIL hides titlebars globally).")
 (define-setting :backdrop-shader (or null keyword) nil
   "Active CL->GLSL procedural desktop backdrop shader keyword (e.g. :litho-archival, :motif-woven-sheen, :aurora-wave, :cadr-blueprint), or NIL for classic canvas backdrop.")
+(define-setting :backdrop-shader-scale (real 0.25 1.0) 1.0f0
+  "Render scale multiplier for procedural desktop backdrop shaders (0.25 to 1.0; lower values upscale cleanly on GPU for 4x-16x faster rendering on embedded/HiDPI GPUs).")
+(define-setting :shader-precision (member :auto :mediump :highp) :auto
+  "GLSL float/int precision qualifier for compiled shaders (:auto chooses :mediump on GLES 2.0 / ARM64 GPUs and :highp on GLES 3.x desktop GPUs).")
 
 ;; Normalize legacy values at the public SETF place before validation. The
 ;; registry, its observers and the Studio all see the canonical three choices.

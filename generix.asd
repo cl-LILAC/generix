@@ -14,12 +14,28 @@
     (dolist (asd candidates)
       (when (probe-file asd)
         (asdf:load-asd (truename asd))
+        (return))))
+  (let* ((here (or *load-truename* *compile-file-truename*))
+         (root (when here (make-pathname :name nil :type nil :defaults here)))
+         (env-dir (uiop:getenv "GLISP_DIR"))
+         (candidates
+           (remove nil
+                   (list (when (and env-dir (plusp (length env-dir)))
+                           (merge-pathnames "glisp.asd"
+                                            (uiop:ensure-directory-pathname env-dir)))
+                         (when root
+                           (merge-pathnames "../glisp/glisp.asd" root))
+                         (merge-pathnames "Repos/lilac/glisp/glisp.asd"
+                                          (user-homedir-pathname))))))
+    (dolist (asd candidates)
+      (when (probe-file asd)
+        (asdf:load-asd (truename asd))
         (return)))))
 
 (asdf:defsystem "generix/base"
   :description "Generix core foundation: compositor, HAL, Motif/BeOS/Amiga themes, retained UI toolkit, editor/shell/terminal, Side2 client/UI, front panel, Workbench core, and desktop session"
   :version "0.1.0"
-  :depends-on ("cl-side2")
+  :depends-on ("cl-side2" "glisp" "glisp/egl")
   :components
   ((:module "lisp-core"
     :pathname ""
@@ -50,8 +66,7 @@
      (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
      (:file "shader"             :pathname "lisp/shader"             :depends-on ("canvas" "theme"))
-     (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas"))
-     (:file "shader-library"     :pathname "lisp/shader-library"     :depends-on ("shader"))
+     (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas" "shader"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
      (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
@@ -89,11 +104,12 @@
      (:file "side2-chat-ui"      :pathname "apps/side2/side2-chat-ui"          :depends-on ("side2-ui-ext"))
      (:file "side2-dialogs"      :pathname "apps/side2/side2-dialogs"          :depends-on ("side2-chat-ui"))
      (:file "side2-workbench"    :pathname "apps/side2/side2-workbench"        :depends-on ("workbench" "side2-dialogs"))
-     ;; Plugins, Litho overlays & desktop session
+     ;; Plugins, Tier 2 Live Packages, Litho overlays & desktop session
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins"))
-     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
+     (:file "packages"           :pathname "lisp/packages"           :depends-on ("worker" "plugins"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins" "packages"))
+     (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))
 
@@ -361,8 +377,21 @@
     :components ((:file "ics")
                  (:file "calendar")))))
 
+(asdf:defsystem "generix/weather"
+  :description "Native Weather app & Top Strip/Front Panel instrument with keyless Open-Meteo + NWS backends, popover card, hourly sparkline, alerts, and explicit SilverBullet Daily Note clipping"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/weather"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "widget")
+                 (:file "weather")))))
+
 (asdf:defsystem "generix/hacker-news"
-  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, Nyxt handoff, and SilverBullet Notes clipping"
+  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, default browser integration, and SilverBullet Notes clipping"
   :version "0.1.0"
   :depends-on ("generix/base" "generix/agentic")
   :components
@@ -536,6 +565,7 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
+               "generix/weather"
                "generix/handbook"
                "generix/hacker-news"
                "generix/irc"

@@ -5,7 +5,8 @@
   (:export #:bar-widget-protocol #:bar-widget #:define-bar-widget #:register-bar-widget
            #:bar-widget-id #:bar-widget-label #:bar-widget-zones #:bar-widget-preferred-width
            #:bar-widget-poll #:bar-widget-render #:bar-widget-handle-click
-           #:bar-widget-handle-scroll #:bar-widget-mouse-doc #:list-bar-widgets #:find-bar-widget
+           #:bar-widget-handle-scroll #:bar-widget-mouse-doc #:bar-widget-toggle-popover
+           #:list-bar-widgets #:find-bar-widget
            #:reorder-bar-widget #:move-bar-widget #:toggle-bar-widget
            #:render-top-bar-widgets #:top-bar-widgets-handle-click #:top-bar-widgets-width
            #:*desktop-menu-trigger-fn* #:*host-activity-sampler* #:sample-host-activity
@@ -36,7 +37,20 @@
    (poll :initarg :poll :initform nil :reader poller)
    (click :initarg :click :initform nil :reader clicker)
    (scroll :initarg :scroll :initform nil :reader scroller)
-   (doc :initarg :mouse-doc :initform nil :reader documenter)))
+   (doc :initarg :mouse-doc :initform nil :reader documenter)
+   (drawer-fn :initarg :drawer-fn :initform nil :reader widget-drawer-fn)
+   (drawer-width :initarg :drawer-width :initform nil :reader widget-drawer-width)
+   (drawer-height :initarg :drawer-height :initform nil :reader widget-drawer-height)))
+
+(defmethod fp:drawer-builder ((w bar-widget))
+  (widget-drawer-fn w))
+
+(defmethod fp:drawer-dimensions ((w bar-widget))
+  (values (or (widget-drawer-width w) 196)
+          (or (widget-drawer-height w) 140)))
+
+(defmethod fp:drawer-title ((w bar-widget))
+  (bar-widget-label w))
 
 (define-presentation-type bar-widget (presentation-object) "Live bar widget.")
 (defmethod present-object ((w bar-widget)) (values 'bar-widget (bar-widget-label w)))
@@ -128,7 +142,7 @@
 (define-setting :front-panel-widgets (or list simple-vector) *default-front*
   "Ordered widget IDs. :legacy-items expands registered, enabled panel instruments and retained UI bays.")
 (define-setting :top-bar-widgets (or list simple-vector)
-  #(:status-brand :status-activities :status-layout :status-probe :legacy-items :status-telemetry :status-segments)
+  #(:status-brand :status-activities :status-layout :status-probe :weather :legacy-items :status-telemetry :status-segments)
   "Ordered top widgets, literal strings or named nullary string providers.")
 
 (defun setting-key (zone) (ecase zone (:front-panel :front-panel-widgets) (:top-strip :top-bar-widgets)))
@@ -1183,8 +1197,12 @@ title/artist, and transport buttons. Allocates 0 B on heap."
                                      (bevel-ramp-fg (theme-chrome-ramp theme)))
                (funcall fp::*record-box* ax y arrow h item 'presentation-object "Open drawer"
                         (lambda (hud engine) (declare (ignore hud engine))
-                          (fp:front-panel-toggle-drawer ctx item
-                            (+ x (round (aref (fp::strip-rect (fp::widget-engine ctx)) 0))))))))))
+                          (let ((rect (fp::strip-rect (fp::widget-engine ctx))))
+                            (fp:front-panel-toggle-drawer
+                             ctx item
+                             (+ x (round (aref rect 0)))
+                             :zone :top-strip
+                             :anchor-y (+ (round (aref rect 1)) (round (aref rect 3)))))))))))
         (t (fp:instrument-render item c x y w h (fp::widget-engine ctx) ctx theme))))
 
 (defun top-bar-widgets-width (context)
@@ -1268,9 +1286,42 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
   ;; Both bars may present the same registered object in several sessions.
   (loop for other being the hash-keys of fp::*bar-panels* unless (eq ctx other) do (invalidate-panel other)))
 
-(defun dispatch-box (box context x y button)
+(defvar *click-zone* nil
+  "Dynamically bound to :TOP-STRIP or :FRONT-PANEL while dispatching a bar widget click.")
+(defvar *click-box* nil
+  "Dynamically bound to the hit PRESENTATION-BOX while dispatching a bar widget click.")
+
+(defun bar-widget-toggle-popover (widget context)
+  "Toggle WIDGET's retained popover card anchored to the bar zone where it was clicked."
+  (when (and widget context (fp:drawer-builder widget))
+    (let* ((eng (fp::widget-engine context))
+           (zone (or *click-zone*
+                     (if (and (fp::strip-boxes context)
+                              (find widget (fp::strip-boxes context) :key #'presentation-box-object))
+                         :top-strip
+                         :front-panel)))
+           (box (or *click-box*
+                    (if (eq zone :top-strip)
+                        (find widget (fp::strip-boxes context) :key #'presentation-box-object)
+                        (box-for widget context)))))
+      (if (eq zone :top-strip)
+          (let* ((rect (and eng (fp::strip-rect eng)))
+                 (rx (if rect (round (aref rect 0)) 0))
+                 (ry (if rect (round (aref rect 1)) 0))
+                 (rh (if rect (round (aref rect 3)) 24)))
+            (fp:front-panel-toggle-drawer context widget
+                                          (+ rx (if box (presentation-box-x box) 0))
+                                          :zone :top-strip
+                                          :anchor-y (+ ry rh)))
+          (fp:front-panel-toggle-drawer context widget
+                                        (if box (presentation-box-x box) 0)
+                                        :zone :front-panel)))))
+
+(defun dispatch-box (box context x y button &optional zone)
   (when box
-    (let ((item (presentation-box-object box)))
+    (let ((item (presentation-box-object box))
+          (*click-zone* zone)
+          (*click-box* box))
       (when (if (not (eq (presentation-box-ptype box) 'bar-widget))
                 (and (= button 272) (funcall (presentation-box-action-fn box) nil (fp::widget-engine context)))
                 (bar-widget-handle-click item (- x (presentation-box-x box))
@@ -1279,7 +1330,7 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
 
 (defun top-bar-widgets-handle-click (context x y button)
   "Dispatch a button press at strip canvas-local X,Y. Returns true if consumed."
-  (or (dispatch-box (fp::%box-hit-test (fp::strip-boxes context) x y) context x y button)
+  (or (dispatch-box (fp::%box-hit-test (fp::strip-boxes context) x y) context x y button :top-strip)
       (loop for mount in (fp::panel-mounts context)
             when (and (fp::same-bar-p mount :top-strip) (fp::mount-visible-p mount))
               do (let* ((root (fp::mount-root mount))
@@ -1326,7 +1377,8 @@ Supply ENGINE when painting before the first Front Panel render. Returns the use
            (invalidate-widget ctx) t))
         (:pointer-button
          (when (= state 1)
-           (cond ((dispatch-box box ctx (floor (if top tx sx)) (floor (if top ty sy)) button))
+           (cond ((dispatch-box box ctx (floor (if top tx sx)) (floor (if top ty sy)) button
+                                (if top :top-strip :front-panel)))
                  ((= button 274)
                   (generix.session::%presentation-action (fp::panel-session ctx) obj
                     (presentation-box-ptype box) (presentation-box-label box) :splice)))

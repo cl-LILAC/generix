@@ -8,11 +8,7 @@
        (repo-root (truename (merge-pathnames "../" test-dir))))
   (asdf:load-asd (merge-pathnames "generix.asd" repo-root))
   (asdf:load-system :generix/base)
-  (load (merge-pathnames "test-helpers.lisp" test-dir))
-  ;; Load directly when Phase 2 generix.asd wiring has not yet been applied.
-  (unless (find-package '#:generix.shader)
-    (load (merge-pathnames "lisp/shader.lisp" repo-root))
-    (load (merge-pathnames "lisp/shader-library.lisp" repo-root))))
+  (load (merge-pathnames "test-helpers.lisp" test-dir)))
 
 (defpackage #:generix.shader-tests
   (:use #:cl #:generix.test-helpers)
@@ -441,6 +437,16 @@
                         (not (zerop (%read-canvas-px32 c-hi 79 59)))))))
           (cv:destroy-rgba-canvas c-ds)
           (cv:destroy-rgba-canvas c-hi))))
+
+    ;; -----------------------------------------------------------------------
+    ;; 7b. Single-Source-of-Truth glisp Delegation & Dual GLES Target
+    ;; -----------------------------------------------------------------------
+    (check "generix.shader delegates single-source-of-truth registry & compiler to cl-LILAC/glisp"
+      (and (eq (find-symbol "*SHADERS*" '#:generix.shader)
+               (find-symbol "*SHADERS*" '#:glisp))
+           (eq sh:*shaders* glisp:*shaders*)
+           (search "#version 100" (sh:shader-glsl-for :litho-archival :version :es100 :precision :mediump))
+           (search "precision mediump float;" (sh:shader-glsl-for :aurora-wave :version :es100 :precision :mediump))))
 
     ;; -----------------------------------------------------------------------
     ;; 8. Exported Docstring Audit
