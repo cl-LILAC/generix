@@ -95,7 +95,8 @@
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))
-     (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))))))
+     (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))
+     (:file "workspace-blueprints" :pathname "lisp/workspace-blueprints" :depends-on ("user-facade"))))))
 
 (asdf:defsystem "generix/workbench"
   :description "Super-Workbench feature modules (Notes, Terminal, Logs, Pins, Quick-Jump, Settings, MCP)"

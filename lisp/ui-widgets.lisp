@@ -87,7 +87,7 @@
               (decf weight cw-wt))))))))
 
 (defclass ui-split-pane (ui-container)
-  ((orientation :initarg :orientation :initform :horizontal :reader split-orientation :reader ui-split-orientation)
+  ((orientation :initarg :orientation :initform :horizontal :reader split-orientation :accessor ui-split-orientation)
    (position :initarg :position :initarg :sash-position :initform nil :accessor ui-sash-position)
    (ratio :initarg :ratio :initform nil :accessor split-ratio)
    (preserve-ratio-p :initarg :preserve-ratio-p :initform nil :accessor split-preserve-ratio-p)

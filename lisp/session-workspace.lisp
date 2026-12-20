@@ -12,11 +12,23 @@
     (:mission-control generix.side2-ui:mission-control-app side2-win open-side2-mission-control)
     (:documents document-examiner-app nil launch-docs-window)))
 
+(define-setting :auto-save-session boolean nil
+  "When non-NIL, automatically snapshot native windows to ~/.local/state/generix/session.sexp on clean session shutdown.")
+
 (defun workspace-session-path ()
   (merge-pathnames ".local/state/generix/session.sexp" (user-homedir-pathname)))
 
+(defun session-excluded-window-p (win)
+  "Return T when native window WIN must never be persisted to session.sexp (e.g. Passwords vault)."
+  (when (and win (native-window-live-p win))
+    (let ((entry (window-entry win))
+          (app (native-window-app win)))
+      (or (string-equal "passwords" (or (surface-entry-app-id entry) ""))
+          (and app (search "PASSWORDS-APP" (symbol-name (class-name (class-of app)))))))))
+
 (defun window-application-spec (win)
-  (find-if (lambda (spec) (typep (native-window-app win) (second spec))) *workspace-applications*))
+  (unless (session-excluded-window-p win)
+    (find-if (lambda (spec) (typep (native-window-app win) (second spec))) *workspace-applications*)))
 
 (defun file-buffer-state (buffers selected)
   (flet ((file (buf) (when (and buf (buffer-pathname buf))
@@ -33,8 +45,14 @@
            (typecase app
              (lisp-editor-app (file-buffer-state (editor-buffers app) (editor-current-buffer app)))
              (generix.workbench:workbench-app
-              (file-buffer-state (generix.workbench::documents app)
-                                 (generix.workbench:code-buffer (generix.workbench:workbench-code app))))
+              (let* ((ws (generix.ui:ui-widget app :workspace-split))
+                     (split (when (and ws (not (generix.ui:split-collapsed-p ws)))
+                              (generix.ui:ui-split-orientation ws))))
+                (append (file-buffer-state (generix.workbench::documents app)
+                                           (generix.workbench:code-buffer (generix.workbench:workbench-code app)))
+                        (list :mode (generix.workbench:workbench-mode app)
+                              :drawer (not (null (generix.workbench:drawer-open-p app)))
+                              :split split))))
              (lisp-shell-app (list :cwd (shell-app-cwd app)))))))
 
 (defun workspace-native-windows (engine)
@@ -63,13 +81,18 @@
     target))
 
 (defun valid-workspace-record-p (record activities)
-  (destructuring-bind (kind &key activity geometry files selected cwd) record
+  (destructuring-bind (kind &key activity geometry files selected cwd mode drawer split) record
     (and (assoc kind *workspace-applications*) (assoc activity activities)
          (or (null geometry)
              (destructuring-bind (x y w h) geometry
                (and (typep x 'fixnum) (typep y 'fixnum)
                     (typep w '(integer 1 #xffffffff)) (typep h '(integer 1 #xffffffff)))))
          (if (eq kind :shell) (stringp cwd) (null cwd))
+         (if (eq kind :workbench)
+             (and (or (null mode) (keywordp mode))
+                  (typep drawer 'boolean)
+                  (member split '(nil :horizontal :vertical)))
+             (not (or mode drawer split)))
          (if (member kind '(:workbench :editor))
              (and (listp files) (every #'stringp files)
                   (or (null selected) (member selected files :test #'equal)))
@@ -107,12 +130,28 @@
          (cond (selected (editor-open-file app selected))
                (scratch (setf (editor-current-buffer app) scratch)))))
       (generix.workbench:workbench-app
-       (let ((scratch (find nil (generix.workbench::documents app) :key #'buffer-pathname)))
+       (let ((scratch (find nil (generix.workbench::documents app) :key #'buffer-pathname))
+             (mode (getf options :mode))
+             (has-drawer-p (member :drawer options))
+             (drawer (getf options :drawer))
+             (has-split-p (member :split options))
+             (split (getf options :split)))
          (dolist (path files)
            (if (uiop:file-exists-p path) (generix.workbench::open-document app path)
                (warn "Workbench file is missing: ~A" path)))
          (cond ((and selected (uiop:file-exists-p selected)) (generix.workbench::open-document app selected))
-               (scratch (generix.workbench::select-buffer app scratch)))))
+               (scratch (generix.workbench::select-buffer app scratch)))
+         (when (and mode (generix.workbench::find-workbench-mode mode))
+           (generix.workbench:select-mode app mode))
+         (when has-drawer-p
+           (unless (eq (not (null drawer)) (generix.workbench:drawer-open-p app))
+             (generix.workbench:toggle-drawer app)))
+         (when has-split-p
+           (let ((ws (generix.ui:ui-widget app :workspace-split)))
+             (when ws
+               (setf (generix.ui:split-collapsed-p ws) (null split))
+               (when (member split '(:horizontal :vertical))
+                 (setf (generix.ui:ui-split-orientation ws) split)))))))
       (lisp-shell-app
        (let ((cwd (getf options :cwd)))
          (if (uiop:directory-exists-p cwd) (setf (shell-app-cwd app) cwd)

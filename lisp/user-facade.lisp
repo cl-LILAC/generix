@@ -396,21 +396,21 @@ Immediately updates GENERIX.PROTOCOL:*KEYMAPS* so Super+/ reflects the change."
   "Optional Phase 4 hook (FN NAME &KEY SESSION) invoked by GX:APPLY-BLUEPRINT when installed.")
 
 (defun %register-blueprint (name &key activity outputs layout apps post-hook (documentation ""))
-  (let ((bp (make-instance 'activity-blueprint
-                           :name name
-                           :activity (or activity (if (keywordp name) name (intern (symbol-name name) :keyword)))
-                           :outputs outputs
-                           :layout layout
-                           :apps apps
-                           :post-hook post-hook
-                           :documentation (or documentation ""))))
-    (setf (gethash (string-upcase (string name)) *activity-blueprints*) bp)
-    (when (or (functionp *register-blueprint-hook*)
-              (and (symbolp *register-blueprint-hook*) *register-blueprint-hook* (fboundp *register-blueprint-hook*)))
+  (if (or (functionp *register-blueprint-hook*)
+          (and (symbolp *register-blueprint-hook*) *register-blueprint-hook* (fboundp *register-blueprint-hook*)))
       (funcall *register-blueprint-hook* name
                :activity activity :outputs outputs :layout layout
-               :apps apps :post-hook post-hook :documentation documentation))
-    bp))
+               :apps apps :post-hook post-hook :documentation documentation)
+      (let ((bp (make-instance 'activity-blueprint
+                               :name name
+                               :activity (or activity (if (keywordp name) name (intern (symbol-name name) :keyword)))
+                               :outputs outputs
+                               :layout layout
+                               :apps apps
+                               :post-hook post-hook
+                               :documentation (or documentation ""))))
+        (setf (gethash (string-upcase (string name)) *activity-blueprints*) bp)
+        bp)))
 
 (defmacro define-activity-blueprint (name &key activity outputs layout apps post-hook (documentation ""))
   "Define a declarative Activity Blueprint named NAME (unevaluated) specifying target ACTIVITY,
