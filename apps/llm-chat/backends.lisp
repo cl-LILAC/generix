@@ -433,94 +433,119 @@ Returns NIL or a plist (:content :thinking :done :tok-per-sec :prompt-tokens :co
                (if post "POST" "GET") exit-code (subseq stderr 0 (min 160 (length stderr)))))
       (json:parse-json stdout))))
 
+(defun %make-llm-temp-file (prefix &optional contents)
+  "Create a private file for curl. The caller owns the returned pathname."
+  ;; A dumped image may cache a build-only directory in UIOP. Use the live
+  ;; TMPDIR and never try to create it. MKSTEMP also ensures owner-only
+  ;; access before the first byte of a conversation is written.
+  (flet ((create (dir)
+           (sb-posix:mkstemp (concatenate 'string (sb-ext:native-namestring dir) prefix "XXXXXX"))))
+    (let ((dir (ignore-errors (uiop:default-temporary-directory))))
+      (multiple-value-bind (fd name)
+          (if (and dir (uiop:absolute-pathname-p dir) (not (equal dir #P"/tmp/")))
+              (handler-case (create dir)
+                (sb-posix:syscall-error () (create #P"/tmp/")))
+              (create #P"/tmp/"))
+        (unwind-protect
+             (progn
+               (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8))
+                 (setf fd nil) ; the stream now owns the descriptor
+                 (when contents (write-string contents out)))
+               (prog1 (sb-ext:parse-native-namestring name) (setf name nil)))
+          (when fd (ignore-errors (sb-posix:close fd)))
+          (when name (ignore-errors (sb-posix:unlink name))))))))
+
 (defun %write-temp-json-body (json-str)
-  "Write JSON-STR to a private temp file (mode 0600) and return its pathname."
-  (let ((dir (or (ignore-errors (uiop:ensure-directory-pathname (uiop:temporary-directory)))
-                 #P"/tmp/")))
-    (uiop:with-temporary-file (:stream out :pathname path :directory dir
-                               :prefix "generix-llm-" :suffix ".json"
-                               :keep t :external-format :utf-8)
-      (write-string json-str out)
-      (finish-output out)
-      (ignore-errors (sb-posix:chmod path #o600))
-      path)))
+  (%make-llm-temp-file "generix-llm-" json-str))
+
+(defun %read-curl-stream (proc line-fn cancel-fn)
+  "Drain both pipes through process exit. Return completion and bounded stderr."
+  (let ((out (sb-sys:fd-stream-fd (uiop:process-info-output proc)))
+        (err (sb-sys:fd-stream-fd (uiop:process-info-error-output proc)))
+        (chunk (make-array 16384 :element-type '(unsigned-byte 8)))
+        (line (make-array 512 :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t))
+        (detail (make-array 4096 :element-type '(unsigned-byte 8) :fill-pointer 0)))
+    (labels ((check-stop ()
+               (when (and cancel-fn (funcall cancel-fn))
+                 (return-from %read-curl-stream nil)))
+             (decode (bytes)
+               (sb-ext:octets-to-string bytes :external-format '(:utf-8 :replacement #\Replacement_Character)))
+             (emit ()
+               (funcall line-fn (decode line))
+               (setf (fill-pointer line) 0)
+               (check-stop))
+             (read-chunk (fd)
+               ;; A closed pipe polls as readable. READ returns zero at EOF
+               ;; whereas LISTEN hides it. Reading bytes also keeps Stop
+               ;; responsive while a multibyte character is incomplete.
+               (when (and fd (sb-unix:unix-simple-poll fd :input 0))
+                 (multiple-value-bind (n errno)
+                     (sb-sys:with-pinned-objects (chunk)
+                       (sb-unix:unix-read fd (sb-sys:vector-sap chunk) (length chunk)))
+                   (cond (n n)
+                         ((/= errno sb-unix:eintr) (error "Reading curl output failed (errno ~D)" errno)))))))
+      (loop
+        (check-stop)
+        (let ((n (read-chunk out)))
+          (when n
+            (when (zerop n)
+              (setf out nil)
+              (when (plusp (length line)) (emit)))
+            (dotimes (i n)
+              (let ((byte (aref chunk i)))
+                (cond ((= byte 10) (emit))
+                      ((>= (length line) (* 8 1024 1024)) (error "Chat stream line exceeds 8 MiB"))
+                      (t (vector-push-extend byte line))))))
+          (let ((m (read-chunk err)))
+            (when m
+              (when (zerop m) (setf err nil))
+              (dotimes (i (min m (- (array-total-size detail) (length detail))))
+                (vector-push (aref chunk i) detail)))
+            (unless (or n m)
+              (when (and (not out) (not err) (not (uiop:process-alive-p proc)))
+                (return (values t (decode detail))))
+              (sleep 0.02))))))))
 
 (defun %curl-stream-post (url body-json line-fn &key api-key cancel-fn on-error)
   "Stream POST BODY-JSON to URL via curl -sS -N --no-buffer using a private body file and -K - config.
 Calls LINE-FN for each stdout line, terminating the subprocess immediately if CANCEL-FN returns true."
   (let ((body-path (%write-temp-json-body body-json))
-        (proc nil)
-        (cancelled nil))
+        (proc nil))
     (unwind-protect
          (let* ((cfg (with-output-to-string (s)
                        (format s "header = \"Content-Type: application/json\"~%")
                        (when api-key
                          (format s "header = \"Authorization: Bearer ~A\"~%"
                                  (%curl-escape-config-value api-key)))))
-                (argv (list "curl" "-sS" "-N" "--no-buffer" "--connect-timeout" "8"
+                (argv (list "curl" "-q" "-sS" "-N" "--no-buffer" "--connect-timeout" "8"
                             "-X" "POST" "-K" "-"
                             "--data-binary" (format nil "@~A" (sb-ext:native-namestring body-path))
                             url)))
            (setf proc (uiop:launch-program argv
                                            :input :stream
                                            :output :stream
-                                           :error-output :stream))
+                                           :error-output :stream
+                                           :external-format :utf-8))
            ;; Deliver config headers (including optional Bearer key) over stdin, then close stdin.
            (let ((in (uiop:process-info-input proc)))
              (write-string cfg in)
              (finish-output in)
              (close in))
-           (let* ((out (uiop:process-info-output proc))
-                  (fd (sb-sys:fd-stream-fd out))
-                  (line-buf (make-string-output-stream))
-                  (eof nil))
-             (loop until eof do
-               (when (and cancel-fn (funcall cancel-fn))
-                 (setf cancelled t)
-                 (ignore-errors (uiop:terminate-process proc :urgent t))
-                 (return))
-               (if (sb-unix:unix-simple-poll fd :input 60)
-                   (loop while (listen out) do
-                     (let ((ch (read-char out nil :eof)))
-                       (cond
-                         ((eq ch :eof) (setf eof t) (return))
-                         ((char= ch #\Newline)
-                          (funcall line-fn (get-output-stream-string line-buf))
-                          (when (and cancel-fn (funcall cancel-fn))
-                            (setf cancelled t)
-                            (ignore-errors (uiop:terminate-process proc :urgent t))
-                            (return)))
-                         (t (write-char ch line-buf)))))
-                   (unless (uiop:process-alive-p proc)
-                     ;; Drain remaining buffered bytes after process exit
-                     (loop for ch = (read-char out nil :eof)
-                           until (eq ch :eof) do
-                             (if (char= ch #\Newline)
-                                 (funcall line-fn (get-output-stream-string line-buf))
-                                 (write-char ch line-buf)))
-                     (let ((tail (get-output-stream-string line-buf)))
-                       (when (plusp (length tail)) (funcall line-fn tail)))
-                     (setf eof t))))
-             (unless cancelled
-               (let ((code (ignore-errors (uiop:wait-process proc))))
-                 (when (and code (not (zerop code)))
-                   (let* ((err-stream (uiop:process-info-error-output proc))
-                          (err-txt (ignore-errors
-                                     (with-output-to-string (es)
-                                       (loop for c = (read-char-no-hang err-stream nil :eof)
-                                             while (characterp c) do (write-char c es))))))
-                     (when on-error
-                       (funcall on-error
-                                (if (and err-txt (plusp (length err-txt)))
-                                    (string-trim '(#\Space #\Newline #\Return) err-txt)
-                                    (format nil "Stream HTTP error (curl exit ~D)" code))))))))))
+           (multiple-value-bind (completed stderr) (%read-curl-stream proc line-fn cancel-fn)
+             (when completed
+               (let ((code (uiop:wait-process proc)))
+                 (when (and (not (zerop code)) on-error)
+                   (let ((detail (string-trim '(#\Space #\Newline #\Return) stderr)))
+                     (funcall on-error (if (plusp (length detail))
+                                           detail
+                                           (format nil "Stream HTTP error (curl exit ~D)" code)))))))
+             completed))
       (when proc
         (when (ignore-errors (uiop:process-alive-p proc))
           (ignore-errors (uiop:terminate-process proc :urgent t)))
         (ignore-errors (uiop:close-streams proc))
         (ignore-errors (uiop:wait-process proc)))
-      (ignore-errors (delete-file body-path)))
-    (not cancelled)))
+      (ignore-errors (delete-file body-path)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. OpenAI-Compatible Backend (Avalon / llama.cpp / Open WebUI / Localhost)
@@ -951,8 +976,7 @@ Gracefully no-ops/notifies if no audio player or TTS server is reachable."
            (let ((wav-path nil))
              (unwind-protect
                   (progn
-                    (uiop:with-temporary-file (:pathname p :prefix "generix-tts-" :suffix ".wav" :keep t)
-                      (setf wav-path p))
+                    (setf wav-path (%make-llm-temp-file "generix-tts-"))
                     (multiple-value-bind (_out stderr code)
                         (async:run-bounded-command
                          (list "curl" "-fsSL" "--max-time" "15"

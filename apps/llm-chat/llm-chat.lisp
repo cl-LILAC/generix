@@ -1259,6 +1259,25 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
                  (getf stats :tok-per-sec) (or (getf stats :completion-tokens) "?")))
         (t "Done")))))
 
+(defun %llm-run-stream-job (inbox seq thunk)
+  ;; The worker unwinds before the compositor sees :ERROR. For stack
+  ;; exhaustion, copy a bounded snapshot while the frames still exist.
+  ;; Log only function names after unwinding, never arguments or chat text.
+  (let ((frames nil))
+    (handler-case
+        (handler-bind ((sb-kernel::control-stack-exhausted
+                         (lambda (c)
+                           (setf frames
+                                 (ignore-errors
+                                   (getf (generix.workbench-eval:capture-incident c :llm-studio :stream)
+                                         :frames))))))
+          (funcall thunk))
+      (serious-condition (c)
+        (async:channel-post inbox (list :error seq (princ-to-string c)))
+        (when frames
+          (format *error-output* "~&[LLM Studio] Stream stack exhausted. Frames ~{~A~^ <- ~}~%"
+                  (loop for frame in frames collect (getf frame :name))))))))
+
 (defun llm-app-send-prompt (app &optional explicit-text)
   "Send EXPLICIT-TEXT (or composer text) plus pending attachments to the active LLM backend."
   ;; Do not submit the previous host's ID or an unverified configured default
@@ -1340,17 +1359,17 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
             (let ((inbox (llm-app-inbox app)))
               (async:submit-async-job
                (lambda ()
-                 (handler-case
-                     (llm-stream-chat
-                      backend history
-                      :model model :system-prompt sys-prompt :temperature temp :max-tokens max-tok
-                      :cancel-fn (lambda () (car cancel-cell))
-                      :on-thinking (lambda (chunk) (async:channel-post inbox (list :think seq chunk)))
-                      :on-token (lambda (chunk) (async:channel-post inbox (list :token seq chunk)))
-                      :on-done (lambda (st) (async:channel-post inbox (list :done seq st)))
-                      :on-error (lambda (e) (async:channel-post inbox (list :error seq e))))
-                   (serious-condition (c)
-                     (async:channel-post inbox (list :error seq (princ-to-string c))))))
+                 (%llm-run-stream-job
+                  inbox seq
+                  (lambda ()
+                    (llm-stream-chat
+                     backend history
+                     :model model :system-prompt sys-prompt :temperature temp :max-tokens max-tok
+                     :cancel-fn (lambda () (car cancel-cell))
+                     :on-thinking (lambda (chunk) (async:channel-post inbox (list :think seq chunk)))
+                     :on-token (lambda (chunk) (async:channel-post inbox (list :token seq chunk)))
+                     :on-done (lambda (st) (async:channel-post inbox (list :done seq st)))
+                     :on-error (lambda (e) (async:channel-post inbox (list :error seq e)))))))
                :name "LLM Studio stream"))))
       asst-msg)))
 

@@ -24,6 +24,130 @@
 ;;; 1. Unit Tests: Parsers, Codecs, Presets, Persistence, Branching, Security
 ;;; ---------------------------------------------------------------------------
 
+(defun temporary-file-tests (dir)
+  (let* ((before (uiop:getenv "TMPDIR"))
+         (runtime (merge-pathnames "runtime tmp/" dir))
+         (missing (merge-pathnames "no such directory/" dir))
+         (uiop:*temporary-directory* (merge-pathnames "build/scratch/" dir)))
+    (flet ((body-in-p (directory)
+             (let* ((json "{\"message\":\"hello ☀\"}")
+                    (file (lc::%write-temp-json-body json)))
+               (unwind-protect
+                    (and (equal (truename directory) (uiop:pathname-directory-pathname (truename file)))
+                         (equal json (uiop:read-file-string file :external-format :utf-8))
+                         (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat file)))))
+                 (delete-file file)))))
+      (unwind-protect
+           (progn
+             (ensure-directories-exist runtime)
+             (sb-posix:setenv "TMPDIR" (namestring runtime) 1)
+             (check "Private UTF-8 request bodies use runtime TMPDIR despite stale UIOP state"
+               (and (body-in-p runtime) (not (probe-file uiop:*temporary-directory*))))
+             (sb-posix:setenv "TMPDIR" (namestring missing) 1)
+             (check "A missing TMPDIR falls back to /tmp without creating any directories"
+               (and (body-in-p #P"/tmp/") (not (probe-file missing))
+                    (not (probe-file uiop:*temporary-directory*)))))
+        (if before (sb-posix:setenv "TMPDIR" before 1) (sb-posix:unsetenv "TMPDIR"))))))
+
+(defun stream-transport-tests (dir)
+  ;; Use the production curl pipes, with only a local fixture on PATH. Run
+  ;; before starting the compositor or any other background work.
+  (let* ((old-path (uiop:getenv "PATH"))
+         (old-tmp (uiop:getenv "TMPDIR"))
+         (stub (merge-pathnames "curl" dir)))
+    (with-open-file (out stub :direction :output :if-exists :supersede)
+      (write-line "#!/bin/sh
+while read -r header; do :; done
+for arg; do
+  case \"$arg\" in
+    @*) test -s \"${arg#@}\" || exit 1 ;;
+  esac
+done
+case \"$arg\" in
+  */chat/completions)
+    printf '%s\\n' 'data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}' 'data: [DONE]' ;;
+  */api/chat)
+    printf '%s' '{\"message\":{\"content\":\"☀\"},\"done\":true,\"eval_count\":1}' ;;
+  */fail) echo 'fixture failed' >&2; exit 7 ;;
+  */verbose) printf '%0131072d' 0 >&2; exit 7 ;;
+  */partial) printf 'start\\n\\342'; exec /bin/sleep 15 ;;
+  */closed) echo start; exec >&-; exec /bin/sleep 15 ;;
+  */cancel) printf 'stop\\n'; exec /bin/sleep 15 ;;
+  *) exit 1 ;;
+esac" out))
+    (sb-posix:chmod stub #o700)
+    (flet ((stop-after-start (url)
+             (let ((start nil))
+               (not (sb-ext:with-timeout 4
+                      (lc::%curl-stream-post
+                       url "{}"
+                       (lambda (line) (when (equal line "start") (setf start (get-internal-real-time))))
+                       :cancel-fn (lambda ()
+                                    (and start (> (- (get-internal-real-time) start)
+                                                  (/ internal-time-units-per-second 10)))))))))
+           (stream-turn (kind expected)
+             (let* ((ep (lc:make-llm-endpoint :id :fixture :kind kind :base-url "http://fixture.invalid"))
+                    (backend (lc:make-backend-for-endpoint ep))
+                    (messages (list (lc:make-llm-message :role :user :content "Hi")))
+                    (events nil))
+               (lc:llm-stream-chat backend messages
+                                   :on-token (lambda (text) (push text events))
+                                   :on-done (lambda (stats) (push (if (getf stats :cancelled-p) :cancel :done) events))
+                                   :on-error (lambda (msg) (push msg events)))
+               (equal events (list :done expected)))))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "PATH" (namestring dir) 1)
+             (sb-posix:setenv "TMPDIR" (namestring dir) 1)
+             (check "SSE reaches completion on pipe EOF"
+               (sb-ext:with-timeout 4 (stream-turn :openai-compat "hello")))
+             (check "Ollama delivers the final UTF-8 record without a newline"
+               (sb-ext:with-timeout 4 (stream-turn :ollama "☀")))
+             (check "A failed stream reports curl stderr"
+               (let ((failure nil))
+                 (sb-ext:with-timeout 4
+                   (lc::%curl-stream-post "http://fixture.invalid/fail" "{}" #'error
+                                           :on-error (lambda (text) (setf failure text))))
+                 (equal failure "fixture failed")))
+             (check "Large curl errors are drained and bounded"
+               (let ((failure nil))
+                 (sb-ext:with-timeout 4
+                   (lc::%curl-stream-post "http://fixture.invalid/verbose" "{}" #'error
+                                           :on-error (lambda (text) (setf failure text))))
+                 (= 4096 (length failure))))
+             (check "Stop works inside a split UTF-8 sequence"
+               (stop-after-start "http://fixture.invalid/partial"))
+             (check "Stop works after stdout closes but before curl exits"
+               (stop-after-start "http://fixture.invalid/closed"))
+             (check "Stop interrupts a quiet stream immediately after a token"
+               (let ((line nil))
+                 (and (not (sb-ext:with-timeout 4
+                             (lc::%curl-stream-post "http://fixture.invalid/cancel" "{}"
+                                                     (lambda (s) (setf line s))
+                                                     :cancel-fn (lambda () line))))
+                      (equal "stop" line))))
+             (check "Success, error, and cancellation all clean up request files"
+               (null (directory (merge-pathnames "generix-llm-*" dir)))))
+        (if old-tmp (sb-posix:setenv "TMPDIR" old-tmp 1) (sb-posix:unsetenv "TMPDIR"))
+        (if old-path (sb-posix:setenv "PATH" old-path 1) (sb-posix:unsetenv "PATH"))
+        (delete-file stub)))))
+
+(defun stream-error-tests ()
+  (let ((inbox (async:make-async-channel))
+        (log (make-string-output-stream)))
+    (let ((*error-output* log))
+      ;; Exercise the handler without exhausting the test process's stack.
+      (lc::%llm-run-stream-job inbox 7 (lambda () (error 'sb-kernel::control-stack-exhausted)))
+      (lc::%llm-run-stream-job inbox 8 (lambda () (error "private test prompt"))))
+    (let ((events (async:channel-drain inbox))
+          (text (get-output-stream-string log)))
+      (check "The stream guard logs bounded stack diagnostics separately from chat errors"
+        (and (equal '(:error 7) (subseq (first events) 0 2))
+             (equal '(:error 8 "private test prompt") (second events))
+             (search "Stream stack exhausted" text)
+             (not (search "private test prompt" text))
+             (not (search "[LLM Studio]" (third (first events)))))))))
+
 (defun llm-unit-tests (dir)
   ;; 1. <think>...</think> splitting
   (multiple-value-bind (vis think)
@@ -765,6 +889,9 @@ Final answer is 42.")
 (ensure-directories-exist "build/")
 (with-checks ("LLM Studio (generix/llm-chat)")
   (with-temp-dir (dir "llm-chat-" :in "build/")
+    (temporary-file-tests dir)
+    (stream-transport-tests dir)
+    (stream-error-tests)
     (llm-unit-tests dir)
     (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
       (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))
