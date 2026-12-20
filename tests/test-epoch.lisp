@@ -371,7 +371,156 @@
                (assert (and (= paints (ui-paint-count root)) (zerop bytes))))))
       (session:destroy-desktop-session s))))
 
+(defun host-banner-and-badges-test ()
+  ;; Verify overview banner gating (active OS trial, pending next-login trial,
+  ;; older hosts omitting :host-update, completed trial, second account) and
+  ;; Herbarium release badges (digest conflict, running vs installed, OS clone ID).
+  (let* ((sha "98e34ff18c71100d20caeb2d01d52fea568b27c778bde71e346eb8e492f436a1")
+         (other-sha (make-string 64 :initial-element #\c))
+         (fixture (fixture-inventory))
+         (app (make-instance 'epoch-app :snapshot fixture :auto-load nil)))
+    (unwind-protect
+         (flet ((node (id) (ui-find-node (ui-app-root app) id))
+                (badge (row) (multiple-value-list (release-badge app row))))
+           ;; 1. Active OS trial waiting to reboot + daemon note visible on overview (:map).
+           (setf (getf fixture :snapshots)
+                 (cons '(:id "os-host-008" :subvol "@snapshots/os-host-008" :active-p t :trial-p t
+                         :boot-mode :writable :restore-mode :read-only :created-at 4006476000
+                         :metadata (:restore-id "aa11bb22cc33dd44" :restore-subvol "@restore-points/os-host-008"))
+                       (getf fixture :snapshots))
+                 (getf fixture :host-update) "Reboot to try os-host-008. Sign in to confirm health.")
+           (install-inventory app fixture)
+           (show-page app :map)
+           (assert (and (node :os-banner)
+                        (search "Reboot to try" (ui-label-text (node :os-banner)))
+                        (node :host-update-banner)
+                        (equal "Reboot to try os-host-008. Sign in to confirm health."
+                               (ui-label-text (node :host-update-banner)))))
+           (epoch-capture app "host-banner")
+
+           ;; 2. Active OS trial running (health check in progress) omits "Reboot to try".
+           (setf (getf (getf fixture :status) :os-snapshot) "os-host-008"
+                 (getf fixture :host-update) "Waiting for core services and 20 seconds of stable login.")
+           (install-inventory app fixture)
+           (rebuild app)
+           (assert (and (node :os-banner)
+                        (not (search "Reboot to try" (ui-label-text (node :os-banner))))
+                        (node :host-update-banner)))
+
+           ;; 3. Host confirmed, desktop trial scheduled for this account's next login.
+           (setf (getf fixture :snapshots)
+                 (list '(:id "os-host-008" :subvol "@snapshots/os-host-008" :active-p t :known-good-p t
+                         :boot-mode :writable :restore-mode :read-only :created-at 4006476000
+                         :metadata (:restore-id "aa11bb22cc33dd44" :restore-subvol "@restore-points/os-host-008"))
+                       '(:id "os-world-007" :subvol "@snapshots/os-world-007"
+                         :boot-mode :writable :restore-mode :read-only :created-at 4006475400
+                         :metadata (:restore-id "0154209d41b3431c" :restore-subvol "@restore-points/os-world-007")))
+                 (getf fixture :status) '(:running "gen-007" :active "local-008" :trial "local-008"
+                                          :known-good "gen-007" :os-snapshot "os-host-008")
+                 (getf fixture :host-update) "Host confirmed. Sign out and back in for the desktop trial.")
+           (install-inventory app fixture)
+           (rebuild app)
+           (assert (and (null (node :os-banner))
+                        (node :trial-banner)
+                        (search "Sign out and back in" (ui-label-text (node :trial-banner)))
+                        (node :host-update-banner)))
+
+           ;; 4. Compatibility when host omits :host-update completely: structured prompt still shows.
+           (remf fixture :host-update)
+           (install-inventory app fixture)
+           (rebuild app)
+           (assert (and (node :trial-banner)
+                        (search "Sign out and back in" (ui-label-text (node :trial-banner)))
+                        (null (node :host-update-banner))))
+
+           ;; 5. Already running the desktop trial: no sign-out prompt and no stale host banner.
+           (setf (getf (getf fixture :status) :running) "local-008"
+                 (getf fixture :host-update) "Host confirmed. Sign out and back in for the desktop trial.")
+           (install-inventory app fixture)
+           (rebuild app)
+           (assert (and (node :trial-banner)
+                        (not (search "Sign out and back in" (ui-label-text (node :trial-banner))))
+                        (null (node :host-update-banner))))
+
+           ;; 6. Completed trial: stale daemon-wide :host-update does not linger.
+           (setf (getf fixture :status) '(:running "local-008" :active "local-008"
+                                          :known-good "local-008" :os-snapshot "os-host-008")
+                 (getf fixture :host-update) "Host confirmed. Sign out and back in for the desktop trial.")
+           (install-inventory app fixture)
+           (rebuild app)
+           (assert (and (null (node :trial-banner)) (null (node :os-banner))
+                        (null (node :host-update-banner))))
+
+           ;; 7. Second account on the same machine: never sees account A's sign-out prompt.
+           (setf (getf fixture :status) '(:running "gen-007" :active "gen-007"
+                                          :known-good "gen-007" :os-snapshot "os-host-008")
+                 (getf fixture :host-update) "Host confirmed. Sign out and back in for the desktop trial.")
+           (install-inventory app fixture)
+           (show-page app :os :boot "os-host-008")
+           (assert (and (null (node :trial-banner)) (null (node :os-banner))
+                        (null (node :host-update-banner))))
+
+           ;; 8. Herbarium release badges: digest match vs conflict, running vs installed, OS clone ID.
+           (let ((h-booted (list (list :id "host-008" :channel "host/x86_64" :compatible t :sha256 sha)))
+                 (h-clone  (list (list :id "world-007" :channel "host/x86_64" :compatible t :sha256 sha)))
+                 (h-new    (list (list :id "host-009" :channel "host/x86_64" :compatible t :sha256 sha)))
+                 (h-bad    (list (list :id "host-009" :channel "host/x86_64" :compatible nil :sha256 sha))))
+             ;; Running desktop (gen-007, matching sha)
+             (assert (equal '("Running" :ok)
+                            (badge (list :id "gen-007" :sha256 sha :abi-compatible-p t))))
+             (assert (equal '("Running · OS ID" :ok)
+                            (badge (list :id "gen-007" :sha256 sha :abi-compatible-p t :hosts h-booted))))
+             (assert (equal '("Running · OS clone" :ok)
+                            (badge (list :id "gen-007" :sha256 sha :abi-compatible-p t :hosts h-clone))))
+             (assert (equal '("Running · +host" :ok)
+                            (badge (list :id "gen-007" :sha256 sha :abi-compatible-p t :hosts h-new))))
+             (assert (equal '("Running · +host" :warn)
+                            (badge (list :id "gen-007" :sha256 sha :abi-compatible-p t :hosts h-bad))))
+             ;; Installed non-running desktop (local-008, matching sha)
+             (assert (equal '("Installed" :ok)
+                            (badge (list :id "local-008" :sha256 sha :abi-compatible-p t))))
+             (assert (equal '("Installed · OS ID" :ok)
+                            (badge (list :id "local-008" :sha256 sha :abi-compatible-p t :hosts h-booted))))
+             (assert (equal '("Installed · OS clone" :ok)
+                            (badge (list :id "local-008" :sha256 sha :abi-compatible-p t :hosts h-clone))))
+             (assert (equal '("Installed · +host" :ok)
+                            (badge (list :id "local-008" :sha256 sha :abi-compatible-p t :hosts h-new))))
+             ;; ID match with a different desktop digest is always flagged as a conflict
+             (assert (equal '("Digest conflict" :warn)
+                            (badge (list :id "gen-007" :sha256 other-sha :abi-compatible-p t))))
+             (assert (equal '("Digest conflict" :warn)
+                            (badge (list :id "gen-007" :sha256 other-sha :abi-compatible-p t :hosts h-booted))))
+             ;; Uninstalled desktop with various host states
+             (assert (equal '("Desktop · OS ID" :ok)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t :hosts h-booted))))
+             (assert (equal '("Desktop · OS clone" :ok)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t :hosts h-clone))))
+             (assert (equal '("Host + desktop" :ok)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t :hosts h-new))))
+             (assert (equal '("Host + desktop" :warn)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t :hosts h-bad))))
+             (assert (equal '("Default" :ok)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t :latest-p t))))
+             (assert (equal '("Available" :ok)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p t))))
+             (assert (equal '("Check ABI" :warn)
+                            (badge (list :id "gen-009" :sha256 sha :abi-compatible-p nil))))
+             ;; Render Herbarium list with mixed badges and verify 0 B idle render
+             (setf (registries app) '((:name "herbarium" :kind :herbarium))
+                   (registry-status app) "Signed index  ·  Online"
+                   (releases app)
+                   (list (list :id "gen-007" :description "Running pair" :created-at 4006475400
+                               :abi-compatible-p t :size-bytes 144000000 :sha256 sha :hosts h-booted)
+                         (list :id "local-008" :description "Installed + new host" :created-at 4006475500
+                               :abi-compatible-p t :size-bytes 144000000 :sha256 sha :hosts h-new)
+                         (list :id "gen-009" :description "Fresh pair" :created-at 4006475600
+                               :abi-compatible-p t :size-bytes 144000000 :sha256 sha :hosts h-new)))
+             (show-page app :herbarium :release "gen-007")
+             (epoch-capture app "herbarium-badges")))
+      (win:app-window-closing app nil))))
+
 (exercise-epoch)
+(host-banner-and-badges-test)
 (two-login-test)
 (registry-config-test)
 (registry-choice-test)

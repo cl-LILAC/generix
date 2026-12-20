@@ -3,6 +3,20 @@
 (defun os-selection (app flag)
   (getf (find-if (lambda (r) (getf r flag)) (data app :snapshots)) :id))
 
+(defun pending-login-trial-p (app)
+  (let ((trial (ledger app :trial)) (live (running app)))
+    (and trial (equal trial (ledger app :active))
+         live (not (equal trial live)))))
+
+(defun host-update-note (app)
+  ;; Older hosts return one daemon-wide :host-update string. Gate it on an
+  ;; active OS trial or this account's pending next-login desktop trial so it
+  ;; never leaks across accounts or outlives a completed trial.
+  (let ((note (data app :host-update)))
+    (when (and (stringp note) (plusp (length note))
+               (or (os-selection app :trial-p) (pending-login-trial-p app)))
+      note)))
+
 (defun status-row (app)
   (let* ((live (running app)) (login (ledger app :active)) (booted (ledger app :os-snapshot))
          (boot (os-selection app :active-p)) (trial (ledger app :trial))
@@ -149,18 +163,50 @@
               :hint "Read and verify the signed index for the chosen channel"))
     (input-row app :channel "Channel" (channel app))))
 
+(defun release-badge (app row)
+  ;; Compare the local desktop's archive digest against the signed release so an
+  ;; ID collision with different bytes is flagged as a conflict. An existing OS
+  ;; clone matches by name only and does not prove the bytes installed in it.
+  (let* ((id (getf row :id))
+         (sha (getf row :sha256))
+         (existing (desktop app id))
+         (matched (and existing (checked-digest-p sha)
+                       (equal sha (metadata existing :bundle-sha256))))
+         (conflict (and existing (not matched)))
+         (live (and matched (equal id (running app))))
+         (host (first (getf row :hosts)))
+         (host-os-id (and host (format nil "os-~A" (getf host :id))))
+         (host-os (and host-os-id (os-row app host-os-id)))
+         (host-running (and host-os (equal host-os-id (ledger app :os-snapshot))))
+         (desktop-ok (eq t (getf row :abi-compatible-p)))
+         (host-ok (and host (eq t (getf host :compatible)))))
+    (cond
+      (conflict (values "Digest conflict" :warn))
+      (host
+       (cond
+         ((and live host-running)    (values "Running · OS ID" :ok))
+         ((and live host-os)         (values "Running · OS clone" :ok))
+         (live                       (values "Running · +host" (if host-ok :ok :warn)))
+         ((and matched host-running) (values "Installed · OS ID" :ok))
+         ((and matched host-os)      (values "Installed · OS clone" :ok))
+         (matched                    (values "Installed · +host" (if host-ok :ok :warn)))
+         (host-running               (values "Desktop · OS ID" (if desktop-ok :ok :warn)))
+         (host-os                    (values "Desktop · OS clone" (if desktop-ok :ok :warn)))
+         (t                          (values "Host + desktop" (if (and desktop-ok host-ok) :ok :warn)))))
+      (live (values "Running" :ok))
+      (matched (values "Installed" :ok))
+      ((getf row :latest-p) (values "Default" (if desktop-ok :ok :warn)))
+      (desktop-ok (values "Available" :ok))
+      (t (values "Check ABI" :warn)))))
+
 (defun registry-page (app)
   (ui-well :padding 8 :gap 4 :children
     (append (list (registry-controls app)
                   (heading (or (registry-status app) "READING SIGNED CHANNEL")))
             (or (loop for row in (releases app) for id = (getf row :id)
-                      collect (entry app :release id :herbarium id (or (getf row :description) "")
-                                     (cond ((getf row :hosts) "Host + desktop")
-                                           ((desktop app id) "Installed ID")
-                                           ((getf row :latest-p) "Default")
-                                           ((getf row :abi-compatible-p) "Available")
-                                           (t "Check ABI"))
-                                     (if (getf row :abi-compatible-p) :ok :warn)))
+                      collect (multiple-value-bind (badge role) (release-badge app row)
+                                (entry app :release id :herbarium id
+                                       (or (getf row :description) "") badge role)))
                 (list (paragraph (if (loading app) "Fetching release metadata…"
                                      "No verified entries. Check the channel, signing keys or connection.") :muted))))))
 
@@ -458,7 +504,11 @@
       (datum "Desktop" (getf row :id))
       (cond
         ((os-row app (format nil "os-~A" id))
-         (paragraph "Host already installed. Review its boot clone in OS & Btrfs." :muted))
+         (paragraph
+          (if (equal (format nil "os-~A" id) (ledger app :os-snapshot))
+              (format nil "OS clone os-~A is currently running (matched by ID). Review it in OS & Btrfs." id)
+              (format nil "OS clone os-~A already exists (matched by ID). Review it in OS & Btrfs." id))
+          :muted))
         ((not (getf host :compatible)) (paragraph "Host ABI is incompatible." :warn))
         ((not (and (getf approval :available) (member :host-stage (getf approval :operations))))
          (paragraph (or (getf approval :reason) "Host updates require a bootstrapped LILAC host and local approval.") :warn))
@@ -535,7 +585,7 @@
           (action app :os-list "Browse snapshots" (lambda () (show-page app :os))))
         (panel (object-heading kind (if point "RESTORE POINT" "OS BOOT CLONE") id)
           (paragraph path :kw :mono-small)
-          (when (data app :host-update) (paragraph (data app :host-update) :ok))
+          (when (and trial (host-update-note app)) (paragraph (host-update-note app) :ok))
           (ui-well
             (datum "Mode" (case mode (:writable "Writable") (:read-only "Read-only")
                                 (:missing "Missing") (t "Unverified")))
