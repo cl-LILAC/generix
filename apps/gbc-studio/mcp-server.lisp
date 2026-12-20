@@ -288,8 +288,10 @@
       (funcall thunk)))
 
 (defun %mcp-resolve-attached-studio (&optional (server *current-mcp-server*) machine)
-  "Return *ACTIVE-GBC-STUDIO* when bound and attached to MACHINE (or SERVER's machine)."
-  (when (and (boundp '*active-gbc-studio*) *active-gbc-studio* (fboundp 'studio-machine))
+  "Return *ACTIVE-GBC-STUDIO* when bound and attached to MACHINE (or SERVER's machine).
+Always returns NIL for :HEADLESS servers."
+  (when (and (not (and server (eq (mcp-server-transport server) :headless)))
+             (boundp '*active-gbc-studio*) *active-gbc-studio* (fboundp 'studio-machine))
     (let* ((st *active-gbc-studio*)
            (sm (funcall 'studio-machine st))
            (m (or machine (and server (mcp-server-machine server)))))
@@ -321,7 +323,7 @@
   "MCP tools that never mutate emulator state and need no Studio UI refresh.")
 
 (defparameter *%mcp-cooperative-tools*
-  '("gbc_step" "gbc_run_until" "chroma_run_scenario" "chroma_profile_procs")
+  '("gbc_step" "gbc_tap" "gbc_run_until" "chroma_run_scenario" "chroma_profile_procs")
   "Long-running MCP tools that execute cooperatively across bounded main-loop slices when live.")
 
 (defun %mcp-sync-attached-studio (server machine &optional tool-name)
@@ -642,7 +644,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
   t)
 
 (defun gbc-mcp-tool-definitions ()
-  "Return the vector of all built-in (16) plus registered extension MCP tool descriptors."
+  "Return the vector of all built-in (24) plus registered extension MCP tool descriptors."
   (let ((base
           (list
            (%jobj "name" "gbc_status"
@@ -676,6 +678,25 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                 "buttons" (%jobj "description" "Optional array of button names or 0..255 bitmask held during the step.")
                                 "record_rewind" (%jobj "type" "boolean" "default" :false
                                                        "description" "When true (frame mode), snapshot state into the rewind ring before stepping."))))
+   (%jobj "name" "gbc_tap"
+          "description" "Tap Game Boy joypad buttons (hold N frames then release M frames), either as a single tap or a multi-step input sequence in one call. Executes cooperatively in live Studio."
+          "inputSchema" (%schema-obj
+                         (%jobj "buttons" (%jobj "description" "Single tap button names array (e.g. [\"a\"]) or 0..255 bitmask. Mutually exclusive with 'sequence'.")
+                                "hold_frames" (%jobj "type" "integer" "minimum" 1 "default" 4
+                                                     "description" "Frames to hold buttons (default 4). Also acts as default for sequence entries that omit hold_frames.")
+                                "release_frames" (%jobj "type" "integer" "minimum" 0 "default" 6
+                                                        "description" "Frames to release buttons after holding (default 6). Also acts as default for sequence entries that omit release_frames.")
+                                "sequence" (%jobj "type" "array"
+                                                  "description" "Multi-step tap sequence: array of {buttons, hold_frames?, release_frames?} objects."
+                                                  "items" (%schema-obj
+                                                           (%jobj "buttons" (%jobj "description" "Button names array or 0..255 bitmask for this step.")
+                                                                  "hold_frames" (%jobj "type" "integer" "minimum" 1
+                                                                                       "description" "Optional frames to hold for this step.")
+                                                                  "release_frames" (%jobj "type" "integer" "minimum" 0
+                                                                                          "description" "Optional frames to release after this step."))
+                                                           :required '("buttons")))
+                                "record_rewind" (%jobj "type" "boolean" "default" :false
+                                                       "description" "When true, snapshot state into the rewind ring before executing the tap sequence."))))
    (%jobj "name" "gbc_set_input"
           "description" "Set the 8-bit Game Boy joypad state using an array of button names (a,b,start,select,up,down,left,right) or an integer mask."
           "inputSchema" (%schema-obj
@@ -820,12 +841,12 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                 "w" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 20 "description" "Width in tiles.")
                                 "h" (%jobj "type" "integer" "minimum" 1 "maximum" 32 "default" 18 "description" "Height in tiles."))))
     (%jobj "name" "gbc_studio_ui"
-           "description" "Inspect or control the live attached CHROMA Studio window UI: switch deck (lab|make|hack), tab, view mode (debug|play|blinkenlights), or running state (pause/resume)."
+           "description" "Inspect or control the live attached CHROMA Studio window UI: switch deck (lab|make|hack), tab, view mode (debug|play|blinkenlights), running state (pause/resume), or attach/reconnect to a live Studio socket in --mode auto."
            "inputSchema" (%schema-obj
                           (%jobj "action" (%jobj "type" "string"
-                                                 "enum" (%jarr "status" "select_deck" "select_tab" "view_mode" "set_running")
+                                                 "enum" (%jarr "status" "select_deck" "select_tab" "view_mode" "set_running" "attach" "reconnect")
                                                  "default" "status"
-                                                 "description" "Studio UI action to perform.")
+                                                 "description" "Studio UI action to perform (use attach or reconnect in --mode auto to switch from headless to a live Studio socket even when a headless ROM is loaded).")
                                  "deck" (%jobj "type" "string"
                                                "enum" (%jarr "lab" "make" "hack")
                                                "description" "Target deck for select_deck (or optional deck qualifier for select_tab).")
@@ -1026,6 +1047,138 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                "pc" (cpu-pc cpu)
                "pc_hex" (format nil "$~4,'0X" (cpu-pc cpu))
                "ly" (cpu-ly cpu))))))
+
+(defun %tool-gbc-tap (m args)
+  "Execute one button tap or a multi-step tap sequence (hold + release frames per step)
+cooperatively across bounded main-loop slices."
+  (let* ((default-hold (if (and (%arg-present-p args "hold_frames")
+                                (not (null (gethash "hold_frames" args))))
+                           (gethash "hold_frames" args)
+                           4))
+         (default-release (if (and (%arg-present-p args "release_frames")
+                                   (not (null (gethash "release_frames" args))))
+                              (gethash "release_frames" args)
+                              6))
+         (has-buttons (and (%arg-present-p args "buttons")
+                           (not (null (gethash "buttons" args)))))
+         (has-sequence (and (%arg-present-p args "sequence")
+                            (not (null (gethash "sequence" args)))))
+         (record-rewind (%json-truthy-p (%arg args "record_rewind"))))
+    (unless (and (integerp default-hold) (<= 1 default-hold *gbc-mcp-max-frame-steps*))
+      (%invalid-params "hold_frames must be an integer in 1..~D" *gbc-mcp-max-frame-steps*))
+    (unless (and (integerp default-release) (<= 0 default-release *gbc-mcp-max-frame-steps*))
+      (%invalid-params "release_frames must be an integer in 0..~D" *gbc-mcp-max-frame-steps*))
+    (when (and has-buttons has-sequence)
+      (%invalid-params "gbc_tap accepts either 'buttons' or 'sequence', not both"))
+    (unless (or has-buttons has-sequence)
+      (%invalid-params "gbc_tap requires either 'buttons' or a non-empty 'sequence' array"))
+    (let ((steps nil)
+          (total-frames 0))
+      (if has-buttons
+          (let ((mask (%parse-gbc-buttons (gethash "buttons" args))))
+            (setf steps (list (list mask default-hold default-release))
+                  total-frames (+ default-hold default-release)))
+          (let ((seq (gethash "sequence" args)))
+            (unless (and (vectorp seq) (not (stringp seq)) (plusp (length seq)))
+              (%invalid-params "sequence must be a non-empty array of tap objects"))
+            (loop for idx from 0 below (length seq)
+                  for item = (aref seq idx)
+                  do (unless (hash-table-p item)
+                       (%invalid-params "sequence[~D] must be an object with 'buttons'" idx))
+                     (unless (and (%arg-present-p item "buttons")
+                                  (not (null (gethash "buttons" item))))
+                       (%invalid-params "sequence[~D] requires 'buttons'" idx))
+                     (let* ((mask (%parse-gbc-buttons (gethash "buttons" item)))
+                            (h (if (and (%arg-present-p item "hold_frames")
+                                        (not (null (gethash "hold_frames" item))))
+                                   (gethash "hold_frames" item)
+                                   default-hold))
+                            (r (if (and (%arg-present-p item "release_frames")
+                                        (not (null (gethash "release_frames" item))))
+                                   (gethash "release_frames" item)
+                                   default-release)))
+                       (unless (and (integerp h) (<= 1 h *gbc-mcp-max-frame-steps*))
+                         (%invalid-params "sequence[~D].hold_frames must be an integer in 1..~D"
+                                          idx *gbc-mcp-max-frame-steps*))
+                       (unless (and (integerp r) (<= 0 r *gbc-mcp-max-frame-steps*))
+                         (%invalid-params "sequence[~D].release_frames must be an integer in 0..~D"
+                                          idx *gbc-mcp-max-frame-steps*))
+                       (incf total-frames (+ h r))
+                       (push (list mask h r) steps)))
+            (setf steps (nreverse steps))))
+      (when (> total-frames *gbc-mcp-max-frame-steps*)
+        (%invalid-params "Total tap sequence frames (~D) exceeds maximum (~D)"
+                         total-frames *gbc-mcp-max-frame-steps*))
+      ;; Build flat list of mutable phase entries: (mask remaining-frames finishes-tap-p)
+      (let ((phases nil))
+        (dolist (st steps)
+          (destructuring-bind (mask h r) st
+            (push (list mask h (zerop r)) phases)
+            (when (plusp r)
+              (push (list 0 r t) phases))))
+        (setf phases (nreverse phases))
+        (let* ((start-info (%mcp-call-in-slice
+                            (lambda ()
+                              (cons (gbc-key-mask m)
+                                    (cpu-frame-count (gbc-snapshot-cpu m))))))
+               (prev-mask (car start-info))
+               (start-fc (cdr start-info))
+               (rb (%resolve-server-rewind-buffer))
+               (slice-lim (if *mcp-slice-runner* *gbc-mcp-live-frame-slice* *gbc-mcp-max-frame-steps*))
+               (last-ev (make-gbc-stop-event :reason :frame))
+               (taps-completed 0)
+               (stopped-early nil)
+               (rewind-pushed-p nil))
+          (unwind-protect
+               (loop while (and phases (not stopped-early)) do
+                 ;; Collect up to slice-lim frames of work for one bounded main-loop turn.
+                 (let ((budget slice-lim)
+                       (batch nil))
+                   (loop while (and phases (plusp budget)) do
+                     (let* ((ph (first phases))
+                            (mask (first ph))
+                            (rem (second ph))
+                            (finishes-p (third ph))
+                            (take (min rem budget))
+                            (done-phase-p (= take rem)))
+                       (push (list mask take (and done-phase-p finishes-p)) batch)
+                       (decf budget take)
+                       (if done-phase-p
+                           (pop phases)
+                           (setf (second ph) (- rem take)))))
+                   (setf batch (nreverse batch))
+                   (%mcp-call-in-slice
+                    (lambda ()
+                      (when (and record-rewind rb (fboundp 'gbc-rewind-push))
+                        (ignore-errors
+                          (funcall 'gbc-rewind-push rb m :force (not rewind-pushed-p)))
+                        (setf rewind-pushed-p t))
+                      (dolist (op batch)
+                        (destructuring-bind (mask chunk completes-tap-p) op
+                          (setf (gbc-key-mask m) mask)
+                          (setf last-ev (if (= chunk 1)
+                                            (gbc-step-frame m)
+                                            (gbc-step-frames m chunk)))
+                          (when (member (stop-reason last-ev)
+                                        '(:breakpoint :watchpoint-read :watchpoint-write :error))
+                            (setf stopped-early t)
+                            (return))
+                          (when completes-tap-p
+                            (incf taps-completed))))))))
+            (ignore-errors (%mcp-call-in-slice (lambda () (setf (gbc-key-mask m) prev-mask)))))
+          (let* ((cpu (%mcp-call-in-slice (lambda () (gbc-snapshot-cpu m))))
+                 (frames-run (max 0 (- (cpu-frame-count cpu) start-fc))))
+            (%jobj "taps_requested" (length steps)
+                   "taps_completed" taps-completed
+                   "frames_requested" total-frames
+                   "frames_run" frames-run
+                   "stopped_early" (%jbool stopped-early)
+                   "stop_event" (%stop-event->json last-ev)
+                   "frame_count" (cpu-frame-count cpu)
+                   "total_cycles" (cpu-total-cycles cpu)
+                   "pc" (cpu-pc cpu)
+                   "pc_hex" (format nil "$~4,'0X" (cpu-pc cpu))
+                   "ly" (cpu-ly cpu))))))))
 
 (defun %tool-gbc-set-input (m args)
   (unless (%arg-present-p args "buttons")
@@ -1793,13 +1946,17 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
 (defun %tool-gbc-studio-ui (m args)
   (let* ((action (string-downcase (or (%arg args "action") "status")))
          (st (%mcp-resolve-attached-studio *current-mcp-server* m)))
-    (unless (member action '("status" "select_deck" "select_tab" "view_mode" "set_running") :test #'string=)
+    (unless (member action '("status" "select_deck" "select_tab" "view_mode" "set_running" "attach" "reconnect")
+                    :test #'string=)
       (%invalid-params "Unknown gbc_studio_ui action: ~S" action))
     (unless st
       (return-from %tool-gbc-studio-ui
         (%jobj "studio_attached" :false
+               "attached" :false
                "action" action
-               "message" "No live CHROMA Studio window is attached (running in headless mode).")))
+               "message" (if (member action '("attach" "reconnect") :test #'string=)
+                             "No live CHROMA Studio window is attached (running directly in headless mode; launch with --mode auto to attach when Studio enables MCP)."
+                             "No live CHROMA Studio window is attached (running in headless mode)."))))
     (cond
       ((string= action "select_deck")
        (let ((deck-str (%arg args "deck")))
@@ -1859,6 +2016,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                   (:hack (and (fboundp '%studio-active-hack-tab) (funcall '%studio-active-hack-tab st)))
                   (otherwise (and (fboundp 'studio-active-tab) (funcall 'studio-active-tab st))))))
       (%jobj "studio_attached" t
+             "attached" t
              "action" action
              "view_mode" (and (fboundp 'studio-view-mode)
                               (string-downcase (symbol-name (funcall 'studio-view-mode st))))
@@ -1873,6 +2031,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
     ("gbc_load_rom"      . %tool-gbc-load-rom)
     ("gbc_reload_rom"    . %tool-gbc-reload-rom)
     ("gbc_step"          . %tool-gbc-step)
+    ("gbc_tap"           . %tool-gbc-tap)
     ("gbc_set_input"     . %tool-gbc-set-input)
     ("gbc_read_memory"   . %tool-gbc-read-memory)
     ("gbc_write_memory"  . %tool-gbc-write-memory)

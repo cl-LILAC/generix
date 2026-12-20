@@ -123,15 +123,15 @@
                (and (equal (jget pong "id") 2)
                     (hash-table-p (jget pong "result")))))
 
-           ;; 2. tools/list (all 44 tools)
+           ;; 2. tools/list (all 45 tools)
            (let* ((res (mcp-rpc proc 3 "tools/list"))
                   (tools (jget res "result" "tools"))
                   (names (when (vectorp tools)
                            (loop for tl across tools collect (jget tl "name")))))
-             (run-check "headless tools/list exposes all 44 GBC + CDL + Power + CHROMA + HACK + Provenance + Wave 8/8.5 tools"
-               (and (= (length names) 44)
+             (run-check "headless tools/list exposes all 45 GBC + CDL + Power + CHROMA + HACK + Provenance + Wave 8/8.5 tools"
+               (and (= (length names) 45)
                     (every (lambda (n) (member n names :test #'string=))
-                           '("gbc_status" "gbc_screenshot" "gbc_run_until" "gbc_rewind"
+                           '("gbc_status" "gbc_tap" "gbc_screenshot" "gbc_run_until" "gbc_rewind"
                              "gbc_apu_status" "gbc_capture_audio" "gbc_cdl_control"
                              "gbc_tilemap" "gbc_studio_ui" "gbc_cdl_export_chroma" "gbc_lockstep_diff"
                              "gbc_ram_search" "gbc_ppu_layers"
@@ -275,9 +275,39 @@
                     (stringp (jget ex "source"))
                     (not (null (search "defchroma-program" (jget ex "source")))))))
 
-           ;; 11. chroma_import_uge on real Thor Tracker main.uge when present
+           ;; 11. gbc_tap single-tap and multi-step sequence over stdio MCP
+           (let* ((tap1-resp (mcp-tool proc 31 "gbc_tap"
+                                       (gbc::%jobj "buttons" #("a")
+                                                   "hold_frames" 3
+                                                   "release_frames" 4)))
+                  (tap1 (tool-json tap1-resp))
+                  (tap2-resp (mcp-tool proc 32 "gbc_tap"
+                                       (gbc::%jobj "sequence"
+                                                   (vector
+                                                    (gbc::%jobj "buttons" #("down"))
+                                                    (gbc::%jobj "buttons" #("a")
+                                                                "hold_frames" 2
+                                                                "release_frames" 5)))))
+                  (tap2 (tool-json tap2-resp))
+                  (st-after (tool-json (mcp-tool proc 33 "gbc_status")))
+                  (bad-tap (mcp-tool proc 34 "gbc_tap" (gbc::%jobj))))
+             (run-check "gbc_tap executes single tap and multi-step sequence cleanly over stdio MCP"
+               (and (eq (jget tap1-resp "result" "isError") :false)
+                    (= (or (jget tap1 "taps_requested") 0) 1)
+                    (= (or (jget tap1 "taps_completed") 0) 1)
+                    (= (or (jget tap1 "frames_requested") 0) 7)
+                    (= (or (jget tap1 "frames_run") 0) 7)
+                    (eq (jget tap2-resp "result" "isError") :false)
+                    (= (or (jget tap2 "taps_requested") 0) 2)
+                    (= (or (jget tap2 "taps_completed") 0) 2)
+                    (= (or (jget tap2 "frames_requested") 0) 17)
+                    (= (or (jget tap2 "frames_run") 0) 17)
+                    (= (or (jget st-after "key_mask") -1) 0)
+                    (eql (jget bad-tap "error" "code") -32602))))
+
+           ;; 12. chroma_import_uge on real Thor Tracker main.uge when present
            (if (probe-file *real-uge-path*)
-               (let ((ug (tool-json (mcp-tool proc 31 "chroma_import_uge"
+               (let ((ug (tool-json (mcp-tool proc 35 "chroma_import_uge"
                                               (gbc::%jobj "path" *real-uge-path*)))))
                  (run-check "chroma_import_uge parses real Thor Tracker main.uge over stdio MCP"
                    (and (= (or (jget ug "file_bytes") 0) 133846)
@@ -325,7 +355,94 @@
       (ignore-errors (gbc:stop-gbc-mcp-server srv))
       (ignore-errors (gbc:gbc-close machine)))))
 
+(defun test-auto-mode-lazy-attach (tmp-dir)
+  ;; Case 1: --mode auto starts before socket exists -> idle headless -> live socket appears -> auto-attaches.
+  (let* ((sock-path (namestring (merge-pathnames "auto-lazy-attach.sock" tmp-dir)))
+         (machine (gbc:make-mock-gbc-machine))
+         (srv nil)
+         (proc nil))
+    (gbc:gbc-write-u8 machine #xC210 #x5A)
+    (unwind-protect
+         (progn
+           (setf proc (sb-ext:run-program *launcher-path*
+                                          (list "--mode" "auto" "--socket" sock-path)
+                                          :input :stream
+                                          :output :stream
+                                          :error *error-output*
+                                          :wait nil
+                                          :search t))
+           (let* ((init (mcp-rpc proc 1 "initialize"
+                                 (gbc::%jobj "protocolVersion" "2025-06-18")))
+                  (_ (mcp-send proc (gbc::%jobj "jsonrpc" "2.0" "method" "notifications/initialized")))
+                  (st-before (tool-json (mcp-tool proc 2 "gbc_status"))))
+             (declare (ignore _))
+             (run-check "--mode auto starts in headless fallback when live socket does not exist yet"
+               (and (equal (jget init "id") 1)
+                    (string= (or (jget st-before "mcp_transport") "") "headless")
+                    (null (jget st-before "rom_path")))))
+           ;; Now live Studio enables MCP on sock-path!
+           (setf srv (gbc:start-gbc-mcp-server :machine machine :socket-path sock-path))
+           (let* ((st-after (tool-json (mcp-tool proc 3 "gbc_status")))
+                  (rd-live (tool-json (mcp-tool proc 4 "gbc_read_memory"
+                                                (gbc::%jobj "region" "bus" "address" #xC210 "length" 1)))))
+             (run-check "--mode auto lazily attaches to live socket when headless has no ROM loaded"
+               (and (string= (or (jget st-after "mcp_transport") "") "live-socket")
+                    (= (or (jget rd-live "bytes" 0) -1) #x5A)))))
+      (when proc
+        (ignore-errors (close (sb-ext:process-input proc)))
+        (ignore-errors (sb-ext:process-wait proc))
+        (run-check "--mode auto lazy-attach subprocess exits cleanly with code 0 on EOF"
+          (eql (sb-ext:process-exit-code proc) 0))
+        (ignore-errors (sb-ext:process-close proc)))
+      (when srv (ignore-errors (gbc:stop-gbc-mcp-server srv)))
+      (ignore-errors (gbc:gbc-close machine))))
+
+  ;; Case 2: --mode auto does NOT silently clobber an active headless ROM,
+  ;; unless the caller explicitly invokes gbc_studio_ui(action="attach").
+  (let* ((sock-path (namestring (merge-pathnames "auto-protect-rom.sock" tmp-dir)))
+         (machine (gbc:make-mock-gbc-machine))
+         (srv nil)
+         (proc nil))
+    (gbc:gbc-write-u8 machine #xC220 #x7E)
+    (unwind-protect
+         (progn
+           (setf proc (sb-ext:run-program *launcher-path*
+                                          (list "--mode" "auto" "--socket" sock-path)
+                                          :input :stream
+                                          :output :stream
+                                          :error *error-output*
+                                          :wait nil
+                                          :search t))
+           (mcp-rpc proc 10 "initialize" (gbc::%jobj "protocolVersion" "2025-06-18"))
+           (mcp-send proc (gbc::%jobj "jsonrpc" "2.0" "method" "notifications/initialized"))
+           (let ((cr (mcp-tool proc 11 "chroma_compile" (gbc::%jobj "program" "chroma-demo"))))
+             (run-check "headless compiles chroma-demo before live socket appears"
+               (eq (jget cr "result" "isError") :false)))
+           ;; Live socket appears now while headless has an active ROM!
+           (setf srv (gbc:start-gbc-mcp-server :machine machine :socket-path sock-path))
+           (let ((st-still-hl (tool-json (mcp-tool proc 12 "gbc_status"))))
+             (run-check "--mode auto preserves active headless ROM instead of silently switching to live socket"
+               (and (string= (or (jget st-still-hl "mcp_transport") "") "headless")
+                    (stringp (jget st-still-hl "active_chroma_program")))))
+           ;; Explicit attach overrides active headless session cleanly.
+           (let* ((att (tool-json (mcp-tool proc 13 "gbc_studio_ui" (gbc::%jobj "action" "attach"))))
+                  (rd-live (tool-json (mcp-tool proc 14 "gbc_read_memory"
+                                                (gbc::%jobj "region" "bus" "address" #xC220 "length" 1)))))
+             (run-check "gbc_studio_ui(action='attach') explicitly switches active headless session to live socket"
+               (and (eq (jget att "attached") t)
+                    (string= (or (jget att "previous_transport") "") "headless")
+                    (= (or (jget rd-live "bytes" 0) -1) #x7E)))))
+      (when proc
+        (ignore-errors (close (sb-ext:process-input proc)))
+        (ignore-errors (sb-ext:process-wait proc))
+        (run-check "--mode auto explicit-attach subprocess exits cleanly with code 0 on EOF"
+          (eql (sb-ext:process-exit-code proc) 0))
+        (ignore-errors (sb-ext:process-close proc)))
+      (when srv (ignore-errors (gbc:stop-gbc-mcp-server srv)))
+      (ignore-errors (gbc:gbc-close machine)))))
+
 (with-checks ("gbc-mcp-stdio")
   (with-temp-dir (tmp-dir "gbc-mcp-stdio-" :in "build/")
     (test-headless-stdio-mode tmp-dir)
-    (test-live-attach-mode tmp-dir)))
+    (test-live-attach-mode tmp-dir)
+    (test-auto-mode-lazy-attach tmp-dir)))

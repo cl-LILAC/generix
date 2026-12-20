@@ -19,7 +19,9 @@ The [toolbar](../apps/gbc-studio/studio-ui.lisp) starts one listener per Lisp im
 | --- | --- | --- |
 | `--mode attach` | Bridge to the listener. Startup ROM and backend arguments won't change its machine. | Exit with an error. |
 | `--mode headless` | Start an independent emulator. | Start an independent emulator. |
-| `--mode auto` (default) | Attach unless you specified `--rom`, `--sym`, `--model` or `--backend`. Any of these requests a separate emulator. | Start an independent emulator. |
+| `--mode auto` (default) | Attach unless you specified `--rom`, `--sym`, `--model` or `--backend`. Any of these requests a separate emulator. | Start an independent headless emulator and lazily attach to the live socket on later calls if headless has no ROM loaded yet (`rom_path` is `null`, `active_chroma_program` is `null`, `rom_crc32` is `0`). |
+
+In `--mode auto`, an active headless debug session is never silently clobbered when Studio enables MCP later: once a ROM or CHROMA program is loaded in headless, calls keep routing to headless until you explicitly switch with `gbc_studio_ui` (`{"action": "attach"}` or `{"action": "reconnect"}`). If a live Studio socket closes while `--mode auto` is connected, any in-flight request IDs receive JSON-RPC `-32000` errors and subsequent calls reconnect automatically once Studio returns (or fall back cleanly to headless).
 
 Both ends default to `$XDG_RUNTIME_DIR/generix/gbc-mcp.sock` and fall back to `/tmp/generix-gbc-mcp.sock`. For two logins choose a private directory per desktop. Set `generix.gbc-studio:*gbc-mcp-socket-path*` in each desktop before enabling MCP. Pass that same absolute path to the client with `--socket`. The `GENERIX_GBC_MCP_SOCKET` environment variable sets the launcher's default only. Don't unlink a live socket.
 
@@ -59,6 +61,7 @@ args = ["--mode", "attach"]
 Ask for `tools/list` on this connection. The running image supplies the schemas, including any tools registered when CHROMA loaded. `resources/list` includes emulator snapshots such as `gbc://state/cpu`. `prompts/list` offers workflows such as `triage_gbc_crash`. Use `resources/read` and `prompts/get` to retrieve them.
 
 - For a stopped game, start with `gbc_status`, `gbc_disassemble` and `gbc_read_memory`. For a visual check, `gbc_screenshot` can return an inline PNG.
+- To drive menus and gameplay without alternating `gbc_step(buttons=...)` calls, use `gbc_tap` for a single hold+release tap (`buttons`, `hold_frames`, `release_frames`) or a multi-step `sequence` (`[{"buttons": ["down"]}, {"buttons": ["a"], "release_frames": 15}]`); in live Studio it executes cooperatively in bounded main-loop slices.
 - To investigate a bad frame, compare `gbc_oam`, `gbc_tilemap` and `gbc_palettes`. For sound, `gbc_apu_status` describes the channels and `gbc_capture_audio` can export a WAV.
 - For a CHROMA build, read `chroma_inspect_program` and `chroma_disassemble_proc` before trying `chroma_hot_patch`. The [field guide](chroma-guide.md) covers the editor and compiler.
 - For a worked example, [Can one button press score twice?](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/CHROMA.md#chapter-studio-automation) follows input from a client into the game's own memory. It explains how the button can be up while the game's last sample still says down.

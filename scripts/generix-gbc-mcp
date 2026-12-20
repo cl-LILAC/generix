@@ -5,26 +5,46 @@ Modes:
   --mode auto (default):
       Attaches to a live CHROMA Studio Unix socket ($XDG_RUNTIME_DIR/generix/gbc-mcp.sock)
       when available and no explicit --rom/--backend/--model override is requested.
-      Otherwise seamlessly launches the standalone headless SBCL MCP server over stdio
-      (using build/generix-gbc-mcp.core for fast startup when built, else sbcl --load).
+      Otherwise launches the standalone headless SBCL MCP server over stdio
+      (using build/generix-gbc-mcp.core for fast startup when built, else sbcl --load),
+      and lazily attaches to live CHROMA Studio when the socket appears later:
+        - Automatic lazy attach runs before incoming requests when headless has no ROM
+          or CHROMA program loaded yet (rom_path is null, active_chroma_program is null,
+          rom_crc32 is 0), so an active headless debug session is never silently clobbered.
+        - Explicit gbc_studio_ui(action="attach"|"reconnect") switches from headless to
+          live Studio even when headless has an active ROM loaded (or reconnects live).
+        - If live Studio disconnects mid-session, in-flight request IDs receive clean
+          JSON-RPC -32000 errors and subsequent calls reconnect to live Studio when it
+          returns or fall back cleanly to headless.
   --mode attach:
-      Requires a running live CHROMA Studio MCP Unix socket.
+      Requires a running live CHROMA Studio MCP Unix socket. Exits 1 on disconnect.
   --mode headless:
       Always launches a standalone headless libsameboy + CHROMA MCP server over stdio
       (zero Wayland/GUI dependencies; ideal for Claude Code, Codex, Antigravity, CI).
 """
 
 import argparse
+from collections import deque
 import json
 import os
 import selectors
 import signal
 import socket
+import subprocess
 import sys
 import time
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_INIT_PARAMS = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "generix-gbc-mcp-auto", "version": "0.3.0"},
+}
+LAZY_ATTACH_METHODS = frozenset(
+    ("tools/call", "resources/read", "resources/list", "tools/list", "prompts/list", "prompts/get")
+)
+HEADLESS_ROM_LOADER_TOOLS = frozenset(("gbc_load_rom", "chroma_compile", "gbc_load_state"))
 
 
 def default_socket_path() -> str:
@@ -45,7 +65,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--mode",
         choices=("auto", "attach", "headless"),
         default=os.environ.get("GENERIX_GBC_MCP_MODE", "auto"),
-        help="Transport mode: auto (live-attach or headless fallback), attach, or headless.",
+        help="Transport mode: auto (live-attach or headless fallback with lazy live attach), attach, or headless.",
     )
     parser.add_argument(
         "--socket",
@@ -94,15 +114,63 @@ def try_connect_unix_socket(path: str) -> socket.socket | None:
         return None
 
 
-def _extract_jsonrpc_id(raw_line: bytes) -> tuple[bool, object]:
-    """Return (has_id, id_value) for a JSON-RPC request/response line."""
+def _parse_json_line(raw_line: bytes) -> dict | None:
     try:
         obj = json.loads(raw_line.decode("utf-8", errors="replace"))
     except Exception:
-        return (False, None)
-    if isinstance(obj, dict) and "id" in obj:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _extract_jsonrpc_id(raw_line: bytes) -> tuple[bool, object]:
+    """Return (has_id, id_value) for a JSON-RPC request/response line."""
+    obj = _parse_json_line(raw_line)
+    if obj is not None and "id" in obj:
         return (True, obj["id"])
     return (False, None)
+
+
+def _extract_tool_payload(resp: dict) -> dict | None:
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return None
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    content = result.get("content")
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
+            try:
+                parsed = json.loads(first["text"])
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return None
+    return None
+
+
+def _make_jsonrpc_error(req_id: object, code: int, message: str) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    }
+
+
+def _make_tool_result(req_id: object, payload: dict, is_error: bool = False) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload,
+            "isError": is_error,
+        },
+    }
 
 
 def _send_all_blocking(sock: socket.socket, data: bytes) -> None:
@@ -124,9 +192,103 @@ def _send_all_blocking(sock: socket.socket, data: bytes) -> None:
                 sel.close()
 
 
+def _read_internal_reply(
+    fd: int,
+    buf: bytearray,
+    expected_id: object,
+    timeout: float,
+    is_socket: bool = False,
+    sock: socket.socket | None = None,
+) -> dict | None:
+    """Synchronously read newline-delimited JSON-RPC responses until expected_id arrives."""
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    sel.register(sock if is_socket and sock is not None else fd, selectors.EVENT_READ)
+    try:
+        while True:
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                parsed = _parse_json_line(raw)
+                if parsed is not None and parsed.get("id") == expected_id:
+                    return parsed
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            events = sel.select(timeout=min(0.2, rem))
+            if not events:
+                continue
+            try:
+                if is_socket and sock is not None:
+                    chunk = sock.recv(65536)
+                else:
+                    chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+    finally:
+        sel.close()
+
+
+def build_headless_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str], bool]:
+    """Return (cmd, env, uses_core) for launching the standalone headless SBCL MCP server."""
+    env = os.environ.copy()
+    env.setdefault("GENERIX_ROOT", REPO_ROOT)
+    # Ensure build/libgenerix_gbc.so and bootroms resolve regardless of caller cwd
+    so_path = os.path.join(REPO_ROOT, "build", "libgenerix_gbc.so")
+    if os.path.exists(so_path):
+        env.setdefault("GENERIX_GBC_LIBRARY", so_path)
+    boot_dir = os.path.join(REPO_ROOT, "build", "bootroms")
+    if os.path.isdir(boot_dir):
+        env.setdefault("GENERIX_GBC_BOOT_ROM_DIR", boot_dir)
+    gp_path = os.path.join(REPO_ROOT, "build", "libgenerix_gamepad.so")
+    if os.path.exists(gp_path):
+        env.setdefault("GENERIX_GBC_GAMEPAD_LIBRARY", gp_path)
+
+    cli_tail: list[str] = []
+    if args.rom:
+        cli_tail.extend(["--rom", args.rom])
+    if args.sym:
+        cli_tail.extend(["--sym", args.sym])
+    if args.model:
+        cli_tail.extend(["--model", args.model])
+    if args.backend:
+        cli_tail.extend(["--backend", args.backend])
+    if args.no_chroma:
+        cli_tail.append("--no-chroma")
+
+    use_core = bool(
+        args.core
+        and (not args.no_chroma)
+        and os.path.isfile(args.core)
+        and os.access(args.core, os.X_OK)
+    )
+    if use_core:
+        cmd = [args.core] + cli_tail
+    else:
+        launcher = os.path.join(REPO_ROOT, "scripts", "run-gbc-mcp-stdio.lisp")
+        cmd = [
+            "sbcl",
+            "--noinform",
+            "--disable-debugger",
+            "--non-interactive",
+            "--load",
+            launcher,
+            "--",
+        ] + cli_tail
+    return (cmd, env, use_core)
+
+
 def bridge_socket_stdio(sock: socket.socket) -> int:
     """Bidirectional newline-delimited JSON-RPC bridge between stdin/stdout and a live
-    CHROMA Studio Unix socket.
+    CHROMA Studio Unix socket (used by --mode attach).
 
     Uses a single non-blocking selector loop so unexpected socket closure immediately
     emits JSON-RPC -32000 error responses for all in-flight request IDs and exits 1
@@ -155,14 +317,7 @@ def bridge_socket_stdio(sock: socket.socket) -> int:
     def flush_in_flight_errors(reason: str) -> None:
         while in_flight:
             req_id = in_flight.pop(0)
-            err_obj = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32000,
-                    "message": reason,
-                },
-            }
+            err_obj = _make_jsonrpc_error(req_id, -32000, reason)
             stdout.write((json.dumps(err_obj) + "\n").encode("utf-8"))
         stdout.flush()
 
@@ -275,54 +430,698 @@ def bridge_socket_stdio(sock: socket.socket) -> int:
     return 0
 
 
+class AutoModeRouter:
+    """Persistent stdio JSON-RPC 2.0 router for --mode auto.
+
+    Manages transparent live CHROMA Studio attachment and headless fallback:
+      - Connects immediately to the live Unix socket if present at launch.
+      - Otherwise spawns the headless SBCL MCP server lazily on first request.
+      - Before dispatching incoming requests while on an idle headless child
+        (no ROM / CHROMA program loaded yet), probes the live Studio socket and
+        transparently attaches + initializes live Studio, shutting down the idle
+        headless child cleanly.
+      - Never silently clobbers an active headless ROM (rom_path != null,
+        active_chroma_program != null, or rom_crc32 != 0); callers can still
+        explicitly switch via gbc_studio_ui(action="attach"|"reconnect").
+      - On live Studio disconnect, emits JSON-RPC -32000 errors for all in-flight
+        request IDs, closes the dead socket cleanly, and reattaches when Studio
+        returns (or falls back to headless on subsequent requests).
+    """
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.socket_path = args.socket
+        self.stdout = sys.stdout.buffer
+        self.stdin_fd = sys.stdin.fileno()
+        self.sel = selectors.DefaultSelector()
+
+        self.backend = "none"  # "none" | "live" | "headless"
+        self.sock: socket.socket | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.backend_fd: int | None = None
+        self.backend_buf = bytearray()
+
+        self.stdin_buf = bytearray()
+        self.pending_lines: deque[bytes] = deque()
+        self.in_flight: list[object] = []
+        self.rom_loader_in_flight: set[object] = set()
+        self.headless_has_active_rom = False
+
+        self.cached_init_params: dict | None = None
+        self.client_initialized = False
+        self.internal_seq = 0
+        self.had_unrecovered_error = False
+
+        self.last_failed_sock_sig: tuple[int, int] | None = None
+        self.last_failed_sock_at = 0.0
+
+    def _next_internal_id(self) -> str:
+        self.internal_seq += 1
+        return f"__generix_auto_internal_{self.internal_seq}"
+
+    def _emit_obj(self, obj: dict) -> None:
+        self.stdout.write((json.dumps(obj) + "\n").encode("utf-8"))
+        self.stdout.flush()
+
+    def _flush_in_flight_errors(self, reason: str) -> None:
+        if self.in_flight:
+            self.had_unrecovered_error = True
+        while self.in_flight:
+            req_id = self.in_flight.pop(0)
+            self.rom_loader_in_flight.discard(req_id)
+            self._emit_obj(_make_jsonrpc_error(req_id, -32000, reason))
+
+    def _close_live(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sel.unregister(self.sock)
+            except Exception:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        if self.backend == "live":
+            self.backend = "none"
+            self.backend_fd = None
+            self.backend_buf.clear()
+
+    def _close_headless(self) -> None:
+        proc = self.proc
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    self.sel.unregister(proc.stdout.fileno())
+                except Exception:
+                    pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        self.proc = None
+        self.headless_has_active_rom = False
+        self.rom_loader_in_flight.clear()
+        if self.backend == "headless":
+            self.backend = "none"
+            self.backend_fd = None
+            self.backend_buf.clear()
+
+    def _close_active_backend(self) -> None:
+        if self.backend == "live":
+            self._close_live()
+        elif self.backend == "headless":
+            self._close_headless()
+
+    def _send_to_backend(self, data: bytes) -> bool:
+        if self.backend == "live" and self.sock is not None:
+            try:
+                _send_all_blocking(self.sock, data)
+                return True
+            except OSError:
+                return False
+        if self.backend == "headless" and self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+                return True
+            except OSError:
+                return False
+        return False
+
+    def _handshake_live_socket(self, sock: socket.socket, buf: bytearray, timeout: float = 5.0) -> bool:
+        init_id = self._next_internal_id()
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": self.cached_init_params or DEFAULT_INIT_PARAMS,
+        }
+        try:
+            _send_all_blocking(sock, (json.dumps(init_req) + "\n").encode("utf-8"))
+        except OSError:
+            return False
+        reply = _read_internal_reply(
+            sock.fileno(), buf, init_id, timeout=timeout, is_socket=True, sock=sock
+        )
+        if not isinstance(reply, dict) or "result" not in reply:
+            return False
+        notif = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        try:
+            _send_all_blocking(sock, (json.dumps(notif) + "\n").encode("utf-8"))
+        except OSError:
+            return False
+        return True
+
+    def _handshake_headless_proc(
+        self, proc: subprocess.Popen[bytes], buf: bytearray, timeout: float = 30.0
+    ) -> bool:
+        if proc.stdin is None or proc.stdout is None:
+            return False
+        init_id = self._next_internal_id()
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": self.cached_init_params or DEFAULT_INIT_PARAMS,
+        }
+        try:
+            proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            return False
+        reply = _read_internal_reply(proc.stdout.fileno(), buf, init_id, timeout=timeout, is_socket=False)
+        if not isinstance(reply, dict) or "result" not in reply:
+            return False
+        notif = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        try:
+            proc.stdin.write((json.dumps(notif) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            return False
+        return True
+
+    def _try_attach_live(self, need_handshake: bool, bypass_debounce: bool = False) -> bool:
+        if not self.socket_path:
+            return False
+        try:
+            st = os.stat(self.socket_path)
+            sig = (st.st_ino, st.st_mtime_ns)
+        except OSError:
+            self.last_failed_sock_sig = None
+            return False
+
+        if (
+            not bypass_debounce
+            and self.last_failed_sock_sig == sig
+            and (time.monotonic() - self.last_failed_sock_at) < 1.0
+        ):
+            return False
+
+        sock = try_connect_unix_socket(self.socket_path)
+        if sock is None:
+            self.last_failed_sock_sig = sig
+            self.last_failed_sock_at = time.monotonic()
+            return False
+
+        sock.setblocking(False)
+        buf = bytearray()
+        if need_handshake:
+            if not self._handshake_live_socket(sock, buf, timeout=5.0):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self.last_failed_sock_sig = sig
+                self.last_failed_sock_at = time.monotonic()
+                return False
+
+        self.last_failed_sock_sig = None
+        self._close_active_backend()
+        self.sock = sock
+        self.backend = "live"
+        self.backend_fd = sock.fileno()
+        self.backend_buf = buf
+        self.sel.register(sock, selectors.EVENT_READ, "backend")
+        return True
+
+    def _start_headless(self, need_handshake: bool) -> bool:
+        cmd, env, use_core = build_headless_command(self.args)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=sys.stderr,
+                cwd=REPO_ROOT,
+                env=env,
+            )
+        except OSError as exc:
+            sys.stderr.write(f"generix-gbc-mcp: failed to spawn headless MCP server: {exc}\n")
+            sys.stderr.flush()
+            return False
+
+        if proc.stdout is None or proc.stdin is None:
+            proc.kill()
+            return False
+
+        try:
+            os.set_blocking(proc.stdout.fileno(), False)
+        except OSError:
+            pass
+
+        buf = bytearray()
+        if need_handshake:
+            timeout = 15.0 if use_core else 45.0
+            if not self._handshake_headless_proc(proc, buf, timeout=timeout):
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return False
+
+        self._close_active_backend()
+        self.proc = proc
+        self.backend = "headless"
+        self.backend_fd = proc.stdout.fileno()
+        self.backend_buf = buf
+        self.headless_has_active_rom = False
+        self.rom_loader_in_flight.clear()
+        self.sel.register(proc.stdout.fileno(), selectors.EVENT_READ, "backend")
+        return True
+
+    def _probe_headless_is_idle(self) -> bool:
+        """Authoritatively check whether the headless child has no active ROM/CHROMA program."""
+        if self.backend != "headless" or self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            return True
+        if self.headless_has_active_rom:
+            return False
+        probe_id = self._next_internal_id()
+        req = {
+            "jsonrpc": "2.0",
+            "id": probe_id,
+            "method": "tools/call",
+            "params": {"name": "gbc_status", "arguments": {}},
+        }
+        try:
+            self.proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except OSError:
+            self._close_headless()
+            return True
+        reply = _read_internal_reply(
+            self.proc.stdout.fileno(), self.backend_buf, probe_id, timeout=5.0, is_socket=False
+        )
+        if reply is None:
+            self._close_headless()
+            return True
+        payload = _extract_tool_payload(reply)
+        if not isinstance(payload, dict):
+            return False
+        has_rom = bool(
+            payload.get("rom_path")
+            or payload.get("active_chroma_program")
+            or (payload.get("rom_crc32") or 0) != 0
+        )
+        if has_rom:
+            self.headless_has_active_rom = True
+            return False
+        return True
+
+    def _query_live_studio_ui_status(self) -> dict | None:
+        if self.backend != "live" or self.sock is None:
+            return None
+        probe_id = self._next_internal_id()
+        req = {
+            "jsonrpc": "2.0",
+            "id": probe_id,
+            "method": "tools/call",
+            "params": {"name": "gbc_studio_ui", "arguments": {"action": "status"}},
+        }
+        try:
+            _send_all_blocking(self.sock, (json.dumps(req) + "\n").encode("utf-8"))
+        except OSError:
+            return None
+        reply = _read_internal_reply(
+            self.sock.fileno(), self.backend_buf, probe_id, timeout=5.0, is_socket=True, sock=self.sock
+        )
+        if not isinstance(reply, dict):
+            return None
+        return _extract_tool_payload(reply)
+
+    def _extract_explicit_attach_action(self, parsed: dict | None) -> str | None:
+        if not isinstance(parsed, dict) or parsed.get("method") != "tools/call":
+            return None
+        params = parsed.get("params")
+        if not isinstance(params, dict) or params.get("name") != "gbc_studio_ui":
+            return None
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict):
+            return None
+        action = arguments.get("action")
+        if isinstance(action, str):
+            norm = action.strip().lower()
+            if norm in ("attach", "reconnect"):
+                return norm
+        return None
+
+    def _needs_drain_before_dispatch(self, raw_line: bytes) -> bool:
+        """Return True if raw_line may switch backends and must wait for in-flight replies."""
+        if not self.in_flight:
+            return False
+        parsed = _parse_json_line(raw_line)
+        if self._extract_explicit_attach_action(parsed) is not None:
+            return True
+        if (
+            self.backend == "headless"
+            and not self.headless_has_active_rom
+            and self.socket_path
+            and os.path.exists(self.socket_path)
+            and isinstance(parsed, dict)
+            and parsed.get("method") in LAZY_ATTACH_METHODS
+        ):
+            return True
+        return False
+
+    def _handle_explicit_attach_action(self, req_id: object, has_id: bool, action: str) -> None:
+        prev_transport = self.backend
+        if action == "attach" and self.backend == "live":
+            status_payload = self._query_live_studio_ui_status()
+            if status_payload is not None:
+                payload = dict(status_payload)
+                payload["action"] = action
+                payload["attached"] = True
+                payload["reconnected"] = False
+                payload["previous_transport"] = prev_transport
+                payload["socket_path"] = self.socket_path
+                payload["mcp_transport"] = "live-studio" if payload.get("studio_attached") else "live-socket"
+                if has_id:
+                    self._emit_obj(_make_tool_result(req_id, payload))
+                self.had_unrecovered_error = False
+                return
+            # Existing live socket died; close and try fresh attach below.
+            self._close_live()
+
+        if self._try_attach_live(need_handshake=True, bypass_debounce=True):
+            status_payload = self._query_live_studio_ui_status()
+            if status_payload is not None:
+                payload = dict(status_payload)
+                studio_att = bool(payload.get("studio_attached"))
+            else:
+                payload = {"studio_attached": False}
+                studio_att = False
+            payload["action"] = action
+            payload["attached"] = True
+            payload["reconnected"] = (action == "reconnect" or prev_transport == "live")
+            payload["previous_transport"] = prev_transport
+            payload["socket_path"] = self.socket_path
+            payload["mcp_transport"] = "live-studio" if studio_att else "live-socket"
+            if has_id:
+                self._emit_obj(_make_tool_result(req_id, payload))
+            self.had_unrecovered_error = False
+            return
+
+        # Attach/reconnect failed. If we had a live connection and caller asked to reconnect,
+        # verify whether the existing live socket is still healthy; if dead, clean it up.
+        if self.backend == "live":
+            if self._query_live_studio_ui_status() is None:
+                self._close_live()
+
+        cur_transport = (
+            "headless" if self.backend == "headless" else ("live" if self.backend == "live" else "disconnected")
+        )
+        payload = {
+            "studio_attached": False,
+            "attached": False,
+            "reconnected": False,
+            "action": action,
+            "previous_transport": prev_transport,
+            "mcp_transport": cur_transport,
+            "socket_path": self.socket_path,
+            "message": (
+                f"Live CHROMA Studio MCP socket not available at {self.socket_path}; "
+                f"remaining in {cur_transport} mode."
+            ),
+        }
+        if has_id:
+            self._emit_obj(_make_tool_result(req_id, payload))
+        self.had_unrecovered_error = False
+
+    def _dispatch_line(self, raw_line: bytes) -> None:
+        if not raw_line.strip():
+            return
+        if not raw_line.endswith(b"\n"):
+            raw_line += b"\n"
+
+        parsed = _parse_json_line(raw_line)
+        has_id = isinstance(parsed, dict) and ("id" in parsed)
+        req_id = parsed["id"] if has_id else None
+        method = parsed.get("method") if isinstance(parsed, dict) else None
+
+        if method == "initialize" and isinstance(parsed.get("params"), dict):
+            self.cached_init_params = parsed["params"]
+        elif method in ("notifications/initialized", "initialized"):
+            self.client_initialized = True
+            if self.backend == "none":
+                return
+
+        explicit_action = self._extract_explicit_attach_action(parsed)
+        if explicit_action is not None:
+            self._handle_explicit_attach_action(req_id, has_id, explicit_action)
+            return
+
+        # 1. If no backend is active yet (initial startup or after live disconnect),
+        #    prefer live Studio socket first, else launch headless fallback.
+        if self.backend == "none":
+            need_hs = method != "initialize"
+            if not self._try_attach_live(need_handshake=need_hs, bypass_debounce=True):
+                if not self._start_headless(need_handshake=need_hs):
+                    if has_id:
+                        self.had_unrecovered_error = True
+                        self._emit_obj(
+                            _make_jsonrpc_error(
+                                req_id,
+                                -32000,
+                                "Failed to connect to live CHROMA Studio or start headless MCP server.",
+                            )
+                        )
+                    return
+
+        # 2. Lazy live-studio attach while running on an idle headless child.
+        elif (
+            self.backend == "headless"
+            and not self.in_flight
+            and method in LAZY_ATTACH_METHODS
+            and self.socket_path
+            and os.path.exists(self.socket_path)
+            and self._probe_headless_is_idle()
+        ):
+            self._try_attach_live(need_handshake=True, bypass_debounce=False)
+            # If probe detected dead headless and live also failed, respawn headless.
+            if self.backend == "none":
+                if not self._start_headless(need_handshake=(method != "initialize")):
+                    if has_id:
+                        self.had_unrecovered_error = True
+                        self._emit_obj(
+                            _make_jsonrpc_error(
+                                req_id,
+                                -32000,
+                                "Headless MCP server exited and could not be restarted.",
+                            )
+                        )
+                    return
+
+        # Track ROM-loading tool calls on headless so we mark active ROM promptly.
+        is_headless_rom_loader = (
+            self.backend == "headless"
+            and has_id
+            and method == "tools/call"
+            and isinstance(parsed.get("params"), dict)
+            and parsed["params"].get("name") in HEADLESS_ROM_LOADER_TOOLS
+        )
+
+        if has_id:
+            self.in_flight.append(req_id)
+            if is_headless_rom_loader:
+                self.rom_loader_in_flight.add(req_id)
+
+        if not self._send_to_backend(raw_line):
+            was_live = self.backend == "live"
+            # If the backend had already closed while idle (only this unsent request was queued),
+            # recover deterministically just as if EOF had been read before stdin arrived.
+            only_this_req = (has_id and len(self.in_flight) == 1) or (not has_id and not self.in_flight)
+            self._close_active_backend()
+            if only_this_req:
+                need_hs = method != "initialize"
+                recovered = self._try_attach_live(need_handshake=need_hs, bypass_debounce=True)
+                if not recovered:
+                    recovered = self._start_headless(need_handshake=need_hs)
+                if recovered and self._send_to_backend(raw_line):
+                    if has_id and self.backend == "headless" and method == "tools/call":
+                        params = parsed.get("params") if isinstance(parsed, dict) else None
+                        if isinstance(params, dict) and params.get("name") in HEADLESS_ROM_LOADER_TOOLS:
+                            self.rom_loader_in_flight.add(req_id)
+                    return
+                self._close_active_backend()
+            reason = (
+                "Live CHROMA Studio MCP socket closed while sending request "
+                "(subsequent calls will reconnect when live Studio returns or fall back to headless)."
+                if was_live
+                else "Headless CHROMA Studio MCP child closed while sending request."
+            )
+            self._flush_in_flight_errors(reason)
+
+    def _drain_pending(self) -> None:
+        while self.pending_lines:
+            next_line = self.pending_lines[0]
+            if self._needs_drain_before_dispatch(next_line):
+                break
+            self.pending_lines.popleft()
+            self._dispatch_line(next_line)
+
+    def _handle_backend_line(self, raw_line: bytes) -> None:
+        parsed = _parse_json_line(raw_line)
+        if isinstance(parsed, dict) and "id" in parsed:
+            resp_id = parsed["id"]
+            try:
+                self.in_flight.remove(resp_id)
+            except ValueError:
+                pass
+            if resp_id in self.rom_loader_in_flight:
+                self.rom_loader_in_flight.discard(resp_id)
+                result = parsed.get("result")
+                if isinstance(result, dict) and result.get("isError") is not True:
+                    self.headless_has_active_rom = True
+            elif self.backend == "headless":
+                # Also notice ROM state from gbc_status responses if present.
+                payload = _extract_tool_payload(parsed)
+                if isinstance(payload, dict) and (
+                    payload.get("rom_path")
+                    or payload.get("active_chroma_program")
+                    or (payload.get("rom_crc32") or 0) != 0
+                ):
+                    self.headless_has_active_rom = True
+        self.stdout.write(raw_line)
+        self.stdout.flush()
+        self.had_unrecovered_error = False
+
+    def _handle_backend_disconnect(self) -> None:
+        was_live = self.backend == "live"
+        self._close_active_backend()
+        if self.in_flight:
+            reason = (
+                "Live CHROMA Studio MCP socket closed before replying "
+                "(studio closed or MCP disabled; subsequent calls will auto-reconnect "
+                "when live Studio returns or fall back to headless)."
+                if was_live
+                else "Headless CHROMA Studio MCP server exited before replying."
+            )
+            self._flush_in_flight_errors(reason)
+
+    def run(self) -> int:
+        try:
+            os.set_blocking(self.stdin_fd, False)
+        except OSError:
+            pass
+
+        self.sel.register(self.stdin_fd, selectors.EVENT_READ, "stdin")
+
+        # Attempt immediate live attachment at launch without spawning headless yet.
+        self._try_attach_live(need_handshake=False, bypass_debounce=True)
+
+        stdin_eof = False
+        drain_deadline: float | None = None
+
+        try:
+            while True:
+                self._drain_pending()
+
+                if stdin_eof and not self.pending_lines:
+                    if not self.in_flight:
+                        break
+                    if drain_deadline is None:
+                        drain_deadline = time.monotonic() + 30.0
+                    elif time.monotonic() >= drain_deadline:
+                        self._flush_in_flight_errors(
+                            "Timed out waiting for MCP backend reply during shutdown."
+                        )
+                        break
+
+                timeout = 0.2
+                if drain_deadline is not None:
+                    timeout = max(0.01, min(0.2, drain_deadline - time.monotonic()))
+                events = self.sel.select(timeout=timeout)
+                for key, _mask in events:
+                    tag = key.data
+                    if tag == "backend":
+                        try:
+                            if self.backend == "live" and self.sock is not None:
+                                chunk = self.sock.recv(65536)
+                            elif self.backend == "headless" and self.backend_fd is not None:
+                                chunk = os.read(self.backend_fd, 65536)
+                            else:
+                                chunk = b""
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+
+                        if not chunk:
+                            self._handle_backend_disconnect()
+                            continue
+
+                        self.backend_buf.extend(chunk)
+                        while True:
+                            nl = self.backend_buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            line = bytes(self.backend_buf[: nl + 1])
+                            del self.backend_buf[: nl + 1]
+                            self._handle_backend_line(line)
+                    elif tag == "stdin":
+                        try:
+                            chunk = os.read(self.stdin_fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+                        if not chunk:
+                            stdin_eof = True
+                            if self.stdin_buf.strip():
+                                self.pending_lines.append(bytes(self.stdin_buf))
+                                self.stdin_buf.clear()
+                            try:
+                                self.sel.unregister(self.stdin_fd)
+                            except Exception:
+                                pass
+                            continue
+                        self.stdin_buf.extend(chunk)
+                        while True:
+                            nl = self.stdin_buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            line = bytes(self.stdin_buf[: nl + 1])
+                            del self.stdin_buf[: nl + 1]
+                            if line.strip():
+                                self.pending_lines.append(line)
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+        finally:
+            self._close_active_backend()
+            self.sel.close()
+
+        return 1 if self.had_unrecovered_error else 0
+
+
 def exec_headless(args: argparse.Namespace) -> None:
-    env = os.environ.copy()
-    env.setdefault("GENERIX_ROOT", REPO_ROOT)
-    # Ensure build/libgenerix_gbc.so and bootroms resolve regardless of caller cwd
-    so_path = os.path.join(REPO_ROOT, "build", "libgenerix_gbc.so")
-    if os.path.exists(so_path):
-        env.setdefault("GENERIX_GBC_LIBRARY", so_path)
-    boot_dir = os.path.join(REPO_ROOT, "build", "bootroms")
-    if os.path.isdir(boot_dir):
-        env.setdefault("GENERIX_GBC_BOOT_ROM_DIR", boot_dir)
-    gp_path = os.path.join(REPO_ROOT, "build", "libgenerix_gamepad.so")
-    if os.path.exists(gp_path):
-        env.setdefault("GENERIX_GBC_GAMEPAD_LIBRARY", gp_path)
-
-    cli_tail: list[str] = []
-    if args.rom:
-        cli_tail.extend(["--rom", args.rom])
-    if args.sym:
-        cli_tail.extend(["--sym", args.sym])
-    if args.model:
-        cli_tail.extend(["--model", args.model])
-    if args.backend:
-        cli_tail.extend(["--backend", args.backend])
-    if args.no_chroma:
-        cli_tail.append("--no-chroma")
-
+    cmd, env, _use_core = build_headless_command(args)
     os.chdir(REPO_ROOT)
-
-    use_core = (
-        args.core
-        and (not args.no_chroma)
-        and os.path.isfile(args.core)
-        and os.access(args.core, os.X_OK)
-    )
-    if use_core:
-        cmd = [args.core] + cli_tail
-    else:
-        launcher = os.path.join(REPO_ROOT, "scripts", "run-gbc-mcp-stdio.lisp")
-        cmd = [
-            "sbcl",
-            "--noinform",
-            "--disable-debugger",
-            "--non-interactive",
-            "--load",
-            launcher,
-            "--",
-        ] + cli_tail
-
     os.execvpe(cmd[0], cmd, env)
 
 
@@ -345,9 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
         return bridge_socket_stdio(sock)
 
     if args.mode == "auto" and not (args.rom or args.sym or args.model or args.backend):
-        sock = try_connect_unix_socket(args.socket)
-        if sock is not None:
-            return bridge_socket_stdio(sock)
+        return AutoModeRouter(args).run()
 
     exec_headless(args)
     return 0

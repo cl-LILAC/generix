@@ -240,13 +240,13 @@ print('BRIDGE_OK')
              (check "initialize serverInfo & gbc_status expose live-studio vs headless transport, tool_count, and build_commit"
                     (and (string= (jget init-live "result" "serverInfo" "transport") "live-studio")
                          (eq (jget init-live "result" "serverInfo" "studio_attached") t)
-                         (>= (jget init-live "result" "serverInfo" "tool_count") 44)
+                         (>= (jget init-live "result" "serverInfo" "tool_count") 45)
                          (stringp (jget init-live "result" "serverInfo" "build_commit"))
                          (string= (jget init-hl "result" "serverInfo" "transport") "headless")
                          (= (sb-posix:getpid) (jget st-live "server_pid") (jget st-hl "server_pid"))
                          (string= (jget st-live "mcp_transport") "live-studio")
                          (string= (jget st-hl "mcp_transport") "headless")
-                         (>= (jget st-live "tool_count") 44)))
+                         (>= (jget st-live "tool_count") 45)))
              (check "gbc_status identifies a mock machine even when the hardware model is CGB"
                     (and (string= "mock" (jget st-live "backend"))
                          (string= "mock" (jget st-hl "backend"))
@@ -287,20 +287,28 @@ print('BRIDGE_OK')
                            (search "DEADWEIGHT" (string-upcase lbl))
                            (equal (gbc:studio-rom-path app) tmp-rom)))))
 
-           ;; 3d. gbc_studio_ui switches deck, tab, view_mode, running on attached Studio
+           ;; 3d. gbc_studio_ui switches deck, tab, view_mode, running, and handles attach/reconnect on attached Studio
            (let* ((r1 (tool-payload (call-tool srv-live 8 "gbc_studio_ui"
                                                (gbc::%jobj "action" "select_tab" "deck" "make" "tab" "cart"))))
                   (r2 (tool-payload (call-tool srv-live 9 "gbc_studio_ui"
                                                (gbc::%jobj "action" "view_mode" "mode" "blinkenlights"))))
                   (r3 (tool-payload (call-tool srv-live 10 "gbc_studio_ui"
-                                               (gbc::%jobj "action" "set_running" "running" t)))))
-             (check "gbc_studio_ui controls live Studio deck/tab, view_mode, and running state"
+                                               (gbc::%jobj "action" "set_running" "running" t))))
+                  (r4 (tool-payload (call-tool srv-live 11 "gbc_studio_ui"
+                                               (gbc::%jobj "action" "attach"))))
+                  (r5 (tool-payload (call-tool srv-hl 12 "gbc_studio_ui"
+                                               (gbc::%jobj "action" "reconnect")))))
+             (check "gbc_studio_ui controls live Studio deck/tab, view_mode, running state, and handles attach/reconnect"
                     (and (eq (jget r1 "studio_attached") t)
                          (string= (jget r1 "deck") "make")
                          (string= (jget r1 "active_tab") "cart")
                          (string= (jget r2 "view_mode") "blinkenlights")
                          (eq (jget r3 "running") t)
-                         (gbc:gbc-running-p m)))))
+                         (gbc:gbc-running-p m)
+                         (eq (jget r4 "studio_attached") t)
+                         (eq (jget r4 "attached") t)
+                         (eq (jget r5 "studio_attached") :false)
+                         (eq (jget r5 "attached") :false)))))
       (ignore-errors (gbc:gbc-close m)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -372,6 +380,189 @@ print('BRIDGE_OK')
       (ignore-errors (gbc:gbc-close m)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; 6. gbc_tap Cooperative Slicing, Sequences, Rewind & Breakpoint Early Stop
+;;; ---------------------------------------------------------------------------
+
+(defun test-gbc-tap-cooperative-and-sequences ()
+  (let* ((m (gbc:make-mock-gbc-machine))
+         (srv (make-instance 'gbc:gbc-mcp-server :machine m :transport :live :socket-path "/tmp/fake-tap.sock"))
+         (orig-marshal (symbol-function 'gbc::%live-session-for-marshal)))
+    (unwind-protect
+         (progn
+           ;; 6a. Cooperative slicing for a 500-frame multi-step tap sequence (>= 3 slices of <= 200 frames)
+           (let ((slice-count 0))
+             (setf (symbol-function 'gbc::%live-session-for-marshal)
+                   (lambda ()
+                     (values :fake-session
+                             (lambda (sess form)
+                               (declare (ignore sess))
+                               (incf slice-count)
+                               (values (list (eval form)) nil)))))
+             (let* ((seq (vector (gbc::%jobj "buttons" #("down") "hold_frames" 210 "release_frames" 40)
+                                 (gbc::%jobj "buttons" #("a") "hold_frames" 100 "release_frames" 150)))
+                    (req-json (gbc::%json-encode
+                               (gbc::%jobj "jsonrpc" "2.0" "id" 88
+                                           "method" "tools/call"
+                                           "params" (gbc::%jobj "name" "gbc_tap"
+                                                                "arguments" (gbc::%jobj "sequence" seq
+                                                                                        "record_rewind" t)))))
+                    (resp (json:parse-json
+                           (gbc::%handle-mcp-json-line-internal srv req-json :from-worker-thread t)))
+                    (pl (tool-payload resp))
+                    (rw (tool-payload (call-tool srv 89 "gbc_rewind" (gbc::%jobj "action" "status")))))
+               (check "Live worker gbc_tap slices 500-frame sequence across >= 3 cooperative turns and records rewind"
+                      (and (eql (jget resp "id") 88)
+                           (eq (jget resp "result" "isError") :false)
+                           (= (jget pl "taps_requested") 2)
+                           (= (jget pl "taps_completed") 2)
+                           (= (jget pl "frames_requested") 500)
+                           (= (jget pl "frames_run") 500)
+                           (eq (jget pl "stopped_early") :false)
+                           (= (gbc:gbc-key-mask m) 0)
+                           (>= slice-count 3)
+                           (> (jget rw "count") 0)))))
+
+           ;; 6b. Parameter validation & default hold/release inheritance in sequence
+           (setf (symbol-function 'gbc::%live-session-for-marshal) orig-marshal)
+           (let* ((r-def (call-tool srv 90 "gbc_tap"
+                                    (gbc::%jobj "hold_frames" 3 "release_frames" 2
+                                                "sequence" (vector (gbc::%jobj "buttons" #("up"))
+                                                                   (gbc::%jobj "buttons" #("b") "release_frames" 0)))))
+                  (p-def (tool-payload r-def))
+                  (r-both (call-tool srv 91 "gbc_tap"
+                                     (gbc::%jobj "buttons" #("a")
+                                                 "sequence" (vector (gbc::%jobj "buttons" #("b"))))))
+                  (r-zero (call-tool srv 92 "gbc_tap"
+                                     (gbc::%jobj "buttons" #("a") "hold_frames" 0))))
+             (check "gbc_tap inherits top-level defaults for sequence items and rejects invalid args with -32602"
+                    (and (eq (jget r-def "result" "isError") :false)
+                         (= (jget p-def "frames_requested") 8)
+                         (= (jget p-def "frames_run") 8)
+                         (= (jget p-def "taps_completed") 2)
+                         (eql (jget r-both "error" "code") -32602)
+                         (eql (jget r-zero "error" "code") -32602))))
+
+           ;; 6c. Breakpoint early-stop restores previous key mask cleanly
+           (setf (gbc:gbc-key-mask m) gbc:+gbc-key-select+)
+           (let ((bp (gbc:gbc-add-breakpoint m (gbc:cpu-pc (gbc:gbc-snapshot-cpu m)))))
+             (unwind-protect
+                  (let* ((r-bp (call-tool srv 93 "gbc_tap"
+                                          (gbc::%jobj "buttons" #("a") "hold_frames" 5 "release_frames" 5)))
+                         (p-bp (tool-payload r-bp)))
+                    (check "gbc_tap stops early on breakpoint and restores previous key mask"
+                           (and (eq (jget r-bp "result" "isError") :false)
+                                (eq (jget p-bp "stopped_early") t)
+                                (string= (or (jget p-bp "stop_event" "reason") "") "breakpoint")
+                                (= (gbc:gbc-key-mask m) gbc:+gbc-key-select+))))
+               (gbc:gbc-remove-breakpoint m (gbc:bp-id bp))
+               (setf (gbc:gbc-key-mask m) 0))))
+      (setf (symbol-function 'gbc::%live-session-for-marshal) orig-marshal)
+      (ignore-errors (gbc:gbc-close m)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 7. --mode auto Live Disconnect (-32000) & Clean Reconnect
+;;; ---------------------------------------------------------------------------
+
+(defun test-auto-mode-disconnect-and-reconnect ()
+  (let* ((script (namestring (merge-pathnames "scripts/generix-gbc-mcp" cl-user::*hardening-root*)))
+         (py-test
+           (format nil "
+import json, os, socket, subprocess, tempfile, threading, time
+
+sock_path = os.path.join(tempfile.gettempdir(), f'gbc-auto-reconn-{os.getpid()}.sock')
+if os.path.exists(sock_path): os.unlink(sock_path)
+
+# Phase 1 server: accepts initialize, then abruptly drops connection when ping arrives!
+srv1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv1.bind(sock_path)
+srv1.listen(1)
+
+def run_srv1():
+    c, _ = srv1.accept()
+    f = c.makefile('rb')
+    line1 = f.readline()
+    req1 = json.loads(line1.decode())
+    c.sendall((json.dumps({'jsonrpc':'2.0','id':req1['id'],'result':{'protocolVersion':'2025-06-18'}}) + '\\n').encode())
+    # Read next request (in-flight) and drop socket without replying!
+    f.readline()
+    c.close()
+    srv1.close()
+    if os.path.exists(sock_path): os.unlink(sock_path)
+
+t1 = threading.Thread(target=run_srv1, daemon=True)
+t1.start()
+
+proc = subprocess.Popen(['python3', ~S, '--mode', 'auto', '--socket', sock_path],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+# 1. Initialize against live srv1
+proc.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}}) + '\\n')
+proc.stdin.flush()
+r1 = json.loads(proc.stdout.readline())
+assert r1['id'] == 1 and 'result' in r1, f'bad init: {r1}'
+
+# 2. Send in-flight request that triggers abrupt socket close -> must get -32000 for id=101 and stay alive!
+proc.stdin.write(json.dumps({'jsonrpc':'2.0','id':101,'method':'tools/call','params':{'name':'gbc_status','arguments':{}}}) + '\\n')
+proc.stdin.flush()
+r2 = json.loads(proc.stdout.readline())
+assert r2['id'] == 101 and r2['error']['code'] == -32000, f'expected -32000 for 101, got {r2}'
+t1.join(timeout=2.0)
+
+# Phase 2 server: new live Studio appears on sock_path!
+srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv2.bind(sock_path)
+srv2.listen(1)
+
+def run_srv2():
+    c, _ = srv2.accept()
+    f = c.makefile('rb')
+    while True:
+        raw = f.readline()
+        if not raw:
+            break
+        req = json.loads(raw.decode())
+        if 'id' not in req:
+            continue
+        if req.get('method') == 'initialize':
+            res = {'protocolVersion':'2025-06-18','serverInfo':{'transport':'live-studio'}}
+        else:
+            payload = {'studio_attached': True, 'mcp_transport': 'live-studio', 'reconnected_check': 'yes'}
+            res = {'content': [{'type':'text','text':json.dumps(payload)}], 'structuredContent': payload, 'isError': False}
+        c.sendall((json.dumps({'jsonrpc':'2.0','id':req['id'],'result':res}) + '\\n').encode())
+    c.close()
+    srv2.close()
+
+t2 = threading.Thread(target=run_srv2, daemon=True)
+t2.start()
+
+# 3. Next request transparently reconnects to srv2 (with internal initialize) and preserves id=102!
+proc.stdin.write(json.dumps({'jsonrpc':'2.0','id':102,'method':'tools/call','params':{'name':'gbc_status','arguments':{}}}) + '\\n')
+proc.stdin.flush()
+r3 = json.loads(proc.stdout.readline())
+assert r3['id'] == 102 and r3['result']['structuredContent']['reconnected_check'] == 'yes', f'bad reconn reply: {r3}'
+
+# 4. Explicit gbc_studio_ui(action='reconnect') works cleanly too!
+proc.stdin.write(json.dumps({'jsonrpc':'2.0','id':103,'method':'tools/call','params':{'name':'gbc_studio_ui','arguments':{'action':'attach'}}}) + '\\n')
+proc.stdin.flush()
+r4 = json.loads(proc.stdout.readline())
+assert r4['id'] == 103 and r4['result']['structuredContent']['attached'] is True, f'bad attach reply: {r4}'
+
+proc.stdin.close()
+rc = proc.wait(timeout=4.0)
+t2.join(timeout=2.0)
+if os.path.exists(sock_path): os.unlink(sock_path)
+assert rc == 0, f'expected clean exit 0, got {rc}'
+print('AUTO_RECONN_OK')
+" script))
+         (out-str
+           (with-output-to-string (s)
+             (let ((p (sb-ext:run-program "python3" (list "-c" py-test)
+                                          :search t :output s :error s)))
+               (declare (ignore p))))))
+    (check "scripts/generix-gbc-mcp --mode auto emits -32000 on live disconnect, reconnects cleanly when Studio returns, and exits 0 on EOF"
+           (not (null (search "AUTO_RECONN_OK" out-str))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Run Suite
 ;;; ---------------------------------------------------------------------------
 
@@ -380,4 +571,6 @@ print('BRIDGE_OK')
   (test-bridge-abrupt-hangup)
   (test-transport-studio-sync-and-ui-control)
   (test-no-silent-chroma-demo-fallback)
-  (test-profiler-halt-and-truncation))
+  (test-profiler-halt-and-truncation)
+  (test-gbc-tap-cooperative-and-sequences)
+  (test-auto-mode-disconnect-and-reconnect))
