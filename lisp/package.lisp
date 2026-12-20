@@ -45,6 +45,24 @@
    #:keymap-name
    #:keymap-documentation
    #:keymap-bindings
+   ;; Open Meta-Run provider protocol
+   #:*meta-run-providers*
+   #:meta-run-provider
+   #:meta-run-provider-id
+   #:meta-run-provider-category
+   #:meta-run-provider-category-label
+   #:meta-run-provider-prefix
+   #:meta-run-provider-badge
+   #:meta-run-provider-priority
+   #:meta-run-provider-collector
+   #:meta-run-provider-documentation
+   #:meta-run-provider-source-location
+   #:meta-run-provider-last-error
+   #:register-meta-run-provider
+   #:define-meta-run-provider
+   #:remove-meta-run-provider
+   #:find-meta-run-provider
+   #:list-meta-run-providers
    ;; Self-registering defining macros
    #:define-protocol
    #:define-command
@@ -1050,11 +1068,17 @@
         #:generix.editor)
   (:export
    #:meta-run #:meta-run-app #:meta-run-query #:meta-run-results #:meta-run-selected-index
-   #:meta-run-category #:meta-run-set-category #:meta-run-cycle-category #:meta-run-parse-query
+   #:meta-run-category #:meta-run-categories #:meta-run-set-category #:meta-run-cycle-category #:meta-run-parse-query
    #:meta-run-refresh-candidates #:meta-run-execute-selected #:meta-run-window #:open-meta-run
    #:meta-run-open-with-prefix #:open-command-palette #:open-run-launcher #:*meta-run-categories*
    #:*meta-run-result-limit* #:candidate-badge #:readline-edit #:list-home-files
    #:refresh-home-files
+   #:*meta-run-providers* #:meta-run-provider #:meta-run-provider-id #:meta-run-provider-category
+   #:meta-run-provider-category-label #:meta-run-provider-prefix #:meta-run-provider-badge
+   #:meta-run-provider-priority #:meta-run-provider-collector #:meta-run-provider-documentation
+   #:meta-run-provider-source-location #:meta-run-provider-last-error
+   #:register-meta-run-provider #:define-meta-run-provider #:remove-meta-run-provider
+   #:find-meta-run-provider #:list-meta-run-providers
    #:palette-item
    #:palette-item-kind
    #:palette-item-label
@@ -1063,6 +1087,9 @@
    #:palette-item-action-fn
    #:palette-item-shift-action-fn
    #:palette-item-ctrl-action-fn
+   #:palette-item-provider-id
+   #:palette-item-category
+   #:palette-item-badge
    #:command-palette
    #:command-palette-app
    #:palette-query

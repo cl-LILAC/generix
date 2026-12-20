@@ -14,6 +14,10 @@
 (defvar *settings* (make-hash-table :test #'eq))
 (defvar *applications* (make-hash-table :test #'eq))
 (defvar *keymaps* (make-hash-table :test #'eq))
+(defvar *meta-run-providers* (make-hash-table :test #'equal)
+  "Live registry of Meta-Run candidate providers keyed by provider ID.")
+(defvar *meta-run-providers-generation* 0
+  "Monotonic counter incremented whenever *META-RUN-PROVIDERS* changes.")
 
 (defclass protocol-descriptor ()
   ((name :initarg :name :reader protocol-name)
@@ -345,6 +349,134 @@ CONSTRUCTOR-BODY should return an application object implementing APPLICATION-PR
   (loop for desc being the hash-values of *applications* collect desc))
 
 ;;; ---------------------------------------------------------------------------
+;;; Open Meta-Run Provider Registry (DEFINE-META-RUN-PROVIDER)
+;;; ---------------------------------------------------------------------------
+
+(defclass meta-run-provider ()
+  ((id              :initarg :id              :reader meta-run-provider-id)
+   (category        :initarg :category        :initform :all :reader meta-run-provider-category)
+   (category-label  :initarg :category-label  :initform nil  :reader meta-run-provider-category-label)
+   (prefix          :initarg :prefix          :initform nil  :reader meta-run-provider-prefix)
+   (badge           :initarg :badge           :initform nil  :reader meta-run-provider-badge)
+   (priority        :initarg :priority        :initform 100  :reader meta-run-provider-priority)
+   (collector       :initarg :collector       :initform nil  :reader meta-run-provider-collector)
+   (documentation   :initarg :documentation   :initform ""   :reader meta-run-provider-documentation)
+   (source-location :initarg :source-location :initform nil  :reader meta-run-provider-source-location)
+   (last-error      :initarg :last-error      :initform nil  :accessor %meta-run-provider-last-error
+                    :reader meta-run-provider-last-error))
+  (:documentation "CLOS descriptor for a live Meta-Run candidate provider."))
+
+(dolist (pair '((meta-run-provider-id . "Return the unique registry identifier of a META-RUN-PROVIDER.")
+                (meta-run-provider-category . "Return the Meta-Run category keyword of a META-RUN-PROVIDER.")
+                (meta-run-provider-category-label . "Return the optional display label for a custom category chip, or NIL.")
+                (meta-run-provider-prefix . "Return the optional single-character Meta-Run query prefix, or NIL.")
+                (meta-run-provider-badge . "Return the optional bracketed badge string for items from a META-RUN-PROVIDER.")
+                (meta-run-provider-priority . "Return the numeric ordering priority of a META-RUN-PROVIDER (lower runs first).")
+                (meta-run-provider-collector . "Return the collector function or symbol (ENGINE &KEY EDITOR-APP) of a META-RUN-PROVIDER.")
+                (meta-run-provider-documentation . "Return the documentation string of a META-RUN-PROVIDER.")
+                (meta-run-provider-source-location . "Return the source pathname where a META-RUN-PROVIDER was defined, or NIL.")
+                (meta-run-provider-last-error . "Return the last captured error message string from a failing provider run, or NIL.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
+(defun %provider-id-sort-key (id)
+  (cond
+    ((symbolp id)
+     (let ((pkg (symbol-package id)))
+       (if pkg
+           (format nil "~A:~A" (package-name pkg) (symbol-name id))
+           (symbol-name id))))
+    ((stringp id) id)
+    (t (princ-to-string id))))
+
+(defun %restore-meta-run-provider (id descriptor)
+  "Restore DESCRIPTOR under ID in *META-RUN-PROVIDERS* and bump generation."
+  (setf (gethash id *meta-run-providers*) descriptor)
+  (incf *meta-run-providers-generation*)
+  descriptor)
+
+(defun register-meta-run-provider (id &key (category :all) category-label prefix badge
+                                      (priority 100) collector (documentation "")
+                                      source-location)
+  "Register or replace a Meta-Run candidate provider under ID.
+COLLECTOR must be a function or symbol naming a function of signature (ENGINE &KEY EDITOR-APP)
+returning a list of PALETTE-ITEMs from fast cached in-memory state (no blocking I/O).
+Returns the registered META-RUN-PROVIDER descriptor."
+  (unless (and id (or (symbolp id) (stringp id)))
+    (error "Meta-Run provider ID must be a non-NIL symbol or string, got ~S" id))
+  (check-type category symbol)
+  (check-type category-label (or null string))
+  (let ((norm-prefix (cond
+                       ((null prefix) nil)
+                       ((characterp prefix) prefix)
+                       ((and (stringp prefix) (= (length prefix) 1)) (char prefix 0))
+                       (t (error "Meta-Run provider PREFIX must be NIL or a single character, got ~S" prefix)))))
+    (check-type badge (or null string))
+    (check-type priority real)
+    (unless (and collector (or (functionp collector) (symbolp collector)))
+      (error "Meta-Run provider ~S requires a function or symbol :COLLECTOR, got ~S" id collector))
+    (check-type documentation string)
+    (let ((desc (make-instance 'meta-run-provider
+                               :id id
+                               :category category
+                               :category-label category-label
+                               :prefix norm-prefix
+                               :badge badge
+                               :priority priority
+                               :collector collector
+                               :documentation documentation
+                               :source-location source-location)))
+      (setf (gethash id *meta-run-providers*) desc)
+      (incf *meta-run-providers-generation*)
+      desc)))
+
+(defmacro define-meta-run-provider (id &key (category :all) category-label prefix badge
+                                       (priority 100) collector (documentation "")
+                                       (source-location nil source-location-p))
+  "Register or redefine a live Meta-Run candidate provider named ID (unevaluated).
+CATEGORY is an existing Meta-Run category key (:APPS, :CMDS, :WINS, :FILES, :NYXT, :DOCS, :ALL)
+or a custom category keyword. CATEGORY-LABEL optionally names a custom category chip.
+PREFIX is an optional single-character query prefix. BADGE is an optional bracketed row badge.
+PRIORITY is a real number ordering providers (lower runs first, deterministic ID tie-break).
+COLLECTOR is a function or live-redefinable symbol (ENGINE &KEY EDITOR-APP) returning fast,
+cached PALETTE-ITEMs without blocking I/O."
+  `(register-meta-run-provider ',id
+                               :category ,category
+                               :category-label ,category-label
+                               :prefix ,prefix
+                               :badge ,badge
+                               :priority ,priority
+                               :collector ,collector
+                               :documentation ,documentation
+                               :source-location ,(if source-location-p
+                                                     source-location
+                                                     `',(current-source-pathname))))
+
+(defun find-meta-run-provider (id)
+  "Return the META-RUN-PROVIDER registered under ID, or NIL."
+  (gethash id *meta-run-providers*))
+
+(defun remove-meta-run-provider (id)
+  "Remove the Meta-Run provider registered under ID. Returns the removed descriptor, or NIL."
+  (let ((existing (gethash id *meta-run-providers*)))
+    (when existing
+      (remhash id *meta-run-providers*)
+      (incf *meta-run-providers-generation*)
+      existing)))
+
+(defun list-meta-run-providers ()
+  "Return all registered META-RUN-PROVIDER descriptors ordered by ascending PRIORITY
+with deterministic ID tie-breaking."
+  (let ((providers (loop for desc being the hash-values of *meta-run-providers* collect desc)))
+    (sort providers
+          (lambda (a b)
+            (let ((pa (meta-run-provider-priority a))
+                  (pb (meta-run-provider-priority b)))
+              (if (= pa pb)
+                  (string< (%provider-id-sort-key (meta-run-provider-id a))
+                           (%provider-id-sort-key (meta-run-provider-id b)))
+                  (< pa pb)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Live Introspectable Keymaps (DEFINE-KEYMAP, BIND-KEY, LOOKUP-KEY)
 ;;; ---------------------------------------------------------------------------
 
@@ -570,6 +702,11 @@ Specialize this generic on any class to make it a live clickable presentation.")
   (values 'presentation-object
           (format nil "#<KEYMAP ~A (~D bindings)>"
                   (keymap-name obj) (hash-table-count (keymap-bindings obj)))))
+
+(defmethod present-object ((obj meta-run-provider))
+  (values 'presentation-object
+          (format nil "#<META-RUN-PROVIDER ~S (~S)>"
+                  (meta-run-provider-id obj) (meta-run-provider-category obj))))
 
 (defgeneric inspect-object (object pane)
   (:documentation "Render an interactive live inspection view of OBJECT into PANE.

@@ -6,7 +6,7 @@
 ;; names that Meta-Run adds are exported here.
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(meta-run meta-run-app meta-run-query meta-run-results meta-run-selected-index
-            meta-run-category meta-run-set-category meta-run-cycle-category
+            meta-run-category meta-run-categories meta-run-set-category meta-run-cycle-category
             meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
             meta-run-window meta-run-window-p meta-run-close-if-open open-meta-run meta-run-open-with-prefix
             meta-run-lit-target-count meta-run-target-ptype
@@ -15,7 +15,14 @@
             open-command-palette open-run-launcher
             *meta-run-categories* *meta-run-result-limit* *palette-result-limit*
             *project-files-cache-ttl-sec* invalidate-project-files-cache
-            candidate-badge readline-edit list-home-files refresh-home-files)))
+            candidate-badge readline-edit list-home-files refresh-home-files
+            *meta-run-providers* meta-run-provider meta-run-provider-id meta-run-provider-category
+            meta-run-provider-category-label meta-run-provider-prefix meta-run-provider-badge
+            meta-run-provider-priority meta-run-provider-collector meta-run-provider-documentation
+            meta-run-provider-source-location meta-run-provider-last-error
+            register-meta-run-provider define-meta-run-provider remove-meta-run-provider
+            find-meta-run-provider list-meta-run-providers
+            palette-item-provider-id palette-item-category palette-item-badge)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Palette Candidate Model & Fuzzy Matcher
@@ -30,11 +37,17 @@
    (window-sid      :initarg :window-sid      :initform nil  :reader candidate-window-sid)
    (action-fn       :initarg :action-fn       :initform nil  :accessor palette-item-action-fn)
    (shift-action-fn :initarg :shift-action-fn :initform nil  :accessor palette-item-shift-action-fn)
-   (ctrl-action-fn  :initarg :ctrl-action-fn  :initform nil  :accessor palette-item-ctrl-action-fn))
+   (ctrl-action-fn  :initarg :ctrl-action-fn  :initform nil  :accessor palette-item-ctrl-action-fn)
+   (provider-id     :initarg :provider-id     :initform nil  :accessor palette-item-provider-id)
+   (category        :initarg :category        :initform nil  :accessor palette-item-category)
+   (badge           :initarg :badge           :initform nil  :accessor palette-item-badge))
   (:documentation "CLOS palette/launcher candidate item (live-migratable across reloads)."))
 
 (dolist (pair '((palette-item-shift-action-fn . "Optional zero-arg thunk invoked on Shift+Enter for a PALETTE-ITEM.")
-                (palette-item-ctrl-action-fn  . "Optional zero-arg thunk invoked on Ctrl+Enter for a PALETTE-ITEM.")))
+                (palette-item-ctrl-action-fn  . "Optional zero-arg thunk invoked on Ctrl+Enter for a PALETTE-ITEM.")
+                (palette-item-provider-id     . "Optional ID of the META-RUN-PROVIDER that produced this PALETTE-ITEM.")
+                (palette-item-category        . "Optional Meta-Run category keyword associated with this PALETTE-ITEM.")
+                (palette-item-badge           . "Optional explicit bracketed badge string overriding CANDIDATE-BADGE for this PALETTE-ITEM.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
 (defun make-palette-item (&rest initargs)
@@ -300,23 +313,33 @@ without overriding native apps on an empty :ALL query."
          (and (typep entry 'surface-entry) (surface-parked-p entry)
               (eql (candidate-window-sid item) (surface-entry-id entry))))))
 
-(defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties context-ptype category)
+(defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties
+                                    context-ptype category filter-category-p)
   "Return the ITEMS that match TERM, the best first.
-KINDS, when given, admits only those kinds. A PATH executable is matched on the
-first word of TERM, so that a command line with arguments still finds its program.
-BONUS is NIL, :LAUNCHER or :BLEND (see %KIND-BONUS); with either, a native or
-desktop application whose title holds the whole multiword TERM comes first.
-STRICT-DETAIL admits a detail text only when it holds TERM, not as a scattered
-subsequence. REVERSE-TIES keeps the order in which the Command Palette and the Run
-Launcher have always listed equal scores. CONTEXT-PTYPE and CATEGORY boost
-commands matching an active hovered/focused presentation object."
+KINDS, when given, admits only those kinds (plus items explicitly stamped with
+CATEGORY when FILTER-CATEGORY-P is true). When KINDS is NIL and FILTER-CATEGORY-P
+is true with a custom CATEGORY (not :ALL), only items stamped with CATEGORY are
+admitted. A PATH executable is matched on the first word of TERM, so that a command
+line with arguments still finds its program. BONUS is NIL, :LAUNCHER or :BLEND (see
+%KIND-BONUS); with either, a native or desktop application whose title holds the
+whole multiword TERM comes first. STRICT-DETAIL admits a detail text only when it
+holds TERM, not as a scattered subsequence. REVERSE-TIES keeps the order in which
+the Command Palette and the Run Launcher have always listed equal scores.
+CONTEXT-PTYPE and CATEGORY boost commands matching an active hovered/focused
+presentation object."
   (let* ((term (string-trim '(#\Space #\Tab) term))
          (space (position #\Space term))
          (program (if space (subseq term 0 space) term))
          (scored '()))
     (dolist (item items)
-      (let ((kind (palette-item-kind item)))
-        (when (or (null kinds) (member kind kinds))
+      (let ((kind (palette-item-kind item))
+            (item-cat (palette-item-category item)))
+        (when (cond
+                (kinds (or (member kind kinds)
+                           (and filter-category-p category (eq item-cat category))))
+                ((and filter-category-p category (not (eq category :all)))
+                 (eq item-cat category))
+                (t t))
           (let* ((needle (if (eq kind :bin) program term))
                  (detail (palette-item-detail item))
                  ;; Prefer the live parked client to its .desktop launcher, even
@@ -565,16 +588,17 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
 
 (defun %window-items (engine &optional (excluded-app-ids '("command-palette")))
   "Live windows across all Activities and the Shadow Realm."
-  (loop for surf in (engine-list-all-active-surfaces engine :include-parked t)
-        unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
-          collect (make-palette-item
-                   :kind :win :object surf :label (surface-entry-title surf)
-                   :detail (if (surface-parked-p surf)
-                               (format nil "Shadow Realm  ~A" (surface-entry-app-id surf))
-                               (format nil "[~S] ~A~A"
-                                       (surface-entry-activity surf)
-                                       (surface-entry-kind surf)
-                                       (if (surface-entry-floating-p surf) " FLOAT" ""))))))
+  (when engine
+    (loop for surf in (engine-list-all-active-surfaces engine :include-parked t)
+          unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
+            collect (make-palette-item
+                     :kind :win :object surf :label (surface-entry-title surf)
+                     :detail (if (surface-parked-p surf)
+                                 (format nil "Shadow Realm  ~A" (surface-entry-app-id surf))
+                                 (format nil "[~S] ~A~A"
+                                         (surface-entry-activity surf)
+                                         (surface-entry-kind surf)
+                                         (if (surface-entry-floating-p surf) " FLOAT" "")))))))
 
 (defun %buffer-items (editor-app &optional plain window)
   "Open editor buffers. With PLAIN the label is the bare name and the detail says
@@ -935,7 +959,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
                collect (make-instance 'candidate-row :app app :index index
                                       :object item :ptype 'presentation-object
                                       :label (palette-item-label item)
-                                      :badge (candidate-badge (palette-item-kind item))
+                                      :badge (or (palette-item-badge item)
+                                                 (candidate-badge (palette-item-kind item)))
                                       :detail (palette-item-detail item)
                                       :action #'activate-candidate))
          (list (make-instance 'empty-results-label :text (chooser-empty-text app)))))))
@@ -1095,12 +1120,51 @@ candidate kinds it admits. :ALL has no prefix and admits every kind.")
 (defparameter *meta-run-result-limit* 80
   "The most candidates Meta-Run lists for one query.")
 
+(defvar *meta-run-categories-cache* nil)
+(defvar *meta-run-categories-cache-gen* -1)
+(defvar *meta-run-categories-cache-base* nil)
+
+(defun meta-run-categories ()
+  "Return the effective list of Meta-Run categories in chip order: the built-in
+*META-RUN-CATEGORIES* followed by any custom categories registered via
+DEFINE-META-RUN-PROVIDER. Cached per provider-registry generation (0 B when unchanged)."
+  (let ((gen generix.protocol::*meta-run-providers-generation*))
+    (when (and *meta-run-categories-cache*
+               (= gen *meta-run-categories-cache-gen*)
+               (eq *meta-run-categories-cache-base* *meta-run-categories*))
+      (return-from meta-run-categories *meta-run-categories-cache*))
+    (let ((cats (copy-list *meta-run-categories*))
+          (custom '()))
+      (dolist (p (list-meta-run-providers))
+        (let ((cat (meta-run-provider-category p)))
+          (when (and cat (not (eq cat :all)) (not (assoc cat cats)))
+            (let ((existing (assoc cat custom)))
+              (if existing
+                  (progn
+                    (when (and (null (second existing)) (meta-run-provider-category-label p))
+                      (setf (second existing) (meta-run-provider-category-label p)))
+                    (when (and (null (third existing)) (meta-run-provider-prefix p))
+                      (setf (third existing) (meta-run-provider-prefix p))))
+                  (push (list cat
+                              (meta-run-provider-category-label p)
+                              (meta-run-provider-prefix p)
+                              nil)
+                        custom))))))
+      (dolist (entry custom)
+        (unless (second entry)
+          (setf (second entry) (string-capitalize (symbol-name (first entry))))))
+      (setf *meta-run-categories-cache* (append cats (nreverse custom))
+            *meta-run-categories-cache-gen* gen
+            *meta-run-categories-cache-base* *meta-run-categories*)
+      *meta-run-categories-cache*)))
+
 (defun meta-run-parse-query (query)
   "Return the category that QUERY's prefix character names, and the search term.
-A query without a prefix searches every category."
+Built-in prefixes take precedence; custom provider prefixes are resolved dynamically.
+A query without a recognized prefix searches every category (:ALL)."
   (let* ((raw (string-left-trim '(#\Space #\Tab) query))
          (entry (and (plusp (length raw))
-                     (find (char raw 0) *meta-run-categories* :key #'third))))
+                     (find (char raw 0) (meta-run-categories) :key #'third))))
     (values (if entry (first entry) :all)
             (string-trim '(#\Space #\Tab) (if entry (subseq raw 1) raw)))))
 
@@ -1387,6 +1451,9 @@ starting with ~/."
    (results          :initform nil :accessor meta-run-results :reader chooser-results)
    (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
    (category         :initform :all :reader meta-run-category)
+   (explicit-category :initform nil :accessor %meta-run-explicit-category)
+   (header           :initform nil :accessor %meta-run-header)
+   (categories-gen   :initform -1  :accessor %meta-run-categories-gen)
    (chips            :initform nil :accessor %meta-run-chips)
    (display-name     :initform ""  :accessor %meta-run-display-name)
    (xdisplay-name    :initform ""  :accessor %meta-run-xdisplay-name)
@@ -1615,17 +1682,29 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
       "No matching candidates"))
 
 (defun %refilter-meta-run (app)
-  (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
-    (unless (eq category (meta-run-category app))
-      (setf (slot-value app 'category) category)
-      (mapc #'ui-invalidate (%meta-run-chips app)))
-    (setf (meta-run-results app)
-          (%rank-candidates (%meta-run-all-items app) term
-                            :kinds (fourth (assoc category *meta-run-categories*))
-                            :bonus :blend :strict-detail t :limit *meta-run-result-limit*
-                            :context-ptype (meta-run-context-ptype app)
-                            :category category)
-          (meta-run-selected-index app) 0)))
+  (multiple-value-bind (parsed-cat term) (meta-run-parse-query (meta-run-query app))
+    (let* ((cats (meta-run-categories))
+           (explicit (%meta-run-explicit-category app))
+           (category (cond
+                       ((not (eq parsed-cat :all))
+                        (setf (%meta-run-explicit-category app) nil)
+                        parsed-cat)
+                       ((and explicit (assoc explicit cats))
+                        explicit)
+                       (t
+                        (setf (%meta-run-explicit-category app) nil)
+                        :all))))
+      (unless (eq category (meta-run-category app))
+        (setf (slot-value app 'category) category)
+        (mapc #'ui-invalidate (%meta-run-chips app)))
+      (setf (meta-run-results app)
+            (%rank-candidates (%meta-run-all-items app) term
+                              :kinds (fourth (assoc category cats))
+                              :bonus :blend :strict-detail t :limit *meta-run-result-limit*
+                              :context-ptype (meta-run-context-ptype app)
+                              :category category
+                              :filter-category-p t)
+            (meta-run-selected-index app) 0))))
 
 (defmethod select-candidate ((app meta-run-app) index)
   (setf (meta-run-selected-index app) index))
@@ -1647,17 +1726,29 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
   (%refilter-meta-run app))
 
 (defun meta-run-set-category (app category)
-  "Show only CATEGORY, a key of *META-RUN-CATEGORIES*, keeping the search term.
-The category lives in the query's prefix character, so this rewrites the query."
-  (let ((entry (or (assoc category *meta-run-categories*)
-                   (error "Unknown Meta-Run category ~S" category)))
-        (term (nth-value 1 (meta-run-parse-query (meta-run-query app)))))
-    (edit-query app (if (third entry) (concatenate 'string (string (third entry)) term) term))
+  "Show only CATEGORY, a key of (META-RUN-CATEGORIES), keeping the search term.
+Categories with a prefix character rewrite the query with that prefix; prefixless
+custom categories keep the bare search term and filter by CATEGORY."
+  (let* ((cats (meta-run-categories))
+         (entry (or (assoc category cats)
+                    (error "Unknown Meta-Run category ~S" category)))
+         (prefix (third entry))
+         (term (nth-value 1 (meta-run-parse-query (meta-run-query app)))))
+    (cond
+      (prefix
+       (setf (%meta-run-explicit-category app) nil)
+       (edit-query app (concatenate 'string (string prefix) term)))
+      ((eq category :all)
+       (setf (%meta-run-explicit-category app) nil)
+       (edit-query app term))
+      (t
+       (setf (%meta-run-explicit-category app) category)
+       (edit-query app term)))
     category))
 
 (defun meta-run-cycle-category (app &optional backwards)
   "Move to the next category chip, or the previous one, wrapping around."
-  (let* ((keys (mapcar #'first *meta-run-categories*))
+  (let* ((keys (mapcar #'first (meta-run-categories)))
          (index (or (position (meta-run-category app) keys) 0)))
     (meta-run-set-category app (nth (mod (+ index (if backwards -1 1)) (length keys)) keys))))
 
@@ -1693,8 +1784,9 @@ header bar casts its shadow, or a framed architectural Command Matrix under Lith
 
 (defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
 
-(defmethod chooser-header-nodes ((app meta-run-app))
-  (let ((chips (loop for (category label _prefix kinds) in *meta-run-categories*
+(defun %build-meta-run-chips (app)
+  "Construct category chip widgets for APP from the current (META-RUN-CATEGORIES)."
+  (let ((chips (loop for (category label _prefix kinds) in (meta-run-categories)
                      collect (let ((cat category)
                                    (primary-kind (first kinds)))
                                (make-instance 'meta-run-chip
@@ -1705,8 +1797,207 @@ header bar casts its shadow, or a framed architectural Command Matrix under Lith
                                               (unless (eq cat :all)
                                                 (lambda (theme)
                                                   (candidate-chip-accent-color primary-kind theme))))))))
-    (setf (%meta-run-chips app) chips)
-    (list (make-instance 'meta-run-header :children chips))))
+    (setf (%meta-run-chips app) chips
+          (%meta-run-categories-gen app) generix.protocol::*meta-run-providers-generation*)
+    chips))
+
+(defun %sync-meta-run-chips (app)
+  "Rebuild APP's header chips only if the registered provider set changed (0 B when unchanged)."
+  (when (/= (%meta-run-categories-gen app) generix.protocol::*meta-run-providers-generation*)
+    (let ((header (%meta-run-header app))
+          (chips (%build-meta-run-chips app)))
+      (when header
+        (ui-rebuild-children header chips)))
+    (let ((cats (meta-run-categories)))
+      (when (and (%meta-run-explicit-category app)
+                 (not (assoc (%meta-run-explicit-category app) cats)))
+        (setf (%meta-run-explicit-category app) nil))
+      (unless (assoc (meta-run-category app) cats)
+        (setf (slot-value app 'category) :all)))))
+
+(defmethod chooser-header-nodes ((app meta-run-app))
+  (let ((header (make-instance 'meta-run-header :children (%build-meta-run-chips app))))
+    (setf (%meta-run-header app) header)
+    (list header)))
+
+;;; ---------------------------------------------------------------------------
+;;; Built-in Meta-Run Providers (Migrated onto DEFINE-META-RUN-PROVIDER)
+;;; ---------------------------------------------------------------------------
+
+(defun %meta-run-collect-native-apps (engine &key editor-app)
+  (declare (ignore editor-app))
+  (loop for ad in (list-applications)
+        unless (member (application-name ad) '(meta-run command-palette run-launcher))
+          collect (native-launch-item ad engine)))
+
+(defun %meta-run-collect-menu-commands (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%menu-command-items))
+
+(defun %meta-run-collect-windows (engine &key editor-app)
+  (declare (ignore editor-app))
+  (%window-items engine *chooser-app-ids*))
+
+(defun %meta-run-collect-buffers (engine &key editor-app)
+  (%buffer-items editor-app t
+    (and editor-app engine
+         (find-if (lambda (entry)
+                    (let ((peer (surface-entry-peer entry)))
+                      (and (native-window-live-p peer) (eq editor-app (native-window-app peer)))))
+                  (engine-list-all-active-surfaces engine)))))
+
+(defun %meta-run-collect-commands (engine &key editor-app)
+  (declare (ignore editor-app))
+  (%command-items engine))
+
+(defun %meta-run-collect-desktop-apps (engine &key editor-app)
+  (declare (ignore editor-app))
+  (multiple-value-bind (disp xdisp) (%engine-displays engine)
+    (%desktop-app-items disp xdisp)))
+
+(defun %meta-run-collect-firefox (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%firefox-items))
+
+(defun %meta-run-collect-nyxt (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%nyxt-items))
+
+(defun %meta-run-collect-vault (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%vault-meta-run-items))
+
+(defun %meta-run-collect-project-files (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%project-file-items :docs nil))
+
+(defun %meta-run-collect-home-files (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%home-file-items))
+
+(defun %meta-run-collect-docs (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%doc-items))
+
+(defun %meta-run-collect-discovery (engine &key editor-app)
+  (declare (ignore engine editor-app))
+  (%discovery-items t))
+
+(defun %meta-run-collect-path-executables (engine &key editor-app)
+  (declare (ignore editor-app))
+  (multiple-value-bind (disp xdisp) (%engine-displays engine)
+    (let ((seen (make-hash-table :test #'equalp)))
+      (dolist (da (list-desktop-apps))
+        (setf (gethash (desktop-app-name da) seen) t))
+      (loop for bin in (list-path-executables)
+            unless (gethash bin seen)
+              collect (let ((b bin))
+                        (make-palette-item
+                         :kind :bin
+                         :label b
+                         :detail "Executable on $PATH"
+                         :object b
+                         :action-fn (lambda () (%spawn-raw-command b disp xdisp))))))))
+
+(define-meta-run-provider :native-apps
+  :category :apps :priority 10
+  :collector '%meta-run-collect-native-apps
+  :documentation "Registered native Common Lisp Generix applications.")
+
+(define-meta-run-provider :menu-commands
+  :category :cmds :priority 20
+  :collector '%meta-run-collect-menu-commands
+  :documentation "Curated desktop-menu shortcut commands.")
+
+(define-meta-run-provider :windows
+  :category :wins :priority 30
+  :collector '%meta-run-collect-windows
+  :documentation "Live windows across all Activities and the Shadow Realm.")
+
+(define-meta-run-provider :buffers
+  :category :wins :priority 40
+  :collector '%meta-run-collect-buffers
+  :documentation "Open Lisp Editor buffers.")
+
+(define-meta-run-provider :commands
+  :category :cmds :priority 50
+  :collector '%meta-run-collect-commands
+  :documentation "All registered typed Generix desktop commands.")
+
+(define-meta-run-provider :desktop-apps
+  :category :apps :priority 60
+  :collector '%meta-run-collect-desktop-apps
+  :documentation "Cached XDG .desktop applications.")
+
+(define-meta-run-provider :firefox
+  :category :nyxt :priority 70
+  :collector '%meta-run-collect-firefox
+  :documentation "Cached Firefox tabs, bookmarks, and history via firefox-bridge.")
+
+(define-meta-run-provider :nyxt
+  :category :nyxt :priority 80
+  :collector '%meta-run-collect-nyxt
+  :documentation "Cached Nyxt tabs and bookmarks via nyxt-bridge.")
+
+(define-meta-run-provider :vault
+  :category :all :priority 90
+  :collector '%meta-run-collect-vault
+  :documentation "Unlocked Passwords vault metadata rows (Enter/Shift+Enter/Ctrl+Enter copy).")
+
+(define-meta-run-provider :project-files
+  :category :files :priority 100
+  :collector '%meta-run-collect-project-files
+  :documentation "Cached :generix repository source files.")
+
+(define-meta-run-provider :home-files
+  :category :files :priority 110
+  :collector '%meta-run-collect-home-files
+  :documentation "Cached text files in the user's home directory.")
+
+(define-meta-run-provider :docs
+  :category :docs :priority 120
+  :collector '%meta-run-collect-docs
+  :documentation "Markdown documentation pages under docs/.")
+
+(define-meta-run-provider :discovery
+  :category :docs :priority 130
+  :collector '%meta-run-collect-discovery
+  :documentation "Live Generix protocols, settings, and keymaps.")
+
+(define-meta-run-provider :path-executables
+  :category :apps :priority 140
+  :collector '%meta-run-collect-path-executables
+  :documentation "Cached executables on $PATH not already named by a .desktop entry.")
+
+(defun %invoke-meta-run-provider (provider engine &key editor-app)
+  "Safely invoke PROVIDER's collector, returning a fresh list of stamped PALETTE-ITEMs or NIL on error."
+  (handler-case
+      (let* ((collector (meta-run-provider-collector provider))
+             (fn (cond
+                   ((symbolp collector)
+                    (when (fboundp collector) (fdefinition collector)))
+                   ((functionp collector) collector)
+                   (t nil))))
+        (when fn
+          (let ((raw (funcall fn engine :editor-app editor-app))
+                (pid (meta-run-provider-id provider))
+                (cat (meta-run-provider-category provider))
+                (badge (meta-run-provider-badge provider)))
+            (setf (generix.protocol::%meta-run-provider-last-error provider) nil)
+            (when (listp raw)
+              (loop for item in raw
+                    when (typep item 'palette-item)
+                      do (unless (palette-item-provider-id item)
+                           (setf (palette-item-provider-id item) pid))
+                         (when (and cat (not (eq cat :all)) (null (palette-item-category item)))
+                           (setf (palette-item-category item) cat))
+                         (when (and (stringp badge) (plusp (length badge))
+                                    (null (palette-item-badge item)))
+                           (setf (palette-item-badge item) badge))
+                      and collect item)))))
+    (error (c)
+      (setf (generix.protocol::%meta-run-provider-last-error provider) (princ-to-string c))
+      nil)))
 
 (defun %resolve-meta-run-context-object (engine)
   "Determine the active presentation context object when Meta-Run opens:
@@ -1726,11 +2017,11 @@ currently focused non-chooser desktop window."
               surf))))))
 
 (defun meta-run-refresh-candidates (app engine &key editor-app (query "") (context-object nil context-object-p))
-  "Collect Meta-Run's candidates from every source and show the matches for QUERY.
-Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
+  "Collect Meta-Run's candidates from all registered META-RUN-PROVIDERs and show matches for QUERY.
+Each provider runs under error isolation; collectors must read cached in-memory state only."
+  (%sync-meta-run-chips app)
   (multiple-value-bind (disp xdisp) (%engine-displays engine)
-    (let* ((desktop (%desktop-app-items disp xdisp))
-           (ctx-obj (if context-object-p context-object (%resolve-meta-run-context-object engine)))
+    (let* ((ctx-obj (if context-object-p context-object (%resolve-meta-run-context-object engine)))
            (ctx-ptype (%object-presentation-type ctx-obj engine)))
       (setf (chooser-engine app) engine
             (slot-value app 'context-object) ctx-obj
@@ -1738,27 +2029,8 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
             (%meta-run-display-name app) (or disp "")
             (%meta-run-xdisplay-name app) (or xdisp "")
             (%meta-run-all-items app)
-            (append (loop for ad in (list-applications)
-                          unless (member (application-name ad) '(meta-run command-palette run-launcher))
-                            collect (native-launch-item ad engine))
-                    (%menu-command-items)
-                    (%window-items engine *chooser-app-ids*)
-                    (%buffer-items editor-app t
-                      (and editor-app
-                           (find-if (lambda (entry)
-                                      (let ((peer (surface-entry-peer entry)))
-                                        (and (native-window-live-p peer) (eq editor-app (native-window-app peer)))))
-                                    (engine-list-all-active-surfaces engine))))
-                    (%command-items engine)
-                    desktop
-                    (%firefox-items)
-                    (%nyxt-items)
-                    (%vault-meta-run-items)
-                    (%project-file-items :docs nil)
-                    (%home-file-items)
-                    (%doc-items)
-                    (%discovery-items t)
-                    (%path-items disp xdisp desktop)))))
+            (loop for provider in (list-meta-run-providers)
+                  nconc (%invoke-meta-run-provider provider engine :editor-app editor-app)))))
   (edit-query app query)
   (length (meta-run-results app)))
 
@@ -1833,8 +2105,9 @@ invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P) invokes
 SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes CTRL-ACTION-FN
 (copy TOTP). Returns the candidate, the command line, or NIL when there was
 nothing to run and the dialog stays open."
-  (multiple-value-bind (category term) (meta-run-parse-query (meta-run-query app))
-    (let* ((runnable (member category '(:all :apps)))
+  (multiple-value-bind (parsed-category term) (meta-run-parse-query (meta-run-query app))
+    (let* ((category (if (eq parsed-category :all) (meta-run-category app) parsed-category))
+           (runnable (member category '(:all :apps)))
            (web-omnibox-p (and (eq category :nyxt) (plusp (length term)) (%firefox-web-connected-p)))
            (results (meta-run-results app))
            (index (meta-run-selected-index app))
