@@ -1125,11 +1125,13 @@ via targeted WebSocket requests (no client-side ssh -L tunnel)."
                   (endpoint-fleet-peer-error existing) (fleet-peer-error peer)
                   (endpoint-fleet-transport existing) (fleet-peer-transport peer)
                   (endpoint-fleet-peer-rtt-ms existing) (fleet-peer-rtt-ms peer)))
-          ;; The hub connection can outlive the remote subscriptions.
+          ;; The hub can outlive the remote subscriptions. A client that is
+          ;; already reconnecting will rebuild them on its own welcome.
           (cond ((not (cl-endpoint-client existing))
                  (side2-connect :endpoint existing :backoff-min-ms backoff-min-ms
                                                  :backoff-max-ms backoff-max-ms))
-                (recovered (%restart-endpoint existing)))
+                ((and recovered (not (eq (endpoint-state existing) :connecting)))
+                 (%restart-endpoint existing)))
           existing)
         (let ((ep (make-instance 'side2-fleet-endpoint
                                  :name label

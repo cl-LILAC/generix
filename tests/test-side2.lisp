@@ -1334,12 +1334,17 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
   "The local socket can reconnect before the hub's outgoing SSH route."
   (let* ((tr (cl-side2:make-mock-transport))
          (ep (make-instance 'side2-fleet-endpoint :name "late" :peer-id "late"
-                            :peer-state :connected :parent nil :socket-path (socket-path "hub"))))
+                            :peer-state :connecting :parent nil :socket-path (socket-path "hub"))))
     (labels ((deliver (msg)
                (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
                (side2-poll))
              (host (id state daemon)
                (cl-side2:jhash "id" id "state" state "daemon_id" daemon))
+             (hub-sees-peer ()
+               (let ((generation (cl-side2:transport-generation tr)))
+                 (side2-connect-fleet-peer nil (make-instance 'side2-fleet-peer :id "late"
+                                                             :state :connected :daemon-id 179))
+                 (= generation (cl-side2:transport-generation tr))))
              (update (id state daemon)
                (deliver (cl-side2:jhash "type" "event" "event" "fleet.updated" "host" "hub"
                                         "payload" (host id state daemon))))
@@ -1373,6 +1378,8 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                              '("prompt.list" "terminal.list" "workspace.get"))
                       (every (lambda (r) (equal "late" (cl-side2:jget r "host"))) requests)))
                (update "late" "connected" "179")
+               (check "A later hub listing preserves the peer's in-flight refresh"
+                 (and (hub-sees-peer) (generix.side2::refreshing ep)))
                (mapc #'reply requests))
              (update "late" "connected" "179")
              (update "other" "reconnecting" "178")
@@ -1386,8 +1393,11 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
              (check "A lost route retires this peer's watch even when the hub remains available"
                (and (eq :disconnected (endpoint-state ep))
                     (not (generix.side2::endpoint-synced-p ep)) (generix.side2::retry-at ep)))
-             (setf (generix.side2::retry-at ep) 0)
+             (setf (generix.side2::retry-at ep) 0
+                   (endpoint-fleet-peer-state ep) :reconnecting)
              (side2-poll)
+             (check "A hub listing before the peer welcome keeps the pending connection"
+               (hub-sees-peer))
              (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
                                       "peer_id" "hub" "epoch" "1" "daemon_id" "177"
                                       "hosts" (vector (host "hub" "connected" "177")
@@ -1694,6 +1704,29 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (probe-file "build/side2-workbench.png")))))
       (window-close-request win (session-engine *session*)))))
 
+(defun check-backend-idle (ep)
+  ;; The allocation counter is process-wide. As in the other Workbench
+  ;; tests, measure between desktop telemetry polls, with SIDE2 still live.
+  (let ((next (generix.session::next-widget-poll *session*)))
+    (unwind-protect
+         (progn
+           (setf (generix.session::next-widget-poll *session*) most-positive-fixnum)
+           (dismiss-notification :all)
+           (pump 40)
+           (sb-ext:gc :full t)
+           (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
+           (pump 64)
+           (let ((gen (side2-model-generation))
+                 (before (settled-heap-bytes)))
+             (pump 4096)
+             (let ((bytes (- (settled-heap-bytes) before)))
+               (format t "~&[BENCH] cl-side2 backend idle (4096 session-step calls): ~D B consed~%" bytes)
+               (check (format nil ":CL-SIDE2 backend allocates 0 B across 4096 idle session-step calls (actual: ~D B)" bytes)
+                 (and (zerop bytes)
+                      (= gen (side2-model-generation))
+                      (eq :connected (endpoint-state ep)))))))
+      (setf (generix.session::next-widget-poll *session*) next))))
+
 (defun lifecycle-tests ()
   (check "Workbench starts with the shared client"
     (and (eq (side2-active-backend) :cl-side2) (side2-cl-backend-available-p)))
@@ -1880,18 +1913,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                  (pump 2)
                  (capture-embedded-selection)
                  (return-from lifecycle-tests t))
-               (dismiss-notification :all)
-               (pump 40)
-               (sb-ext:gc :full t)
-               (let ((before (sb-ext:get-bytes-consed))
-                     (gen (side2-model-generation)))
-                 (pump 4096)
-                 (let ((bytes (- (sb-ext:get-bytes-consed) before)))
-                   (format t "~&[BENCH] cl-side2 backend idle (4096 session-step calls): ~D B consed~%" bytes)
-                   (check (format nil ":CL-SIDE2 backend allocates 0 B across 4096 idle session-step calls (actual: ~D B)" bytes)
-                     (and (zerop bytes)
-                          (= gen (side2-model-generation))
-                          (eq :connected (endpoint-state cl-ep)))))))))
+               (check-backend-idle cl-ep))))
       (when (and mc-win (native-window-live-p mc-win))
         (ignore-errors (window-close-request mc-win (session-engine *session*))))
       (pump 4)
@@ -1915,10 +1937,10 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                   (sidebar-render-test)
                   (sidebar-tests)
                   (completion-tests)
-                  (late-fleet-welcome-tests)
                   (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
+                  (late-fleet-welcome-tests)
                   (committed-edit-tests)
                   (delete-shell-tests)
                   (transcript-window-tests)
