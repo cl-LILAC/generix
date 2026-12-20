@@ -921,7 +921,7 @@ clearing TERMINAL's unread/attention flags (e.g. viewed remotely in cadrlet)."
           (dolist (k dead) (remhash k tbl)))))))
 
 (defvar *side2-notify-on-idle-p* t
-  "When T, notify once after an unseen Side2 agent has remained idle following work.")
+  "When T, notify once after one minute of continuous, unseen idle following work.")
 
 (defun %focus-terminal-in-app (app terminal &key force-pty)
   "Switch APP to TERMINAL (forcing raw :PTY terminal view when FORCE-PTY is true) and focus it."
@@ -1163,11 +1163,7 @@ Allocates 0 B on steady frames."
        (cond
          ((or (%terminal-has-open-prompt-p object) (eq astate :blocked)) :blocked)
          ((eq astate :working) :working)
-         ((or (side2-terminal-done-unread-p object)
-              (and (side2-terminal-unread-p object)
-                   (not (gethash object *terminal-unread-cleared*))
-                   (or (null agent) (member astate '(:idle :unknown :exited)))))
-          :done-unread)
+         ((side2-terminal-done-unread-p object) :done-unread)
          ((or (side2-terminal-alive-p object) (eq astate :idle) (eq astate :exited)) :idle)
          (t nil))))
     (side2-agent

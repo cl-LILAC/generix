@@ -691,7 +691,7 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                                          (side2-terminal-alive-p terminal)
                                          (side2-terminal-exit-status terminal)
                                          (side2-terminal-attention-p terminal)
-                                         (side2-terminal-unread-p terminal)))))))
+                                         (side2-terminal-done-unread-p terminal)))))))
 
 (defun buffer-rows (&optional scope)
   (loop for daemon in (side2-daemons)

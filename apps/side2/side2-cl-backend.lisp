@@ -457,8 +457,8 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
           (endpoint-daemon endpoint) daemon)
     daemon))
 
-(defconstant +completion-idle-ms+ 5000
-  "Continuous idle required before treating a pause between tools as a completion.")
+(defconstant +completion-window-ms+ 60000
+  "Continuous, unseen idle required for both the unread badge and the finished toast.")
 (defvar *poll-clock* #'cl-side2:monotonic-ms
   "Monotonic millisecond clock for scheduling and polling SIDE2 deadlines.")
 (defvar *next-completion-ms* nil
@@ -481,16 +481,23 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
          (unless (or snapshot (eq :blocked (%terminal-turn term)))
            (%signal :agent-blocked agent))
          (setf (%terminal-turn term) :blocked))
-        (:idle
-         (cond (snapshot (setf (%terminal-turn term) nil))
+        (:exited (setf (%terminal-turn term) nil))
+        ((:idle :unknown)
+         ;; side2d can send unread before idle, even for UNKNOWN. Keep
+         ;; that flag for read receipts. Restore an unread snapshot or a
+         ;; previously confirmed result silently after another full window.
+         (cond (snapshot
+                (setf (%terminal-turn term) (and (side2-terminal-unread-p term) :restored)))
                ((eq :working (%terminal-turn term))
-                (%schedule-completion
-                 (setf (%terminal-idle-deadline term)
-                       (+ (funcall *poll-clock*) +completion-idle-ms+))))))
-        ;; Unknown breaks continuous idle but cannot itself arm a new turn.
-        (otherwise
-         (when (or snapshot (eq state :exited))
-           (setf (%terminal-turn term) nil)))))))
+                (setf (%terminal-turn term) :pending))
+               ((eq :finished (%terminal-turn term))
+                (setf (%terminal-turn term) :restored)))
+         ;; UNKNOWN interrupted any previous deadline. Wait for fresh idle.
+         (when (and (eq state :idle)
+                    (member (%terminal-turn term) '(:pending :restored)))
+           (%schedule-completion
+            (setf (%terminal-idle-deadline term)
+                  (+ (funcall *poll-clock*) +completion-window-ms+)))))))))
 
 (defun %confirm-completion (term now)
   (let ((due (%terminal-idle-deadline term)))
@@ -501,8 +508,9 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
             (setf (%terminal-idle-deadline term) nil)
             (when (and agent (eq :idle (side2-agent-state agent))
                        (side2-terminal-alive-p term))
-              (setf (%terminal-turn term) :finished)
-              (%signal :agent-finished term)
+              (let ((notify (eq :pending (%terminal-turn term))))
+                (setf (%terminal-turn term) :finished)
+                (when notify (%signal :agent-finished term)))
               t))))))
 
 (defun %poll-completions (now)

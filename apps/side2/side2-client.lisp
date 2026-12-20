@@ -341,7 +341,8 @@ belongs to the editor the user is actually typing in."
    (exit-status :initform -1 :accessor side2-terminal-exit-status)
    (attention :initform nil :accessor side2-terminal-attention-p)
    (unread :initform nil :accessor side2-terminal-unread-p)
-   ;; A turn belongs to one interned daemon/session, shared by all its views.
+   ;; One turn per daemon/session, shared by its views. :PENDING can
+   ;; notify. :RESTORED can only recover a badge. Both need sustained idle.
    (turn :initform nil :accessor %terminal-turn)
    (idle-deadline :initform nil :accessor %terminal-idle-deadline)
    ;; True while the grid adapter keeps this terminal's screen (section 5b).
@@ -498,14 +499,15 @@ Returns the forgotten instances."
 (defun side2-terminal-agent (terminal)
   (side2-find-agent (side2-object-daemon terminal) (side2-object-id terminal)))
 (defun side2-terminal-done-unread-p (terminal)
-  "True when TERMINAL has a confirmed, locally unread completion."
-  (eq :finished (%terminal-turn terminal)))
+  "True after a live agent has been idle and unseen for a full minute."
+  (and (side2-terminal-alive-p terminal) (eq :finished (%terminal-turn terminal))))
 
 (defun side2-acknowledge-completion (terminal)
   "Consume a pending or unread completion when TERMINAL is viewed locally or remotely.
 Return true if a confirmed unread badge was cleared."
   (let ((done (side2-terminal-done-unread-p terminal)))
-    (when (or done (%terminal-idle-deadline terminal))
+    ;; An unknown status cancels the clock but can leave an unseen result.
+    (when (member (%terminal-turn terminal) '(:pending :restored :finished))
       (setf (%terminal-turn terminal) nil
             (%terminal-idle-deadline terminal) nil))
     done))
