@@ -1334,12 +1334,17 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
   "The local socket can reconnect before the hub's outgoing SSH route."
   (let* ((tr (cl-side2:make-mock-transport))
          (ep (make-instance 'side2-fleet-endpoint :name "late" :peer-id "late"
-                            :peer-state :connected :parent nil :socket-path (socket-path "hub"))))
+                            :peer-state :connecting :parent nil :socket-path (socket-path "hub"))))
     (labels ((deliver (msg)
                (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
                (side2-poll))
              (host (id state daemon)
                (cl-side2:jhash "id" id "state" state "daemon_id" daemon))
+             (hub-sees-peer ()
+               (let ((generation (cl-side2:transport-generation tr)))
+                 (side2-connect-fleet-peer nil (make-instance 'side2-fleet-peer :id "late"
+                                                             :state :connected :daemon-id 179))
+                 (= generation (cl-side2:transport-generation tr))))
              (update (id state daemon)
                (deliver (cl-side2:jhash "type" "event" "event" "fleet.updated" "host" "hub"
                                         "payload" (host id state daemon))))
@@ -1373,6 +1378,8 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                              '("prompt.list" "terminal.list" "workspace.get"))
                       (every (lambda (r) (equal "late" (cl-side2:jget r "host"))) requests)))
                (update "late" "connected" "179")
+               (check "A later hub listing preserves the peer's in-flight refresh"
+                 (and (hub-sees-peer) (generix.side2::refreshing ep)))
                (mapc #'reply requests))
              (update "late" "connected" "179")
              (update "other" "reconnecting" "178")
@@ -1386,8 +1393,11 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
              (check "A lost route retires this peer's watch even when the hub remains available"
                (and (eq :disconnected (endpoint-state ep))
                     (not (generix.side2::endpoint-synced-p ep)) (generix.side2::retry-at ep)))
-             (setf (generix.side2::retry-at ep) 0)
+             (setf (generix.side2::retry-at ep) 0
+                   (endpoint-fleet-peer-state ep) :reconnecting)
              (side2-poll)
+             (check "A hub listing before the peer welcome keeps the pending connection"
+               (hub-sees-peer))
              (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
                                       "peer_id" "hub" "epoch" "1" "daemon_id" "177"
                                       "hosts" (vector (host "hub" "connected" "177")

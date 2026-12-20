@@ -765,7 +765,10 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
         (unless (eql id (side2-daemon-id (endpoint-daemon endpoint)))
           (cl-side2:client-disconnect client :reason "fleet route changed"))
         (return-from %cl-sync-link nil))
-      (unless id (return-from %cl-sync-link nil))))
+      (unless id (return-from %cl-sync-link nil))
+      ;; A later fleet.status reply on the parent describes this same
+      ;; recovery. It must not restart the refresh we are about to send.
+      (setf (endpoint-fleet-peer-state endpoint) :connected)))
   (let ((prev (endpoint-state endpoint)))
     (%cl-project-full-fleet endpoint :welcome)
     (setf (endpoint-state endpoint) :connected
