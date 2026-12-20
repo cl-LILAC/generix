@@ -732,6 +732,11 @@ int hal_shader_supported(hal_ctx_t *ctx) {
     return 0;
 }
 
+int hal_shader_gles_version(hal_ctx_t *ctx) {
+    (void)ctx;
+    return 0;
+}
+
 hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,
                                char *err_buf, uint32_t err_cap) {
     (void)ctx;

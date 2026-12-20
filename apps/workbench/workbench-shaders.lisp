@@ -200,7 +200,8 @@ Returns (VALUES CPU-ALIST GPU-LIST)."
   (values))
 
 (defun %preview-ensure-egl-program (preview prog)
-  "Compile or reuse PREVIEW's cached EGL/GLES3 program handle for PROG.
+  "Compile or reuse PREVIEW's cached EGL/GLES program handle for PROG.
+Auto-selects GLSL ES 3.00 vs ES 1.00 and honors :SHADER-PRECISION.
 On failure keep the previous handle cached for its own name and revision only.
 Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
   (let ((name (gx.shader:shader-name prog))
@@ -210,18 +211,28 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
              (= rev (shader-preview-compiled-rev preview))
              (integerp old-id) (plusp old-id))
         (values old-id nil)
-        (multiple-value-bind (new-id err)
-            (gx.shader-hal:egl-shader-compile (gx.shader:shader-glsl prog))
-          (cond
-            ((and new-id (plusp new-id))
-             (when (and (integerp old-id) (plusp old-id))
-               (ignore-errors (gx.shader-hal:egl-shader-destroy-program old-id)))
-             (setf (shader-preview-egl-prog-id preview) new-id
-                   (shader-preview-compiled-name preview) name
-                   (shader-preview-compiled-rev preview) rev)
-             (values new-id nil))
-            (t
-             (values nil (or err "GLES3 compilation failed"))))))))
+        (let* ((ver (or (gx.shader-hal:egl-shader-glsl-version) :es300))
+               (pref (and (find-setting :shader-precision) (setting-value :shader-precision)))
+               (prec (case pref
+                       (:mediump :mediump)
+                       (:highp :highp)
+                       (otherwise (if (or (eq ver :es100) #+arm64 t #-arm64 nil)
+                                      :mediump :highp))))
+               (glsl (handler-case
+                         (gx.shader:shader-glsl-for prog :version ver :precision prec :premultiply t)
+                       (error () (gx.shader:shader-glsl prog)))))
+          (multiple-value-bind (new-id err)
+              (gx.shader-hal:egl-shader-compile glsl)
+            (cond
+              ((and new-id (plusp new-id))
+               (when (and (integerp old-id) (plusp old-id))
+                 (ignore-errors (gx.shader-hal:egl-shader-destroy-program old-id)))
+               (setf (shader-preview-egl-prog-id preview) new-id
+                     (shader-preview-compiled-name preview) name
+                     (shader-preview-compiled-rev preview) rev)
+               (values new-id nil))
+              (t
+               (values nil (or err "GLES3 compilation failed")))))))))
 
 (defun %preview-target-dims (iw ih scale-fp)
   "Compute physical preview buffer dimensions from logical (IW, IH) and SCALE-FP, capped to 512x384."

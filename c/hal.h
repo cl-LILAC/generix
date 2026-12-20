@@ -414,7 +414,11 @@ typedef enum hal_shader_uniform_kind {
     HAL_UNIFORM_VEC2  = 3,
     HAL_UNIFORM_VEC3  = 4,
     HAL_UNIFORM_VEC4  = 5,
-    HAL_UNIFORM_TEX   = 6
+    HAL_UNIFORM_TEX   = 6,
+    HAL_UNIFORM_BOOL  = 7,
+    HAL_UNIFORM_IVEC2 = 8,
+    HAL_UNIFORM_IVEC3 = 9,
+    HAL_UNIFORM_IVEC4 = 10
 } hal_shader_uniform_kind_t;
 
 typedef struct hal_shader_uniform {
@@ -431,6 +435,7 @@ typedef struct hal_shader_uniform {
 _Static_assert(sizeof(hal_shader_uniform_t) == 32, "hal_shader_uniform_t must be 32 bytes");
 
 int          hal_shader_supported(hal_ctx_t *ctx);
+int          hal_shader_gles_version(hal_ctx_t *ctx);
 hal_handle_t hal_shader_create(hal_ctx_t *ctx, const char *frag_glsl,
                                char *err_buf, uint32_t err_cap);
 void         hal_shader_destroy(hal_ctx_t *ctx, hal_handle_t shader_id);

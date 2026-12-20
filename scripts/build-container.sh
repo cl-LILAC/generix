@@ -76,6 +76,24 @@ for candidate in "${cl_side2_candidates[@]}"; do
     fi
 done
 
+if [[ -n "${GLISP_DIR:-}" ]]; then
+    glisp_candidates=("${GLISP_DIR}")
+else
+    glisp_candidates=(
+        "${REPO_DIR}/../glisp"
+        "${HOME}/Repos/lilac/glisp"
+    )
+fi
+for candidate in "${glisp_candidates[@]}"; do
+    if [[ -n "$candidate" && -f "$candidate/glisp.asd" ]]; then
+        glisp_root="$(cd -- "$candidate" && pwd -P)"
+        mounts+=(-v "${glisp_root}:/glisp:ro")
+        make_vars+=(GLISP_DIR=/glisp)
+        echo "==> glisp checkout mounted read-only: ${glisp_root} -> /glisp"
+        break
+    fi
+done
+
 echo "==> Building [${TARGETS[*]}] inside ${IMAGE_TAG}..."
 "$RUNTIME" run --rm \
     "${RUN_OPTS[@]}" \

@@ -296,6 +296,28 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
       (check "Captured build/shader-backdrop-aurora.png (1280x800)"
         (capture-desktop-png "build/shader-backdrop-aurora.png")))
 
+    ;; Verify :backdrop-shader-scale (0.5x cuts target pixel area by 4x) & :shader-precision :mediump
+    (unwind-protect
+         (progn
+           (invoke-command 'set-backdrop-shader :aurora-wave)
+           (setf (setting-value :backdrop-shader-scale) 0.5f0
+                 (setting-value :shader-precision) :mediump)
+           (pump 4)
+           (let* ((ob (first (generix.session::%session-backdrop-outputs *session*)))
+                  (c-half (backdrop-canvas-of *session*))
+                  (ow (engine-output-width (session-engine *session*)))
+                  (oh (engine-output-height (session-engine *session*))))
+             (check ":backdrop-shader-scale 0.5 + :shader-precision :mediump renders half-res backing cleanly"
+               (and ob
+                    (= (generix.session::ob-shader-scale ob) 0.5f0)
+                    (or (and c-half
+                             (= (canvas-pixel-width c-half) (max 64 (round (* ow 0.5f0))))
+                             (= (canvas-pixel-height c-half) (max 64 (round (* oh 0.5f0)))))
+                        (generix.session::ob-gpu-target-p ob))
+                    (> (nth-value 0 (backdrop-sample-signature *session*)) 12)))))
+      (setf (setting-value :backdrop-shader-scale) 1.0f0
+            (setting-value :shader-precision) :auto))
+
     ;; Clear back to classic backdrop
     (invoke-command 'set-backdrop-shader nil)
     (pump 3)

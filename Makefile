@@ -7,7 +7,7 @@ MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c c/hal_shader.c
 WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
-SHADER_SO   := $(BUILD_DIR)/libgenerix_shader.so
+SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
 TERM_SO     := $(BUILD_DIR)/libgenerix_term.so
@@ -31,6 +31,8 @@ CXX         ?= g++
 CXX_AVAILABLE := $(shell command -v $(CXX) >/dev/null 2>&1 && echo yes)
 CL_SIDE2_DETECTED_DIR := $(patsubst %/cl-side2.asd,%,$(firstword $(wildcard $(CURDIR)/../cl-side2/cl-side2.asd $(HOME)/Repos/lilac/cl-side2/cl-side2.asd)))
 CL_SIDE2_DIR ?= $(CL_SIDE2_DETECTED_DIR)
+GLISP_DETECTED_DIR := $(patsubst %/glisp.asd,%,$(firstword $(wildcard $(CURDIR)/../glisp/glisp.asd $(HOME)/Repos/lilac/glisp/glisp.asd)))
+GLISP_DIR ?= $(GLISP_DETECTED_DIR)
 
 # Optional Game Boy Color emulator shim (libsameboy).
 # Hosts without a built SameBoy checkout skip it cleanly; CHROMA Studio
@@ -127,8 +129,9 @@ $(WLROOTS_SO): $(WLROOTS_OBJ)
 
 shader: $(SHADER_SO)
 
-$(SHADER_SO): c/hal.h c/shader_egl_shim.h c/shader_egl_shim.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(EGL_CFLAGS) $(LDFLAGS) -o $@.tmp c/shader_egl_shim.c $(EGL_LIBS) -lm && mv -f $@.tmp $@
+$(SHADER_SO): $(GLISP_DIR)/c/glisp_egl.h $(GLISP_DIR)/c/glisp_egl.c | $(BUILD_DIR)
+	@test -r "$(GLISP_DIR)/glisp.asd" || { echo "Set GLISP_DIR to the cl-LILAC/glisp checkout" >&2; exit 1; }
+	$(CC) $(CFLAGS) $(EGL_CFLAGS) $(LDFLAGS) -o $@.tmp "$(GLISP_DIR)/c/glisp_egl.c" $(EGL_LIBS) -lm && mv -f $@.tmp $@
 
 font: $(FONT_SO)
 
@@ -253,7 +256,7 @@ $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 
 TEST_HOME := $(CURDIR)/$(BUILD_DIR)/test-home
 TEST_PREP := mkdir -p $(TEST_HOME) && rm -rf $(TEST_HOME)/.config $(TEST_HOME)/.local
-TEST_ENV  := HOME=$(TEST_HOME) XDG_CONFIG_HOME=$(TEST_HOME)/.config XDG_CACHE_HOME=$(HOME)/.cache $(if $(CL_SIDE2_DIR),CL_SIDE2_DIR=$(CL_SIDE2_DIR))
+TEST_ENV  := HOME=$(TEST_HOME) XDG_CONFIG_HOME=$(TEST_HOME)/.config XDG_CACHE_HOME=$(HOME)/.cache $(if $(CL_SIDE2_DIR),CL_SIDE2_DIR=$(CL_SIDE2_DIR)) $(if $(GLISP_DIR),GLISP_DIR=$(GLISP_DIR))
 TEST_SBCL := $(TEST_PREP) && $(TEST_ENV) sbcl --noinform --non-interactive
 
 test: mock
