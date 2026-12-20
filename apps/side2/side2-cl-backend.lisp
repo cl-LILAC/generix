@@ -584,8 +584,11 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                  (existing-agent (%lookup daemon 'side2-agent sid)))
             (when (or existing-agent (not plain-shell-p))
               (multiple-value-bind (agent new-p) (%intern daemon 'side2-agent sid)
-                (let ((prev-state (side2-agent-state agent)))
+                (let ((prev-state (side2-agent-state agent))
+                      (was-asking (side2-agent-question-pending-p agent))
+                      (asking (and alive-p (cl-side2:session-question-pending s))))
                   (setf (side2-agent-state agent) new-state
+                        (side2-agent-question-pending-p agent) asking
                         (side2-agent-harness agent) (if (string-equal harness "shell") "" harness)
                         (side2-agent-detail agent) detail
                         (side2-agent-source agent) "cl-side2")
@@ -599,6 +602,12 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                   (%track-agent-turn term agent prev-state
                                      (if (and new-p now-unread (member new-state '(:idle :unknown)))
                                          :welcome snapshot))
+                  ;; Questions can stay open across activity changes. A pending
+                  ;; answer rules out completion, even if the agent goes idle.
+                  (when asking
+                    (side2-acknowledge-completion term)
+                    (unless (or was-asking snapshot new-p)
+                      (%signal :agent-question agent)))
                   (unless (eq new-state prev-state)
                     (%fire :on-agent-state-change agent prev-state))))))
           term))))

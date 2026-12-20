@@ -1099,6 +1099,14 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                                       (cl-side2:jhash "session_id" "41" "alive" :true
                                                                       "unread" state)))))
                (tick))
+             (question (state flag &optional snapshot)
+               (let ((row (session state)))
+                 (setf (gethash "question_pending" row) flag)
+                 (inject (if snapshot
+                             (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "turns"
+                                             "epoch" "1" "daemon_id" "490" "terminals" (vector row))
+                             (cl-side2:jhash "type" "event" "event" "terminal.status" "payload" row)))
+                 (tick)))
              (unread-row-p (term)
                (search "unread" (fourth (assoc term (mc::terminal-rows)))))
              (quiet-p (term)
@@ -1137,6 +1145,48 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
              (welcome "idle")
              (let ((term (side2-find-terminal (endpoint-daemon ep) 41)))
                (check "The review window is one minute" (= idle-ms 60000))
+               (status "working")
+               (question "working" :true)
+               (let ((agent (side2-terminal-agent term)))
+                 (check "A working agent can ask without becoming blocked"
+                   (and (side2-agent-question-pending-p agent)
+                        (eq :working (mc:side2-node-status-dot term))
+                        (member agent (mc::side2-blocked-agents-for-card))
+                        (search "ASK" (mc:side2-workbench-badge))
+                        (search "question" (fourth (assoc term (mc::terminal-rows))))
+                        (eql 0 (search "? " (second (assoc (endpoint-daemon ep) (mc::tree-rows)))))
+                        (only-toast "has a question")))
+                 (let ((notice (first (list-notifications))))
+                   (status :true "working")
+                   (question "working" :true)
+                   (check "Redraws and unread events keep one actionable question alert"
+                     (and notice (only-toast "has a question") (eq notice (first (list-notifications)))
+                          (functionp (generix.notifications::notification-action-fn notice)))))
+                 (mc::side2-mark-terminal-viewed term)
+                 (question "working" :true)
+                 (check "Opening the terminal clears the alert without answering"
+                   (and (not (notifications-present-p)) (side2-agent-question-pending-p agent)))
+                 (question "idle" :true)
+                 (tick 120000)
+                 (check "A question survives idle without any done notification"
+                   (and (side2-agent-question-pending-p agent) (quiet-p term)))
+                 (question "working" :false)
+                 (check "Answering clears the question and preserves work"
+                   (and (not (side2-agent-question-pending-p agent))
+                        (eq :working (mc:side2-node-status-dot term))
+                        (not (search "ASK" (mc:side2-workbench-badge)))
+                        (not (notifications-present-p))))
+                 (question "working" :true)
+                 (check "A new question can alert again" (only-toast "has a question"))
+                 (question "working" :false)
+                 (check "An answer elsewhere dismisses the old alert" (not (notifications-present-p)))
+                 (question "working" :true t)
+                 (check "Reconnect restores a pending question silently"
+                   (and (side2-agent-question-pending-p agent) (not (notifications-present-p))))
+                 (question "working" :false)
+                 (status :false)
+                 (welcome "idle"))
+
                (status "working" :true "unknown")
                (tick 60000)
                (check "An unread flag during unknown status cannot finish an agent"

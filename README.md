@@ -55,7 +55,16 @@ Generix loads `cl-side2` through ASDF. Place the checkout in `../cl-side2` or se
 Use `SIDE2_WS_SOCKET` for a custom path. The desktop operations for layout
 edits, review and fleet management require a daemon advertising `desktop`
 in its welcome message. Update the daemon and shared client before restarting
-Workbench in a fresh Lisp image.
+Workbench in a fresh Lisp image. Use a `cl-side2` version with
+`session-question-pending` (a56e76a or later).
+
+A `?` before a terminal or branch means the agent has an inline question.
+The spinner still shows whether it is working. A new question sends one
+clickable alert. Viewing the terminal dismisses the alert and leaves the
+marker until the question clears. Answer or skip it in the terminal.
+Older servers and hidden question controls may have no marker. Workbench
+restores existing alerts silently on reconnect. A finished badge requires
+a full minute of unseen idle without a pending question.
 
 The wlroots and mock backends wait for display input and WebSocket readiness
 in the same poll. Rebuild the HAL with `make mock wlroots` when upgrading
