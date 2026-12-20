@@ -14,6 +14,12 @@
 
 (defvar *inspection-mode-p* nil)
 
+(defvar *privacy-hooks* nil
+  "Functions called synchronously on lock and shutdown, before rendering or disposing of SESSION.")
+
+(defun clear-private-state (session)
+  (dolist (fn *privacy-hooks*) (ignore-errors (funcall fn session))))
+
 (defstruct (output-backing (:conc-name ob-))
   "Per-output cached BGRA canvas + GPU texture backing for backdrop, lock screen, or overview."
   (output-id 0 :type (unsigned-byte 64))
@@ -517,6 +523,7 @@ leaving unrelated windows across all Activities untouched."
             (%session-lock-input *active-session*) ""
             (%session-lock-status *active-session*) ""
             (%session-lock-dirty-p *active-session*) t)
+      (clear-private-state *active-session*)
       (cancel-ui-capture *active-session*)
       (%end-window-drag *active-session*)
       (sync-input-grab *active-session*)
@@ -2423,6 +2430,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
 
 (defun destroy-desktop-session (session)
   (when session
+    (clear-private-state session)
     (ignore-errors (generix.motion:motion-clear-all))
     (ignore-errors
       (let* ((pkg (find-package :generix.nyxt-bridge))

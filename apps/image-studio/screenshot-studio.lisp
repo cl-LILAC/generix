@@ -290,6 +290,15 @@ GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.
                     :timeout 15 :ignore-error-status t))
                  :name "Publish screenshot artifact"))))))))
 
+(defun studio-send-to-phone (app)
+  "Review the displayed capture with all its annotations, without writing it to disk."
+  (let* ((shot (studio-current-shot app)) (pkg (find-package :generix.relay))
+         (send (and pkg (find-symbol "SEND-TO-PHONE" pkg))))
+    (cond ((not shot) (setf (ui-label-text (studio-status-label app)) "Nothing captured yet"))
+          ((and send (fboundp send))
+           (funcall send (bake-image-annotations shot (viewport-annotations (studio-viewport app)))))
+          (t (setf (ui-label-text (studio-status-label app)) "Load Generix Relay to send a capture.")))))
+
 (defmethod initialize-instance :after ((app screenshot-studio-app) &key initial-shot initial-mode)
   (let* ((vp (make-instance 'ui-image-viewport :id :studio-viewport :weight 1 :loupe-p nil
                             :on-change (lambda (v reason)
@@ -357,7 +366,10 @@ GENERIX.SCREENSHOT-OVERLAY:*CAPTURE-OUTPUT-ID* identifies the requested monitor.
                                    :children (list (make-instance 'ui-label :text "Windows" :weight 1)
                                                    (action-btn "Refresh" (lambda () (studio-refresh-windows app)))))
                                  (scroller win-tbl :weight 1 :min-h 110)
-                                 (make-instance 'ui-label :text "Session Captures")
+                                 (ui-row :gap 4
+                                   (ui-lbl "Session Captures" :weight 1 :shrink-p t)
+                                   (ui-btn "Phone" (lambda () (studio-send-to-phone app))
+                                           :id :studio-phone :hint "Review annotated capture in Relay"))
                                  (scroller cap-tbl :weight 1 :min-h 90))))
          (split (make-instance 'ui-split-pane :orientation :horizontal :weight 1 :sash-position 440
                   :children (list vp side)))
