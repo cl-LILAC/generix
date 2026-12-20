@@ -592,7 +592,13 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                   (when new-p
                     (setf (side2-daemon-agents daemon)
                           (append (side2-daemon-agents daemon) (list agent))))
-                  (%track-agent-turn term agent prev-state snapshot)
+                  ;; A peer status can be projected before the list that
+                  ;; seeded it. Treat the first unread idle sample like a
+                  ;; welcome, so reconnect restores a badge without a toast.
+                  ;; Repeated samples must never rearm a viewed result.
+                  (%track-agent-turn term agent prev-state
+                                     (if (and new-p now-unread (member new-state '(:idle :unknown)))
+                                         :welcome snapshot))
                   (unless (eq new-state prev-state)
                     (%fire :on-agent-state-change agent prev-state))))))
           term))))

@@ -1113,6 +1113,27 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
       (unwind-protect
            (progn
              (dismiss-notification :all)
+             ;; A routed status can arrive between the fleet list reply and its
+             ;; projection. The new agent has no observed work to notify about.
+             (inject (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "turns"
+                                     "epoch" "1" "daemon_id" "490" "terminals" #()))
+             (tick)
+             (inject (cl-side2:jhash "type" "event" "event" "terminal.status"
+                                     "payload" (session "idle" :true)))
+             (tick)
+             (let ((term (side2-find-terminal (endpoint-daemon ep) 41)))
+               (generix.side2::%cl-project-full-fleet ep)
+               (tick 59999)
+               (check "A first unread status waits for the entire review window" (quiet-p term))
+               (tick 1)
+               (check "A first unread status restores a silent badge even before refresh"
+                 (and (eq :done-unread (mc:side2-node-status-dot term)) (not (notifications-present-p))))
+               (mc::side2-mark-terminal-viewed term)
+               (status :true "idle")
+               (generix.side2::%cl-project-full-fleet ep)
+               (tick idle-ms)
+               (check "A duplicate refresh cannot rearm a viewed badge" (quiet-p term))
+               (status :false))
              (welcome "idle")
              (let ((term (side2-find-terminal (endpoint-daemon ep) 41)))
                (check "The review window is one minute" (= idle-ms 60000))
