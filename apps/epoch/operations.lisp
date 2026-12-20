@@ -3,7 +3,8 @@
 (declaim (ftype function rebuild system-plan))
 
 (defun feedback (app text &optional problem)
-  (setf (message app) text (problem-p app) problem))
+  (setf (message app) text (problem-p app) problem)
+  (when problem (append-op-log app text "ERR: ")))
 
 (defun guarded (app fn)
   (handler-case (funcall fn)
@@ -120,11 +121,15 @@
     (when (member (loading app) '(:config :registry)) (setf (registry-status app) nil))
     (setf (loading app) nil))
   (setf (pending-local app) t)
+  (append-op-log app (format nil "Starting: ~A" title) "> ")
   (world::start-operation
    title work
    (lambda (result)
      (when (and on-success (not (closed-p app))) (funcall on-success result))
-     (if (stringp result) result (format nil "~A complete." title)))))
+     (let ((msg (if (stringp result) result (format nil "~A complete." title))))
+       (unless (closed-p app)
+         (append-op-log app msg "OK: "))
+       msg))))
 
 (defun apply-read (app event)
   (destructuring-bind (kind seq task result) event
@@ -188,7 +193,9 @@
           (case (first event)
             (:progress
              (when (and (second event) (eq (second event) world::*pending-job*))
-               (feedback app (third event)) (rebuild app)))
+               (feedback app (third event))
+               (append-op-log app (third event) "  ")
+               (rebuild app)))
             (otherwise (guarded app (lambda () (apply-read app event)))))))
       (unless (and (= (seen app) world::*world-revision*)
                    (eq (seen-entry app) world::*latest-definition*))
@@ -520,26 +527,35 @@
                  (flet ((progress (s) (async:channel-post box (list :progress world::*pending-job* s))))
                    (let* ((sealed (pkg-pull-and-seal reg pkg-id ver channel #'progress))
                           (pkg-path (getf sealed :path)))
+                     (progress (format nil "Sealed ~A ~A at ~A" pkg-id ver pkg-path))
                      (progress (format nil "Precompiling ~A ~A in isolated worker…" pkg-id ver))
                      (multiple-value-bind (ok detail)
                          (pkgs:precompile-live-package pkg-path)
+                       (when (and (stringp detail) (plusp (length detail)))
+                         (progress detail))
                        (unless ok
                          (error "Worker precompile failed (live session untouched): ~A" detail)))
                      (progress (format nil "Activating ~A ~A in per-account ledger…" pkg-id ver))
                      (pkg-ctl (list "activate" pkg-id ver "--known-good") 30)
                      (list :pkg-id pkg-id :version ver :path pkg-path))))
                (lambda (res)
-                 ;; Runs on the compositor UI thread after worker precompile succeeded!
+                 ;; Runs on the compositor UI thread after worker precompile succeeded.
+                 ;; Do not call fetch-packages synchronously here: world::*pending-job*
+                 ;; is cleared immediately after this callback returns, and clearing
+                 ;; packages-loaded-p schedules the refresh cleanly via refresh-if-needed.
                  (multiple-value-bind (ok detail)
                      (pkgs:hot-load-live-package (getf res :path) :precompile-p nil :notify-p t)
+                   (when (and (stringp detail) (plusp (length detail)))
+                     (append-op-log app detail "  "))
                    (unless ok
                      (feedback app (format nil "Hot-load failed for ~A ~A: ~A"
                                            (getf res :pkg-id) (getf res :version) detail) t))
                    (when ok
                      (setf (packages-loaded-p app) nil)
-                     (feedback app (format nil "Loaded ~A ~A live in this session."
-                                           (getf res :pkg-id) (getf res :version)))
-                     (fetch-packages app)))))))))
+                     (let ((msg (format nil "Loaded ~A ~A live in this session."
+                                        (getf res :pkg-id) (getf res :version))))
+                       (feedback app msg)
+                       (append-op-log app msg "OK: "))))))))))
 
 (defun activate-local-package-plan (app pkg-id ver pkg-path)
   (let ((box (inbox app)))
@@ -551,27 +567,34 @@
       (lambda ()
         (start app (format nil "Activate ~A ~A" pkg-id ver)
                (lambda ()
-                 (async:channel-post box (list :progress world::*pending-job*
-                                               (format nil "Precompiling ~A ~A in worker…" pkg-id ver)))
-                 (multiple-value-bind (ok detail)
-                     (pkgs:precompile-live-package pkg-path)
-                   (unless ok
-                     (error "Worker precompile failed: ~A" detail)))
-                 (pkg-ctl (list "activate" pkg-id ver "--known-good") 30)
-                 (list :pkg-id pkg-id :version ver :path pkg-path))
+                 (flet ((progress (s) (async:channel-post box (list :progress world::*pending-job* s))))
+                   (progress (format nil "Precompiling ~A ~A in worker…" pkg-id ver))
+                   (multiple-value-bind (ok detail)
+                       (pkgs:precompile-live-package pkg-path)
+                     (when (and (stringp detail) (plusp (length detail)))
+                       (progress detail))
+                     (unless ok
+                       (error "Worker precompile failed: ~A" detail)))
+                   (progress (format nil "Activating ~A ~A in per-account ledger…" pkg-id ver))
+                   (pkg-ctl (list "activate" pkg-id ver "--known-good") 30)
+                   (list :pkg-id pkg-id :version ver :path pkg-path)))
                (lambda (res)
                  (multiple-value-bind (ok detail)
                      (pkgs:hot-load-live-package (getf res :path) :precompile-p nil :notify-p t)
+                   (when (and (stringp detail) (plusp (length detail)))
+                     (append-op-log app detail "  "))
                    (if ok
                        (progn
                          (setf (packages-loaded-p app) nil)
-                         (feedback app (format nil "Activated ~A ~A live." pkg-id ver))
-                         (fetch-packages app))
+                         (let ((msg (format nil "Activated ~A ~A live." pkg-id ver)))
+                           (feedback app msg)
+                           (append-op-log app msg "OK: ")))
                        (feedback app (format nil "Hot-load failed: ~A" detail) t)))))))))
 
 (defun rollback-package-plan (app pkg-id target-version target-path)
   (let* ((to-base (or (null target-version) (eq target-version :base)))
-         (label (if to-base "base generation" target-version)))
+         (label (if to-base "base generation" target-version))
+         (box (inbox app)))
     (preview app
       (format nil "Roll back ~A to ~A" pkg-id label)
       (list (if to-base
@@ -582,25 +605,33 @@
       (lambda ()
         (start app (format nil "Roll back ~A" pkg-id)
                (lambda ()
-                 (let ((rec (pkg-ctl (if to-base
-                                         (list "rollback" pkg-id "base")
-                                         (list "rollback" pkg-id target-version))
-                                     30)))
-                   (unless to-base
-                     (multiple-value-bind (ok detail)
-                         (pkgs:precompile-live-package target-path)
-                       (unless ok (error "Worker precompile failed: ~A" detail))))
-                   (list :pkg-id pkg-id :target (if to-base :base target-path) :rec rec)))
+                 (flet ((progress (s) (async:channel-post box (list :progress world::*pending-job* s))))
+                   (progress (format nil "Updating ledger for ~A -> ~A…" pkg-id label))
+                   (let ((rec (pkg-ctl (if to-base
+                                           (list "rollback" pkg-id "base")
+                                           (list "rollback" pkg-id target-version))
+                                       30)))
+                     (unless to-base
+                       (progress (format nil "Precompiling ~A ~A in worker…" pkg-id target-version))
+                       (multiple-value-bind (ok detail)
+                           (pkgs:precompile-live-package target-path)
+                         (when (and (stringp detail) (plusp (length detail)))
+                           (progress detail))
+                         (unless ok (error "Worker precompile failed: ~A" detail))))
+                     (list :pkg-id pkg-id :target (if to-base :base target-path) :rec rec))))
                (lambda (res)
                  (multiple-value-bind (ok detail)
                      (pkgs:rollback-live-package (getf res :pkg-id)
                                                  :target-dir (getf res :target)
                                                  :precompile-p nil :notify-p t)
+                   (when (and (stringp detail) (plusp (length detail)))
+                     (append-op-log app detail "  "))
                    (if ok
                        (progn
                          (setf (packages-loaded-p app) nil)
-                         (feedback app (format nil "Rolled back ~A to ~A live." pkg-id label))
-                         (fetch-packages app))
+                         (let ((msg (format nil "Rolled back ~A to ~A live." pkg-id label)))
+                           (feedback app msg)
+                           (append-op-log app msg "OK: ")))
                        (feedback app (format nil "Rollback failed: ~A" detail) t)))))))))
 
 (defun fork-package-op (app pkg-id &optional version)
@@ -622,5 +653,4 @@
              (lambda (res)
                (declare (ignore res))
                (setf (packages-loaded-p app) nil)
-               (feedback app (format nil "Removed ~A ~A." pkg-id version))
-               (fetch-packages app))))))
+               (feedback app (format nil "Removed ~A ~A." pkg-id version)))))))

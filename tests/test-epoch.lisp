@@ -549,8 +549,45 @@
              (epoch-capture app "herbarium-badges")))
       (win:app-window-closing app nil))))
 
+(defun taint-and-op-log-test ()
+  ;; Verify overlay/taint badges and live operation log in Details/Activity views.
+  (let* ((fixture (fixture-inventory))
+         (app (make-instance 'epoch-app :snapshot fixture :auto-load nil)))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (st label role)
+               (row-taint-info '(:taint-status :overlaid
+                                 :taint-reasons ((:pkg "calendar@0.1.1"))
+                                 :overlay-packages ((:id "calendar" :version "0.1.1")))
+                               nil)
+             (assert (and (eq :overlaid st)
+                          (equal "Overlaid (+pkg(calendar@0.1.1))" label)
+                          (eq :kw role))))
+           (multiple-value-bind (short role)
+               (row-taint-short '(:taint-status :overlaid
+                                  :taint-reasons ((:pkg "calendar@0.1.1"))
+                                  :overlay-packages ((:id "calendar" :version "0.1.1")))
+                                nil)
+             (assert (and (equal "+1 pkg" short) (eq :kw role))))
+           (let ((world::*live-definition-count* 1))
+             (multiple-value-bind (st label role)
+                 (row-taint-info '(:taint-status :clean :taint-reasons nil) t)
+               (assert (and (eq :tainted st)
+                            (search "+live" label)
+                            (eq :err role)))))
+           ;; Operation log bounds at 80 lines and renders cleanly in Inspector & Activity
+           (dotimes (i 95)
+             (append-op-log app (format nil "Step ~D output" i) "  "))
+           (assert (= 80 (length (op-log app))))
+           (show-page app :activity)
+           (assert (ui-find-node (ui-app-root app) :clear-op-log))
+           (clear-op-log app)
+           (assert (null (op-log app))))
+      (win:app-window-closing app nil))))
+
 (exercise-epoch)
 (host-banner-and-badges-test)
+(taint-and-op-log-test)
 (two-login-test)
 (registry-config-test)
 (registry-choice-test)

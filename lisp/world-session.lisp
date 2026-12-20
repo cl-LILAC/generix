@@ -210,6 +210,7 @@
     (record-definition *pending-review*)
     (when (eq *latest-definition* (review-entry *pending-review*))
       (setf *latest-definition* nil))
+    (clear-live-marker)
     (setf *pending-review* nil)
     (announce "LIVE definition recorded" "Journal updated. Use Save World to build a generation.")))
 

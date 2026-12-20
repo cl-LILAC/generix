@@ -41,6 +41,7 @@
    (next-update :initform 0 :accessor next-update)
    (message :initform "Reading local selections…" :accessor message)
    (problem :initform nil :accessor problem-p)
+   (op-log :initform nil :accessor op-log)
    (verified :initform (make-hash-table :test 'equal) :reader verifications)
    (registries :initform nil :accessor registries)
    (retry-registry :initform nil :accessor retry-registry)
@@ -128,6 +129,77 @@
         ((getf row :active-p) "Selected")
         ((getf row :known-good-p) "Known good")
         (t "Available")))
+
+(defun op-log-stamp ()
+  (multiple-value-bind (s m h) (get-decoded-time)
+    (format nil "~2,'0D:~2,'0D:~2,'0D" h m s)))
+
+(defun append-op-log (app text &optional (prefix ""))
+  "Append one or more lines to APP's bounded operation log (newest last, max 80 lines)."
+  (when (and app (stringp text) (plusp (length text)))
+    (let ((stamp (op-log-stamp))
+          (lines (uiop:split-string text :separator '(#\Newline))))
+      (dolist (raw lines)
+        (let ((trimmed (string-trim '(#\Return) raw)))
+          (when (plusp (length trimmed))
+            (push (format nil "[~A] ~A~A" stamp prefix trimmed) (op-log app)))))
+      (when (> (length (op-log app)) 80)
+        (setf (op-log app) (subseq (op-log app) 0 80)))))
+  app)
+
+(defun clear-op-log (app)
+  (setf (op-log app) nil))
+
+(defun reason-token (reason)
+  (case (car reason)
+    (:pkg (format nil "+pkg(~A)" (second reason)))
+    (:fork "+fork")
+    (:live (let ((n (second reason)))
+             (if (and (integerp n) (> n 1))
+                 (format nil "+live(~D)" n)
+                 "+live")))
+    (:pkg-unhealthy (format nil "+pkg-unhealthy(~A)" (second reason)))
+    (:unhealthy-world "+unhealthy")
+    (:tree-modified "+tree-modified")
+    (otherwise (format nil "+~(~A~)" (car reason)))))
+
+(defun row-taint-info (row &optional live-session-p)
+  "Return (values status label role) for ROW (:clean, :overlaid, or :tainted)."
+  (let* ((status (or (getf row :taint-status) :clean))
+         (reasons (copy-list (getf row :taint-reasons))))
+    (when (and live-session-p
+               (or world::*latest-definition* (plusp world::*live-definition-count*))
+               (not (find :live reasons :key #'car)))
+      (push (list :live (max 1 world::*live-definition-count*)) reasons)
+      (setf status :tainted))
+    (let ((tokens (mapcar #'reason-token reasons)))
+      (case status
+        (:tainted
+         (values :tainted
+                 (if tokens (format nil "Tainted (~{~A~^, ~})" tokens) "Tainted")
+                 :err))
+        (:overlaid
+         (values :overlaid
+                 (if tokens (format nil "Overlaid (~{~A~^, ~})" tokens) "Overlaid")
+                 :kw))
+        (otherwise (values :clean "Clean" :ok))))))
+
+(defun row-taint-short (row &optional live-session-p)
+  "Compact ASCII suffix for list badges & top status tiles, or NIL when clean."
+  (multiple-value-bind (status label role) (row-taint-info row live-session-p)
+    (declare (ignore label))
+    (case status
+      (:tainted (values "Tainted" role))
+      (:overlaid
+       (let* ((pkgs (getf row :overlay-packages))
+              (n (length pkgs))
+              (fork-p (getf row :fork-p)))
+         (values (cond ((and (plusp n) fork-p) (format nil "+~D pkg,+fork" n))
+                       ((plusp n) (format nil "+~D pkg" n))
+                       (fork-p "+fork")
+                       (t "Overlaid"))
+                 role)))
+      (otherwise (values nil :ok)))))
 
 (defun generation-row (g)
   (list :id (sm:generation-id g) :slot (sm:generation-slot g)

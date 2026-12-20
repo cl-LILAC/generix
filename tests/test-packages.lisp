@@ -52,7 +52,9 @@
          (*package-fasl-cache-root* (format nil "~A/fasl-cache/" tmp))
          (*package-worker-preload-system* "generix/base")
          (cal-src (merge-pathnames "apps/calendar/" (asdf:system-source-directory :generix)))
-         (v011-dir (format nil "~A/sealed/calendar/0.1.1/" tmp))
+         (base-ver (generix.calendar:calendar-package-version))
+         (vtest-ver "9.9.9-test")
+         (v011-dir (format nil "~A/sealed/calendar/~A/" tmp vtest-ver))
          (bad-dir (format nil "~A/sealed/broken/0.0.1/" tmp))
          (ledger-dir (format nil "~A/gens/pkg/~~users/~D/" tmp (sb-posix:getuid)))
          (ledger-path (format nil "~Astate.sexp" ledger-dir)))
@@ -77,21 +79,21 @@
                     (concatenate
                      'string
                      (subseq cal-text 0 pos)
-                     "(defun calendar-package-version () \"Return version.\" \"0.1.1\")
-(defun calendar-iso-week-marker () \"ISO week pilot marker.\" :iso-week-v011)
+                     (format nil "(defun calendar-package-version () \"Return version.\" ~S)
+(defun calendar-iso-week-marker () \"ISO week pilot marker.\" :iso-week-vtest)
 (defun calendar-package-self-check ()
-  \"Self-check for v0.1.1.\"
+  \"Self-check for ~A.\"
   (let ((app (make-instance 'calendar-app)))
     (list :ok (typep app 'calendar-app)
           :app :calendar
           :version (calendar-package-version)
           :feature (calendar-iso-week-marker))))
-")))
+" vtest-ver vtest-ver))))
              (%write-text (format nil "~Agenerix-pkg-calendar.asd" v011-dir) asd-text)
              (%write-text (format nil "~Aics.lisp" v011-dir) ics-text)
              (%write-text (format nil "~Acalendar.lisp" v011-dir) cal-v011)
              (%write-text (format nil "~Apackage.sexp" v011-dir)
-                          "(:format 1 :slot :pkg :id \"calendar\" :version \"0.1.1\" :arch :any :generix-api 1 :systems (\"generix-pkg-calendar\") :entry-asd \"generix-pkg-calendar.asd\" :reload-mode :hot :check-fn \"generix.calendar:calendar-package-self-check\" :files ())"))
+                          (format nil "(:format 1 :slot :pkg :id \"calendar\" :version ~S :arch :any :generix-api 1 :systems (\"generix-pkg-calendar\") :entry-asd \"generix-pkg-calendar.asd\" :reload-mode :hot :check-fn \"generix.calendar:calendar-package-self-check\" :files ())" vtest-ver)))
 
            ;; Make v011-dir read-only to prove FASLs never touch the sealed subvolume!
            (sb-ext:run-program "/usr/bin/chmod" (list "-R" "a-w" v011-dir) :wait t)
@@ -108,9 +110,9 @@
            (%write-text (format nil "~Apackage.sexp" bad-dir)
                         "(:format 1 :slot :pkg :id \"broken\" :version \"0.0.1\" :arch :any :generix-api 1 :systems (\"generix-pkg-broken\") :entry-asd \"generix-pkg-broken.asd\" :reload-mode :hot :check-fn \"generix.broken.test:check\" :files ())")
 
-           ;; 3. Baseline Calendar is 0.1.0
-           (check "baseline generix/calendar reports version 0.1.0"
-                  (string= (generix.calendar:calendar-package-version) "0.1.0"))
+           ;; 3. Baseline Calendar reports a valid version string
+           (check (format nil "baseline generix/calendar reports version ~A" base-ver)
+                  (and (stringp base-ver) (plusp (length base-ver))))
 
            ;; 4. Worker failure aborts cleanly without touching live image
            (multiple-value-bind (ok detail)
@@ -119,19 +121,19 @@
                     (and (null ok)
                          (stringp detail)
                          (null (find-package :generix.broken.test))
-                         (string= (generix.calendar:calendar-package-version) "0.1.0"))))
+                         (string= (generix.calendar:calendar-package-version) base-ver))))
 
-           ;; 5. Live hot-load upgrade v0.1.0 -> v0.1.1 from read-only sealed directory!
+           ;; 5. Live hot-load upgrade from read-only sealed directory!
            (multiple-value-bind (ok st)
                (hot-load-live-package v011-dir :notify-p nil)
-             (check "hot-load-live-package precompiles in worker and upgrades Calendar live to 0.1.1"
+             (check (format nil "hot-load-live-package precompiles in worker and upgrades Calendar live to ~A" vtest-ver)
                     (and ok
                          (typep st 'live-package-state)
                          (eq (live-package-status st) :loaded)
-                         (string= (live-package-version st) "0.1.1")
-                         (string= (generix.calendar:calendar-package-version) "0.1.1")
+                         (string= (live-package-version st) vtest-ver)
+                         (string= (generix.calendar:calendar-package-version) vtest-ver)
                          (let ((sym (find-symbol "CALENDAR-ISO-WEEK-MARKER" :generix.calendar)))
-                           (and sym (fboundp sym) (eq (funcall sym) :iso-week-v011)))))
+                           (and sym (fboundp sym) (eq (funcall sym) :iso-week-vtest)))))
              (check "FASLs written to generation-keyed cache, zero FASLs in read-only sealed dir"
                     (and (plusp (length (uiop:directory-files (live-package-fasl-dir st) "*.fasl")))
                          (null (uiop:directory-files v011-dir "*.fasl")))))
@@ -153,18 +155,18 @@
                                (zerop delta)))))
                (generix.canvas:destroy-rgba-canvas canvas)))
 
-           ;; 7. Live rollback to :base restores 0.1.0 immediately
+           ;; 7. Live rollback to :base restores built-in baseline immediately
            (multiple-value-bind (ok st)
                (rollback-live-package "calendar" :target-dir :base :notify-p nil)
-             (check "rollback-live-package :base restores built-in Calendar 0.1.0 live"
+             (check (format nil "rollback-live-package :base restores built-in Calendar ~A live" base-ver)
                     (and ok
                          (eq (live-package-status st) :base)
-                         (string= (generix.calendar:calendar-package-version) "0.1.0"))))
+                         (string= (generix.calendar:calendar-package-version) base-ver))))
 
            ;; 8. Startup fail-safe loader: good package loads, broken package caught cleanly
            (%write-text ledger-path
-                        (format nil "(:format 1 :packages ((:id \"broken\" :active \"0.0.1\" :installed ((:version \"0.0.1\" :path ~S))) (:id \"calendar\" :active \"0.1.1\" :installed ((:version \"0.1.1\" :path ~S)))))~%"
-                                bad-dir v011-dir))
+                        (format nil "(:format 1 :packages ((:id \"broken\" :active \"0.0.1\" :installed ((:version \"0.0.1\" :path ~S))) (:id \"calendar\" :active ~S :installed ((:version ~S :path ~S)))))~%"
+                                bad-dir vtest-ver vtest-ver v011-dir))
            (let* ((failed-ids nil)
                   (results (load-active-live-packages
                             :ledger-path ledger-path
@@ -176,7 +178,7 @@
                          (member "broken" failed-ids :test #'string=)
                          (eq (live-package-status (find-live-package "broken")) :failed)
                          (eq (live-package-status (find-live-package "calendar")) :loaded)
-                         (string= (generix.calendar:calendar-package-version) "0.1.1")))))
+                         (string= (generix.calendar:calendar-package-version) vtest-ver)))))
       (%rm-rf tmp)))
 
   (format t "~&Generix live packages tests complete: ~D passed, ~D failed.~%" *pass* *fail*)

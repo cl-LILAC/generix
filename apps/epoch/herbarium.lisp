@@ -110,9 +110,13 @@
 
 (defun herb-list (registry channel ctl)
   (let* ((arch (and (uiop:string-prefix-p "desktop/" channel) (subseq channel 8)))
+         (common (append (registry-options registry)
+                         (list "--channel" channel) (when arch (list "--arch" arch))))
          (rows (if ctl
-                   (gen-ctl (append '("remote-list" "desktop") (registry-options registry)
-                                    (list "--channel" channel) (when arch (list "--arch" arch))))
+                   (handler-case
+                       (world-ctl (cons "remote-list" common))
+                     (error ()
+                       (gen-ctl (append '("remote-list" "desktop") common))))
                    (herb-standalone registry channel))))
     (dolist (row rows)
       (unless (and (world::check-id (getf row :id)) (checked-digest-p (getf row :sha256))
