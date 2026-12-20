@@ -875,12 +875,29 @@ with error surfacing and large-transcript backfill / tail-skip catch-up."
       (let ((tv (widget app :terminal-view)))
         (and tv (eq terminal (term-terminal tv)))))))
 
+(defvar *question-notices* (make-hash-table :test #'eq)
+  "Live terminal to its pending question notification ID.")
+
+(defun %dismiss-question-notice (terminal)
+  (let ((id (gethash terminal *question-notices*)))
+    (when id
+      (dismiss-notification id)
+      (remhash terminal *question-notices*))))
+
+(defun %live-question-p (term)
+  (and (side2-object-current-p term)
+       (side2-daemon-live-p (side2-object-daemon term))
+       (let ((agent (side2-terminal-agent term)))
+         (and agent (side2-agent-question-pending-p agent)))))
+
 (defun side2-mark-terminal-viewed (terminal)
   "Clear done-unread state for TERMINAL now that the user is viewing it, and
 send TerminalClearFlags to side2d when remote unread/attention flags are set so
 other clients (e.g. cadrlet) clear their badge live.
 Returns true if a done-unread or remote flag was cleared."
   (when terminal
+    ;; Acknowledging the toast does not answer the question.
+    (%dismiss-question-notice terminal)
     (let ((cleared (side2-acknowledge-completion terminal))
           (has-remote-flag (or (side2-terminal-unread-p terminal)
                                (side2-terminal-attention-p terminal))))
@@ -960,9 +977,30 @@ or detail starting with \"Question\", case-insensitive)."
     (let ((src (or (side2-agent-source agent) ""))
           (det (string-left-trim '(#\Space #\Tab #\Return #\Newline)
                                  (or (side2-agent-detail agent) ""))))
-      (or (string-equal src "screen:question")
+      (or (side2-agent-question-pending-p agent)
+          (string-equal src "screen:question")
           (and (>= (length det) 8)
                (string-equal det "Question" :end1 8))))))
+
+(defun side2-notify-agent-question (agent)
+  "One informational alert per newly opened inline question group."
+  (let ((term (side2-agent-terminal agent)))
+    (when (and term (%live-question-p term) (eq agent (side2-terminal-agent term))
+               (not (open-session-prompt term)) (not (%terminal-currently-viewed-p term))
+               (not (gethash term *question-notices*)))
+      (let ((name (or (side2-terminal-custom-name term) (side2-agent-name agent))))
+        (setf (gethash term *question-notices*)
+              (notification-id
+               (push-notification
+                :app-name "side2"
+                :summary (display-text (format nil "~A has a question" name) 60)
+                :body (if (eq (side2-agent-state agent) :working)
+                          "Still working. Open the terminal to reply."
+                          "Open the terminal to reply.")
+                :urgency :normal :timeout-ms 12000
+                :action-fn (lambda ()
+                             (when (%live-question-p term)
+                               (%focus-terminal-in-mission-control term :force-pty t))))))))))
 
 (defun side2-notify-agent-blocked (agent)
   "Emit a desktop notification for a :BLOCKED agent with no open MCP prompt.
@@ -1008,8 +1046,9 @@ is waiting and APP is not already viewing its terminal in PTY mode."
           (side2-all-agents))))
 
 (defun side2-blocked-agents-for-card ()
-  "Return live :BLOCKED agents (questions first) for the Side2 waiting-agent card."
-  (let ((blocked (remove-if-not (lambda (a) (eq (side2-agent-state a) :blocked))
+  "Include inline questions in the waiting-agent card without forcing it open."
+  (let ((blocked (remove-if-not (lambda (a) (or (eq (side2-agent-state a) :blocked)
+                                                (side2-agent-question-pending-p a)))
                                 (side2-all-agents))))
     (when blocked
       (stable-sort blocked
@@ -1018,7 +1057,7 @@ is waiting and APP is not already viewing its terminal in PTY mode."
                           (not (side2-agent-question-p b))))))))
 
 (defun side2-build-blocked-agent-card-widgets (app blocked)
-  "Build retained card widgets for non-MCP :BLOCKED agents (e.g. screen:question / screen:approval)
+  "Build retained card widgets for inline questions and non-MCP blocked agents
 with a Jump to Terminal button that focuses the agent's live PTY."
   (loop for agent in blocked
         for idx from 0
@@ -1093,6 +1132,10 @@ Turn tracking runs in the client independently of how many views poll or render.
   (let ((gen (side2-model-generation)))
     (unless (= gen *status-dot-generation*)
       (setf *status-dot-generation* gen)
+      (maphash (lambda (term id)
+                 (declare (ignore id))
+                 (unless (%live-question-p term) (%dismiss-question-notice term)))
+               *question-notices*)
       (let ((any-working nil))
         (dolist (daemon (side2-daemons))
           (let ((live (side2-daemon-live-p daemon)))

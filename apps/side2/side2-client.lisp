@@ -37,6 +37,7 @@
           ;; Terminals
           side2-terminals-available-p side2-terminal-serial
           side2-terminal-done-unread-p side2-acknowledge-completion
+          side2-agent-question-pending-p
           side2-terminal-attached-p side2-attach-terminal side2-detach-terminal
           side2-send-terminal-key side2-send-terminal-text side2-paste-to-terminal
           side2-claim-terminal-size side2-scroll-terminal
@@ -411,6 +412,7 @@ columns count characters, as side2d reports them."))
 
 (defclass side2-agent (side2-object)
   ((state :initform :unknown :accessor side2-agent-state)
+   (question-pending :initform nil :accessor side2-agent-question-pending-p)
    (harness :initform "" :accessor side2-agent-harness)
    (detail :initform "" :accessor side2-agent-detail)
    (source :initform "" :accessor side2-agent-source)

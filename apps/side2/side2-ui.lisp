@@ -28,11 +28,13 @@
     (unless (= generation *badge-generation*)
       (multiple-value-bind (blocked working idle prompts link) (side2-agent-summary)
         (declare (ignore idle prompts))
-        (setf *workbench-badge* (cond ((plusp blocked) (format nil "~D BLK" blocked))
-                                      ((plusp working) (format nil "~D RUN" working))
-                                      ((eq link :connected) "ON")
-                                      (t "OFF"))
-              *badge-generation* generation))))
+        (let ((asking (count-if #'side2-agent-question-pending-p (side2-all-agents))))
+          (setf *workbench-badge* (cond ((plusp blocked) (format nil "~D BLK" blocked))
+                                        ((plusp asking) (format nil "~D ASK" asking))
+                                        ((plusp working) (format nil "~D RUN" working))
+                                        ((eq link :connected) "ON")
+                                        (t "OFF"))
+                *badge-generation* generation)))))
   *workbench-badge*)
 
 ;;; Side2 Mission Control: a retained generix.ui view of the side2d object
@@ -77,7 +79,7 @@ the default side2d socket.")
 
 (defun note-side2-event (kind object)
   "Hook for GENERIX.SIDE2: remember events that may deserve a toast."
-  (when (member kind '(:agent-blocked :agent-finished :prompt-opened :link))
+  (when (member kind '(:agent-blocked :agent-question :agent-finished :prompt-opened :link))
     (pushnew (cons kind object) *attention-queue* :test #'equal)))
 (setf *side2-event-hook* 'note-side2-event)
 
@@ -106,6 +108,9 @@ opened a prompt gets the prompt toast only."
           (:agent-blocked
            (when (fboundp 'side2-notify-agent-blocked)
              (funcall 'side2-notify-agent-blocked object)))
+          (:agent-question
+           (when (fboundp 'side2-notify-agent-question)
+             (funcall 'side2-notify-agent-question object)))
           (:agent-finished
            (when (fboundp 'side2-notify-agent-finished)
              (funcall 'side2-notify-agent-finished object)))
@@ -524,13 +529,27 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                   (otherwise "")))
         (or custom (side2-pane-label pane)))))
 
+(defun %question-label (object label)
+  "Keep the activity glyph and mark questions even in a collapsed branch."
+  (labels ((asking (node)
+             (typecase node
+               (side2-daemon (and (side2-daemon-live-p node)
+                                   (some #'side2-agent-question-pending-p (side2-daemon-agents node))))
+               (side2-space (some #'asking (side2-space-tabs node)))
+               (side2-tab (some #'asking (side2-tab-panes node)))
+               (side2-pane (let* ((term (side2-pane-terminal node))
+                                  (agent (and term (side2-terminal-agent term))))
+                             (and agent (side2-agent-question-pending-p agent)))))))
+    (if (asking object) (concatenate 'string "? " label) label)))
+
 (defun layout-rows (tab &optional compact-p)
   "TAB's flat shell list as tree rows (Host -> Space -> Tab -> Shell(s), never split rows)."
   (loop for pane in (side2-tab-panes tab)
         collect (list pane
-                      (if compact-p
-                          (display-text (%compact-pane-label pane) 42)
-                          (%pane-display-label pane)))))
+                      (%question-label pane
+                                       (if compact-p
+                                           (display-text (%compact-pane-label pane) 42)
+                                           (%pane-display-label pane))))))
 
 (defun tree-rows (&optional compact-p ignored-show-splits-p)
   (declare (ignore ignored-show-splits-p))
@@ -545,26 +564,26 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                         (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))
          collect
          (if daemon
-             (list* daemon text
+             (list* daemon (%question-label daemon text)
                     (loop for space in (side2-daemon-spaces daemon)
                           collect
                           (list* space
-                                 (display-text
-                                  (if compact-p
-                                      (format nil "~A~:[~;  ★~]" (side2-space-name space)
-                                              (= (side2-object-id space)
-                                                 (side2-daemon-active-space-id daemon)))
-                                      (format nil "~A~:[~;  (active)~]" (side2-space-name space)
-                                              (= (side2-object-id space)
-                                                 (side2-daemon-active-space-id daemon))))
-                                  48)
+                                 (%question-label
+                                  space
+                                  (display-text
+                                   (format nil (if compact-p "~A~:[~;  ★~]" "~A~:[~;  (active)~]")
+                                           (side2-space-name space)
+                                           (= (side2-object-id space)
+                                              (side2-daemon-active-space-id daemon)))
+                                   48))
                                  (loop for tab in (side2-space-tabs space)
                                        collect
                                        (list* tab
-                                              (display-text
-                                               (format nil "~A~:[~;  [pinned]~]"
-                                                       (side2-tab-title tab) (side2-tab-pinned-p tab))
-                                               48)
+                                              (%question-label
+                                               tab (display-text
+                                                    (format nil "~A~:[~;  [pinned]~]"
+                                                            (side2-tab-title tab) (side2-tab-pinned-p tab))
+                                                    48))
                                               (layout-rows tab compact-p))))))
              (list endpoint text)))))
 
@@ -687,10 +706,12 @@ siblings placed after it in a UI-VSTACK are never starved when content grows tal
                                              (host-suffix daemon)))
                                  (format nil "~Dx~D" (side2-terminal-cols terminal)
                                          (side2-terminal-rows terminal))
-                                 (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; unread~]"
+                                 (format nil "~:[exited ~D~;alive~*~]~:[~; attention~]~:[~; question~]~:[~; unread~]"
                                          (side2-terminal-alive-p terminal)
                                          (side2-terminal-exit-status terminal)
                                          (side2-terminal-attention-p terminal)
+                                         (let ((agent (side2-terminal-agent terminal)))
+                                           (and agent (side2-agent-question-pending-p agent)))
                                          (side2-terminal-done-unread-p terminal)))))))
 
 (defun buffer-rows (&optional scope)
