@@ -119,7 +119,16 @@
           endpoint-fleet-transport endpoint-fleet-peer-rtt-ms
           *side2-auto-bind-fleet-peers-p*
           side2-connect-fleet-peer side2-list-fleet-peers
-          side2-upsert-fleet-peer side2-remove-fleet-peer side2-reconnect-fleet-peer))
+          side2-upsert-fleet-peer side2-remove-fleet-peer side2-reconnect-fleet-peer
+          ;; Prompt V2 model accessors and rich answer API
+          side2-prompt-schema-version
+          side2-prompt-title
+          side2-prompt-multi-select-p
+          side2-prompt-allow-custom-p
+          side2-prompt-custom-placeholder
+          side2-prompt-questions
+          side2-prompt-effective-questions
+          side2-send-prompt-answer-v2))
 (defconstant +image-fetch-revision+ 6
   "Minimum side2d protocol revision supporting ImageFetch.")
 (defconstant +terminal-rename-revision+ 7
@@ -425,9 +434,28 @@ columns count characters, as side2d reports them."))
    (session-id :initform 0 :accessor side2-prompt-session-id)
    (question :initform "" :accessor side2-prompt-question)
    (options :initform nil :accessor side2-prompt-options)
+   (schema-version :initarg :schema-version :initform 1 :accessor side2-prompt-schema-version)
+   (title :initarg :title :initform "" :accessor side2-prompt-title)
+   (multi-select-p :initarg :multi-select-p :initform nil :accessor side2-prompt-multi-select-p)
+   (allow-custom-p :initarg :allow-custom-p :initform nil :accessor side2-prompt-allow-custom-p)
+   (custom-placeholder :initarg :custom-placeholder :initform "" :accessor side2-prompt-custom-placeholder)
+   (questions :initarg :questions :initform nil :accessor side2-prompt-questions)
    ;; :open, :answering, or the daemon's final status string.
    (status :initform :open :accessor side2-prompt-status)
    (choice :initform nil :accessor side2-prompt-choice)))
+
+(setf (documentation 'side2-prompt-schema-version 'function)
+      "Wire schema version for a SIDE2-PROMPT (1 for legacy, 2 for Prompt V2)."
+      (documentation 'side2-prompt-title 'function)
+      "Optional display title for a Prompt V2 SIDE2-PROMPT."
+      (documentation 'side2-prompt-multi-select-p 'function)
+      "Non-NIL when multiple options may be selected on a SIDE2-PROMPT."
+      (documentation 'side2-prompt-allow-custom-p 'function)
+      "Non-NIL when free-form multiline custom replies are allowed on a SIDE2-PROMPT."
+      (documentation 'side2-prompt-custom-placeholder 'function)
+      "Optional placeholder string for the custom reply field of a SIDE2-PROMPT."
+      (documentation 'side2-prompt-questions 'function)
+      "Ordered list of CL-SIDE2:SIDE2-PROMPT-QUESTION items belonging to a SIDE2-PROMPT.")
 
 (defvar *endpoints* nil "Endpoints with a live connection, oldest first.")
 (defvar *daemons* (make-hash-table) "Daemon id -> SIDE2-DAEMON, kept across reconnects.")
@@ -516,6 +544,25 @@ Return true if a confirmed unread badge was cleared."
 (defun side2-prompt-agent (prompt)
   (side2-find-agent (side2-object-daemon prompt) (side2-prompt-session-id prompt)))
 (defun side2-prompt-open-p (prompt) (member (side2-prompt-status prompt) '(:open :answering)))
+(defun side2-prompt-effective-questions (prompt)
+  "Return the non-empty ordered list of CL-SIDE2:SIDE2-PROMPT-QUESTION items for PROMPT,
+synthesizing a single-question entry when QUESTIONS is NIL so UI code handles v1 and v2 identically."
+  (or (side2-prompt-questions prompt)
+      (setf (side2-prompt-questions prompt)
+            (list (make-instance 'cl-side2:side2-prompt-question
+                                 :id ""
+                                 :header ""
+                                 :text (or (side2-prompt-question prompt) "")
+                                 :options (loop for opt in (side2-prompt-options prompt)
+                                                collect (if (typep opt 'cl-side2:side2-prompt-option)
+                                                            opt
+                                                            (make-instance 'cl-side2:side2-prompt-option
+                                                                           :label (if (stringp opt)
+                                                                                      opt
+                                                                                      (princ-to-string opt)))))
+                                 :multi-select-p (side2-prompt-multi-select-p prompt)
+                                 :allow-custom-p (side2-prompt-allow-custom-p prompt)
+                                 :custom-placeholder (or (side2-prompt-custom-placeholder prompt) ""))))))
 (defun side2-terminal-pane (terminal)
   "The first pane showing TERMINAL, if any tab does."
   (dolist (space (side2-daemon-spaces (side2-object-daemon terminal)))
@@ -1250,9 +1297,28 @@ through ENDPOINT are also closed."
   "Report connection attempts and protocol faults for ENDPOINT."
   (list :connect-attempts (endpoint-attempt endpoint) :decode-faults (endpoint-decode-faults endpoint)))
 
+(defun side2-send-prompt-answer-v2 (prompt &key option-index selected-indices custom-text
+                                             answers cancel continuation)
+  "Answer PROMPT using Prompt V2 fields (:OPTION-INDEX, :SELECTED-INDICES, :CUSTOM-TEXT,
+:ANSWERS, or :CANCEL). Updates status to :ANSWERING, notifies the model, and invokes
+CONTINUATION with a :PROMPT-RESULT or :ERROR event."
+  (%cl-send-prompt-answer-v2 prompt
+                             :option-index option-index
+                             :selected-indices selected-indices
+                             :custom-text custom-text
+                             :answers answers
+                             :cancel cancel
+                             :continuation continuation))
+
 (defun side2-send-prompt-answer (prompt option-index &optional continuation)
-  "Answer PROMPT by index, or cancel with -1."
-  (%cl-send-prompt-answer prompt option-index continuation))
+  "Answer PROMPT by option index, cancel with -1, or pass a Prompt V2 answer plist
+(such as (:selected-indices (0 2) :custom-text \"...\") or (:answers (...)))."
+  (if (and (consp option-index) (keywordp (car option-index)))
+      (apply #'side2-send-prompt-answer-v2 prompt
+             (if continuation
+                 (append option-index (list :continuation continuation))
+                 option-index))
+      (%cl-send-prompt-answer prompt option-index continuation)))
 
 (defun side2-unwatch-buffer (buffer)
   "Stop following BUFFER and drop what was held for it. Its proposals stay."
@@ -2493,8 +2559,18 @@ characters become ?; the canvas fonts draw the rest of Unicode."
       (%link pane prompt))))
 
 (defmethod inspect-object ((object side2-prompt) pane)
-  (pane-text-line pane (format nil "SIDE2 PROMPT  #~D" (side2-object-id object)) :font :ui-bold)
+  (pane-text-line pane (format nil "SIDE2 PROMPT  #~D~@[  ~A~]"
+                               (side2-object-id object)
+                               (and (plusp (length (side2-prompt-title object)))
+                                    (display-text (side2-prompt-title object) 48)))
+                  :font :ui-bold)
   (pane-text-line pane (display-text (side2-prompt-question object) 160))
+  (when (> (side2-prompt-schema-version object) 1)
+    (%line pane "SCHEMA: v~D   QUESTIONS: ~D~:[~;   MULTI-SELECT~]~:[~;   CUSTOM~]"
+           (side2-prompt-schema-version object)
+           (length (side2-prompt-effective-questions object))
+           (side2-prompt-multi-select-p object)
+           (side2-prompt-allow-custom-p object)))
   (%line pane "STATUS: ~A~@[   chose ~A~]" (side2-prompt-status object)
          (let ((choice (side2-prompt-choice object)))
            (and choice (<= 0 choice) (nth choice (side2-prompt-options object)))))

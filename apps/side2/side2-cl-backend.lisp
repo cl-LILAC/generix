@@ -701,7 +701,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
         (when (plusp previous-id) (%space-selected daemon space))))))
 
 (defun %cl-project-questions (daemon fleet)
-  "Project cl-side2 questions into DAEMON's SIDE2-PROMPT list."
+  "Project cl-side2 questions (v1 and Prompt V2) into DAEMON's SIDE2-PROMPT list."
   (let ((seen nil))
     (dolist (q (cl-side2:fleet-list-questions fleet))
       (let* ((pid (cl-side2:question-prompt-id q))
@@ -715,6 +715,12 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                 (side2-prompt-session-id prompt) (cl-side2:question-session-id q)
                 (side2-prompt-question prompt) (or (cl-side2:question-text q) "")
                 (side2-prompt-options prompt) (cl-side2:question-options q)
+                (side2-prompt-schema-version prompt) (cl-side2:question-schema-version q)
+                (side2-prompt-title prompt) (or (cl-side2:question-title q) "")
+                (side2-prompt-multi-select-p prompt) (and (cl-side2:question-multi-select-p q) t)
+                (side2-prompt-allow-custom-p prompt) (and (cl-side2:question-allow-custom-p q) t)
+                (side2-prompt-custom-placeholder prompt) (or (cl-side2:question-custom-placeholder q) "")
+                (side2-prompt-questions prompt) (cl-side2:question-items q)
                 (side2-prompt-status prompt) :open
                 (side2-daemon-prompts daemon) (append (side2-daemon-prompts daemon) (list prompt)))
           (%signal :prompt-opened prompt)
@@ -1168,10 +1174,31 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
              t)
          (error (c) (values nil (princ-to-string c))))))))
 
-(defun %cl-send-prompt-answer (prompt option-index continuation)
+(defun %cl-validate-prompt-indices (indices limit)
+  "Return T when INDICES is a non-empty list/vector of unique integers in [0, LIMIT)."
+  (and (or (listp indices) (vectorp indices))
+       (not (stringp indices))
+       (plusp (length indices))
+       (every (lambda (idx) (and (integerp idx) (< -1 idx limit))) indices)))
+
+(defun %cl-send-prompt-answer-v2 (prompt &key option-index selected-indices custom-text
+                                           answers cancel continuation)
   (let* ((daemon (side2-object-daemon prompt))
          (ep (side2-daemon-endpoint daemon))
-         (client (and ep (cl-endpoint-client ep))))
+         (client (and ep (cl-endpoint-client ep)))
+         (questions (side2-prompt-effective-questions prompt))
+         (first-q (first questions))
+         (opt-count (if first-q
+                        (length (cl-side2:prompt-question-options first-q))
+                        (length (side2-prompt-options prompt))))
+         (cancel-p (or cancel (and (integerp option-index) (= option-index -1))))
+         (has-option (and (not cancel-p) (not (null option-index))))
+         (has-selected (and (not cancel-p) (not (null selected-indices))))
+         (has-custom (and (not cancel-p) (stringp custom-text) (plusp (length custom-text))))
+         (has-answers (and (not cancel-p)
+                           (or (listp answers) (vectorp answers))
+                           (not (stringp answers))
+                           (plusp (length answers)))))
     (cond
       ((not (and client (cl-side2:client-connected-p client)))
        (values nil "side2d is not connected"))
@@ -1179,21 +1206,30 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
                  (member prompt (side2-daemon-prompts daemon))
                  (eq (side2-prompt-status prompt) :open)))
        (values nil "prompt is no longer open"))
-      ((not (and (integerp option-index)
-                 (< -2 option-index (length (side2-prompt-options prompt)))))
+      ((and has-option (not (and (integerp option-index) (< -1 option-index opt-count))))
        (values nil "no such option"))
+      ((and has-selected (not (%cl-validate-prompt-indices selected-indices opt-count)))
+       (values nil "invalid selected option indices"))
+      ((and (not (null custom-text)) (not (stringp custom-text)))
+       (values nil "custom reply must be a string"))
+      ((not (or cancel-p has-option has-selected has-custom has-answers))
+       (values nil "no answer provided"))
       (t
        (handler-case
            (progn
              (setf (side2-prompt-status prompt) :answering)
              (cl-side2:answer-question
               client (side2-object-id prompt) (side2-prompt-epoch prompt)
-              :option-index (when (>= option-index 0) option-index)
-              :cancel (< option-index 0)
+              :option-index (when has-option option-index)
+              :selected-indices (when has-selected selected-indices)
+              :custom-text (when has-custom custom-text)
+              :answers (when has-answers answers)
+              :cancel cancel-p
               :on-success (lambda (res)
-                            (let ((status (or (cl-side2:jget res "status")
-                                              (if (< option-index 0) "cancelled" "answered")))
-                                  (choice (or (cl-side2:jget res "option_index") option-index)))
+                            (let ((status (or (and (hash-table-p res) (cl-side2:jget res "status"))
+                                              (if cancel-p "cancelled" "answered")))
+                                  (choice (or (and (hash-table-p res) (cl-side2:jget res "option_index"))
+                                              (if cancel-p -1 option-index))))
                               (setf (side2-prompt-status prompt) status
                                     (side2-prompt-choice prompt) choice)
                               (%touch)
@@ -1211,7 +1247,14 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
              t)
          (error (c)
            (setf (side2-prompt-status prompt) :open)
+           (%touch)
            (values nil (princ-to-string c))))))))
+
+(defun %cl-send-prompt-answer (prompt option-index continuation)
+  (%cl-send-prompt-answer-v2 prompt
+                             :option-index (unless (eql option-index -1) option-index)
+                             :cancel (eql option-index -1)
+                             :continuation continuation))
 
 ;;; Daemon-side TranscriptStream API
 (defun side2-transcript-stream-available-p (&optional daemon)

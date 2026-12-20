@@ -140,6 +140,7 @@ opened a prompt gets the prompt toast only."
    (prompt-force-in-focus-p :initform nil :accessor prompt-force-in-focus-p)
    (prompt-prev-focus :initform nil :accessor prompt-prev-focus)
    (prompt-last-identity :initform nil :accessor prompt-last-identity)
+   (prompt-draft :initform nil :accessor prompt-draft)
    (card-key :initform :unset :accessor card-key)
    (chips :initform (make-hash-table) :reader chip-table)
    (auto-expanded :initform (make-hash-table) :reader auto-expanded)
@@ -486,49 +487,118 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
 
 (defclass side2-prompt-choice-button (ui-button)
   ((choice-index :initarg :choice-index :initform 0 :reader prompt-choice-index)
+   (description :initarg :description :initform "" :accessor prompt-choice-description)
+   (recommended-p :initarg :recommended-p :initform nil :accessor prompt-choice-recommended-p)
+   (multi-select-p :initarg :multi-select-p :initform nil :accessor prompt-choice-multi-select-p)
+   (selected-p :initarg :selected-p :initform nil :accessor prompt-choice-selected-p)
    (badge-text :initform "1" :accessor prompt-choice-badge-text)
    (cached-width :initform -1 :accessor prompt-choice-cached-width)
    (cached-text :initform nil :accessor prompt-choice-cached-text)
+   (cached-desc :initform nil :accessor prompt-choice-cached-desc)
    (cached-font :initform nil :accessor prompt-choice-cached-font)
+   (cached-rec :initform :unset :accessor prompt-choice-cached-rec)
+   (cached-multi :initform :unset :accessor prompt-choice-cached-multi)
    (cached-gen :initform nil :accessor prompt-choice-cached-gen)
+   (cached-label-font :initform :ui :accessor prompt-choice-cached-label-font)
    (cached-lines :initform nil :accessor prompt-choice-cached-lines)
+   (cached-desc-lines :initform nil :accessor prompt-choice-cached-desc-lines)
    (cached-line-h :initform 18 :accessor prompt-choice-cached-line-h)
-   (cached-badge-w :initform 24 :accessor prompt-choice-cached-badge-w))
+   (cached-desc-line-h :initform 15 :accessor prompt-choice-cached-desc-line-h)
+   (cached-badge-w :initform 24 :accessor prompt-choice-cached-badge-w)
+   (cached-badge-text-w :initform 8 :accessor prompt-choice-cached-badge-text-w)
+   (cached-check-w :initform 0 :accessor prompt-choice-cached-check-w)
+   (cached-check-glyph-w :initform 10 :accessor prompt-choice-cached-check-glyph-w)
+   (cached-rec-text :initform nil :accessor prompt-choice-cached-rec-text)
+   (cached-rec-w :initform 0 :accessor prompt-choice-cached-rec-w)
+   (cached-rec-text-w :initform 0 :accessor prompt-choice-cached-rec-text-w))
   (:default-initargs :min-w 80)
-  (:documentation "Clickable wrapped multi-line choice row with a numbered keycap badge and 0 B steady-state render."))
+  (:documentation "Clickable wrapped multi-line choice row with keycap badge, optional checkbox, description, recommended tag, and 0 B steady-state render."))
 
 (defmethod initialize-instance :after ((node side2-prompt-choice-button) &key)
   (setf (prompt-choice-badge-text node) (format nil "~D" (1+ (prompt-choice-index node)))))
 
+(defmethod (setf prompt-choice-selected-p) :after (value (node side2-prompt-choice-button))
+  (declare (ignore value))
+  (ui-invalidate node))
+
+(defmethod ui-handle-key ((node side2-prompt-choice-button) kc ks mods state)
+  (declare (ignore kc))
+  (when (and (= state 1) (zerop mods))
+    (cond
+      ;; Space always activates/toggles the focused choice row.
+      ((= ks #x20)
+       (generix.ui::activate node)
+       t)
+      ;; Enter activates a single-select choice, or bubbles up to submit in multi-select mode.
+      ((member ks '(#xff0d #xff8d))
+       (unless (prompt-choice-multi-select-p node)
+         (generix.ui::activate node)
+         t)))))
+
 (defun %ensure-prompt-choice-layout (node width)
   (let* ((text (ui-label-text node))
+         (desc (or (prompt-choice-description node) ""))
          (font (ui-button-font node))
+         (rec (and (prompt-choice-recommended-p node) t))
+         (multi (and (prompt-choice-multi-select-p node) t))
          (gen (theme-generation))
          (w (max 80 width)))
     (unless (and (= w (prompt-choice-cached-width node))
                  (eq text (prompt-choice-cached-text node))
+                 (eq desc (prompt-choice-cached-desc node))
                  (equal font (prompt-choice-cached-font node))
+                 (eq rec (prompt-choice-cached-rec node))
+                 (eq multi (prompt-choice-cached-multi node))
                  (eql gen (prompt-choice-cached-gen node)))
-      (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font font)
-        (declare (ignore _cw _asc))
-        (let* ((bw (max 24 (+ 10 (measure-text (prompt-choice-badge-text node) :font :ui-bold))))
-               (text-w (max 40 (- w bw 22))))
-          (setf (prompt-choice-cached-width node) w
-                (prompt-choice-cached-text node) text
-                (prompt-choice-cached-font node) font
-                (prompt-choice-cached-gen node) gen
-                (prompt-choice-cached-line-h node) (max 15 (+ ch 3))
-                (prompt-choice-cached-badge-w node) bw
-                (prompt-choice-cached-lines node) (%side2-wrap-lines text text-w font)))))
+      (let* ((has-desc (plusp (length desc)))
+             (label-font (if has-desc :ui-bold font))
+             (badge-tw (measure-text (prompt-choice-badge-text node) :font :ui-bold))
+             (bw (max 24 (+ 10 badge-tw)))
+             (check-w (if multi 18 0))
+             (check-gw (if multi (measure-text "✓" :font :ui-bold) 0))
+             (rec-text (when rec (if (>= w 340) "Recommended" "REC")))
+             (rec-tw (if rec-text (measure-text rec-text :font :ui-small) 0))
+             (rec-w (if rec-text (+ rec-tw 12) 0))
+             (left-gutter (+ 8 (if multi (+ check-w 6) 0) bw 8))
+             (text-w (max 40 (- w left-gutter 8 (if (plusp rec-w) (+ rec-w 8) 0))))
+             (desc-w (max 40 (- w left-gutter 8))))
+        (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font label-font)
+          (declare (ignore _cw _asc))
+          (multiple-value-bind (_dcw dch _dasc) (generix.canvas:font-metrics :font :ui-small)
+            (declare (ignore _dcw _dasc))
+            (setf (prompt-choice-cached-width node) w
+                  (prompt-choice-cached-text node) text
+                  (prompt-choice-cached-desc node) desc
+                  (prompt-choice-cached-font node) font
+                  (prompt-choice-cached-rec node) rec
+                  (prompt-choice-cached-multi node) multi
+                  (prompt-choice-cached-gen node) gen
+                  (prompt-choice-cached-label-font node) label-font
+                  (prompt-choice-cached-line-h node) (max 15 (+ ch 3))
+                  (prompt-choice-cached-desc-line-h node) (max 13 (+ dch 2))
+                  (prompt-choice-cached-badge-w node) bw
+                  (prompt-choice-cached-badge-text-w node) badge-tw
+                  (prompt-choice-cached-check-w node) check-w
+                  (prompt-choice-cached-check-glyph-w node) check-gw
+                  (prompt-choice-cached-rec-text node) rec-text
+                  (prompt-choice-cached-rec-w node) rec-w
+                  (prompt-choice-cached-rec-text-w node) rec-tw
+                  (prompt-choice-cached-lines node) (%side2-wrap-lines text text-w label-font)
+                  (prompt-choice-cached-desc-lines node)
+                  (when has-desc (%side2-wrap-lines desc desc-w :ui-small)))))))
     (prompt-choice-cached-lines node)))
 
 (defmethod ui-measure ((node side2-prompt-choice-button) w h)
   (declare (ignore h))
   (let* ((avail (if (plusp w) w 360))
          (lines (%ensure-prompt-choice-layout node avail))
-         (lh (prompt-choice-cached-line-h node)))
+         (desc-lines (prompt-choice-cached-desc-lines node))
+         (lh (prompt-choice-cached-line-h node))
+         (dlh (prompt-choice-cached-desc-line-h node))
+         (label-h (* lh (max 1 (length lines))))
+         (desc-h (if desc-lines (+ 2 (* dlh (length desc-lines))) 0)))
     (values (max 80 (ui-min-w node))
-            (max (ui-control-height) (+ 10 (* lh (max 1 (length lines))))))))
+            (max (ui-control-height) (+ 10 label-h desc-h)))))
 
 (defmethod ui-render ((node side2-prompt-choice-button) canvas theme root)
   (let* ((x (ui-draw-x node root))
@@ -536,80 +606,168 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
          (w (ui-w node))
          (h (ui-h node))
          (lines (%ensure-prompt-choice-layout node w))
+         (desc-lines (prompt-choice-cached-desc-lines node))
          (lh (prompt-choice-cached-line-h node))
+         (dlh (prompt-choice-cached-desc-line-h node))
          (bw (prompt-choice-cached-badge-w node))
-         (font (ui-button-font node))
+         (badge-tw (prompt-choice-cached-badge-text-w node))
+         (check-w (prompt-choice-cached-check-w node))
+         (rec-text (prompt-choice-cached-rec-text node))
+         (rec-w (prompt-choice-cached-rec-w node))
+         (rec-tw (prompt-choice-cached-rec-text-w node))
+         (label-font (prompt-choice-cached-label-font node))
          (enabled (ui-enabled-p node))
          (primary (ui-button-primary-p node))
+         (selected (and (prompt-choice-selected-p node) t))
+         (multi (and (prompt-choice-multi-select-p node) t))
          (pressed (ui-pressed-p node))
          (hovered (and enabled (eq node (ui-hovered-node root))))
          (focused (and enabled (eq node (ui-focused-node root))))
          (active (or hovered focused pressed))
+         (highlight (or selected active))
          (bh (min (max 18 (- h 8)) (max 18 lh)))
-         (bx (+ x 8))
+         (cx (+ x 8))
+         (bx (if multi (+ cx check-w 6) cx))
          (by (+ y 5))
-         (tx (+ bx bw 8)))
+         (tx (+ bx bw 8))
+         (rec-x (if rec-text (- (+ x w -8) rec-w) (+ x w -6)))
+         (label-clip-w (max 0 (- (if rec-text (- rec-x 6) (+ x w -6)) tx)))
+         (desc-clip-w (max 0 (- (+ x w -6) tx)))
+         (desc-y (+ y 5 (* lh (max 1 (length lines))) 2)))
     (if (litho-theme-p theme)
-        (let* ((bg (cond (active (theme-surface-2 theme))
+        (let* ((bg (cond (highlight (theme-surface-2 theme))
                          (primary (theme-surface-0 theme))
                          (t (theme-well-base theme))))
-               (border (cond ((or focused hovered) (theme-signal-accent theme))
+               (border (cond ((or selected focused hovered) (theme-signal-accent theme))
                              (primary (theme-hairline theme))
                              (t (theme-rule-muted theme))))
-               (badge-bg (if (and enabled (or primary active))
+               (badge-bg (if (and enabled (or selected primary active))
                              (theme-signal-accent theme)
                              (theme-surface-0 theme)))
-               (badge-fg (if (and enabled (or primary active))
+               (badge-fg (if (and enabled (or selected primary active))
                              (auto-contrast-fg badge-bg)
                              (theme-semantic-fg theme (if enabled :fg :muted) :surface :chrome)))
-               (text-fg (theme-semantic-fg theme (if enabled :fg :muted) :surface :well)))
+               (text-fg (theme-semantic-fg theme (if enabled :fg :muted) :surface :well))
+               (desc-fg (theme-semantic-fg theme :muted :surface :well)))
           (canvas-fill-rect canvas x y w h bg)
           (canvas-stroke-rect canvas x y w h 1 border)
-          (when (and enabled (or primary active) (> h 2))
+          (when (and enabled (or selected primary active) (> h 2))
             (canvas-fill-rect canvas (+ x 1) (+ y 1) 3 (- h 2) (theme-signal-accent theme)))
+          (when multi
+            (let* ((cbox (min 16 (max 12 (- bh 2))))
+                   (cy (+ by (floor (- bh cbox) 2)))
+                   (cbg (if (and enabled selected) (theme-signal-accent theme) (theme-well-base theme))))
+              (canvas-fill-rect canvas cx cy cbox cbox cbg)
+              (canvas-stroke-rect canvas cx cy cbox cbox 1
+                                  (if (and enabled selected)
+                                      (theme-signal-accent theme)
+                                      (theme-hairline theme)))
+              (when selected
+                (with-widget-clip (canvas cx cy cbox cbox)
+                  (canvas-draw-text canvas "✓"
+                                    (+ cx (max 1 (floor (- cbox (prompt-choice-cached-check-glyph-w node)) 2)))
+                                    (+ cy (max 0 (floor (- cbox (+ 2 generix.canvas:*ui-font-size*)) 2)))
+                                    (auto-contrast-fg cbg) :font :ui-bold)))))
           (canvas-fill-rect canvas bx by bw bh badge-bg)
-          (unless (and enabled (or primary active))
+          (unless (and enabled (or selected primary active))
             (canvas-stroke-rect canvas bx by bw bh 1 (theme-hairline theme)))
           (let ((label (prompt-choice-badge-text node)))
             (with-widget-clip (canvas bx by bw bh)
               (canvas-draw-text canvas label
-                                (+ bx (max 2 (floor (- bw (measure-text label :font :ui-bold)) 2)))
+                                (+ bx (max 2 (floor (- bw badge-tw) 2)))
                                 (+ by (max 1 (floor (- bh (+ 2 generix.canvas:*ui-font-size*)) 2)))
                                 badge-fg :font :ui-bold)))
-          (with-widget-clip (canvas tx (+ y 3) (max 0 (- (+ x w -6) tx)) (max 0 (- h 6)))
+          (with-widget-clip (canvas tx (+ y 3) label-clip-w (max 0 (- h 6)))
             (loop for line in lines
                   for ly from (+ y 5) by lh
                   while (< ly (+ y h -3))
-                  do (canvas-draw-text canvas line tx ly text-fg :font font))))
-        (let* ((ramp (if active (theme-active-ramp theme) (theme-chrome-ramp theme)))
-               (badge-ramp (if (and enabled (or primary active))
+                  do (canvas-draw-text canvas line tx ly text-fg :font label-font)))
+          (when desc-lines
+            (with-widget-clip (canvas tx desc-y desc-clip-w (max 0 (- (+ y h -3) desc-y)))
+              (loop for dline in desc-lines
+                    for dy from desc-y by dlh
+                    while (< dy (+ y h -3))
+                    do (canvas-draw-text canvas dline tx dy desc-fg :font :ui-small))))
+          (when rec-text
+            (let* ((rh (max 16 (min bh 20)))
+                   (ry (+ by (floor (- bh rh) 2)))
+                   (rbg (theme-ok-bg theme))
+                   (rfg (theme-semantic-fg theme :ok :surface :well)))
+              (canvas-fill-rect canvas rec-x ry rec-w rh rbg)
+              (canvas-stroke-rect canvas rec-x ry rec-w rh 1 rfg)
+              (with-widget-clip (canvas rec-x ry rec-w rh)
+                (canvas-draw-text canvas rec-text
+                                  (+ rec-x (max 3 (floor (- rec-w rec-tw) 2)))
+                                  (+ ry (max 1 (floor (- rh generix.canvas:*ui-font-size*) 2)))
+                                  rfg :font :ui-small)))))
+        (let* ((ramp (if (or selected active) (theme-active-ramp theme) (theme-chrome-ramp theme)))
+               (badge-ramp (if (and enabled (or selected primary active))
                                (theme-active-ramp theme)
                                (theme-chrome-ramp theme)))
-               (text-fg (if enabled (bevel-ramp-fg ramp) (theme-chrome-muted-fg theme))))
+               (text-fg (if enabled (bevel-ramp-fg ramp) (theme-chrome-muted-fg theme)))
+               (desc-fg (theme-chrome-muted-fg theme)))
           (paint-bevel canvas x y w h
                        (bevel-ramp-base ramp) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
-                       :sunken-p pressed)
-          (when (and enabled (or primary focused) (> h 4))
+                       :sunken-p (or pressed selected))
+          (when (and enabled (or selected primary focused) (> h 4))
             (canvas-fill-rect canvas (+ x 2) (+ y 2) 3 (- h 4) (theme-signal-accent theme)))
+          (when multi
+            (let* ((cbox (min 16 (max 12 (- bh 2))))
+                   (cy (+ by (floor (- bh cbox) 2)))
+                   (cbg (if (and enabled selected) (theme-signal-accent theme) (theme-well-base theme))))
+              (paint-bevel canvas cx cy cbox cbox
+                           cbg (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                           :bevel 1 :sunken-p (not selected))
+              (when selected
+                (with-widget-clip (canvas cx cy cbox cbox)
+                  (canvas-draw-text canvas "✓"
+                                    (+ cx (max 1 (floor (- cbox (prompt-choice-cached-check-glyph-w node)) 2)))
+                                    (+ cy (max 0 (floor (- cbox (+ 2 generix.canvas:*ui-font-size*)) 2)))
+                                    (auto-contrast-fg cbg) :font :ui-bold)))))
           (paint-bevel canvas bx by bw bh
                        (bevel-ramp-base badge-ramp) (bevel-ramp-hi badge-ramp) (bevel-ramp-lo badge-ramp)
                        :bevel 1 :sunken-p nil)
           (let ((label (prompt-choice-badge-text node)))
             (with-widget-clip (canvas bx by bw bh)
               (canvas-draw-text canvas label
-                                (+ bx (max 2 (floor (- bw (measure-text label :font :ui-bold)) 2)))
+                                (+ bx (max 2 (floor (- bw badge-tw) 2)))
                                 (+ by (max 1 (floor (- bh (+ 2 generix.canvas:*ui-font-size*)) 2)))
                                 (bevel-ramp-fg badge-ramp) :font :ui-bold)))
-          (with-widget-clip (canvas tx (+ y 3) (max 0 (- (+ x w -6) tx)) (max 0 (- h 6)))
+          (with-widget-clip (canvas tx (+ y 3) label-clip-w (max 0 (- h 6)))
             (loop for line in lines
                   for ly from (+ y 5) by lh
                   while (< ly (+ y h -3))
-                  do (canvas-draw-text canvas line tx ly text-fg :font font)))))))
+                  do (canvas-draw-text canvas line tx ly text-fg :font label-font)))
+          (when desc-lines
+            (with-widget-clip (canvas tx desc-y desc-clip-w (max 0 (- (+ y h -3) desc-y)))
+              (loop for dline in desc-lines
+                    for dy from desc-y by dlh
+                    while (< dy (+ y h -3))
+                    do (canvas-draw-text canvas dline tx dy desc-fg :font :ui-small))))
+          (when rec-text
+            (let* ((rh (max 16 (min bh 20)))
+                   (ry (+ by (floor (- bh rh) 2)))
+                   (rbg (theme-ok-bg theme))
+                   (rfg (theme-semantic-fg theme :ok :surface :well)))
+              (canvas-fill-rect canvas rec-x ry rec-w rh rbg)
+              (canvas-stroke-rect canvas rec-x ry rec-w rh 1 rfg)
+              (with-widget-clip (canvas rec-x ry rec-w rh)
+                (canvas-draw-text canvas rec-text
+                                  (+ rec-x (max 3 (floor (- rec-w rec-tw) 2)))
+                                  (+ ry (max 1 (floor (- rh generix.canvas:*ui-font-size*) 2)))
+                                  rfg :font :ui-small))))))))
+
+(defstruct (side2-prompt-draft (:conc-name prompt-draft-))
+  (prompt nil)
+  (prompt-id 0 :type integer)
+  (prompt-epoch 0 :type integer)
+  (active-step 0 :type fixnum)
+  (steps #() :type simple-vector))
 
 (defclass side2-prompt-sheet (ui-vstack)
   ((owner-app :initarg :owner-app :initform nil :accessor prompt-sheet-owner))
   (:default-initargs :padding 8 :gap 6 :focusable-p t)
-  (:documentation "Bottom docked prompt sheet container handling Esc minimize, 1-9 quick-pick, and Up/Down focus navigation."))
+  (:documentation "Bottom docked prompt sheet container handling Esc minimize, 1-9 quick-pick/toggle, j/k/Up/Down navigation, o custom-focus, Tab/[/] batch stepping, and Enter submit."))
 
 (defmethod ui-render :around ((node side2-prompt-sheet) canvas theme root)
   (let ((*ui-well-context-p* t))
@@ -644,37 +802,90 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
       (visit sheet))
     (nreverse acc)))
 
+(defun %prompt-sheet-choice-buttons (sheet)
+  (remove-if-not (lambda (n) (typep n 'side2-prompt-choice-button))
+                 (%prompt-sheet-focusables sheet)))
+
 (defmethod ui-handle-key ((node side2-prompt-sheet) kc ks mods state)
   (declare (ignore kc))
   (when (= state 1)
-    (let ((app (prompt-sheet-owner node)))
+    (let* ((app (prompt-sheet-owner node))
+           (root (ui-root-of node))
+           (focused (and root (ui-focused-node root)))
+           (in-text-p (typep focused 'ui-text-input))
+           (prompt (and app (current-prompt app)))
+           (open (and prompt (eq (side2-prompt-status prompt) :open)))
+           (questions (when prompt (side2-prompt-effective-questions prompt)))
+           (q-count (length questions))
+           (batched-p (> q-count 1)))
       (cond
         ;; Esc minimizes locally without cancelling the agent's MCP prompt.
         ((and (= ks #xff1b) (zerop (logand mods #x4c)) app)
          (hide-prompt-sheet app)
          t)
-        ;; 1-9 quick-pick choice buttons when a prompt is open.
-        ((and (<= #x31 ks #x39) (zerop (logand mods #x4d)) app)
-         (let ((prompt (current-prompt app))
-               (idx (- ks #x31)))
-           (when (and prompt (eq (side2-prompt-status prompt) :open)
-                      (< idx (length (side2-prompt-options prompt))))
-             (answer app prompt idx)
+        ;; Tab / Shift+Tab step between questions when batched (works even from custom input).
+        ((and open batched-p (member ks '(#xff09 #xfe20)) (zerop (logand mods #x4c)))
+         (let* ((draft (ensure-prompt-draft app prompt))
+                (step (if draft (prompt-draft-active-step draft) 0))
+                (back-p (or (= ks #xfe20) (logbitp 0 mods)))
+                (next (mod (+ step (if back-p -1 1)) q-count)))
+           (prompt-set-step app prompt next)
+           t))
+        ;; Guard: printable keyboard shortcuts NEVER fire while typing in a text input.
+        (in-text-p nil)
+        ;; 1-9 quick-pick / multi-select toggle.
+        ((and open (<= #x31 ks #x39) (zerop (logand mods #x4d)))
+         (let* ((draft (ensure-prompt-draft app prompt))
+                (step (if draft (prompt-draft-active-step draft) 0))
+                (active-q (nth step questions))
+                (idx (- ks #x31)))
+           (when (and active-q (< idx (length (cl-side2:prompt-question-options active-q))))
+             (prompt-activate-choice app prompt idx)
              t)))
-        ;; Up/Down navigate between focusable prompt sheet controls.
-        ((and (member ks '(#xff52 #xff54)) (zerop (logand mods #x4d)))
-         (let* ((root (ui-root-of node))
-                (items (%prompt-sheet-focusables node))
-                (count (length items)))
+        ;; j / k and Up / Down move focus between choice rows (never trapping into text input).
+        ((and (member ks '(#xff52 #xff54 #x6a #x6b)) (zerop (logand mods #x4d)))
+         (let* ((choices (%prompt-sheet-choice-buttons node))
+                (items (if choices choices (%prompt-sheet-focusables node)))
+                (count (length items))
+                (prev-p (member ks '(#xff52 #x6b))))
            (when (and root (plusp count))
-             (let* ((cur (ui-focused-node root))
-                    (pos (position cur items :test #'eq))
+             (let* ((pos (position focused items :test #'eq))
                     (next-idx (cond
-                                ((null pos) (if (= ks #xff52) (1- count) 0))
-                                ((= ks #xff52) (mod (1- pos) count))
+                                ((null pos) (if prev-p (1- count) 0))
+                                (prev-p (mod (1- pos) count))
                                 (t (mod (1+ pos) count)))))
                (ui-focus root (nth next-idx items))
-               t))))))))
+               t))))
+        ;; 'o' focuses the multiline "Other..." custom reply input when present.
+        ((and open (= ks #x6f) (zerop (logand mods #x4d)))
+         (let ((custom (ui-find-node node :prompt-custom-input)))
+           (when (and root custom (ui-visible-p custom) (ui-enabled-p custom))
+             (ui-focus root custom)
+             t)))
+        ;; '[' / ']' step between batch questions when batched.
+        ((and open batched-p (member ks '(#x5b #x5d)) (zerop (logand mods #x4c)))
+         (let* ((draft (ensure-prompt-draft app prompt))
+                (step (if draft (prompt-draft-active-step draft) 0))
+                (next (mod (+ step (if (= ks #x5b) -1 1)) q-count)))
+           (prompt-set-step app prompt next)
+           t))
+        ;; Enter submits (when ready) or advances to next unanswered batch step.
+        ((and open (member ks '(#xff0d #xff8d)) (zerop (logand mods #x49)))
+         (let ((draft (ensure-prompt-draft app prompt)))
+           (when draft
+             (cond
+               (batched-p
+                (cond
+                  ((%prompt-all-answered-p draft)
+                   (prompt-submit-draft app prompt)
+                   t)
+                  ((%prompt-step-answered-p draft (prompt-draft-active-step draft))
+                   (let ((next (%prompt-next-unanswered-step draft (prompt-draft-active-step draft))))
+                     (when next (prompt-set-step app prompt next)))
+                   t)))
+               ((%prompt-step-answered-p draft 0)
+                (prompt-submit-draft app prompt)
+                t)))))))))
 
 (define-setting :side2-sidebar-width (integer 0 640) 0
   "Preferred SIDE2 sidebar width in logical pixels. Zero follows the window at 30%.")
@@ -4833,7 +5044,7 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
           ((widget app :tabs)
            (ui-focus root (widget app :tabs))))))))
 
-(defun %focus-prompt-sheet (app)
+(defun %focus-prompt-sheet (app &optional (mode :default))
   (let* ((card (widget app :card))
          (card-scroll (or (widget app :card-scroll) card))
          (body (widget app :body))
@@ -4844,7 +5055,15 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
           (setf (prompt-prev-focus app) cur)))
       (let* ((items (%prompt-sheet-focusables card))
              (choice (find-if (lambda (n) (typep n 'side2-prompt-choice-button)) items))
-             (target (or choice (first items) card)))
+             (custom (ui-find-node card :prompt-custom-input))
+             (submit (ui-find-node card :prompt-submit))
+             (target (ecase mode
+                       (:submit (or (and submit (ui-enabled-p submit) submit) choice custom (first items) card))
+                       (:custom (or (and custom (ui-enabled-p custom) custom) choice (first items) card))
+                       (:default (or choice
+                                     (and custom (ui-enabled-p custom) custom)
+                                     (first items)
+                                     card)))))
         (ui-focus root target)))))
 
 (defun sync-prompt-sheet-visibility (app &optional (prompt nil prompt-p) (blocked nil blocked-p))
@@ -4944,6 +5163,249 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
   (let ((app (%resolve-mc-app target)))
     (when app (toggle-prompt-sheet app))))
 
+(defun %prompt-trimmed-text (text)
+  (if (stringp text)
+      (string-trim '(#\Space #\Tab #\Newline #\Return) text)
+      ""))
+
+(defun ensure-prompt-draft (app prompt)
+  "Return the per-prompt draft state keyed by (PROMPT-ID . PROMPT-EPOCH), creating or resetting as needed."
+  (if (or (null prompt) (not (side2-prompt-open-p prompt)))
+      (setf (prompt-draft app) nil)
+      (let* ((questions (side2-prompt-effective-questions prompt))
+             (q-count (max 1 (length questions)))
+             (pid (side2-object-id prompt))
+             (epoch (side2-prompt-epoch prompt))
+             (cur (prompt-draft app)))
+        (if (and cur
+                 (eq (prompt-draft-prompt cur) prompt)
+                 (= (prompt-draft-prompt-id cur) pid)
+                 (= (prompt-draft-prompt-epoch cur) epoch)
+                 (= (length (prompt-draft-steps cur)) q-count))
+            cur
+            (let ((steps (make-array q-count)))
+              (dotimes (i q-count)
+                (setf (svref steps i) (cons nil "")))
+              (setf (prompt-draft app)
+                    (make-side2-prompt-draft :prompt prompt
+                                             :prompt-id pid
+                                             :prompt-epoch epoch
+                                             :active-step 0
+                                             :steps steps)))))))
+
+(defun %prompt-step-entry (draft step-idx)
+  (let ((steps (prompt-draft-steps draft)))
+    (when (and (integerp step-idx) (< -1 step-idx (length steps)))
+      (svref steps step-idx))))
+
+(defun %prompt-step-answered-p (draft step-idx)
+  (let ((entry (%prompt-step-entry draft step-idx)))
+    (and entry
+         (or (plusp (length (car entry)))
+             (plusp (length (%prompt-trimmed-text (cdr entry))))))))
+
+(defun %prompt-answered-count (draft)
+  (loop for i below (length (prompt-draft-steps draft))
+        count (%prompt-step-answered-p draft i)))
+
+(defun %prompt-all-answered-p (draft)
+  (and draft (= (%prompt-answered-count draft) (length (prompt-draft-steps draft)))))
+
+(defun %prompt-next-unanswered-step (draft from-step)
+  (let ((n (length (prompt-draft-steps draft))))
+    (or (loop for i from (1+ from-step) below n
+              unless (%prompt-step-answered-p draft i) return i)
+        (loop for i from 0 below from-step
+              unless (%prompt-step-answered-p draft i) return i))))
+
+(defun %prompt-step-pill-label (q idx answered-p)
+  (let* ((raw-hdr (cl-side2:prompt-question-header q))
+         (hdr (if (and (stringp raw-hdr) (plusp (length raw-hdr)))
+                  (display-text raw-hdr 18)
+                  (format nil "Q~D" (1+ idx)))))
+    (if answered-p
+        (format nil "~D. ~A ✓" (1+ idx) hdr)
+        (format nil "~D. ~A" (1+ idx) hdr))))
+
+(defun %prompt-submit-label (draft questions)
+  (let ((n (length questions)))
+    (cond
+      ((> n 1)
+       (format nil "Submit All (~D/~D)" (%prompt-answered-count draft) n))
+      ((and (first questions) (cl-side2:prompt-question-multi-select-p (first questions)))
+       (let ((k (length (car (%prompt-step-entry draft 0)))))
+         (if (plusp k)
+             (format nil "Submit (~D selected)" k)
+             "Submit")))
+      (t "Send reply"))))
+
+(defun %prompt-submit-ready-p (draft questions)
+  (if (> (length questions) 1)
+      (%prompt-all-answered-p draft)
+      (%prompt-step-answered-p draft 0)))
+
+(defun %sync-prompt-sheet-controls (app prompt)
+  "Update choice checkboxes, step pills, and submit button in place without rebuilding :CARD."
+  (let* ((card (widget app :card))
+         (draft (ensure-prompt-draft app prompt))
+         (questions (and prompt (side2-prompt-effective-questions prompt)))
+         (open (and prompt (eq (side2-prompt-status prompt) :open))))
+    (when (and card draft questions)
+      (let* ((step (prompt-draft-active-step draft))
+             (entry (%prompt-step-entry draft step))
+             (sel (and entry (car entry))))
+        ;; Sync choice button selection states in place.
+        (let ((active-q (nth step questions)))
+          (when active-q
+            (loop for idx below (length (cl-side2:prompt-question-options active-q))
+                  for btn = (ui-find-node card (list :option idx))
+                  when (typep btn 'side2-prompt-choice-button)
+                    do (let ((want (and (member idx sel) t)))
+                         (unless (eq want (and (prompt-choice-selected-p btn) t))
+                           (setf (prompt-choice-selected-p btn) want))))))
+        ;; Sync step pill labels in place when batched.
+        (when (> (length questions) 1)
+          (loop for q in questions for i from 0
+                for pill = (ui-find-node card (list :prompt-step i))
+                when pill
+                  do (let ((lbl (%prompt-step-pill-label q i (%prompt-step-answered-p draft i))))
+                       (unless (string= lbl (ui-label-text pill))
+                         (setf (ui-label-text pill) lbl)
+                         (ui-invalidate pill :layout t)))))
+        ;; Sync primary Submit button label & enabled state.
+        (let ((submit-btn (ui-find-node card :prompt-submit)))
+          (when submit-btn
+            (let ((lbl (%prompt-submit-label draft questions))
+                  (ready (and open (%prompt-submit-ready-p draft questions))))
+              (unless (string= lbl (ui-label-text submit-btn))
+                (setf (ui-label-text submit-btn) lbl)
+                (ui-invalidate submit-btn :layout t))
+              (set-enabled submit-btn ready))))))))
+
+(defun prompt-set-step (app prompt step-idx &key (focus-mode :default))
+  "Switch the active step of a batched Prompt V2 sheet while preserving all drafts."
+  (let* ((draft (ensure-prompt-draft app prompt))
+         (questions (and prompt (side2-prompt-effective-questions prompt)))
+         (n (length questions)))
+    (when (and draft (> n 1))
+      (let ((clamped (max 0 (min (1- n) step-idx))))
+        (setf (prompt-draft-active-step draft) clamped)
+        (refresh-card app)
+        (let ((scroll (widget app :card-scroll)))
+          (when scroll (setf (ui-scroll-y scroll) 0)))
+        (let* ((root (or (and (widget app :body) (ui-root-of (widget app :body)))
+                         (ui-app-root app))))
+          (when root
+            (ui-repair-root root)
+            (ui-invalidate root :layout t)))
+        (%focus-prompt-sheet app focus-mode)))))
+
+(defun prompt-submit-draft (app prompt)
+  "Validate and send PROMPT's current draft (single-select, multi-select, custom, or batched)."
+  (unless (and prompt (eq prompt (current-prompt app)) (eq (side2-prompt-status prompt) :open))
+    (return-from prompt-submit-draft nil))
+  (let* ((draft (ensure-prompt-draft app prompt))
+         (questions (side2-prompt-effective-questions prompt))
+         (n (length questions)))
+    (unless (and draft (%prompt-submit-ready-p draft questions))
+      (return-from prompt-submit-draft nil))
+    (multiple-value-bind (sent problem)
+        (if (> n 1)
+            (let ((answers
+                    (loop for q in questions for i from 0
+                          for entry = (%prompt-step-entry draft i)
+                          for sel = (car entry)
+                          for raw = (cdr entry)
+                          for has-text = (plusp (length (%prompt-trimmed-text raw)))
+                          for qid = (cl-side2:prompt-question-id q)
+                          for multi = (cl-side2:prompt-question-multi-select-p q)
+                          collect
+                          (let ((item (list :question-index i)))
+                            (when (and (stringp qid) (plusp (length qid)))
+                              (setf item (append (list :id qid) item)))
+                            (cond
+                              (multi
+                               (when sel
+                                 (setf item (append item (list :selected-indices sel)))))
+                              (sel
+                               (setf item (append item (list :option-index (first sel))))))
+                            (when has-text
+                              (setf item (append item (list :custom-text raw))))
+                            item))))
+              (side2-send-prompt-answer-v2 prompt :answers answers))
+            (let* ((q (first questions))
+                   (entry (%prompt-step-entry draft 0))
+                   (sel (car entry))
+                   (raw (cdr entry))
+                   (has-text (plusp (length (%prompt-trimmed-text raw))))
+                   (multi (cl-side2:prompt-question-multi-select-p q)))
+              (if multi
+                  (side2-send-prompt-answer-v2 prompt
+                                               :selected-indices sel
+                                               :custom-text (when has-text raw))
+                  (side2-send-prompt-answer-v2 prompt
+                                               :option-index (first sel)
+                                               :custom-text (when has-text raw)))))
+      (setf (note app) (if sent "Answer sent to side2d" (or problem "The answer was not sent")))
+      (refresh app)
+      sent)))
+
+(defun prompt-submit-from-input (app prompt)
+  "Handle Enter / Ctrl+Enter inside the multiline custom reply input."
+  (unless (and prompt (eq prompt (current-prompt app)) (eq (side2-prompt-status prompt) :open))
+    (return-from prompt-submit-from-input nil))
+  (let* ((draft (ensure-prompt-draft app prompt))
+         (questions (side2-prompt-effective-questions prompt)))
+    (when draft
+      (if (> (length questions) 1)
+          (cond
+            ((%prompt-all-answered-p draft)
+             (prompt-submit-draft app prompt))
+            ((%prompt-step-answered-p draft (prompt-draft-active-step draft))
+             (let ((next (%prompt-next-unanswered-step draft (prompt-draft-active-step draft))))
+               (when next (prompt-set-step app prompt next)))))
+          (when (%prompt-step-answered-p draft 0)
+            (prompt-submit-draft app prompt))))))
+
+(defun prompt-activate-choice (app prompt idx)
+  "Handle clicking or key-picking option IDX on the active prompt question."
+  (unless (and prompt (eq prompt (current-prompt app)) (eq (side2-prompt-status prompt) :open))
+    (return-from prompt-activate-choice nil))
+  (let* ((draft (ensure-prompt-draft app prompt))
+         (questions (side2-prompt-effective-questions prompt))
+         (n (length questions))
+         (step (if draft (prompt-draft-active-step draft) 0))
+         (active-q (nth step questions))
+         (entry (and draft (%prompt-step-entry draft step))))
+    (when (and draft active-q entry (< -1 idx (length (cl-side2:prompt-question-options active-q))))
+      (let* ((multi (cl-side2:prompt-question-multi-select-p active-q))
+             (has-text (plusp (length (%prompt-trimmed-text (cdr entry))))))
+        (cond
+          ;; Multi-select: toggle index without submitting.
+          (multi
+           (let ((sel (car entry)))
+             (setf (car entry)
+                   (if (member idx sel)
+                       (remove idx sel)
+                       (sort (cons idx (copy-list sel)) #'<))))
+           (%sync-prompt-sheet-controls app prompt))
+          ;; Single-question single-select with no drafted custom text: immediate 1-click submit!
+          ((and (= n 1) (not has-text))
+           (answer app prompt idx))
+          ;; Single-question single-select with custom text drafted: toggle selection for combined submit.
+          ((= n 1)
+           (setf (car entry) (if (equal (car entry) (list idx)) nil (list idx)))
+           (%sync-prompt-sheet-controls app prompt))
+          ;; Batched single-select: record selection and auto-advance to next unanswered step (or focus Submit All).
+          (t
+           (setf (car entry) (list idx))
+           (let ((next (%prompt-next-unanswered-step draft step)))
+             (if next
+                 (prompt-set-step app prompt next :focus-mode :default)
+                 (progn
+                   (%sync-prompt-sheet-controls app prompt)
+                   (%focus-prompt-sheet app :submit))))))))))
+
 (defun answer (app prompt index &optional chat-p)
   ;; A retained button can outlive its selection while the view catches up.
   (unless (eq prompt (if chat-p (chat-current-prompt app) (current-prompt app)))
@@ -4957,10 +5419,13 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
 
 (defun refresh-card (app)
   (multiple-value-bind (prompt blocked) (prompt-sheet-state app)
-    (let* ((identity (cond (prompt (list :prompt prompt (side2-prompt-epoch prompt)))
+    (let* ((draft (ensure-prompt-draft app prompt))
+           (active-step (if draft (prompt-draft-active-step draft) 0))
+           (identity (cond (prompt (list :prompt prompt (side2-prompt-epoch prompt)))
                            (blocked (cons :blocked blocked))
                            (t :empty)))
-           (key (cond (prompt (list prompt (side2-prompt-epoch prompt) (side2-prompt-status prompt)))
+           (key (cond (prompt (list prompt (side2-prompt-epoch prompt)
+                                    (side2-prompt-status prompt) active-step))
                       (blocked (loop for a in blocked
                                      collect (list a (side2-agent-source a) (side2-agent-detail a))))
                       (t :empty))))
@@ -4980,6 +5445,28 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
            (prompt
             (let* ((agent (side2-prompt-agent prompt))
                    (open (eq (side2-prompt-status prompt) :open))
+                   (questions (side2-prompt-effective-questions prompt))
+                   (q-count (length questions))
+                   (batched-p (> q-count 1))
+                   (step (min active-step (max 0 (1- q-count))))
+                   (active-q (nth step questions))
+                   (opts (and active-q (cl-side2:prompt-question-options active-q)))
+                   (multi-p (and active-q (cl-side2:prompt-question-multi-select-p active-q)))
+                   (allow-custom-p (and active-q
+                                        (or (cl-side2:prompt-question-allow-custom-p active-q)
+                                            (null opts))))
+                   (any-rec-p (some #'cl-side2:prompt-option-recommended-p opts))
+                   (entry (and draft (%prompt-step-entry draft step)))
+                   (step-sel (and entry (car entry)))
+                   (step-text (if entry (cdr entry) ""))
+                   (title-str (side2-prompt-title prompt))
+                   (header-text (if (plusp (length title-str))
+                                    (format nil "~A · ~A" (prompt-agent-label prompt) title-str)
+                                    (format nil "~A asks:" (prompt-agent-label prompt))))
+                   (q-text (let ((qt (and active-q (cl-side2:prompt-question-text active-q))))
+                             (if (and (stringp qt) (plusp (length qt)))
+                                 qt
+                                 (side2-prompt-question prompt))))
                    (header-row
                      (make-instance
                       'ui-hstack :padding 0 :gap 6 :align :center
@@ -4992,42 +5479,148 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
                                                         :object object :ptype ptype :label caption)))
                        (list (make-instance 'ui-label
                                             :id :prompt-header-label
-                                            :text (format nil "~A asks:" (prompt-agent-label prompt))
-                                            :font :ui-bold :weight 1)
-                             (ui-btn "× Hide" (lambda () (hide-prompt-sheet app))
+                                            :text header-text
+                                            :font :ui-bold :weight 1))
+                       (when batched-p
+                         (list (make-instance 'ui-label
+                                              :id :prompt-step-counter
+                                              :text (format nil "Step ~D/~D" (1+ step) q-count)
+                                              :font :ui-small :color-role :muted)))
+                       (list (ui-btn "× Hide" (lambda () (hide-prompt-sheet app))
                                      :id :prompt-hide
                                      :hint "Minimize prompt sheet without cancelling (Esc / Ctrl+Shift+Q)")))))
+                   (steps-bar
+                     (when batched-p
+                       (make-instance
+                        'ui-hstack :id :prompt-steps-bar :padding 0 :gap 4 :align :center
+                        :children
+                        (loop for q in questions for i from 0
+                              collect (let ((target-step i))
+                                        (make-instance
+                                         'ui-button
+                                         :id (list :prompt-step i)
+                                         :label (%prompt-step-pill-label
+                                                 q i (and draft (%prompt-step-answered-p draft i)))
+                                         :font :ui-small
+                                         :primary (= i step)
+                                         :latched (= i step)
+                                         :enabled-p open
+                                         :hint (format nil "Jump to question ~D of ~D" (1+ i) q-count)
+                                         :on-click (lambda ()
+                                                     (prompt-set-step app prompt target-step))))))))
                    (question-lbl
                      (make-instance 'ui-wrapped-label
                                     :id :prompt-question
-                                    :text (side2-prompt-question prompt)))
+                                    :text q-text))
                    (choices
-                     (loop for option in (side2-prompt-options prompt) for index from 0
-                           collect (let ((choice index))
+                     (loop for opt in opts for index from 0
+                           collect (let* ((choice index)
+                                          (rec (cl-side2:prompt-option-recommended-p opt))
+                                          (desc (or (cl-side2:prompt-option-description opt) "")))
                                      (make-instance 'side2-prompt-choice-button
                                                     :id (list :option index)
                                                     :choice-index index
-                                                    :label option
+                                                    :label (cl-side2:prompt-option-label opt)
+                                                    :description desc
+                                                    :recommended-p rec
+                                                    :multi-select-p multi-p
+                                                    :selected-p (and (member index step-sel) t)
                                                     :enabled-p open
-                                                    :primary (zerop index)
-                                                    :hint (if (< index 9)
-                                                              (format nil "Select option ~D (press ~D)" (1+ index) (1+ index))
-                                                              (format nil "Select option ~D" (1+ index)))
-                                                    :on-click (lambda () (answer app prompt choice))))))
+                                                    :primary (and (not multi-p)
+                                                                  (or rec (and (not any-rec-p) (zerop index))))
+                                                    :hint (cond
+                                                            (multi-p
+                                                             (if (< index 9)
+                                                                 (format nil "Toggle option ~D (press ~D or Space)" (1+ index) (1+ index))
+                                                                 (format nil "Toggle option ~D" (1+ index))))
+                                                            ((< index 9)
+                                                             (format nil "Select option ~D (press ~D)" (1+ index) (1+ index)))
+                                                            (t (format nil "Select option ~D" (1+ index))))
+                                                    :on-click (lambda ()
+                                                                (prompt-activate-choice app prompt choice))))))
+                   (custom-section
+                     (when allow-custom-p
+                       (let* ((ph (or (and active-q (cl-side2:prompt-question-custom-placeholder active-q))
+                                      (side2-prompt-custom-placeholder prompt)
+                                      ""))
+                              (lbl-text (if opts
+                                            "Other / custom reply (Shift+Enter newline · Enter submit):"
+                                            "Your reply (Shift+Enter newline · Enter submit):"))
+                              (on-change (lambda (node new-val)
+                                           (declare (ignore node))
+                                           (let ((d (prompt-draft app)))
+                                             (when (and d (eq (prompt-draft-prompt d) prompt))
+                                               (let ((e (%prompt-step-entry d step)))
+                                                 (when e
+                                                   (setf (cdr e) new-val)
+                                                   (%sync-prompt-sheet-controls app prompt)))))))
+                              (on-submit (lambda (node)
+                                           (declare (ignore node))
+                                           (prompt-submit-from-input app prompt)))
+                              (input (if (fboundp 'make-side2-prompt-custom-input)
+                                         (funcall 'make-side2-prompt-custom-input
+                                                  :id :prompt-custom-input
+                                                  :value step-text
+                                                  :placeholder ph
+                                                  :enabled-p open
+                                                  :on-change on-change
+                                                  :action on-submit)
+                                         (make-instance 'ui-text-input
+                                                        :id :prompt-custom-input
+                                                        :value step-text
+                                                        :enabled-p open
+                                                        :on-change on-change
+                                                        :action on-submit
+                                                        :weight 1))))
+                         (list (make-instance 'ui-label
+                                              :id :prompt-custom-label
+                                              :text lbl-text
+                                              :font :ui-small :color-role :muted)
+                               input))))
+                   (show-submit-p (or batched-p multi-p allow-custom-p (null opts)))
+                   (status-hint
+                     (cond
+                       ((not open) "Sending answer to side2d...")
+                       (batched-p "1–9 pick · [/] or Tab steps · o custom · Esc hide")
+                       (multi-p "1–9/Space toggle · o custom · Enter submit · Esc hide")
+                       ((null opts) "Shift+Enter newline · Enter/Ctrl+Enter submit · Esc hide")
+                       (allow-custom-p "1–9 quick-pick · o custom · Esc hide")
+                       (t "1–9 quick-pick · Esc hide")))
                    (footer-row
                      (make-instance
-                      'ui-hstack :padding 0 :gap 6 :align :center
+                      'ui-hstack :id :prompt-footer :padding 0 :gap 6 :align :center
                       :children
-                      (list (ui-btn "Cancel question" (lambda () (answer app prompt -1))
-                                    :id :cancel-prompt :enabled-p open
-                                    :hint "Cancel the agent's waiting question")
-                            (make-instance 'ui-label
-                                           :id :prompt-status-label
-                                           :text (if open
-                                                     "1–9 quick-pick · Esc hide"
-                                                     "Sending answer to side2d...")
-                                           :font :ui-small :color-role :muted :weight 1)))))
-              (append (list header-row question-lbl) choices (list footer-row))))
+                      (append
+                       (when batched-p
+                         (list (ui-btn "← Back" (lambda () (prompt-set-step app prompt (1- step)))
+                                       :id :prompt-back :enabled-p (and open (> step 0))
+                                       :hint "Previous question ([ / Shift+Tab)")
+                               (ui-btn "Next →" (lambda () (prompt-set-step app prompt (1+ step)))
+                                       :id :prompt-next :enabled-p (and open (< step (1- q-count)))
+                                       :hint "Next question (] / Tab)")))
+                       (when show-submit-p
+                         (list (make-instance 'ui-button
+                                              :id :prompt-submit
+                                              :label (if draft (%prompt-submit-label draft questions) "Submit")
+                                              :primary t
+                                              :enabled-p (and open draft (%prompt-submit-ready-p draft questions))
+                                              :hint (if batched-p
+                                                        "Submit all answers atomically"
+                                                        "Submit your answer")
+                                              :on-click (lambda () (prompt-submit-draft app prompt)))))
+                       (list (ui-btn "Cancel question" (lambda () (answer app prompt -1))
+                                     :id :cancel-prompt :enabled-p open
+                                     :hint "Cancel the agent's waiting question")
+                             (make-instance 'ui-label
+                                            :id :prompt-status-label
+                                            :text status-hint
+                                            :font :ui-small :color-role :muted :weight 1))))))
+              (append (list header-row)
+                      (when steps-bar (list steps-bar))
+                      (list question-lbl)
+                      choices
+                      custom-section
+                      (list footer-row))))
            ((and blocked (fboundp 'side2-build-blocked-agent-card-widgets))
             (cons (make-instance
                    'ui-hstack :padding 0 :gap 6 :align :center
