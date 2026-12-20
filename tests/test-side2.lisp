@@ -1443,6 +1443,8 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (agents (mc::widget app :agents))
                     (terminal (mc::widget app :terminal-view))
                     (bar (mc::widget app :chat-prompt-bar))
+                    (right-split (mc::widget app :right))
+                    (card (mc::widget app :card))
                     (da (endpoint-daemon a))
                     (db (endpoint-daemon b))
                     (pa (first (side2-daemon-prompts da))))
@@ -1454,21 +1456,29 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                  (select-right)
                  (check "A peer's approval cannot fill an empty agent card or chat"
                    (and pa (side2-find-agent db 41) (null (mc::selected-prompt app))
+                        (generix.ui:split-collapsed-p right-split)
+                        (null (ui-children card))
                         (not (ui-visible-p bar))))
                  (question right "Right only?")
                  (select-right)
                  (let* ((pb (first (side2-daemon-prompts db)))
-                        (button (first (ui-children (second (ui-children bar))))))
-                   (check "Agent card and chat follow the selected daemon despite identical IDs"
+                        (hdr (ui-find-node card :prompt-header-label))
+                        (qnode (ui-find-node card :prompt-question))
+                        (button (ui-find-node card '(:option 0))))
+                   (check "Agent card and unified prompt sheet follow the selected daemon despite identical IDs"
                      (and pb (not (eq pa pb)) (eq pb (mc::selected-prompt app))
-                          (ui-visible-p bar)
-                          (search "@right" (ui-label-text (first (ui-children bar))))
-                          (search "Right only?" (ui-label-text (first (ui-children bar))))))
+                          (not (generix.ui:split-collapsed-p right-split))
+                          (not (ui-visible-p bar))
+                          hdr (search "@right" (ui-label-text hdr))
+                          qnode (search "Right only?" (ui-label-text qnode))
+                          button))
+                   (setf (ui-value agents) (side2-find-agent da 41))
+                   (funcall (ui-action agents) agents)
                    (setf (mc::term-terminal terminal) (side2-find-terminal da 41))
                    (cl-side2:mock-transport-clear-sent left)
                    (cl-side2:mock-transport-clear-sent right)
                    (funcall (generix.ui::button-on-click button))
-                   (check "A retained chat button cannot answer after a host switch"
+                   (check "A retained prompt choice button cannot answer after a host switch"
                      (and (null (cl-side2:mock-transport-pop-sent left))
                           (null (cl-side2:mock-transport-pop-sent right))))
                    (select-right)
@@ -1481,18 +1491,274 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                             (null (cl-side2:mock-transport-pop-sent left)))))
                    (deliver right (cl-side2:jhash "type" "prompt.resolved" "prompt_id" "7" "prompt_epoch" "2"))
                    (mc::refresh-card app)
-                   (check "Resolution cannot redirect the card to a peer"
-                     (null (mc::selected-prompt app)))
+                   (check "Resolution cannot redirect the card to a peer and auto-collapses the sheet"
+                     (and (null (mc::selected-prompt app))
+                          (generix.ui:split-collapsed-p right-split)))
                    (let ((prompts (mc::widget app :prompts)))
                      (setf (ui-value prompts) pa)
                      (funcall (ui-action prompts) prompts)
-                     (check "Explicit prompt selection can still choose another host"
-                       (eq pa (mc::selected-prompt app)))))
+                     (check "Explicit prompt selection can still choose another host and expand the sheet"
+                       (and (eq pa (mc::selected-prompt app))
+                            (not (generix.ui:split-collapsed-p right-split))))))
                  (peer-review-tests app da db left right)
                  (mc::close-terminal app)
                  (mc::close-reviewer app))))
         (side2-disconnect a)
         (side2-disconnect b)
+        (dismiss-notification :all)))))
+
+(defun prompt-dock-ux-tests ()
+  "Phase 0 Prompt UX: content-sized bottom dock, wrapped arbitrary-length text,
+cross-session isolation, Hide/Esc/Show/Ctrl+Shift+Q, 1-9 quick-pick, Cancel,
+:on-success auto-collapse, Chat unification, and 0 B steady-state render."
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "dock-test" :transport tr)))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (find-req (type)
+               (loop for entry = (cl-side2:mock-transport-pop-sent tr)
+                     while entry
+                     for parsed = (ignore-errors (cl-side2:json-parse (cdr entry)))
+                     when (and parsed (equal type (cl-side2:jget parsed "type")))
+                       return parsed))
+             (layout-app (app &optional (w 960) (h 720))
+               (ui-layout (ui-app-root app) 0 0 w h)))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash
+                       "type" "welcome" "protocol" "side2.v2" "peer_id" "dock-test"
+                       "epoch" "1" "daemon_id" "401"
+                       "terminals"
+                       (vector (cl-side2:jhash "session_id" "10" "alive" :true "cols" 80 "rows" 24
+                                               "harness" "codex" "state" "idle")
+                               (cl-side2:jhash "session_id" "20" "alive" :true "cols" 80 "rows" 24
+                                               "harness" "claude" "state" "blocked"
+                                               "detail" "Screen question in session 20?"))))
+             (let* ((app (make-instance 'mc:mission-control-app :compact-chrome-p t))
+                    (daemon (endpoint-daemon ep))
+                    (term-a (side2-find-terminal daemon 10))
+                    (term-b (side2-find-terminal daemon 20))
+                    (tabs (mc::widget app :tabs))
+                    (right (mc::widget app :right))
+                    (card (mc::widget app :card))
+                    (card-scroll (mc::widget app :card-scroll))
+                    (main-col (mc::widget app :main-col))
+                    (chat-bar (mc::widget app :chat-prompt-bar))
+                    (reopen-bar (mc::widget app :prompt-reopen-bar))
+                    (reopen-btn (mc::widget app :prompt-reopen-btn))
+                    (root (ui-app-root app)))
+               (unwind-protect
+                    (progn
+                      ;; 1. Prompts tab with no open prompt collapses to 0 px (no 8px sash strip).
+                      (setf (mc::prompt-target app) term-a)
+                      (setf (ui-selected-index tabs) 2)
+                      (mc::refresh app)
+                      (layout-app app 960 720)
+                      (check "Empty prompt sheet collapses to 0 px with no dead sash on Prompts tab"
+                        (and (generix.ui:split-collapsed-p right)
+                             (= (ui-h main-col) (ui-h right))
+                             (null (ui-children card))))
+
+                      ;; 2. Cross-session isolation in PTY and Chat modes:
+                      ;; Session B has a blocked question AND an open MCP prompt while viewing Session A.
+                      (deliver (cl-side2:jhash
+                                "type" "event" "event" "prompt.created"
+                                "payload" (cl-side2:jhash "session_id" "20" "prompt_id" "91"
+                                                          "prompt_epoch" "1"
+                                                          "question" "Question for session B only?"
+                                                          "options" #("Approve B" "Deny B"))))
+                      (setf (mc::term-choice app) term-a
+                            (ui-selected-index tabs) mc::*terminal-tab*)
+                      (mc::refresh app)
+                      (layout-app app 960 720)
+                      (check "Viewing Session A in PTY stays collapsed even when Session B has an open prompt and blocked question"
+                        (and (eq term-a (mc::term-terminal (mc::widget app :terminal-view)))
+                             (null (mc::selected-prompt app))
+                             (generix.ui:split-collapsed-p right)
+                             (= (ui-h main-col) (ui-h right))))
+
+                      (mc:set-side2-terminal-view-mode app :chat)
+                      (mc::refresh app)
+                      (layout-app app 960 720)
+                      (check "Viewing Session A in Chat stays collapsed with no 'No open prompt' card"
+                        (and (eq :chat (mc:side2-terminal-view-mode app))
+                             (null (mc::selected-prompt app))
+                             (generix.ui:split-collapsed-p right)
+                             (not (ui-visible-p chat-bar))
+                             (= (ui-h main-col) (ui-h right))))
+
+                      ;; Switching to Session B expands for B's prompt; switching back to A auto-collapses to 0 px.
+                      (setf (mc::term-choice app) term-b)
+                      (mc::refresh app)
+                      (layout-app app 960 720)
+                      (let ((b-open (not (generix.ui:split-collapsed-p right))))
+                        (setf (mc::term-choice app) term-a)
+                        (mc::refresh app)
+                        (layout-app app 960 720)
+                        (check "Switching to Session B opens its prompt and switching back to Session A auto-collapses to 0 px"
+                          (and b-open
+                               (null (mc::selected-prompt app))
+                               (generix.ui:split-collapsed-p right)
+                               (= (ui-h main-col) (ui-h right)))))
+
+                      ;; 3. Arbitrary-length question & wrapped choice text without 60/400-char truncation,
+                      ;; content-sized height (NOT 50/50), and unified Chat rendering (no :chat-prompt-bar).
+                      (let* ((long-q (format nil "LONG-Q-START ~A LONG-Q-END"
+                                             (make-string 520 :initial-element #\q)))
+                             (long-opt (format nil "OPT1-START ~A OPT1-END"
+                                               (make-string 140 :initial-element #\x)))
+                             (short-opt "Keep current behavior"))
+                        (deliver (cl-side2:jhash
+                                  "type" "event" "event" "prompt.created"
+                                  "payload" (cl-side2:jhash "session_id" "10" "prompt_id" "92"
+                                                            "prompt_epoch" "1"
+                                                            "question" long-q
+                                                            "options" (vector long-opt short-opt))))
+                        (mc::mission-control-sync app)
+                        (layout-app app 960 720)
+                        (let* ((qnode (ui-find-node card :prompt-question))
+                               (opt0 (ui-find-node card '(:option 0)))
+                               (opt1 (ui-find-node card '(:option 1)))
+                               (sheet-h (ui-h card-scroll))
+                               (right-h (ui-h right)))
+                          (check "Prompt opens at content-sized height (capped <= 42%, not 50/50) with full untruncated wrapped text"
+                            (and (not (generix.ui:split-collapsed-p right))
+                                 (> sheet-h 60)
+                                 (<= sheet-h (ceiling (* right-h 43) 100))
+                                 (< sheet-h (floor right-h 2))
+                                 qnode (string= long-q (ui-label-text qnode))
+                                 opt0 (typep opt0 'mc::side2-prompt-choice-button)
+                                 (string= long-opt (ui-label-text opt0))
+                                 (> (length (mc::prompt-choice-cached-lines opt0)) 1)
+                                 (> (ui-h opt0) (ui-control-height))
+                                 opt1 (string= short-opt (ui-label-text opt1))))
+                          (check "Chat mode unifies on docked sheet and does not double-render :chat-prompt-bar"
+                            (and (not (ui-visible-p chat-bar))
+                                 (null (ui-children chat-bar))))
+
+                          ;; 4. Steady-state 0 B render check for expanded wrapped prompt sheet.
+                          (let* ((canvas (make-rgba-canvas 960 720))
+                                 (theme (generix.theme:active-theme)))
+                            (unwind-protect
+                                 (progn
+                                   (dotimes (i 4) (ui-render card-scroll canvas theme root))
+                                   (let ((b0 (settled-heap-bytes)))
+                                     (dotimes (i 64) (ui-render card-scroll canvas theme root))
+                                     (let ((delta (- (settled-heap-bytes) b0)))
+                                       (check (format nil "Steady-state wrapped prompt sheet renders at 0 B (actual ~D B)" delta)
+                                         (zerop delta)))))
+                              (destroy-rgba-canvas canvas)))
+
+                          ;; 5. Hide (x) minimizes locally without cancelling, shows Show Prompt pill,
+                          ;; and clicking Show Prompt restores and focuses the sheet.
+                          (cl-side2:mock-transport-clear-sent tr)
+                          (let ((hide-btn (ui-find-node card :prompt-hide))
+                                (p10 (mc::selected-prompt app)))
+                            (funcall (generix.ui::button-on-click hide-btn))
+                            (layout-app app 960 720)
+                            (check "Hide button collapses sheet locally without cancelling prompt and shows reopen pill"
+                              (and (generix.ui:split-collapsed-p right)
+                                   (= (ui-h main-col) (ui-h right))
+                                   (eq :open (side2-prompt-status p10))
+                                   (null (find-req "prompt.answer"))
+                                   (ui-visible-p reopen-bar)))
+                            (funcall (ui-action reopen-btn) reopen-btn)
+                            (layout-app app 960 720)
+                            (check "Show Prompt button restores sheet, hides reopen pill, and focuses a choice"
+                              (and (not (generix.ui:split-collapsed-p right))
+                                   (not (ui-visible-p reopen-bar))
+                                   (mc::%ui-descendant-p (ui-focused-node root) card)))
+
+                            ;; 6. Esc inside prompt sheet minimizes without cancelling; Esc inside PTY does NOT minimize.
+                            (app-handle-key app nil nil 1 #xff1b 0 1)
+                            (check "Esc inside prompt sheet minimizes locally without cancelling"
+                              (and (generix.ui:split-collapsed-p right)
+                                   (eq :open (side2-prompt-status p10))
+                                   (ui-visible-p reopen-bar)))
+                            ;; Ctrl+Shift+Q toggles it back open and focuses it.
+                            (app-handle-key app nil nil 16 #x51 5 1)
+                            (check "Ctrl+Shift+Q restores and focuses the docked prompt sheet"
+                              (and (not (generix.ui:split-collapsed-p right))
+                                   (mc::%ui-descendant-p (ui-focused-node root) card)))
+                            ;; Focus PTY terminal and press Esc: sheet stays open (never swallowed for Vim/TUI).
+                            (mc:set-side2-terminal-view-mode app :pty)
+                            (ui-focus root (mc::widget app :terminal-view))
+                            (app-handle-key app nil nil 1 #xff1b 0 1)
+                            (check "Esc while focused in PTY terminal does not minimize the prompt sheet"
+                              (not (generix.ui:split-collapsed-p right)))
+
+                            ;; 7. Quick-pick digit 2 while focused in prompt sheet answers option index 1,
+                            ;; and :on-success immediately auto-collapses the sheet BEFORE prompt.resolved!
+                            (mc:side2-show-prompt-sheet app :focus t)
+                            (cl-side2:mock-transport-clear-sent tr)
+                            (app-handle-key app nil nil 3 #x32 0 1)
+                            (let ((req (find-req "prompt.answer")))
+                              (check "Pressing '2' inside prompt sheet sends option_index 1"
+                                (and req
+                                     (equal "92" (cl-side2:jget req "prompt_id"))
+                                     (eql 1 (cl-side2:jget req "option_index"))
+                                     (eq :answering (side2-prompt-status p10))))
+                              ;; Deliver RPC response (triggers :on-success + (%touch)) BEFORE prompt.resolved!
+                              (deliver (cl-side2:jhash "type" "response"
+                                                       "id" (cl-side2:jget req "id")
+                                                       "ok" :true
+                                                       "result" (cl-side2:jhash "status" "answered"
+                                                                                "option_index" 1)))
+                              (mc::mission-control-sync app)
+                              (layout-app app 960 720)
+                              (check "RPC :on-success immediately auto-collapses sheet before prompt.resolved arrives"
+                                (and (not (side2-prompt-open-p p10))
+                                     (generix.ui:split-collapsed-p right)
+                                     (= (ui-h main-col) (ui-h right))
+                                     (not (ui-visible-p reopen-bar))))
+                              (deliver (cl-side2:jhash "type" "prompt.resolved"
+                                                       "prompt_id" "92" "prompt_epoch" "1"))
+                              (mc::mission-control-sync app)
+                              (check "Prompt remains collapsed after prompt.resolved"
+                                (generix.ui:split-collapsed-p right))))))
+
+                      ;; 8. Explicit Cancel question button sends option_index = -1 and auto-collapses on :on-success.
+                      (deliver (cl-side2:jhash
+                                "type" "event" "event" "prompt.created"
+                                "payload" (cl-side2:jhash "session_id" "10" "prompt_id" "93"
+                                                          "prompt_epoch" "1"
+                                                          "question" "Cancel me?"
+                                                          "options" #("Continue" "Stop"))))
+                      (mc::mission-control-sync app)
+                      (layout-app app 960 720)
+                      (cl-side2:mock-transport-clear-sent tr)
+                      (let ((cancel-btn (ui-find-node card :cancel-prompt))
+                            (p93 (mc::selected-prompt app)))
+                        (funcall (generix.ui::button-on-click cancel-btn))
+                        (let ((req (find-req "prompt.answer")))
+                          (check "Explicit Cancel question button sends option_index = -1"
+                            (and req
+                                 (equal "93" (cl-side2:jget req "prompt_id"))
+                                 (eql -1 (cl-side2:jget req "option_index"))))
+                          (deliver (cl-side2:jhash "type" "response"
+                                                   "id" (cl-side2:jget req "id")
+                                                   "ok" :true
+                                                   "result" (cl-side2:jhash "status" "cancelled"
+                                                                            "option_index" -1)))
+                          (mc::mission-control-sync app)
+                          (check "Cancel :on-success auto-collapses the prompt sheet"
+                            (and (not (side2-prompt-open-p p93))
+                                 (generix.ui:split-collapsed-p right)))))
+
+                      ;; 9. Exported docstring audit for all new Phase 0 prompt API exports.
+                      (let* ((missing (generix.workbench:audit-exported-docstrings '(:generix.side2-ui)))
+                             (new-syms '(mc:side2-prompt-sheet-visible-p
+                                         mc:side2-hide-prompt-sheet
+                                         mc:side2-show-prompt-sheet
+                                         mc:side2-toggle-prompt-sheet))
+                             (missing-new (remove-if-not (lambda (entry) (member (second entry) new-syms))
+                                                         missing)))
+                        (check (format nil "All new prompt sheet exports have docstrings (missing: ~S)" missing-new)
+                          (null missing-new))))
+                 (mc::close-terminal app)
+                 (mc::close-reviewer app))))
+        (side2-disconnect ep)
         (dismiss-notification :all)))))
 
 (defun selection-capture (canvas percent)
@@ -1938,6 +2204,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                   (sidebar-tests)
                   (completion-tests)
                   (peer-prompt-tests)
+                  (prompt-dock-ux-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
                   (late-fleet-welcome-tests)

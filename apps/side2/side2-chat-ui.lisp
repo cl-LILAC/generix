@@ -2626,41 +2626,16 @@ Returns the new expanded state (T or NIL)."
         (set-enabled stop-btn (and working-p terminal (side2-terminal-alive-p terminal)))))))
 
 (defun refresh-moshi-chat-prompt-bar (app)
-  "Render the action-oriented proximity approval card above the composer when an agent has an open prompt."
-  (let* ((bar (widget app :chat-prompt-bar))
-         (prompt (chat-current-prompt app))
-         (key (if prompt (list prompt (side2-prompt-status prompt)) :none)))
+  "Keep the legacy proximity chat prompt bar hidden; the unified content-sized bottom docked prompt sheet serves both PTY and Chat without double-rendering."
+  (let ((bar (widget app :chat-prompt-bar)))
     (when bar
-      (unless (equal key (chat-prompt-key app))
-        (setf (chat-prompt-key app) key)
-        (cond
-          (prompt
-           (let* ((open (eq (side2-prompt-status prompt) :open))
-                  (who (prompt-agent-label prompt))
-                  (q-lbl (make-instance 'ui-wrapped-label
-                                        :text (display-text
-                                               (format nil "APPROVAL · ~A: ~A"
-                                                       who (side2-prompt-question prompt))
-                                               180)
-                                        :font :ui-bold :color-role :warn))
-                  (btn-row
-                    (make-instance
-                     'ui-hstack :padding 0 :gap 4
-                     :children
-                     (append
-                      (loop for opt in (side2-prompt-options prompt) for idx from 0
-                            collect (let ((choice idx))
-                                      (ui-btn (format nil "~D ~A" (1+ idx) (display-text opt 28))
-                                              (lambda () (funcall 'answer app prompt choice t))
-                                              :enabled-p open :primary (zerop idx))))
-                      (list (ui-btn "Dismiss" (lambda () (funcall 'answer app prompt -1 t))
-                                    :enabled-p open))))))
-             (ui-rebuild-children bar (list q-lbl btn-row))
-             (setf (ui-visible-p bar) t)))
-          (t
-           (ui-rebuild-children bar nil)
-           (setf (ui-visible-p bar) nil)))
-        (ui-invalidate bar :layout t)))))
+      (unless (eq (chat-prompt-key app) :unified)
+        (setf (chat-prompt-key app) :unified)
+        (when (ui-children bar)
+          (ui-rebuild-children bar nil))
+        (when (ui-visible-p bar)
+          (setf (ui-visible-p bar) nil)
+          (ui-invalidate bar :layout t))))))
 
 (defun refresh-moshi-chat-ui (app &key scroll-to-end)
   (let ((status (widget app :chat-status))

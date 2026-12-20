@@ -1191,16 +1191,19 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
               :option-index (when (>= option-index 0) option-index)
               :cancel (< option-index 0)
               :on-success (lambda (res)
-                            (let ((status (or (cl-side2:jget res "status") "answered"))
+                            (let ((status (or (cl-side2:jget res "status")
+                                              (if (< option-index 0) "cancelled" "answered")))
                                   (choice (or (cl-side2:jget res "option_index") option-index)))
                               (setf (side2-prompt-status prompt) status
                                     (side2-prompt-choice prompt) choice)
+                              (%touch)
                               (when continuation
                                 (funcall continuation
                                          (list :kind :prompt-result :status status :option choice)))))
               :on-error (lambda (err)
                           (when (eq (side2-prompt-status prompt) :answering)
-                            (setf (side2-prompt-status prompt) :open))
+                            (setf (side2-prompt-status prompt) :open)
+                            (%touch))
                           (when continuation
                             (funcall continuation
                                      (list :kind :error :message (princ-to-string err))))))
