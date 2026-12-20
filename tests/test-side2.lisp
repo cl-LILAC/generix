@@ -1330,6 +1330,78 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
         (side2-disconnect ep)
         (dismiss-notification :all)))))
 
+(defun late-fleet-welcome-tests ()
+  "The local socket can reconnect before the hub's outgoing SSH route."
+  (let* ((tr (cl-side2:make-mock-transport))
+         (ep (make-instance 'side2-fleet-endpoint :name "late" :peer-id "late"
+                            :peer-state :connected :parent nil :socket-path (socket-path "hub"))))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (host (id state daemon)
+               (cl-side2:jhash "id" id "state" state "daemon_id" daemon))
+             (update (id state daemon)
+               (deliver (cl-side2:jhash "type" "event" "event" "fleet.updated" "host" "hub"
+                                        "payload" (host id state daemon))))
+             (sent ()
+               (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
+                     collect (cl-side2:json-parse (cdr frame))))
+             (reply (req)
+               (let ((payload (cl-side2:jhash "host" "late")))
+                 (when (equal (cl-side2:jget req "type") "terminal.list")
+                   (setf (gethash "terminals" payload)
+                         (vector (cl-side2:jhash "session_id" "53" "alive" :true
+                                                  "harness" "codex" "agent_state" "working"
+                                                  "question_pending" :true))))
+                 (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id")
+                                          "ok" :true "payload" payload)))))
+      (unwind-protect
+           (progn
+             (side2-connect :endpoint ep :transport tr)
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
+                                      "peer_id" "hub" "epoch" "1" "daemon_id" "177"
+                                      "hosts" (vector (host "hub" "connected" "177")
+                                                      (host "late" "connecting" "0"))))
+             (update "other" "connected" "178")
+             (update "late" "reconnecting" "179")
+             (check "An early hub welcome waits for this peer, even with a previous daemon ID"
+               (and (null (sent)) (not (generix.side2::endpoint-synced-p ep))))
+             (update "late" "connected" "179")
+             (let ((requests (sent)))
+               (check "The late peer receives one targeted metadata refresh without opening a terminal"
+                 (and (equal (sort (mapcar (lambda (r) (cl-side2:jget r "type")) requests) #'string<)
+                             '("prompt.list" "terminal.list" "workspace.get"))
+                      (every (lambda (r) (equal "late" (cl-side2:jget r "host"))) requests)))
+               (update "late" "connected" "179")
+               (mapc #'reply requests))
+             (update "late" "connected" "179")
+             (update "other" "reconnecting" "178")
+             (let* ((daemon (endpoint-daemon ep))
+                    (agent (side2-find-agent daemon 53)))
+               (check "Duplicate route notices keep the same peer, working agent and question without more reads"
+                 (and (= 179 (side2-daemon-id daemon)) agent (side2-agent-question-pending-p agent)
+                      (eq :working (side2-agent-state agent)) (generix.side2::endpoint-synced-p ep)
+                      (not (generix.side2::refreshing ep)) (null (sent)))))
+             (update "late" "reconnecting" "179")
+             (check "A lost route retires this peer's watch even when the hub remains available"
+               (and (eq :disconnected (endpoint-state ep))
+                    (not (generix.side2::endpoint-synced-p ep)) (generix.side2::retry-at ep)))
+             (setf (generix.side2::retry-at ep) 0)
+             (side2-poll)
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
+                                      "peer_id" "hub" "epoch" "1" "daemon_id" "177"
+                                      "hosts" (vector (host "hub" "connected" "177")
+                                                      (host "late" "connected" "179"))))
+             (let ((requests (sent)))
+               (mapc #'reply requests)
+               (check "The same peer gets a fresh metadata watch after the route recovers"
+                 (and (generix.side2::endpoint-synced-p ep) (= 3 (length requests))
+                      (side2-find-agent (endpoint-daemon ep) 53) (null (sent)))))
+             (update "late" "connected" "180")
+             (check "A changed daemon identity also retires the old watch"
+               (and (eq :disconnected (endpoint-state ep)) (null (sent)))))
+        (side2-disconnect ep)))))
+
 (defun peer-prompt-tests ()
   "Two synthetic daemons deliberately reuse the session, prompt ID and epoch."
   (let* ((left (cl-side2:make-mock-transport :auto-open-p t))
@@ -1843,6 +1915,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                   (sidebar-render-test)
                   (sidebar-tests)
                   (completion-tests)
+                  (late-fleet-welcome-tests)
                   (peer-prompt-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.

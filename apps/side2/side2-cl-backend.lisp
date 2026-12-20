@@ -751,6 +751,39 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
     (%cl-project-questions daemon fleet)
     daemon))
 
+(defun %cl-sync-link (endpoint client fleet)
+  ;; The hub can accept sockets before it has reconnected to this peer.
+  ;; Wait for its identity before projecting a daemon or restoring streams.
+  (when (typep endpoint 'side2-fleet-endpoint)
+    (let* ((host (cl-side2:fleet-find-host fleet (endpoint-fleet-peer-id endpoint)))
+           (id (and host (equal "connected" (cl-side2:host-status host))
+                    (plusp (cl-side2:host-daemon-id host)) (cl-side2:host-daemon-id host))))
+      (when (endpoint-synced-p endpoint)
+        ;; Losing the route retires this socket's watches, even if the parent
+        ;; hub never saw the outage in fleet.status. Reconnect just this client
+        ;; so pending writes are interrupted and subscriptions are rebuilt.
+        (unless (eql id (side2-daemon-id (endpoint-daemon endpoint)))
+          (cl-side2:client-disconnect client :reason "fleet route changed"))
+        (return-from %cl-sync-link nil))
+      (unless id (return-from %cl-sync-link nil))))
+  (let ((prev (endpoint-state endpoint)))
+    (%cl-project-full-fleet endpoint :welcome)
+    (setf (endpoint-state endpoint) :connected
+          (endpoint-synced-p endpoint) t
+          (endpoint-message endpoint) ""
+          (endpoint-capabilities endpoint)
+          (logior +wire-cap-compact-frames+ +wire-cap-event-replay+
+                  +wire-cap-transcript-push+ +wire-cap-terminal-rename+))
+    (unless (eq prev :connected)
+      (%signal :link endpoint)
+      (%fire :on-endpoint-state endpoint prev))
+    (setf (retry-at endpoint) nil (endpoint-retry-ms endpoint) 0)
+    (when (and (cl-side2:client-desktop-p client) (not (typep endpoint 'side2-fleet-endpoint)))
+      (setf (endpoint-capabilities endpoint)
+            (logior (endpoint-capabilities endpoint) +wire-cap-fleet-mesh+)))
+    (%refresh-endpoint endpoint :initial t)
+    (%restore-subscriptions endpoint)))
+
 (defun %cl-handle-event (endpoint kind payload)
   "Reducer callback registered on cl-side2:side2-client for ENDPOINT."
   (let* ((client (cl-endpoint-client endpoint))
@@ -764,29 +797,14 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
          (unless (eq prev :connecting)
            (%signal :link endpoint)
            (%fire :on-endpoint-state endpoint prev))))
-      (:welcome
-       (let ((prev (endpoint-state endpoint)))
-         (%cl-project-full-fleet endpoint :welcome)
-         (setf (endpoint-state endpoint) :connected
-               (endpoint-synced-p endpoint) t
-               (endpoint-message endpoint) ""
-               (endpoint-capabilities endpoint)
-               (logior +wire-cap-compact-frames+ +wire-cap-event-replay+
-                       +wire-cap-transcript-push+ +wire-cap-terminal-rename+))
-         (unless (eq prev :connected)
-           (%signal :link endpoint)
-           (%fire :on-endpoint-state endpoint prev))
-         (setf (retry-at endpoint) nil (endpoint-retry-ms endpoint) 0)
-         (when (cl-side2:client-desktop-p client)
-           (unless (typep endpoint 'side2-fleet-endpoint)
-             (setf (endpoint-capabilities endpoint)
-                   (logior (endpoint-capabilities endpoint) +wire-cap-fleet-mesh+))))
-         (%refresh-endpoint endpoint :initial t)
-         (%restore-subscriptions endpoint)))
-      (:resync-required (%refresh-endpoint endpoint))
+      (:welcome (%cl-sync-link endpoint client fleet))
+      (:resync-required (when (endpoint-synced-p endpoint) (%refresh-endpoint endpoint)))
       (:fleet-updated
-       (when (side2-fleet-mesh-available-p endpoint)
-         (side2-list-fleet-peers endpoint)))
+       (cond ((side2-fleet-mesh-available-p endpoint)
+              (side2-list-fleet-peers endpoint))
+             ((and (typep endpoint 'side2-fleet-endpoint)
+                   (cl-side2:client-connected-p client))
+              (%cl-sync-link endpoint client fleet))))
       (:unknown-event
        (when (equal (car payload) "buffer.changed")
          (pushnew (cl-side2:parse-u64-id (cl-side2:jget (cdr payload) "buffer_id"))
