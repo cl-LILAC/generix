@@ -285,20 +285,23 @@
   "Read per-account installed live packages via `lilac-ctl pkg status`, falling back cleanly
 to reading `state.sexp` directly on standalone/older hosts."
   (let ((have-ctl (sm::%command-in-path-p world::*ctl-program*)))
-    (or (when have-ctl
-          (handler-case
-              (let ((st (pkg-ctl '("status") 10)))
-                (when (and (listp st) (eql 1 (getf st :format)))
-                  (values (getf st :packages) (getf st :storage) t nil)))
-            (error (c)
-              (let ((msg (princ-to-string c)))
-                (when (or (search "Unknown command" msg :test #'char-equal)
-                          (search "pkg" msg :test #'char-equal))
+    (if have-ctl
+        (handler-case
+            (let ((st (pkg-ctl '("status") 10)))
+              (if (and (listp st) (eql 1 (getf st :format)))
+                  (values (getf st :packages) (getf st :storage) t nil)
                   (let ((ledger (ignore-errors (pkgs:read-package-ledger))))
                     (values (and ledger (getf ledger :packages)) nil nil
-                            "Host tools do not support `lilac-ctl pkg` yet.")))))))
+                            "Host tools returned unexpected `lilac-ctl pkg` output."))))
+          (error (c)
+            (let ((msg (princ-to-string c))
+                  (ledger (ignore-errors (pkgs:read-package-ledger))))
+              (values (and ledger (getf ledger :packages)) nil nil
+                      (if (search "Unknown command" msg :test #'char-equal)
+                          "Host tools do not support `lilac-ctl pkg` yet (browsing signed catalog only)."
+                          (format nil "Local package store unavailable (~A)." msg))))))
         (let ((ledger (ignore-errors (pkgs:read-package-ledger))))
-          (values (and ledger (getf ledger :packages)) nil have-ctl nil)))))
+          (values (and ledger (getf ledger :packages)) nil nil nil)))))
 
 (defun read-packages-snapshot (choices)
   "Fetch local per-account live packages plus signed Herbarium `pkg/*` catalog.
