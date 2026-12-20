@@ -373,7 +373,7 @@
                  (:file "weather")))))
 
 (asdf:defsystem "generix/hacker-news"
-  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, Nyxt handoff, and SilverBullet Notes clipping"
+  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, default browser integration, and SilverBullet Notes clipping"
   :version "0.1.0"
   :depends-on ("generix/base" "generix/agentic")
   :components

@@ -27,6 +27,35 @@
 ;;; 1. Unit Tests: HTML Decoder, Filters, Persistent State, Clipping, Presentations
 ;;; ---------------------------------------------------------------------------
 
+(defun browser-tests (dir)
+  ;; Use a private PATH so no real browser can be started.
+  (let ((path (sb-posix:getenv "PATH"))
+        (url "https://example.org/article?q=one&tag=two#part"))
+    (dolist (name '("xdg-open" "gio"))
+      (let ((file (merge-pathnames name dir)))
+        (with-open-file (out file :direction :output)
+          (write-line "#!/bin/sh" out)
+          (write-line "printf '%s\\n' \"$@\" > \"$0.args\"" out))
+        (sb-posix:chmod file #o700)))
+    (flet ((launch ()
+             (let ((process (hn::%launch-default-browser nil url)))
+               (when process (sb-ext:process-wait process)))))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "PATH" (namestring dir) 1)
+             (launch)
+             (check "xdg-open gets the entire web link as one argument"
+               (equal (list url) (uiop:read-file-lines (merge-pathnames "xdg-open.args" dir))))
+             (delete-file (merge-pathnames "xdg-open" dir))
+             (launch)
+             (check "gio open handles the link when xdg-open is unavailable"
+               (equal (list "open" url) (uiop:read-file-lines (merge-pathnames "gio.args" dir)))))
+        (sb-posix:setenv "PATH" path 1))))
+  (let ((hn:*hn-open-url-fn* (lambda (&rest args) (error "Unexpected link: ~S" args))))
+    (check "Desktop file URLs and command options are rejected"
+      (and (not (hn::%open-url-in-browser "file:///tmp/example"))
+           (not (hn::%open-url-in-browser "--help"))))))
+
 (defun hn-unit-tests (dir)
   (check "All public Hacker News definitions have documentation"
     (null (generix.workbench:audit-exported-docstrings :generix.hacker-news)))
@@ -391,17 +420,20 @@
         (pump s 2))
       ;; Reflow both control groups in a small tile, then restore the
       ;; compositor's layout. The wider thread can fit its actions in one row.
-      (let ((nyxt (ui-find-node root :hn-btn-nyxt))
+      (let ((browser (ui-find-node root :hn-btn-browser))
             (inspect (ui-find-node root :hn-btn-inspect))
             (status (ui-find-node root :hn-status)))
         (ui-layout root 0 0 800 540)
+        (check "Open in Browser shows the shortcut and fits in a narrow tile"
+          (and (string= "Open in Browser [o]" (ui-label-text browser))
+               (>= (ui-w browser) (ui-measure browser 800 540))))
         (check "A narrow tile keeps the feed status and all thread controls visible"
           (and (> (ui-y status) (ui-y button)) (plusp (ui-w status))
-               (> (ui-y inspect) (ui-y nyxt)) (plusp (ui-w inspect))))
+               (> (ui-y inspect) (ui-y browser)) (plusp (ui-w inspect))))
         (key #x73)
         (ui-layout root 0 0 800 540)
         (check "A full-width thread fits its actions on one row in the same tile"
-          (and (= (ui-y inspect) (ui-y nyxt)) (plusp (ui-w inspect))))
+          (and (= (ui-y inspect) (ui-y browser)) (plusp (ui-w inspect))))
         (key #x73)
         (pump s 2)
         (check "Restoring the window also restores the split ratio"
@@ -513,7 +545,7 @@
             (and (= 3 collapsed-count)
                  (= 7 (length (hn::ctree-blocks ct)))))))
 
-      ;; 3. Switch back to stories pane, navigate with j/k, open Nyxt URLs (o / O)
+      ;; 3. Switch back to stories pane, navigate with j/k, open links (o / O)
       (app-handle-key app win eng 0 #xff09 0 1) ; Tab -> stories
       (app-handle-key app win eng 0 #x6a 0 1)   ; 'j' -> select story #2
       (pump s 2)
@@ -525,7 +557,7 @@
       (app-handle-key app win eng 0 #x6f 0 1) ; 'o' -> article URL
       (app-handle-key app win eng 0 #x4f 1 1) ; 'O' -> HN thread URL
       (pump s 2)
-      (check "Keys 'o' and 'O' hand off article URL and HN thread URL to Nyxt bridge"
+      (check "Keys 'o' and 'O' send the article and discussion URLs to the browser hook"
         (and (equal '(:article . "https://lwn.net/Articles/991420/") (second opened-urls))
              (equal '(:thread . "https://news.ycombinator.com/item?id=42001002") (first opened-urls))))
 
@@ -552,6 +584,10 @@
           (and (eq :ask (hn:hn-app-feed app))
                ask-story (= 42001005 (hn:story-id ask-story))
                (plusp (length self-lines)))))
+
+      (app-handle-key app win eng 0 #x6f 0 1)
+      (check "Opening a self-post sends its discussion URL to the browser"
+        (equal '(:article . "https://news.ycombinator.com/item?id=42001005") (first opened-urls)))
 
       (app-handle-key app win eng 0 #x35 0 1) ; '5' -> Show HN
       (pump s 2)
@@ -648,6 +684,7 @@
 (with-checks ("Hacker News Desktop Reader (generix/hacker-news)")
   (with-temp-dir (dir "hacker-news-" :in "build/")
     (hn-unit-tests dir)
+    (browser-tests dir)
     (comment-delivery-tests)
     (unless (and (probe-file "build/libhal_wlroots.so") (probe-file "build/libgenerix_font.so"))
       (uiop:run-program '("make" "-j1" "wlroots" "font") :output t :error-output t))

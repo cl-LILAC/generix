@@ -7,7 +7,7 @@
 ;;;;     read dimming, and +N new comment deltas. Toggle with s for full-width reading.
 ;;;;   - Foldable nested comment tree with color-coded depth bars, [OP] badges,
 ;;;;     collapsed child counts [+N], and tinted code blocks
-;;;;   - Nyxt handoff (o / O), SilverBullet Notes clipping (c), present-to-agent (a),
+;;;;   - Default browser (o / O), SilverBullet Notes clipping (c), present-to-agent (a),
 ;;;;     Object Inspector (i), and strictly 0 B steady-state / idle allocations.
 
 (in-package #:generix.hacker-news)
@@ -651,47 +651,46 @@
              t)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Nyxt Handoff & Active Window State
+;;; 4. Open links in the default browser
 ;;; ---------------------------------------------------------------------------
 
 (defvar *hn-open-url-fn* nil
   "Optional test/override hook (URL &KEY TARGET) invoked when opening an article or thread URL.")
 
-(defun %open-url-in-nyxt (url &key (target :article))
-  "Open URL via *HN-OPEN-URL-FN*, generix.nyxt-bridge:nyxt-open-url if connected,
-or gracefully copy to clipboard / launch xdg-open in interactive sessions."
-  (when (and (stringp url) (plusp (length url)))
+(defun %launch-default-browser (backend url)
+  "Ask the desktop to open URL without waiting for the browser to exit."
+  (let* ((xdg (find-executable-in-path "xdg-open"))
+         (gio (unless xdg (find-executable-in-path "gio")))
+         (argv (cond (xdg (list xdg url))
+                     (gio (list gio "open" url)))))
+    (when argv
+      (sb-ext:run-program
+       "/usr/bin/env"
+       (generix.palette:build-desktop-env-args
+        (and backend (generix.hal:backend-display-name backend))
+        (and backend (generix.hal:backend-xwayland-display backend))
+        argv)
+       :wait nil :input nil :output nil :error nil))))
+
+(defun %open-url-in-browser (url &key (target :article))
+  "Hand a web link to the override hook or the default browser in interactive sessions."
+  ;; Desktop openers also accept file paths and other protocols. Only pass web links.
+  (unless (and (stringp url)
+               (or (and (> (length url) 8) (string-equal "https://" url :end2 8))
+                   (and (> (length url) 7) (string-equal "http://" url :end2 7)))
+               (not (some (lambda (ch) (< (char-code ch) 32)) url)))
+    (return-from %open-url-in-browser (values nil "Invalid web URL")))
+  (let ((backend (and session:*active-session* (session:session-backend session:*active-session*))))
     (cond
       (*hn-open-url-fn*
        (funcall *hn-open-url-fn* url :target target)
        (values t "Opened URL"))
-      ((let* ((pkg (find-package :generix.firefox-bridge))
-              (conn-sym (and pkg (find-symbol "FIREFOX-CONNECTED-P" pkg)))
-              (open-sym (and pkg (find-symbol "FIREFOX-OPEN-URL" pkg))))
-         (when (and conn-sym (fboundp conn-sym) (funcall conn-sym)
-                    open-sym (fboundp open-sym))
-           (funcall open-sym url)
-           t))
-       (values t "Opened in Firefox"))
-      ((let* ((pkg (find-package :generix.nyxt-bridge))
-              (conn-sym (and pkg (find-symbol "NYXT-CONNECTED-P" pkg)))
-              (open-sym (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))
-         (when (and conn-sym (fboundp conn-sym) (funcall conn-sym)
-                    open-sym (fboundp open-sym))
-           (funcall open-sym url)
-           t))
-       (values t "Opened in Nyxt"))
-      (t
-       (let* ((s session:*active-session*)
-              (copied (generix.hal:copy-clipboard-text (and s (session:session-backend s)) url)))
-         (if generix.settings:*auto-save-config-p*
-             (progn
-               (async:submit-async-job
-                (lambda () (ignore-errors (async:run-bounded-command (list "xdg-open" url) :timeout 5)))
-                :name "HN xdg-open")
-               (values t "Opened via xdg-open (Nyxt offline)"))
-             (values nil (if copied "Nyxt offline — URL copied to clipboard"
-                             "Nyxt offline — URL copy failed"))))))))
+      ((and generix.settings:*auto-save-config-p*
+            (ignore-errors (%launch-default-browser backend url)))
+       (values t "Opening in browser"))
+      ((generix.hal:copy-clipboard-text backend url)
+       (values nil "Browser unavailable — URL copied to clipboard"))
+      (t (values nil "Browser unavailable — URL copy failed")))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Hacker News Desktop Application (HACKER-NEWS-APP)
@@ -1077,7 +1076,7 @@ Return true when the list is visible."
         saved))))
 
 (defun hn-app-open-article (app)
-  "Open the selected story's external article URL (or HN thread for self-posts) in Nyxt."
+  "Open the selected story's external article URL (or HN thread for self-posts) in the default browser."
   (let ((story (hn-app-selected-story app)))
     (when story
       (hn-mark-story-read (hn-app-state app) story)
@@ -1085,16 +1084,16 @@ Return true when the list is visible."
       (hn-story-list-rebuild-cache (%hn-story-list app) (hn-app-stories app)
                                    :keep-story-id (story-id story))
       (let ((url (or (story-url story) (hn-story-hn-url story))))
-        (multiple-value-bind (ok msg) (%open-url-in-nyxt url :target :article)
+        (multiple-value-bind (ok msg) (%open-url-in-browser url :target :article)
           (%hn-set-status app (format nil "~A: ~A" msg (story-domain story)))
           (values ok url))))))
 
 (defun hn-app-open-thread (app)
-  "Open the selected story's Hacker News discussion thread URL in Nyxt."
+  "Open the selected story's Hacker News discussion thread URL in the default browser."
   (let ((story (hn-app-selected-story app)))
     (when story
       (let ((url (hn-story-hn-url story)))
-        (multiple-value-bind (ok msg) (%open-url-in-nyxt url :target :thread)
+        (multiple-value-bind (ok msg) (%open-url-in-browser url :target :thread)
           (%hn-set-status app (format nil "~A: HN #~A" msg (story-id story)))
           (values ok url))))))
 
@@ -1306,10 +1305,10 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
          (actions-bar (make-instance 'hn-control-row :children
                         (list
                          (ui-row :padding 0
-                           (ui-btn "Open in Nyxt [o]" (lambda () (hn-app-open-article app))
-                                   :id :hn-btn-nyxt :primary t :hint "Open article URL in Nyxt [o]")
+                           (ui-btn "Open in Browser [o]" (lambda () (hn-app-open-article app))
+                                   :id :hn-btn-browser :primary t :hint "Open article URL in the default browser [o]")
                            (ui-btn "HN Thread [O]" (lambda () (hn-app-open-thread app))
-                                   :id :hn-btn-thread :hint "Open HN discussion page in Nyxt [O]")
+                                   :id :hn-btn-thread :hint "Open HN discussion page in the default browser [O]")
                            save-btn)
                          (ui-row :padding 0
                            (ui-btn "Clip to Notes [c]" (lambda () (hn-app-clip-notes app))
@@ -1443,11 +1442,11 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
         ((= ks #x5a)
          (hn-app-toggle-collapse-all app)
          (return-from win:app-handle-key t))
-        ;; o -> open article URL in Nyxt
+        ;; o -> open article URL
         ((= ks #x6f)
          (hn-app-open-article app)
          (return-from win:app-handle-key t))
-        ;; O (Shift+o) -> open HN thread URL in Nyxt
+        ;; O (Shift+o) -> open HN thread URL
         ((= ks #x4f)
          (hn-app-open-thread app)
          (return-from win:app-handle-key t))
