@@ -820,7 +820,9 @@
            #:chooser-panel-chips #:chooser-panel-badge
            #:ui-presentation-chip #:ui-tree #:ui-table #:ui-sparkline
            #:ui-bar-meter #:meter-maximum #:meter-readout #:meter-color-role
-           #:ui-secondary-samples #:spark-maximum #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
+           #:ui-secondary-samples #:spark-minimum #:spark-maximum
+           #:spark-secondary-minimum #:spark-secondary-maximum
+           #:spark-title #:spark-readout #:spark-color-role #:spark-secondary-role
            #:table-headers #:table-column-weights #:table-sort-keys #:table-sort-key
            #:table-sort-ascending #:table-on-sort #:tree-expanded #:table-move-selection
            #:label-font #:label-color-role #:theme-role-color
@@ -1173,6 +1175,11 @@
    #:make-front-panel-state
    #:front-panel-open-drawer
    #:front-panel-drawer-anchor-x
+   #:front-panel-drawer-anchor-y
+   #:front-panel-drawer-anchor-zone
+   #:drawer-dimensions
+   #:drawer-builder
+   #:drawer-title
    #:front-panel-hit-boxes
    #:front-panel-subpanel-hit-boxes
    #:front-panel-dirty-p

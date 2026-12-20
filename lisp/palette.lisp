@@ -638,6 +638,13 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (when (and candidates (fboundp candidates))
       (ignore-errors (funcall candidates)))))
 
+(defun %weather-meta-run-items ()
+  "Cached Weather summary, saved cities, and active alerts for Meta-Run. Zero network I/O."
+  (let* ((pkg (find-package :generix.weather))
+         (candidates (and pkg (find-symbol "WEATHER-META-RUN-CANDIDATES" pkg))))
+    (when (and candidates (fboundp candidates))
+      (ignore-errors (funcall candidates)))))
+
 (defun vault-candidate-p (item)
   "Return T when ITEM is a read-only Passwords vault candidate."
   (and item (eq (palette-item-kind item) :vault)))
@@ -1754,6 +1761,7 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                     (%firefox-items)
                     (%nyxt-items)
                     (%vault-meta-run-items)
+                    (%weather-meta-run-items)
                     (%project-file-items :docs nil)
                     (%home-file-items)
                     (%doc-items)

@@ -1769,13 +1769,25 @@ that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TAB
 (defclass ui-sparkline (ui-node)
   ((samples :initarg :samples :initform #() :accessor ui-samples)
    (secondary-samples :initarg :secondary-samples :initform nil :accessor ui-secondary-samples)
-   (maximum :initarg :max :initform 100 :accessor spark-maximum)
+   (minimum :initarg :min :initform 0 :accessor spark-minimum
+            :documentation "Lower scale bound for the primary sparkline series.")
+   (maximum :initarg :max :initform 100 :accessor spark-maximum
+            :documentation "Upper scale bound for the primary sparkline series.")
+   (secondary-minimum :initarg :secondary-min :initform 0 :accessor spark-secondary-minimum
+                      :documentation "Lower scale bound for the secondary sparkline series.")
+   (secondary-maximum :initarg :secondary-max :initform nil :accessor spark-secondary-maximum
+                      :documentation "Optional upper scale bound for the secondary series (defaults to SPARK-MAXIMUM).")
    (title :initarg :title :initform nil :accessor spark-title)
    (readout :initarg :readout :initform nil :accessor spark-readout)
    (color-role :initarg :color-role :initform :ok :accessor spark-color-role)
    (secondary-role :initarg :secondary-role :initform :warn :accessor spark-secondary-role))
   (:default-initargs :min-w 48 :min-h 28))
-(invalidate-setters ui-sparkline nil ui-samples ui-secondary-samples spark-maximum spark-title spark-readout)
+(invalidate-setters ui-sparkline nil ui-samples ui-secondary-samples
+  spark-minimum spark-maximum spark-secondary-minimum spark-secondary-maximum
+  spark-title spark-readout)
+(setf (documentation 'spark-minimum 'function) "Return or set the lower scale bound of a UI-SPARKLINE primary series."
+      (documentation 'spark-secondary-minimum 'function) "Return or set the lower scale bound of a UI-SPARKLINE secondary series."
+      (documentation 'spark-secondary-maximum 'function) "Return or set the optional upper scale bound of a UI-SPARKLINE secondary series.")
 (defmethod ui-render ((n ui-sparkline) c theme root)
   (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n))
          (r (theme-chrome-ramp theme))
@@ -1786,8 +1798,11 @@ that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TAB
       (canvas-draw-sparkline c (+ x 1) (+ y 1) (- w 2) (- h 2)
                              (ui-samples n) (spark-maximum n) (theme-well-base theme)
                              (bevel-ramp-sel r) trace-col
+                             :min-val (spark-minimum n)
                              :secondary-samples (ui-secondary-samples n)
-                             :secondary-rgba sec-col))
+                             :secondary-rgba sec-col
+                             :secondary-min-val (spark-secondary-minimum n)
+                             :secondary-max-val (spark-secondary-maximum n)))
     (with-widget-clip (c (+ x 3) (+ y 2) (max 0 (- w 6)) (max 0 (- h 4)))
       (when (spark-title n)
         (let ((tw (measure-text (spark-title n) :font :mono-small)))
@@ -1833,7 +1848,7 @@ that expects full child materialization (e.g., Workbench's NOTE-TABLE / DOCS-TAB
     (when (plusp lw)
       (with-widget-clip (c x y lw h)
         (canvas-draw-text c lbl (+ x 2) (+ y (max 1 (floor (- h 14) 2)))
-                          (bevel-ramp-fg r) :font :mono-small)))
+                          (theme-role-color theme nil) :font :mono-small)))
     (paint-bevel c bx by bw bh (theme-well-base theme) (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
     (let* ((inner-x (+ bx 2)) (inner-y (+ by 2))
            (inner-w (max 4 (- bw 4))) (inner-h (max 4 (- bh 4)))

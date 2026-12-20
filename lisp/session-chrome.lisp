@@ -1407,10 +1407,7 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
              t)))))))
 
 (defun drawer-height (drawer)
-  (if (eq drawer :tools)
-      (+ 185 (if *hardware-rack-open-fn* 25 0)
-         (if (find-command 'generix.front-panel::open-epoch) 25 0))
-      140))
+  (nth-value 1 (generix.front-panel:drawer-dimensions drawer)))
 
 (defun panel-reveal-height (session fp left bottom width height)
   (let* ((eng (session-engine session)) (auto (setting-value :front-panel-auto-hide))
@@ -1419,7 +1416,8 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
          (x (engine-pointer-x eng)) (y (engine-pointer-y eng))
          (inside (and (<= left x) (< x (+ left width)) (< y bottom)))
          (edge (and inside (>= y (- bottom 4))))
-         (drawer (front-panel-open-drawer fp))
+         (drawer (and (eq :front-panel (generix.front-panel:front-panel-drawer-anchor-zone fp))
+                      (front-panel-open-drawer fp)))
          (in-bay (and inside (>= y (- bottom height (if drawer (+ 2 (drawer-height drawer)) 0)))))
          (hover (and in-bay (or edge (generix.front-panel::edge-revealed-p fp)
                                 (and drawer (generix.front-panel::panel-interactive-p fp)))))
@@ -1512,33 +1510,41 @@ and any open pop-up subpanel drawer."
             (render-motif-front-panel cur-c eng fp fp-x fp-y)
             (upload-overlay-surface backend fp-tex cur-c)
             (engine-mark-dirty eng))
-          ;; Pop-up subpanel drawer above Front Panel
+          ;; Pop-up / drop-down subpanel drawer (anchored to Top Strip or Front Panel)
           (let ((drawer (front-panel-open-drawer fp)))
             (if drawer
-                (let* ((sw 196)
-                       (sh (drawer-height drawer))
-                       (sx (max (+ fp-x 8) (min (- (+ fp-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
-                       (sy (max (+ (if output (output-entry-y output) 0) 8) (- fp-y sh 2))))
-                  (multiple-value-bind (sc stex sub-resized)
-                      (ensure-overlay-surface backend
-                                              (%session-subpanel-canvas session)
-                                              (%session-subpanel-tex session)
-                                              sw sh sfp)
-                    (when sub-resized
-                      (setf (%session-subpanel-canvas session) sc
-                            (%session-subpanel-tex session) stex
-                            (engine-subpanel-texture eng) +hal-handle-null+))
-                    (when (or force size-changed sub-resized moved (generix.front-panel::panel-needs-paint-p fp)
-                              (= (engine-subpanel-texture eng) +hal-handle-null+))
-                      (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
-                      (upload-overlay-surface backend stex sc)
-                      (setf (engine-subpanel-texture eng) stex)
-                      (let ((r (engine-subpanel-rect eng)))
-                        (setf (aref r 0) (float sx 1.0f0)
-                              (aref r 1) (float sy 1.0f0)
-                              (aref r 2) (float sw 1.0f0)
-                              (aref r 3) (float sh 1.0f0)))
-                      (engine-mark-dirty eng))))
+                (multiple-value-bind (sw sh) (generix.front-panel:drawer-dimensions drawer)
+                  (let* ((out-x (if output (output-entry-x output) 0))
+                         (out-y (if output (output-entry-y output) 0))
+                         (top-p (eq :top-strip (generix.front-panel:front-panel-drawer-anchor-zone fp)))
+                         (sx (max (+ out-x 8) (min (- (+ out-x fp-w) sw 8) (front-panel-drawer-anchor-x fp))))
+                         (sy (if top-p
+                                 (min (max (+ out-y 26)
+                                           (+ (or (generix.front-panel:front-panel-drawer-anchor-y fp)
+                                                  (+ out-y 24))
+                                              2))
+                                      (max (+ out-y 8) (- (+ out-y out-h) sh 8)))
+                                 (max (+ out-y 8) (- fp-y sh 2)))))
+                    (multiple-value-bind (sc stex sub-resized)
+                        (ensure-overlay-surface backend
+                                                (%session-subpanel-canvas session)
+                                                (%session-subpanel-tex session)
+                                                sw sh sfp)
+                      (when sub-resized
+                        (setf (%session-subpanel-canvas session) sc
+                              (%session-subpanel-tex session) stex
+                              (engine-subpanel-texture eng) +hal-handle-null+))
+                      (when (or force size-changed sub-resized moved (generix.front-panel::panel-needs-paint-p fp)
+                                (= (engine-subpanel-texture eng) +hal-handle-null+))
+                        (render-front-panel-subpanel sc fp sx sy :editor-win (session-editor-win session))
+                        (upload-overlay-surface backend stex sc)
+                        (setf (engine-subpanel-texture eng) stex)
+                        (let ((r (engine-subpanel-rect eng)))
+                          (setf (aref r 0) (float sx 1.0f0)
+                                (aref r 1) (float sy 1.0f0)
+                                (aref r 2) (float sw 1.0f0)
+                                (aref r 3) (float sh 1.0f0)))
+                        (engine-mark-dirty eng)))))
                 (when (/= (engine-subpanel-texture eng) +hal-handle-null+)
                   (setf (engine-subpanel-texture eng) +hal-handle-null+
                         (front-panel-subpanel-hit-boxes fp) nil)

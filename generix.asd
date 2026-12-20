@@ -359,6 +359,19 @@
     :components ((:file "ics")
                  (:file "calendar")))))
 
+(asdf:defsystem "generix/weather"
+  :description "Native Weather app & Top Strip/Front Panel instrument with keyless Open-Meteo + NWS backends, popover card, hourly sparkline, alerts, and explicit SilverBullet Daily Note clipping"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/weather"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "widget")
+                 (:file "weather")))))
+
 (asdf:defsystem "generix/hacker-news"
   :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, Nyxt handoff, and SilverBullet Notes clipping"
   :version "0.1.0"
@@ -509,6 +522,7 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
+               "generix/weather"
                "generix/handbook"
                "generix/hacker-news"
                "generix/irc"
