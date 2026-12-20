@@ -169,6 +169,9 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
    (selected-commit :initform nil :accessor %gv-selected-commit)
    (selected-stash :initform nil :accessor %gv-selected-stash)
    (current-diffs :initform nil :accessor %gv-current-diffs)
+   (file-overlaps :initform (make-hash-table :test #'equal) :accessor %gv-file-overlaps)
+   (undo-stack :initform nil :accessor git-view-undo-stack
+               :documentation "Per-view ledger of (PRE-HEAD-SHA BRANCH LABEL) tuples for Reflog Undo (z).")
    ;; Passive agent ownership / read-only protection
    (agent-owner :initform nil :reader git-view-agent-owner
                 :documentation "Name of the Agent Bus agent actively :WORKING in the current worktree, or NIL.")
@@ -181,10 +184,11 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
    (busy-count :initform 0 :accessor %gv-busy-count)
    (rail-badge :initform nil :reader git-view-rail-badge
                :documentation "Cached short Workbench rail badge string (e.g. \"3M\" or \"!1\") or NIL (0 B read).")
-   ;; Inline commit editor state
+   ;; Inline commit / reword editor state
    (commit-editor-open-p :initform nil :reader git-view-commit-editor-open-p
                          :documentation "True when the inline multi-line Evil commit editor pane is open.")
    (commit-amend-p :initform nil :accessor %gv-commit-amend-p)
+   (reword-sha :initform nil :accessor %gv-reword-sha)
    ;; Widget references
    (repo-btn :accessor %gv-repo-btn)
    (branch-badge :accessor %gv-branch-badge)
@@ -209,11 +213,16 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
    (mini-wt-strip :accessor %gv-mini-wt-strip)
    (stage-title :accessor %gv-stage-title)
    (stage-toggle-btn :accessor %gv-stage-toggle-btn)
+   (sbs-btn :accessor %gv-sbs-btn)
+   (overlap-btn :accessor %gv-overlap-btn)
+   (conflict-bar :accessor %gv-conflict-bar)
    (commit-box :accessor %gv-commit-box)
    (commit-amend-btn :accessor %gv-commit-amend-btn)
    (commit-editor :accessor %gv-commit-editor)
    (diff-widget :reader git-view-diff-widget
-                :documentation "Embedded phase-0 UI-DIFF-VIEW widget displaying the active diff.")
+                :documentation "Embedded UI-DIFF-VIEW widget displaying the active unified or side-by-side diff.")
+   (transient-bar :reader git-view-transient-bar
+                  :documentation "Embedded Magit-style UI-TRANSIENT-BAR docked above the status strip.")
    (status-led :accessor %gv-status-led)
    (status-label :accessor %gv-status-label))
   (:default-initargs :id :git-workbench-view :padding 4 :gap 4 :weight 1 :focusable-p t)
@@ -314,19 +323,20 @@ stashes, and passive agent ownership in one bounded pass."
           (multiple-value-bind (cms) (git-list-commits root :limit 80)
             (multiple-value-bind (sts) (git-list-stashes root)
               (multiple-value-bind (ag-name ag-harness) (worktree-active-agent root)
-                ;; Attach passive train status map for worktrees
-                (let ((train-map (make-hash-table :test #'equal)))
+                ;; Attach passive train status map & file overlap radar
+                (let ((train-map (make-hash-table :test #'equal))
+                      (overlaps (worktree-file-overlaps root (git-repo-branch repo))))
                   (dolist (wt wts)
                     (multiple-value-bind (tst) (worktree-train-status root (git-wt-path wt))
                       (when tst (setf (gethash (git-wt-path wt) train-map) tst))))
-                  (list :ok repo files wts brs cms sts ag-name ag-harness train-map))))))))))
+                  (list :ok repo files wts brs cms sts ag-name ag-harness train-map overlaps))))))))))
 
 (defun %gv-apply-snapshot (view payload)
   (if (eq (first payload) :error)
       (progn
         (%gv-set-status view (second payload) :err)
         (setf (slot-value view 'rail-badge) nil))
-      (destructuring-bind (_ok repo files wts brs cms sts ag-name ag-harness train-map) payload
+      (destructuring-bind (_ok repo files wts brs cms sts ag-name ag-harness train-map overlaps) payload
         (declare (ignore _ok))
         (let* ((sorted-files (sort (copy-list files)
                                    (lambda (a b)
@@ -345,6 +355,7 @@ stashes, and passive agent ownership in one bounded pass."
                 (%gv-branches view) brs
                 (%gv-commits view) cms
                 (%gv-stashes view) sts
+                (%gv-file-overlaps view) overlaps
                 (slot-value view 'agent-owner) ag-name
                 (%gv-agent-harness view) ag-harness
                 (slot-value view 'rail-badge) (%gv-compute-rail-badge sorted-files))
@@ -381,12 +392,16 @@ stashes, and passive agent ownership in one bounded pass."
           (setf (ui-label-text (%gv-mini-wt-label view))
                 (format nil "WT (~D): ~A  [~A]" (length wts) br (%basename root)))
 
-          ;; Populate Files table
+          ;; Populate Files table (with passive overlap badges when another worktree touches the same path)
           (setf (ui-rows (%gv-files-table view))
                 (loop for f in sorted-files
+                      for ov = (gethash (git-file-path f) overlaps)
+                      for tag = (if ov
+                                    (format nil "~A !~A" (%file-section-tag f) (first ov))
+                                    (%file-section-tag f))
                       collect (list f
                                     (%file-xy-str f)
-                                    (%file-section-tag f)
+                                    tag
                                     (if (git-file-old-path f)
                                         (format nil "~A -> ~A" (git-file-old-path f) (git-file-path f))
                                         (git-file-path f)))))
@@ -436,7 +451,18 @@ stashes, and passive agent ownership in one bounded pass."
         (setf (ui-label-text (%gv-stage-toggle-btn view))
               (if staged-p "Showing: STAGED" "Showing: UNSTAGED")
               (ui-visible-p (%gv-stage-toggle-btn view)) t)
-        (setf (ui-visible-p (%gv-stage-toggle-btn view)) nil)))
+        (setf (ui-visible-p (%gv-stage-toggle-btn view)) nil))
+    ;; Conflict resolution bar when viewing a conflicted file
+    (setf (ui-visible-p (%gv-conflict-bar view))
+          (and (eq (git-view-active-panel view) :files) f (git-file-conflicted-p f) t))
+    ;; Cross-worktree overlap diff button when another worktree touches this file
+    (let ((ov (and (eq (git-view-active-panel view) :files) f
+                   (gethash (git-file-path f) (%gv-file-overlaps view)))))
+      (if ov
+          (setf (ui-label-text (%gv-overlap-btn view))
+                (format nil "Diff vs ~A" (first ov))
+                (ui-visible-p (%gv-overlap-btn view)) t)
+          (setf (ui-visible-p (%gv-overlap-btn view)) nil))))
   (cond
     (err
      (setf (diff-view-empty-text (git-view-diff-widget view)) err
@@ -646,10 +672,21 @@ Allocates strictly 0 B when no async replies are pending."
 ;;; 5. Mutating Actions, Inline Commit Editor & Repo Switcher
 ;;; ---------------------------------------------------------------------------
 
-(defun %gv-run-mutation (view action-name op-thunk &key (refresh-p t) sync-p)
+(defun %gv-record-undo (view action-name)
+  "Snapshot current HEAD SHA onto VIEW's reflog undo stack before a HEAD-mutating action."
+  (let* ((repo (%gv-repo-info view))
+         (sha (and repo (git-repo-head-sha repo)))
+         (br (and repo (git-repo-branch repo))))
+    (when (and sha (plusp (length sha)))
+      (push (list sha br action-name) (git-view-undo-stack view))
+      (let ((tail (nthcdr 31 (git-view-undo-stack view))))
+        (when tail (setf (cdr tail) nil))))))
+
+(defun %gv-run-mutation (view action-name op-thunk &key (refresh-p t) sync-p record-undo-p)
   (%gv-guard-agent-write
    view action-name
    (lambda ()
+     (when record-undo-p (%gv-record-undo view action-name))
      (if sync-p
          (multiple-value-bind (ok text auth-err-p) (funcall op-thunk)
            (if ok
@@ -671,6 +708,34 @@ Allocates strictly 0 B when no async replies are pending."
                 (async:channel-post (%gv-inbox view)
                                     (list :op-done ok text auth-err-p refresh-p))))
             :name (format nil "git-wb ~A" action-name)))))))
+
+(defun %gv-trigger-undo (view)
+  "Preview the previous HEAD from VIEW's undo stack (or Git reflog) and confirm reset --mixed."
+  (let ((root (git-view-repo-root view)))
+    (when root
+      (%gv-guard-agent-write
+       view "undo"
+       (lambda ()
+         (let* ((top (first (git-view-undo-stack view)))
+                (target-sha (first top))
+                (label (third top)))
+           (unless target-sha
+             (multiple-value-bind (entries) (git-list-reflog root :limit 4)
+               (let ((prev (second entries)))
+                 (when prev
+                   (setf target-sha (git-reflog-sha prev)
+                         label (format nil "~A ~A" (git-reflog-selector prev) (git-reflog-subject prev)))))))
+           (if (null target-sha)
+               (%gv-set-status view "Nothing to undo in reflog." :warn)
+               (banner-open (%gv-confirm-banner view)
+                            (format nil "Undo ~A -> reset HEAD (--mixed) to ~A?"
+                                    (or label "last change") (%short-sha-str target-sha))
+                            :confirm-label "Undo"
+                            :on-confirm (lambda (txt)
+                                          (declare (ignore txt))
+                                          (when top (pop (git-view-undo-stack view)))
+                                          (%gv-run-mutation view "reflog undo"
+                                                            (lambda () (git-reset-to root target-sha :mode :mixed))))))))))))
 
 (defun %gv-selected-object (view)
   (case (git-view-active-panel view)
@@ -722,25 +787,32 @@ Allocates strictly 0 B when no async replies are pending."
                                     (%gv-run-mutation view "commit"
                                                       (lambda () (git-commit-changes root msg))))))))))
 
-(defun git-view-open-commit-editor (view &key amend-p)
-  "Open the inline multi-line Evil commit editor pane above the live staged diff."
+(defun git-view-open-commit-editor (view &key amend-p reword-sha)
+  "Open the inline multi-line Evil commit editor pane above the live diff.
+When REWORD-SHA is provided, submitting rewords that commit via interactive rebase."
   (let ((root (git-view-repo-root view)))
     (unless root (return-from git-view-open-commit-editor nil))
     (%gv-guard-agent-write
-     view (if amend-p "amend commit" "commit")
+     view (cond (reword-sha "reword commit") (amend-p "amend commit") (t "commit"))
      (lambda ()
-       (let* ((seed (if amend-p
-                        (or (git-run root '("log" "-1" "--pretty=%B")) "")
-                        ""))
+       (let* ((seed (cond
+                      (reword-sha (or (git-run root (list "log" "-1" "--pretty=%B" reword-sha)) ""))
+                      (amend-p (or (git-run root '("log" "-1" "--pretty=%B")) ""))
+                      (t "")))
               (buf (ed:make-editor-buffer :name "*COMMIT_EDITMSG*" :text seed :syntax :plain)))
          (setf (slot-value view 'commit-editor-open-p) t
-               (%gv-commit-amend-p view) (not (null amend-p))
+               (%gv-commit-amend-p view) (and (not reword-sha) (not (null amend-p)))
+               (%gv-reword-sha view) reword-sha
                (ed:editor-view-buffer (%gv-commit-editor view)) buf
-               (ui-button-latched-p (%gv-commit-amend-btn view)) (not (null amend-p))
+               (ui-button-latched-p (%gv-commit-amend-btn view)) (and (not reword-sha) (not (null amend-p)))
+               (ui-visible-p (%gv-commit-amend-btn view)) (null reword-sha)
                (ui-visible-p (%gv-commit-box view)) t)
-         ;; Preview full staged diff below the commit editor so user reviews while writing
-         (multiple-value-bind (sdiffs err) (git-diff-worktree root :staged-p t)
-           (%gv-apply-diff-result view "Staged Changes to Commit" t sdiffs err))
+         ;; Preview target commit diff or staged diff below the commit editor
+         (if reword-sha
+             (multiple-value-bind (cdiffs err) (git-diff-commit root reword-sha)
+               (%gv-apply-diff-result view (format nil "Reword ~A" (%short-sha-str reword-sha)) nil cdiffs err))
+             (multiple-value-bind (sdiffs err) (git-diff-worktree root :staged-p t)
+               (%gv-apply-diff-result view "Staged Changes to Commit" t sdiffs err)))
          (let ((r (ui-root-of view)))
            (when r (ui-focus r (%gv-commit-editor view))))
          (ui-invalidate view :layout t)
@@ -751,6 +823,7 @@ Allocates strictly 0 B when no async replies are pending."
   (when (git-view-commit-editor-open-p view)
     (setf (slot-value view 'commit-editor-open-p) nil
           (%gv-commit-amend-p view) nil
+          (%gv-reword-sha view) nil
           (ui-visible-p (%gv-commit-box view)) nil)
     (%gv-refresh-current-preview view :sync-p nil)
     (let ((r (ui-root-of view)))
@@ -762,11 +835,249 @@ Allocates strictly 0 B when no async replies are pending."
   (let* ((root (git-view-repo-root view))
          (buf (ed:editor-view-buffer (%gv-commit-editor view)))
          (msg (ed:buffer-text buf))
-         (amend (%gv-commit-amend-p view)))
+         (amend (%gv-commit-amend-p view))
+         (reword (%gv-reword-sha view)))
     (when root
       (git-view-close-commit-editor view)
-      (%gv-run-mutation view (if amend "amend" "commit")
-                        (lambda () (git-commit-changes root msg :amend-p amend))))))
+      (if reword
+          (%gv-run-mutation view "reword commit"
+                            (lambda () (git-rebase-todo-op root reword :reword :new-message msg))
+                            :record-undo-p t)
+          (%gv-run-mutation view (if amend "amend" "commit")
+                            (lambda () (git-commit-changes root msg :amend-p amend))
+                            :record-undo-p t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5b. Phase 2: Commit Surgery & Magit Transient Menus
+;;; ---------------------------------------------------------------------------
+
+(defun %gv-log-surgery (view op)
+  (let ((c (or (ui-value (%gv-log-table view)) (%gv-selected-commit view)))
+        (root (git-view-repo-root view)))
+    (when (and c root)
+      (let ((sha (git-commit-sha c))
+            (short (git-commit-short-sha c))
+            (subj (git-commit-subject c)))
+        (ecase op
+          (:reword
+           (git-view-open-commit-editor view :reword-sha sha))
+          (:drop
+           (%gv-guard-agent-write
+            view "drop commit"
+            (lambda ()
+              (banner-open (%gv-confirm-banner view)
+                           (format nil "Drop commit ~A (~A)?" short subj)
+                           :confirm-label "Drop"
+                           :on-confirm (lambda (txt)
+                                         (declare (ignore txt))
+                                         (%gv-run-mutation view "drop commit"
+                                                           (lambda () (git-rebase-todo-op root sha :drop))
+                                                           :record-undo-p t))))))
+          ((:squash :fixup :move-up :move-down)
+           (%gv-run-mutation view (format nil "~(~A~) commit" op)
+                             (lambda () (git-rebase-todo-op root sha op))
+                             :record-undo-p t))
+          (:cherry-pick
+           (%gv-run-mutation view "cherry-pick"
+                             (lambda () (git-cherry-pick root sha))
+                             :record-undo-p t))
+          (:revert
+           (%gv-run-mutation view "revert commit"
+                             (lambda () (git-revert-commit root sha))
+                             :record-undo-p t)))))))
+
+(defun %gv-diff-selected-overlap (view)
+  (let* ((f (%gv-selected-file view))
+         (root (git-view-repo-root view))
+         (ov (and f (gethash (git-file-path f) (%gv-file-overlaps view))))
+         (other (first ov)))
+    (when (and f root other)
+      (multiple-value-bind (diffs err)
+          (git-diff-refs root "HEAD" other :path (git-file-path f))
+        (%gv-apply-diff-result view
+                               (format nil "~A  [HEAD vs ~A]" (git-file-path f) other)
+                               nil diffs err)))))
+
+(defun %gv-sync-sbs-button (view)
+  (let ((sbs-p (eq :side-by-side (diff-view-mode (git-view-diff-widget view)))))
+    (setf (ui-label-text (%gv-sbs-btn view)) (if sbs-p "Split" "Unified")
+          (ui-button-latched-p (%gv-sbs-btn view)) sbs-p)
+    (ui-invalidate (%gv-sbs-btn view))))
+
+(defun git-view-open-transient (view kind)
+  "Open VIEW's docked Magit-style UI-TRANSIENT-BAR for verb KIND
+(:REBASE, :PUSH, :FETCH, :BRANCH, :RESET, :STASH, or :WORKTREE)."
+  (let ((bar (git-view-transient-bar view))
+        (root (git-view-repo-root view))
+        (focus-back (lambda ()
+                      (let ((r (ui-root-of view)))
+                        (when r (ui-focus r view))))))
+    (unless root (return-from git-view-open-transient nil))
+    (ecase kind
+      (:rebase
+       (transient-open
+        bar "Rebase"
+        (list (list :key "-a" :flag "--autostash" :label "Autostash" :value t))
+        (list (list :key "u" :label "Onto main"
+                    :fn (lambda (fl)
+                          (%gv-run-mutation view "rebase main"
+                                            (lambda () (git-rebase-onto root "main"
+                                                                        :autostash-p (member "--autostash" fl :test #'string=)))
+                                            :record-undo-p t)))
+              (list :key "c" :label "Continue"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (%gv-run-mutation view "rebase continue" (lambda () (git-rebase-control root :continue)))))
+              (list :key "s" :label "Skip"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (%gv-run-mutation view "rebase skip" (lambda () (git-rebase-control root :skip)))))
+              (list :key "a" :label "Abort" :danger-p t
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (%gv-run-mutation view "rebase abort" (lambda () (git-rebase-control root :abort))))))
+        :on-close focus-back))
+      (:push
+       (transient-open
+        bar "Push"
+        (list (list :key "-u" :flag "--set-upstream" :label "Set upstream")
+              (list :key "-t" :flag "--tags" :label "Tags")
+              (list :key "-f" :flag "--force-with-lease" :label "Force-with-lease" :danger-p t))
+        (list (list :key "p" :label "Push"
+                    :fn (lambda (fl)
+                          (if (member "--force-with-lease" fl :test #'string=)
+                              (%gv-guard-agent-write
+                               view "force push"
+                               (lambda ()
+                                 (let ((br (if (%gv-repo-info view) (git-repo-branch (%gv-repo-info view)) "HEAD")))
+                                   (banner-open (%gv-confirm-banner view)
+                                                (format nil "Force push (--force-with-lease) ~A? Type ~A to confirm:" br br)
+                                                :input-p t :initial-text "" :confirm-label "Force Push"
+                                                :on-confirm (lambda (txt)
+                                                              (if (string= (string-trim '(#\Space #\Tab) txt) br)
+                                                                  (%gv-run-mutation view "force push"
+                                                                                    (lambda () (git-push root :flags fl)))
+                                                                  (%gv-set-status view "Force push cancelled." :warn)))))))
+                              (%gv-run-mutation view "push" (lambda () (git-push root :flags fl)))))))
+        :on-close focus-back))
+      (:fetch
+       (transient-open
+        bar "Fetch & Pull"
+        (list (list :key "-p" :flag "--prune" :label "Prune" :value t)
+              (list :key "-r" :flag "--rebase" :label "Pull --rebase")
+              (list :key "-a" :flag "--autostash" :label "Autostash"))
+        (list (list :key "f" :label "Fetch all"
+                    :fn (lambda (fl)
+                          (%gv-run-mutation view "fetch"
+                                            (lambda () (git-fetch root :prune-p (member "--prune" fl :test #'string=) :flags fl)))))
+              (list :key "p" :label "Pull"
+                    :fn (lambda (fl)
+                          (%gv-run-mutation view "pull" (lambda () (git-pull root :flags fl)) :record-undo-p t))))
+        :on-close focus-back))
+      (:branch
+       (transient-open
+        bar "Branch"
+        (list (list :key "-f" :flag "-D" :label "Force delete (-D)" :danger-p t))
+        (list (list :key "c" :label "Create & checkout"
+                    :fn (lambda (fl) (declare (ignore fl)) (%gv-prompt-new-branch view)))
+              (list :key "b" :label "Checkout selected"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (let ((b (ui-value (%gv-branches-table view))))
+                            (when b
+                              (%gv-run-mutation view "checkout"
+                                                (lambda () (git-checkout-branch root (git-branch-name b)))
+                                                :record-undo-p t)))))
+              (list :key "d" :label "Delete selected" :danger-p t
+                    :fn (lambda (fl)
+                          (let ((b (ui-value (%gv-branches-table view)))
+                                (force-p (not (null (member "-D" fl :test #'string=)))))
+                            (when (and b (not (git-branch-current-p b)) (not (git-branch-remote-p b)))
+                              (%gv-guard-agent-write
+                               view "delete branch"
+                               (lambda ()
+                                 (let ((bn (git-branch-name b)))
+                                   (banner-open (%gv-confirm-banner view)
+                                                (if force-p
+                                                    (format nil "FORCE delete unmerged branch ~A (-D)? Type ~A to confirm:" bn bn)
+                                                    (format nil "Delete local branch ~A (-d)?" bn))
+                                                :input-p force-p :initial-text "" :confirm-label "Delete"
+                                                :on-confirm (lambda (txt)
+                                                              (if (or (not force-p)
+                                                                      (string= (string-trim '(#\Space #\Tab) txt) bn))
+                                                                  (%gv-run-mutation view "delete branch"
+                                                                                    (lambda () (git-delete-branch root bn :force-p force-p)))
+                                                                  (%gv-set-status view "Branch delete cancelled." :warn))))))))))))
+        :on-close focus-back))
+      (:reset
+       (let* ((c (or (ui-value (%gv-log-table view)) (%gv-selected-commit view) (first (%gv-commits view))))
+              (target (if c (git-commit-sha c) "HEAD"))
+              (short (%short-sha-str target)))
+         (transient-open
+          bar (format nil "Reset -> ~A" short)
+          nil
+          (list (list :key "s" :label "Soft (keep staged)"
+                      :fn (lambda (fl) (declare (ignore fl))
+                            (%gv-run-mutation view "reset --soft"
+                                              (lambda () (git-reset-to root target :mode :soft))
+                                              :record-undo-p t)))
+                (list :key "m" :label "Mixed (keep worktree)"
+                      :fn (lambda (fl) (declare (ignore fl))
+                            (%gv-run-mutation view "reset --mixed"
+                                              (lambda () (git-reset-to root target :mode :mixed))
+                                              :record-undo-p t)))
+                (list :key "h" :label "Hard (DISCARD ALL)" :danger-p t
+                      :fn (lambda (fl) (declare (ignore fl))
+                            (%gv-guard-agent-write
+                             view "reset --hard"
+                             (lambda ()
+                               (banner-open (%gv-confirm-banner view)
+                                            (format nil "HARD reset to ~A (~D dirty file~:P will be LOST). Type RESET to confirm:"
+                                                    short (length (%gv-files view)))
+                                            :input-p t :initial-text "" :confirm-label "Hard Reset"
+                                            :on-confirm (lambda (txt)
+                                                          (if (string-equal (string-trim '(#\Space #\Tab) txt) "RESET")
+                                                              (%gv-run-mutation view "reset --hard"
+                                                                                (lambda () (git-reset-to root target :mode :hard))
+                                                                                :record-undo-p t)
+                                                              (%gv-set-status view "Hard reset cancelled." :warn)))))))))
+          :on-close focus-back)))
+      (:stash
+       (transient-open
+        bar "Stash"
+        (list (list :key "-u" :flag "--include-untracked" :label "Include untracked"))
+        (list (list :key "z" :label "Push stash"
+                    :fn (lambda (fl)
+                          (let ((untr (not (null (member "--include-untracked" fl :test #'string=)))))
+                            (%gv-guard-agent-write
+                             view "stash push"
+                             (lambda ()
+                               (banner-open (%gv-confirm-banner view)
+                                            "Stash message (optional):"
+                                            :input-p t :initial-text "" :confirm-label "Stash"
+                                            :on-confirm (lambda (msg)
+                                                          (%gv-run-mutation view "stash push"
+                                                                            (lambda () (git-stash-push root msg :include-untracked-p untr))))))))))
+              (list :key "a" :label "Apply"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (let ((s (or (ui-value (%gv-stashes-table view)) (first (%gv-stashes view)))))
+                            (when s (%gv-run-mutation view "apply stash" (lambda () (git-stash-apply root (git-stash-ref s))))))))
+              (list :key "p" :label "Pop"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (let ((s (or (ui-value (%gv-stashes-table view)) (first (%gv-stashes view)))))
+                            (when s (%gv-run-mutation view "pop stash" (lambda () (git-stash-apply root (git-stash-ref s) :pop-p t)))))))
+              (list :key "d" :label "Drop" :danger-p t
+                    :fn (lambda (fl) (declare (ignore fl)) (%gv-prompt-stash-drop view))))
+        :on-close focus-back))
+      (:worktree
+       (transient-open
+        bar "Worktree"
+        nil
+        (list (list :key "a" :label "Add worktree"
+                    :fn (lambda (fl) (declare (ignore fl)) (%gv-prompt-new-worktree view)))
+              (list :key "s" :label "Switch selected"
+                    :fn (lambda (fl) (declare (ignore fl))
+                          (let ((wt (ui-value (%gv-wt-table view))))
+                            (when wt (git-view-set-repo view (git-wt-path wt))))))
+              (list :key "o" :label "Diff overlapping file"
+                    :fn (lambda (fl) (declare (ignore fl)) (%gv-diff-selected-overlap view))))
+        :on-close focus-back)))))
 
 (defun %gv-toggle-repo-switcher (view)
   (let* ((box (%gv-repo-switcher-box view))
@@ -889,12 +1200,14 @@ Allocates strictly 0 B when no async replies are pending."
              (ui-toolbar :id :git-header-bar :raised-p t :gap 4
                repo-btn br-badge ab-badge op-badge ag-badge unlock-btn
                (ui-lbl "" :weight 1)
-               (ui-btn "Fetch" (lambda () (%gv-run-mutation view "fetch" (lambda () (git-fetch (git-view-repo-root view)))))
-                       :id :git-btn-fetch :hint "Fetch remotes (F)")
-               (ui-btn "Pull" (lambda () (%gv-run-mutation view "pull" (lambda () (git-pull (git-view-repo-root view)))))
-                       :id :git-btn-pull :hint "Pull from upstream")
-               (ui-btn "Push" (lambda () (%gv-run-mutation view "push" (lambda () (git-push (git-view-repo-root view)))))
-                       :id :git-btn-push :hint "Push to remote (P)")
+               (ui-btn "Fetch" (lambda () (git-view-open-transient view :fetch))
+                       :id :git-btn-fetch :hint "Open Fetch & Pull transient (F)")
+               (ui-btn "Push" (lambda () (git-view-open-transient view :push))
+                       :id :git-btn-push :hint "Open Push transient (P)")
+               (ui-btn "Rebase" (lambda () (git-view-open-transient view :rebase))
+                       :id :git-btn-rebase :hint "Open Rebase transient (r)")
+               (ui-btn "Undo" (lambda () (%gv-trigger-undo view))
+                       :id :git-btn-undo :hint "Undo last HEAD change via reflog (z)")
                (ui-btn "Commit" (lambda () (git-view-open-commit-editor view))
                        :id :git-btn-commit :primary t :hint "Open inline Commit Editor (C) or quick commit (c)")
                (ui-btn "Refresh" (lambda () (git-view-refresh view))
@@ -970,7 +1283,7 @@ Allocates strictly 0 B when no async replies are pending."
 
            (files-tbl (make-instance 'git-presentation-table :id :git-files-table
                                      :headers '("XY" "State" "Path")
-                                     :column-weights '(1 2 6) :fit-viewport-p t
+                                     :column-weights '(1 3 5) :fit-viewport-p t
                                      :action (lambda (n)
                                                (let ((f (ui-value n)))
                                                  (when (typep f 'git-file-status)
@@ -1024,16 +1337,13 @@ Allocates strictly 0 B when no async replies are pending."
                                                (when (typep c 'git-commit)
                                                  (%gv-request-commit-preview view c))))))
            (log-page (ui-col :id :git-page-log :gap 4 :padding 2 :weight 1
-                       (ui-toolbar :raised-p t :gap 4
-                         (ui-btn "Diff" (lambda ()
-                                          (let ((c (ui-value log-tbl)))
-                                            (when c (%gv-request-commit-preview view c))))
-                                 :primary t)
-                         (ui-btn "Inspect" (lambda () (inspect-git-object (ui-value log-tbl) (%gv-wb-app view))))
-                         (ui-btn "->Agent" (lambda ()
-                                             (multiple-value-bind (ok msg)
-                                                 (send-git-object-to-agent (ui-value log-tbl))
-                                               (%gv-set-status view msg (if ok :ok :err))))))
+                       (ui-toolbar :raised-p t :gap 3
+                         (ui-btn "Squash" (lambda () (%gv-log-surgery view :squash)) :hint "Squash into parent (s)")
+                         (ui-btn "Fixup" (lambda () (%gv-log-surgery view :fixup)) :hint "Fixup into parent (f)")
+                         (ui-btn "Reword" (lambda () (%gv-log-surgery view :reword)) :hint "Reword commit message (w)")
+                         (ui-btn "Drop" (lambda () (%gv-log-surgery view :drop)) :hint "Drop commit (d)")
+                         (ui-btn "Pick" (lambda () (%gv-log-surgery view :cherry-pick)) :hint "Cherry-pick onto HEAD (y)")
+                         (ui-btn "Revert" (lambda () (%gv-log-surgery view :revert)) :hint "Revert commit (V)"))
                        (ui-scroll log-tbl :weight 1)))
 
            (st-tbl (make-instance 'git-presentation-table :id :git-stashes-table
@@ -1082,8 +1392,18 @@ Allocates strictly 0 B when no async replies are pending."
                                 (%gv-request-file-preview view (%gv-selected-file view)))
                               :id :git-stage-toggle :visible-p nil
                               :hint "Toggle between Staged and Unstaged diff for this file"))
+           (sbs-btn (ui-btn "Unified"
+                            (lambda ()
+                              (diff-view-toggle-mode (git-view-diff-widget view))
+                              (%gv-sync-sbs-button view))
+                            :id :git-sbs-btn
+                            :hint "Toggle Unified vs Side-by-Side diff (D)"))
+           (overlap-btn (ui-btn "Diff vs Overlap"
+                                (lambda () (%gv-diff-selected-overlap view))
+                                :id :git-overlap-btn :visible-p nil
+                                :hint "Diff this overlapping file against the colliding worktree branch"))
            (stage-bar (ui-toolbar :id :git-stage-bar :raised-p t :gap 4
-                        stage-title stage-tog
+                        stage-title stage-tog overlap-btn sbs-btn
                         (ui-btn "Open"
                                 (lambda ()
                                   (let ((f (%gv-selected-file view)))
@@ -1098,6 +1418,32 @@ Allocates strictly 0 B when no async replies are pending."
                                   (inspect-git-object
                                    (or (first (%gv-current-diffs view)) (%gv-selected-object view))
                                    (%gv-wb-app view))))))
+
+           ;; Conflict Quick-Action Bar (visible only on conflicted files)
+           (conflict-bar (ui-toolbar :id :git-conflict-bar :raised-p t :gap 4 :visible-p nil
+                           (ui-lbl "MERGE CONFLICT:" :font :ui-bold :color-role :err)
+                           (ui-btn "Use Ours"
+                                   (lambda ()
+                                     (let ((f (%gv-selected-file view)))
+                                       (when f
+                                         (%gv-run-mutation view "resolve ours"
+                                                           (lambda () (git-resolve-conflict (git-view-repo-root view)
+                                                                                            (git-file-path f) :ours))))))
+                                   :primary t)
+                           (ui-btn "Use Theirs"
+                                   (lambda ()
+                                     (let ((f (%gv-selected-file view)))
+                                       (when f
+                                         (%gv-run-mutation view "resolve theirs"
+                                                           (lambda () (git-resolve-conflict (git-view-repo-root view)
+                                                                                            (git-file-path f) :theirs)))))))
+                           (ui-btn "Mark Resolved"
+                                   (lambda ()
+                                     (let ((f (%gv-selected-file view)))
+                                       (when f
+                                         (%gv-run-mutation view "mark resolved"
+                                                           (lambda () (git-resolve-conflict (git-view-repo-root view)
+                                                                                            (git-file-path f) :mark-resolved)))))))))
 
            ;; Collapsible Inline Multi-Line Commit Editor
            (commit-amend-btn (ui-btn "Amend"
@@ -1167,17 +1513,20 @@ Allocates strictly 0 B when no async replies are pending."
                                                                                     hunk lines)))))))))))
 
            (right-pane (ui-col :id :git-stage-pane :padding 0 :gap 4 :min-w 340
-                         stage-bar commit-box diff-w))
+                         stage-bar conflict-bar commit-box diff-w))
 
            (main-split (make-instance 'ui-split-pane :id :git-main-split
                                       :orientation :horizontal :ratio 0.34 :preserve-ratio-p t
                                       :weight 1
                                       :children (list left-pane right-pane)))
 
+           ;; Magit-style Docked Transient Command Bar
+           (transient-bar (make-instance 'ui-transient-bar :id :git-transient-bar))
+
            ;; Bottom Status Bar
            (st-led (make-instance 'ui-status-led :id :git-status-led :state :ok :shape :circle))
            (st-lbl (ui-lbl "Git Workbench ready." :id :git-status-lbl :font :mono-small :weight 1))
-           (st-hint (ui-lbl "1-5:Panels  Space:Stage  c/C:Commit  P/F:Push/Fetch  R:Repo  g:Refresh"
+           (st-hint (ui-lbl "1-5:Panels  Space:Stage  c/C:Commit  D:Split  r/P/F/b/X/Z/w:Transients  z:Undo"
                             :font :mono-small :color-role :muted))
            (status-bar (ui-status-bar :id :git-status-bar :gap 6 st-led st-lbl st-hint)))
 
@@ -1204,15 +1553,19 @@ Allocates strictly 0 B when no async replies are pending."
             (%gv-mini-wt-strip view) mini-wt-strip
             (%gv-stage-title view) stage-title
             (%gv-stage-toggle-btn view) stage-tog
+            (%gv-sbs-btn view) sbs-btn
+            (%gv-overlap-btn view) overlap-btn
+            (%gv-conflict-bar view) conflict-bar
             (%gv-commit-box view) commit-box
             (%gv-commit-amend-btn view) commit-amend-btn
             (%gv-commit-editor view) commit-ed
             (slot-value view 'diff-widget) diff-w
+            (slot-value view 'transient-bar) transient-bar
             (%gv-status-led view) st-led
             (%gv-status-label view) st-lbl)
 
       (ui-rebuild-children view
-                           (list header-bar confirm repo-box auth-strip main-split status-bar))
+                           (list header-bar confirm repo-box auth-strip main-split transient-bar status-bar))
 
       ;; Initial repo discovery & load
       (let ((initial (or repo-path (first (discover-known-repos wb-app nil)))))
@@ -1236,7 +1589,17 @@ Allocates strictly 0 B when no async replies are pending."
                            (eq focused (%gv-commit-editor view)))))
          (ctrl-p (logbitp 2 mods))
          (alt-p (logbitp 3 mods)))
-    (when (or ctrl-p alt-p) (return-from %gv-handle-key-command nil))
+    (when alt-p (return-from %gv-handle-key-command nil))
+    ;; Ctrl+K / Ctrl+J move commit up/down when in :log panel
+    (when (and ctrl-p (not in-text) (eq (git-view-active-panel view) :log))
+      (cond
+        ((= ks #x6b) (%gv-log-surgery view :move-up) (return-from %gv-handle-key-command t))
+        ((= ks #x6a) (%gv-log-surgery view :move-down) (return-from %gv-handle-key-command t))))
+    (when ctrl-p (return-from %gv-handle-key-command nil))
+    ;; If transient bar is open, let it consume keys first
+    (when (transient-open-p (git-view-transient-bar view))
+      (return-from %gv-handle-key-command
+        (ui-handle-key (git-view-transient-bar view) 0 ks mods 1)))
     ;; Esc closes commit editor or repo switcher
     (when (= ks #xff1b)
       (cond
@@ -1249,10 +1612,15 @@ Allocates strictly 0 B when no async replies are pending."
          (return-from %gv-handle-key-command t))))
     (when in-text (return-from %gv-handle-key-command nil))
     ;; When diff widget itself is focused, let diff-specific keys (v, s, u, x, n, p, Tab) pass to it first
-    (let ((in-diff (eq focused (git-view-diff-widget view))))
+    (let ((in-diff (eq focused (git-view-diff-widget view)))
+          (in-log (eq (git-view-active-panel view) :log)))
       (cond
         ((<= #x31 ks #x35) ; 1..5 switch navigator panel
          (git-view-select-panel view (nth (- ks #x31) +panel-order+))
+         t)
+        ((= ks #x44) ; D -> toggle Unified vs Side-by-Side
+         (diff-view-toggle-mode (git-view-diff-widget view))
+         (%gv-sync-sbs-button view)
          t)
         ((and (not in-diff) (= ks #x20)) ; Space -> stage/unstage file or checkout branch
          (case (git-view-active-panel view)
@@ -1262,30 +1630,40 @@ Allocates strictly 0 B when no async replies are pending."
               (when b
                 (%gv-run-mutation view "checkout"
                                   (lambda () (git-checkout-branch (git-view-repo-root view)
-                                                                  (git-branch-name b))))
+                                                                  (git-branch-name b)))
+                                  :record-undo-p t)
                 t)))
            (otherwise nil)))
-        ((= ks #x63) ; c -> fast 1-line quick commit bar
-         (%gv-open-quick-commit view) t)
-        ((= ks #x43) ; C -> full inline Evil commit editor
-         (git-view-open-commit-editor view) t)
-        ((= ks #x50) ; P -> Push
-         (%gv-run-mutation view "push" (lambda () (git-push (git-view-repo-root view)))) t)
-        ((= ks #x46) ; F -> Fetch
-         (%gv-run-mutation view "fetch" (lambda () (git-fetch (git-view-repo-root view)))) t)
-        ((and (not in-diff) (= ks #x67)) ; g -> refresh
-         (git-view-refresh view) t)
-        ((= ks #x52) ; R -> repo switcher
-         (%gv-toggle-repo-switcher view) t)
-        ((and (not in-diff) (= ks #x62)) ; b -> new branch
-         (%gv-prompt-new-branch view) t)
-        ((and (not in-diff) (= ks #x61) (eq (git-view-active-panel view) :files)) ; a -> stage all
+        ;; Commit Log LazyGit surgery keys
+        ((and (not in-diff) in-log (= ks #x73)) (%gv-log-surgery view :squash) t)      ; s
+        ((and (not in-diff) in-log (= ks #x66)) (%gv-log-surgery view :fixup) t)       ; f
+        ((and (not in-diff) in-log (= ks #x77)) (%gv-log-surgery view :reword) t)      ; w
+        ((and (not in-diff) in-log (= ks #x64)) (%gv-log-surgery view :drop) t)        ; d
+        ((and (not in-diff) in-log (= ks #x79)) (%gv-log-surgery view :cherry-pick) t) ; y
+        ((and (not in-diff) in-log (= ks #x56)) (%gv-log-surgery view :revert) t)      ; V
+        ;; Commits & Reflog Undo
+        ((= ks #x63) (%gv-open-quick-commit view) t)                                   ; c
+        ((= ks #x43) (git-view-open-commit-editor view) t)                             ; C
+        ((= ks #x7a) (%gv-trigger-undo view) t)                                        ; z
+        ;; Magit Transient Menus
+        ((= ks #x72) (git-view-open-transient view :rebase) t)                         ; r
+        ((= ks #x50) (git-view-open-transient view :push) t)                           ; P
+        ((= ks #x46) (git-view-open-transient view :fetch) t)                          ; F
+        ((and (not in-diff) (= ks #x62)) (git-view-open-transient view :branch) t)     ; b
+        ((= ks #x58) (git-view-open-transient view :reset) t)                          ; X
+        ((= ks #x5a) (git-view-open-transient view :stash) t)                          ; Z
+        ((and (not in-diff) (not in-log) (= ks #x77)) (git-view-open-transient view :worktree) t) ; w
+        ;; Refresh & Repo Switcher
+        ((and (not in-diff) (= ks #x67)) (git-view-refresh view) t)                    ; g
+        ((= ks #x52) (%gv-toggle-repo-switcher view) t)                                ; R
+        ;; Files panel quick actions
+        ((and (not in-diff) (= ks #x61) (eq (git-view-active-panel view) :files))
          (%gv-run-mutation view "stage all" (lambda () (git-stage-all (git-view-repo-root view)))) t)
-        ((and (not in-diff) (= ks #x78) (eq (git-view-active-panel view) :files)) ; x -> discard file
+        ((and (not in-diff) (= ks #x78) (eq (git-view-active-panel view) :files))
          (%gv-discard-selected-file view) t)
-        ((and (not in-diff) (= ks #x6c)) ; l -> focus diff stage
+        ((and (not in-diff) (= ks #x6c))
          (when root (ui-focus root (git-view-diff-widget view))) t)
-        ((and in-diff (= ks #x68)) ; h -> return focus from diff stage to navigator
+        ((and in-diff (= ks #x68))
          (when root (ui-focus root view)) t)
         (t nil)))))
 

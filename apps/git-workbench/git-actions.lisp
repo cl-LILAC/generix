@@ -22,6 +22,7 @@
    #:discover-known-repos
    #:worktree-active-agent
    #:worktree-train-status
+   #:worktree-file-overlaps
    #:git-auth-error-p
    ;; Bounded mutating Git operations
    #:git-stage-file
@@ -43,6 +44,16 @@
    #:git-stash-apply
    #:git-stash-drop
    #:git-add-worktree
+   ;; Phase 2: History surgery, rebase, reset, conflicts & cross-branch diff
+   #:git-cherry-pick
+   #:git-revert-commit
+   #:git-fixup-commit
+   #:git-rebase-onto
+   #:git-rebase-control
+   #:git-reset-to
+   #:git-rebase-todo-op
+   #:git-resolve-conflict
+   #:git-diff-refs
    ;; Cross-desktop presentation helpers
    #:splice-git-object
    #:inspect-git-object
@@ -62,6 +73,9 @@
    #:git-view-read-only-agent-p
    #:git-view-agent-owner
    #:git-view-diff-widget
+   #:git-view-transient-bar
+   #:git-view-undo-stack
+   #:git-view-open-transient
    #:git-view-commit-editor-open-p
    #:git-view-open-commit-editor
    #:git-view-close-commit-editor
@@ -241,6 +255,31 @@ matching WT-PATH in REPO-PATH. Returns (VALUES STATUS-KEYWORD ENTRY) or NIL."
                   (values (funcall st-fn entry) entry)))))
         (error () nil)))))
 
+(defun worktree-file-overlaps (repo-path &optional current-branch)
+  "Passively query GENERIX.AGENT-BUS for files touched by multiple worktrees in REPO-PATH.
+Returns a hash table mapping relative PATH -> list of OTHER branch/worktree names,
+or an empty hash table when generix/agent-bus is not loaded."
+  (let* ((result (make-hash-table :test #'equal))
+         (pkg (find-package :generix.agent-bus))
+         (scan-fn (and pkg (find-symbol "SCAN-REPO-WORKTREES" pkg)))
+         (ov-fn (and pkg (find-symbol "COMPUTE-WORKTREE-OVERLAPS" pkg)))
+         (file-fn (and pkg (find-symbol "OVERLAP-FILE" pkg)))
+         (wts-fn (and pkg (find-symbol "OVERLAP-WORKTREES" pkg))))
+    (when (and repo-path scan-fn ov-fn file-fn wts-fn (fboundp scan-fn) (fboundp ov-fn))
+      (handler-case
+          (let* ((trees (funcall scan-fn repo-path))
+                 (overlaps (funcall ov-fn trees)))
+            (dolist (ov overlaps)
+              (let* ((path (funcall file-fn ov))
+                     (owners (funcall wts-fn ov))
+                     (others (if current-branch
+                                 (remove current-branch owners :test #'string=)
+                                 owners)))
+                (when others
+                  (setf (gethash path result) others)))))
+        (error () nil)))
+    result))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Hardened Mutating Git Operations
 ;;; ---------------------------------------------------------------------------
@@ -380,22 +419,33 @@ Untracked files are verified to lie strictly within the repository root before r
   (%git-mutate dir (list "branch" (if force-p "-D" "-d") branch)
                :success-message (format nil "Deleted branch ~A" branch)))
 
-(defun git-fetch (dir)
-  "Fetch all remotes and prune stale tracking branches in DIR."
-  (%git-mutate dir '("fetch" "--all" "--prune") :timeout 45 :success-message "Fetched remotes"))
+(defun git-fetch (dir &key (prune-p t) flags)
+  "Fetch all remotes in DIR (pruning by default), forwarding optional allowlisted FLAGS."
+  (let ((extra (remove-if-not (lambda (f) (member f '("--prune" "--tags" "--all") :test #'string=)) flags)))
+    (%git-mutate dir (remove-duplicates
+                      (append '("fetch" "--all") (when prune-p '("--prune")) extra)
+                      :test #'string= :from-end t)
+                 :timeout 45 :success-message "Fetched remotes")))
 
-(defun git-pull (dir)
-  "Pull the current branch's upstream in DIR."
-  (%git-mutate dir '("pull") :timeout 60 :success-message "Pulled from upstream"))
+(defun git-pull (dir &key flags)
+  "Pull the current branch's upstream in DIR, forwarding allowlisted FLAGS (`--rebase`, `--autostash`, `--ff-only`)."
+  (let ((extra (remove-if-not (lambda (f) (member f '("--rebase" "--autostash" "--ff-only") :test #'string=)) flags)))
+    (%git-mutate dir (cons "pull" extra) :timeout 60 :success-message "Pulled from upstream")))
 
-(defun git-push (dir)
-  "Push the current branch to its configured remote in DIR."
-  (%git-mutate dir '("push") :timeout 60 :success-message "Pushed to remote"))
+(defun git-push (dir &key flags)
+  "Push the current branch to its configured remote in DIR, forwarding allowlisted FLAGS
+(`--force-with-lease`, `--set-upstream`, `--tags`, `--no-verify`)."
+  (let ((extra (remove-if-not (lambda (f)
+                                (member f '("--force-with-lease" "--set-upstream" "--tags" "--no-verify")
+                                        :test #'string=))
+                              flags)))
+    (%git-mutate dir (cons "push" extra) :timeout 60 :success-message "Pushed to remote")))
 
-(defun git-stash-push (dir &optional message)
-  "Stash working tree and index changes in DIR with an optional MESSAGE."
+(defun git-stash-push (dir &optional message &key include-untracked-p)
+  "Stash working tree and index changes in DIR with optional MESSAGE and INCLUDE-UNTRACKED-P."
   (let ((clean (and (stringp message) (string-trim '(#\Space #\Tab #\Newline #\Return) message))))
     (%git-mutate dir (append '("stash" "push")
+                             (when include-untracked-p '("--include-untracked"))
                              (when (and clean (plusp (length clean))) (list "-m" clean)))
                  :success-message "Saved changes to stash")))
 
@@ -426,6 +476,198 @@ Untracked files are verified to lie strictly within the repository root before r
                              (when base-ref (list base-ref)))
                  :timeout 30
                  :success-message (format nil "Created worktree ~A (~A)" target branch))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3b. Phase 2: History Surgery, Rebase, Reset, Conflicts & Cross-Branch Diff
+;;; ---------------------------------------------------------------------------
+
+(defun git-cherry-pick (dir sha)
+  "Cherry-pick commit SHA onto HEAD in DIR."
+  (unless (git-valid-ref-p sha)
+    (return-from git-cherry-pick (values nil (format nil "Invalid commit ref: ~S" sha) nil)))
+  (%git-mutate dir (list "cherry-pick" sha)
+               :timeout 45
+               :success-message (format nil "Cherry-picked ~A" (subseq sha 0 (min 7 (length sha))))))
+
+(defun git-revert-commit (dir sha)
+  "Create a non-interactive revert commit for SHA in DIR (`git revert --no-edit`)."
+  (unless (git-valid-ref-p sha)
+    (return-from git-revert-commit (values nil (format nil "Invalid commit ref: ~S" sha) nil)))
+  (%git-mutate dir (list "revert" "--no-edit" sha)
+               :timeout 45
+               :success-message (format nil "Reverted ~A" (subseq sha 0 (min 7 (length sha))))))
+
+(defun git-fixup-commit (dir sha)
+  "Create a `fixup!` commit targeting SHA from currently staged changes in DIR."
+  (unless (git-valid-ref-p sha)
+    (return-from git-fixup-commit (values nil (format nil "Invalid commit ref: ~S" sha) nil)))
+  (%git-mutate dir (list "commit" "--fixup" sha)
+               :timeout 30
+               :success-message (format nil "Created fixup! for ~A" (subseq sha 0 (min 7 (length sha))))))
+
+(defun git-rebase-onto (dir upstream &key autostash-p)
+  "Rebase current branch in DIR onto UPSTREAM (with optional --autostash)."
+  (unless (git-valid-ref-p upstream)
+    (return-from git-rebase-onto (values nil (format nil "Invalid upstream ref: ~S" upstream) nil)))
+  (%git-mutate dir (append '("rebase") (when autostash-p '("--autostash")) (list upstream))
+               :timeout 90
+               :success-message (format nil "Rebased onto ~A" upstream)))
+
+(defun git-rebase-control (dir action)
+  "Control an in-progress rebase in DIR: ACTION is :CONTINUE, :SKIP, or :ABORT."
+  (check-type action (member :continue :skip :abort))
+  (let ((flag (ecase action (:continue "--continue") (:skip "--skip") (:abort "--abort"))))
+    (%git-mutate dir (list "rebase" flag)
+                 :timeout 60
+                 :success-message (format nil "Rebase ~(~A~) complete" action))))
+
+(defun git-reset-to (dir ref &key (mode :mixed))
+  "Reset HEAD in DIR to REF with MODE (:SOFT, :MIXED, or :HARD)."
+  (check-type mode (member :soft :mixed :hard))
+  (unless (git-valid-ref-p ref)
+    (return-from git-reset-to (values nil (format nil "Invalid reset ref: ~S" ref) nil)))
+  (let ((flag (ecase mode (:soft "--soft") (:mixed "--mixed") (:hard "--hard"))))
+    (%git-mutate dir (list "reset" flag ref)
+                 :timeout 30
+                 :success-message (format nil "Reset (~(~A~)) to ~A" mode (subseq ref 0 (min 12 (length ref)))))))
+
+(defun git-resolve-conflict (dir path strategy)
+  "Resolve a conflicted file PATH in DIR using STRATEGY (:OURS, :THEIRS, or :MARK-RESOLVED)."
+  (check-type strategy (member :ours :theirs :mark-resolved))
+  (ecase strategy
+    (:ours
+     (multiple-value-bind (ok msg) (%git-mutate dir (list "checkout" "--ours" "--" path))
+       (if ok
+           (git-stage-file dir path)
+           (values nil msg nil))))
+    (:theirs
+     (multiple-value-bind (ok msg) (%git-mutate dir (list "checkout" "--theirs" "--" path))
+       (if ok
+           (git-stage-file dir path)
+           (values nil msg nil))))
+    (:mark-resolved
+     (git-stage-file dir path))))
+
+(defun git-diff-refs (dir ref-a ref-b &key path (context 3) (annotate-lisp-p t))
+  "Compute and parse unified diff between REF-A and REF-B in DIR (optionally filtered to PATH).
+Useful for cross-worktree/cross-branch overlap diffing. Returns (VALUES FILE-DIFFS ERR TRUNCATED-P)."
+  (unless (and (git-valid-ref-p ref-a) (git-valid-ref-p ref-b))
+    (return-from git-diff-refs (values nil "Invalid Git refs for diff" nil)))
+  (multiple-value-bind (root) (git-repo-root-for-path dir)
+    (unless root (return-from git-diff-refs (values nil "Not a Git repository" nil)))
+    (let ((args (append (list "diff" "--no-ext-diff" "--no-color"
+                              (format nil "-U~D" (max 0 context))
+                              (format nil "~A...~A" ref-a ref-b))
+                        (when path (list "--" path)))))
+      (multiple-value-bind (out err code truncated)
+          (git-run root args :output-limit *git-diff-output-limit*)
+        (declare (ignore code))
+        (when err (return-from git-diff-refs (values nil err truncated)))
+        (let ((diffs (parse-unified-diff out :staged-p nil :truncated-p truncated)))
+          (when annotate-lisp-p
+            (annotate-diff-with-lisp-outlines diffs :repo-root root))
+          (values diffs nil truncated))))))
+
+(defun %write-temp-file (prefix content &key executable-p)
+  (let ((base (sb-ext:native-namestring
+               (merge-pathnames prefix (uiop:temporary-directory)))))
+    (multiple-value-bind (fd path) (sb-posix:mkstemp (concatenate 'string base "XXXXXX"))
+      (with-open-stream (out (sb-sys:make-fd-stream fd :output t :auto-close t :external-format :utf-8))
+        (write-string content out)
+        (finish-output out))
+      (when executable-p
+        (sb-posix:chmod path #o700))
+      path)))
+
+(defun %sh-single-quote (s)
+  (with-output-to-string (out)
+    (write-char #\' out)
+    (loop for ch across s do
+      (if (char= ch #\')
+          (write-string "'\\''" out)
+          (write-char ch out)))
+    (write-char #\' out)))
+
+(defun git-rebase-todo-op (dir target-sha op &key new-message)
+  "Perform non-interactive LazyGit-style commit surgery on TARGET-SHA in DIR.
+OP is one of :SQUASH, :FIXUP, :DROP, :REWORD, :MOVE-UP (newer), or :MOVE-DOWN (older).
+Uses pure-Lisp todo rewriting with temporary GIT_SEQUENCE_EDITOR (and GIT_EDITOR for :REWORD)."
+  (check-type op (member :squash :fixup :drop :reword :move-up :move-down))
+  (unless (git-valid-ref-p target-sha)
+    (return-from git-rebase-todo-op (values nil (format nil "Invalid commit SHA: ~S" target-sha) nil)))
+  (when (and (eq op :reword)
+             (or (null new-message)
+                 (zerop (length (string-trim '(#\Space #\Tab #\Newline #\Return) new-message)))))
+    (return-from git-rebase-todo-op (values nil "Reword requires a non-empty message" nil)))
+  ;; Read linear first-parent history from HEAD (up to 64 commits)
+  (multiple-value-bind (out err)
+      (git-run dir '("rev-list" "--first-parent" "-n64" "HEAD"))
+    (when err (return-from git-rebase-todo-op (values nil err nil)))
+    (let* ((shas (remove "" (uiop:split-string out :separator '(#\Newline #\Return)) :test #'equal))
+           (pos (position target-sha shas :test #'string=)))
+      (unless pos
+        (return-from git-rebase-todo-op
+          (values nil "Target commit is not in the recent linear HEAD history" nil)))
+      (when (and (member op '(:squash :fixup :move-down)) (>= (1+ pos) (length shas)))
+        (return-from git-rebase-todo-op
+          (values nil (format nil "Cannot ~(~A~) the root commit" op) nil)))
+      (when (and (eq op :move-up) (zerop pos))
+        (return-from git-rebase-todo-op
+          (values nil "Commit is already at HEAD (cannot move up)" nil)))
+      (let* ((base-idx (ecase op
+                         ((:squash :fixup :move-down) (+ pos 2))
+                         ((:drop :reword :move-up) (+ pos 1))))
+             (use-root-p (>= base-idx (length shas)))
+             (base-sha (unless use-root-p (nth base-idx shas)))
+             ;; Chronological oldest-first slice of commits to replay
+             (slice (nreverse (subseq shas 0 (min base-idx (length shas)))))
+             (entries (coerce (loop for s in slice collect (list "pick" s)) 'simple-vector))
+             (n (length entries))
+             (k (position target-sha entries :key #'second :test #'string=)))
+        (ecase op
+          (:drop      (setf (first (svref entries k)) "drop"))
+          (:fixup     (setf (first (svref entries k)) "fixup"))
+          (:squash    (setf (first (svref entries k)) "squash"))
+          (:reword    (setf (first (svref entries k)) "reword"))
+          (:move-up   (rotatef (svref entries k) (svref entries (1+ k))))
+          (:move-down (rotatef (svref entries k) (svref entries (1- k)))))
+        (let ((todo-text (with-output-to-string (s)
+                           (dotimes (i n)
+                             (destructuring-bind (verb sha) (svref entries i)
+                               (format s "~A ~A~%" verb sha)))))
+              (todo-file nil) (seq-script nil) (msg-file nil) (ed-script nil))
+          (unwind-protect
+               (progn
+                 (setf todo-file (%write-temp-file "gx-git-todo-" todo-text)
+                       seq-script (%write-temp-file "gx-git-seq-"
+                                                    (format nil "#!/bin/sh~%cp ~A \"$1\"~%"
+                                                            (%sh-single-quote todo-file))
+                                                    :executable-p t))
+                 (when (or (eq op :reword) (and (eq op :squash) new-message))
+                   (setf msg-file (%write-temp-file "gx-git-msg-"
+                                                    (concatenate 'string
+                                                                 (string-trim '(#\Newline #\Return) new-message)
+                                                                 (string #\Newline)))
+                         ed-script (%write-temp-file "gx-git-ed-"
+                                                     (format nil "#!/bin/sh~%cp ~A \"$1\"~%"
+                                                             (%sh-single-quote msg-file))
+                                                     :executable-p t)))
+                 (let ((env (append (list (cons "GIT_SEQUENCE_EDITOR" seq-script))
+                                    (when ed-script (list (cons "GIT_EDITOR" ed-script)))))
+                       (args (if use-root-p
+                                 '("rebase" "-i" "--root")
+                                 (list "rebase" "-i" base-sha))))
+                   (multiple-value-bind (rout rerr rcode)
+                       (git-run dir args :timeout 90 :extra-env env)
+                     (declare (ignore rout rcode))
+                     (if rerr
+                         (values nil rerr nil)
+                         (values t (format nil "~A ~A complete"
+                                           (string-capitalize (symbol-name op))
+                                           (subseq target-sha 0 (min 7 (length target-sha))))
+                                 nil)))))
+            (dolist (f (list todo-file seq-script msg-file ed-script))
+              (when f (ignore-errors (sb-posix:unlink f))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 4. Cross-Desktop Presentation, Editor, Agentic & Shell Handoffs

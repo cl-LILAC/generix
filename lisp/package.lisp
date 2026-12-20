@@ -867,9 +867,10 @@
            #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button #:cycle-options
            #:ui-row #:ui-col #:ui-scroll #:ui-well #:ui-toolbar #:ui-status-bar
            #:ui-btn #:ui-lbl
-           ;; Reusable syntax-highlighted unified diff viewer (0 B idle render)
+           ;; Reusable syntax-highlighted unified & side-by-side diff viewer (0 B idle render)
            #:ui-diff-view #:ui-diff-coerce-file
            #:diff-view-files #:diff-view-set-unified-text
+           #:diff-view-mode #:diff-view-toggle-mode
            #:diff-view-cursor-row #:diff-view-row-count
            #:diff-view-visual-p #:diff-view-clear-visual
            #:diff-view-selected-hunk-and-lines
@@ -877,7 +878,12 @@
            #:diff-view-jump-hunk
            #:diff-view-on-activate #:diff-view-on-stage
            #:diff-view-on-unstage #:diff-view-on-discard
-           #:diff-view-on-cursor-change #:diff-view-empty-text))
+           #:diff-view-on-cursor-change #:diff-view-empty-text
+           ;; Reusable Magit-style docked transient command bar (0 B idle render)
+           #:ui-transient-bar #:transient-open #:transient-close
+           #:transient-open-p #:transient-active-flags
+           #:transient-toggle-flag #:transient-trigger-action
+           #:transient-title))
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal

@@ -63,6 +63,7 @@
      (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
      (:file "ui-diff"            :pathname "lisp/ui-diff"            :depends-on ("syntax-engine" "ui-primitives"))
+     (:file "ui-transient"       :pathname "lisp/ui-transient"       :depends-on ("ui-primitives"))
      (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-primitives"))
      (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))

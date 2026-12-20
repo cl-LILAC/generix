@@ -51,8 +51,11 @@ Always disables interactive prompts/editors, forces LC_ALL=C, and passes
 --no-optional-locks. Returns (VALUES STDOUT ERROR-MESSAGE EXIT-CODE TRUNCATED-P)."
   (check-type args list)
   (let* ((dir-str (%native-dir dir))
-         (argv (list* "env" "GIT_TERMINAL_PROMPT=0" "GIT_EDITOR=true" "LC_ALL=C"
-                      "git" "--no-optional-locks" "-C" dir-str args)))
+         (custom-editor (assoc "GIT_EDITOR" extra-env :test #'string=))
+         (argv (append (list "env" "GIT_TERMINAL_PROMPT=0" "LC_ALL=C")
+                       (unless custom-editor (list "GIT_EDITOR=true"))
+                       (list "git" "--no-optional-locks" "-C" dir-str)
+                       args)))
     (multiple-value-bind (out err code out-trunc err-trunc)
         (async:run-bounded-command argv
                                    :input input

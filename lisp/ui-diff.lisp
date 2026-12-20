@@ -52,6 +52,13 @@ plists with :HEADER, :CONTEXT, :OLD-START, :OLD-COUNT, :NEW-START, :NEW-COUNT,
   (ptype nil)
   (file-path "" :type simple-string))
 
+(defstruct (diff-sbs-row (:conc-name dsr-))
+  "One pre-baked side-by-side display row pairing an old (LEFT) and new (RIGHT)
+DIFF-BAKED-ROW, or a full-width SPAN-ROW (:file-hdr, :hunk-hdr, :notice)."
+  (span-row nil)
+  (left nil)
+  (right nil))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. UI-DIFF-VIEW Widget Class
 ;;; ---------------------------------------------------------------------------
@@ -60,14 +67,19 @@ plists with :HEADER, :CONTEXT, :OLD-START, :OLD-COUNT, :NEW-START, :NEW-COUNT,
 (defconstant +diff-gutter-new-w+ 44)
 (defconstant +diff-gutter-sign-w+ 18)
 (defconstant +diff-gutter-total-w+ 108)
+(defconstant +diff-sbs-gutter-w+ 60)
+(defconstant +diff-sbs-min-w+ 760)
 (defconstant +diff-scrollbar-w+ 10)
 
 (defclass ui-diff-view (ui-node)
   ((files :initarg :files :initform nil :reader diff-view-files
           :documentation "List of file-diff objects or plists currently displayed.")
+   (mode :initarg :mode :initform :unified :reader diff-view-mode
+         :documentation "Diff layout mode keyword: :UNIFIED or :SIDE-BY-SIDE (auto-falls back below 760px).")
    (normalized-files :initform #() :accessor %dv-norm-files)
    (collapsed-table :initform (make-hash-table :test #'equal) :reader %dv-collapsed)
    (rows :initform #() :accessor %dv-rows)
+   (sbs-rows :initform #() :accessor %dv-sbs-rows)
    (row-h :initform 19 :accessor %dv-row-h)
    (scroll-y :initform 0 :accessor ui-scroll-y)
    (cursor-row :initform 0 :accessor diff-view-cursor-row
@@ -104,9 +116,43 @@ intraline word-diff highlights, Evil visual line selection, and 0 B steady-state
               (unless (documentation reader 'function)
                 (setf (documentation reader 'function) doc)))))))))
 
+(defun %dv-sbs-active-p (view)
+  (and (eq :side-by-side (diff-view-mode view))
+       (>= (ui-w view) +diff-sbs-min-w+)
+       (plusp (length (%dv-sbs-rows view)))))
+
+(defmethod (setf diff-view-mode) (mode (view ui-diff-view))
+  "Set VIEW's display mode to :UNIFIED or :SIDE-BY-SIDE, resetting scroll/visual state cleanly."
+  (check-type mode (member :unified :side-by-side))
+  (unless (eq mode (slot-value view 'mode))
+    (setf (slot-value view 'mode) mode
+          (%dv-visual-anchor view) nil
+          (diff-view-cursor-row view) 0
+          (ui-scroll-y view) 0)
+    (ui-invalidate view))
+  mode)
+
+(defun diff-view-toggle-mode (view)
+  "Toggle VIEW between :UNIFIED and :SIDE-BY-SIDE diff display modes."
+  (setf (diff-view-mode view)
+        (if (eq :side-by-side (diff-view-mode view)) :unified :side-by-side)))
+
 (defun diff-view-row-count (view)
   "Return the number of currently visible baked display rows in VIEW."
-  (length (%dv-rows view)))
+  (if (%dv-sbs-active-p view)
+      (length (%dv-sbs-rows view))
+      (length (%dv-rows view))))
+
+(defun %dv-logical-row-at (view idx)
+  "Return the primary DIFF-BAKED-ROW at visible index IDX (handles both unified and SBS)."
+  (if (%dv-sbs-active-p view)
+      (let ((srows (%dv-sbs-rows view)))
+        (when (and (<= 0 idx) (< idx (length srows)))
+          (let ((sr (svref srows idx)))
+            (or (dsr-span-row sr) (dsr-right sr) (dsr-left sr)))))
+      (let ((rows (%dv-rows view)))
+        (when (and (<= 0 idx) (< idx (length rows)))
+          (svref rows idx)))))
 
 (defun diff-view-visual-p (view)
   "Return T when Evil visual line-selection mode is active in VIEW."
@@ -320,6 +366,41 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
                   (vector-push-extend w out))))))
         (coerce out 'simple-vector))))
 
+(defun %dv-bake-sbs-rows (unified-vec)
+  "Pair contiguous :DEL and :ADD runs in UNIFIED-VEC into a flat vector of DIFF-SBS-ROWs."
+  (let* ((n (length unified-vec))
+         (out (make-array n :adjustable t :fill-pointer 0))
+         (i 0))
+    (loop while (< i n) do
+      (let* ((r (svref unified-vec i))
+             (kind (dbr-kind r)))
+        (case kind
+          ((:file-hdr :hunk-hdr :notice)
+           (vector-push-extend (make-diff-sbs-row :span-row r) out)
+           (incf i))
+          (:ctx
+           (vector-push-extend (make-diff-sbs-row :left r :right r) out)
+           (incf i))
+          (:del
+           (let ((d0 i))
+             (loop while (and (< i n) (eq :del (dbr-kind (svref unified-vec i)))) do (incf i))
+             (let ((d1 i) (a0 i))
+               (loop while (and (< i n) (eq :add (dbr-kind (svref unified-vec i)))) do (incf i))
+               (let* ((a1 i)
+                      (dn (- d1 d0))
+                      (an (- a1 a0))
+                      (m (max dn an)))
+                 (dotimes (k m)
+                   (vector-push-extend
+                    (make-diff-sbs-row
+                     :left (when (< k dn) (svref unified-vec (+ d0 k)))
+                     :right (when (< k an) (svref unified-vec (+ a0 k))))
+                    out))))))
+          (:add
+           (vector-push-extend (make-diff-sbs-row :left nil :right r) out)
+           (incf i)))))
+    (coerce out 'simple-vector)))
+
 (defun %dv-bake-rows (view canvas theme)
   "Rebuild VIEW's flat pre-baked row vector for THEME and CANVAS scale."
   (multiple-value-bind (_cw ch _asc) (font-metrics :font :mono-small)
@@ -438,14 +519,16 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
                                     :object f-obj :ptype f-ptype
                                     :file-path (coerce path 'simple-string))
                rows)))))
-    (let ((vec (coerce rows 'simple-vector)))
+    (let* ((vec (coerce rows 'simple-vector))
+           (sbs (%dv-bake-sbs-rows vec)))
       (setf (%dv-rows view) vec
+            (%dv-sbs-rows view) sbs
             (%dv-dirty-p view) nil
             (%dv-baked-theme view) theme
             (%dv-baked-tgen view) (theme-generation)
             (%dv-baked-scale-fp view) (canvas-scale-fp canvas))
       ;; Clamp cursor and scroll
-      (let ((cnt (length vec)))
+      (let ((cnt (diff-view-row-count view)))
         (setf (diff-view-cursor-row view)
               (if (zerop cnt) 0 (max 0 (min (1- cnt) (diff-view-cursor-row view))))))
       (%dv-clamp-scroll view)
@@ -460,7 +543,7 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
     (%dv-bake-rows view canvas theme)))
 
 (defun %dv-max-scroll (view)
-  (let* ((total (* (length (%dv-rows view)) (%dv-row-h view)))
+  (let* ((total (* (diff-view-row-count view) (%dv-row-h view)))
          (vis (max 1 (- (ui-h view) 4))))
     (max 0 (- total vis))))
 
@@ -480,12 +563,10 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
     (%dv-clamp-scroll view)))
 
 (defun %dv-sync-presentation-slot (view row-idx)
-  (let ((rows (%dv-rows view)))
-    (when (and (<= 0 row-idx) (< row-idx (length rows)))
-      (let ((r (svref rows row-idx)))
-        (when (dbr-object r)
-          (setf (slot-value view 'object) (dbr-object r)
-                (slot-value view 'ptype) (dbr-ptype r)))))))
+  (let ((r (%dv-logical-row-at view row-idx)))
+    (when (and r (dbr-object r))
+      (setf (slot-value view 'object) (dbr-object r)
+            (slot-value view 'ptype) (dbr-ptype r)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Navigation, Folding & Visual Selection API
@@ -503,12 +584,11 @@ Useful for Epoch generation comparisons and Side2 inline diff previews."
 When visual mode is active, SELECTED-LINE-INDICES is a sorted list of 0-based
 hunk line indices covered by the visual range within the cursor's hunk.
 When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk)."
-  (let* ((rows (%dv-rows view))
-         (cnt (length rows))
-         (cur (diff-view-cursor-row view)))
-    (when (and (plusp cnt) (<= 0 cur (1- cnt)))
-      (let* ((r (svref rows cur))
-             (fi (dbr-file-idx r))
+  (let* ((cnt (diff-view-row-count view))
+         (cur (diff-view-cursor-row view))
+         (r (%dv-logical-row-at view cur)))
+    (when (and (plusp cnt) r)
+      (let* ((fi (dbr-file-idx r))
              (hi (dbr-hunk-idx r))
              (nfiles (%dv-norm-files view))
              (fspec (when (<= 0 fi (1- (length nfiles))) (svref nfiles fi)))
@@ -518,23 +598,37 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
         (if (and (%dv-visual-anchor view) (>= hi 0))
             (multiple-value-bind (lo hi-row) (%dv-visual-bounds view)
               (let ((indices nil))
-                (loop for idx from (max 0 lo) to (min (1- cnt) hi-row) do
-                  (let ((dr (svref rows idx)))
-                    (when (and (= (dbr-file-idx dr) fi)
-                               (= (dbr-hunk-idx dr) hi)
-                               (>= (dbr-line-idx dr) 0))
-                      (push (dbr-line-idx dr) indices))))
-                (values hobj (nreverse indices) fobj)))
+                (if (%dv-sbs-active-p view)
+                    (let ((srows (%dv-sbs-rows view)))
+                      (loop for idx from (max 0 lo) to (min (1- cnt) hi-row) do
+                        (let* ((sr (svref srows idx))
+                               (lr (dsr-left sr))
+                               (rr (dsr-right sr)))
+                          (when (and lr (= (dbr-file-idx lr) fi) (= (dbr-hunk-idx lr) hi)
+                                     (>= (dbr-line-idx lr) 0))
+                            (pushnew (dbr-line-idx lr) indices))
+                          (when (and rr (not (eq rr lr)) (= (dbr-file-idx rr) fi) (= (dbr-hunk-idx rr) hi)
+                                     (>= (dbr-line-idx rr) 0))
+                            (pushnew (dbr-line-idx rr) indices))))
+                      (setf indices (sort indices #'<)))
+                    (let ((rows (%dv-rows view)))
+                      (loop for idx from (max 0 lo) to (min (1- cnt) hi-row) do
+                        (let ((dr (svref rows idx)))
+                          (when (and (= (dbr-file-idx dr) fi)
+                                     (= (dbr-hunk-idx dr) hi)
+                                     (>= (dbr-line-idx dr) 0))
+                            (push (dbr-line-idx dr) indices))))
+                      (setf indices (nreverse indices))))
+                (values hobj indices fobj)))
             (values hobj nil fobj))))))
 
 (defun diff-view-toggle-hunk (view &optional row-idx)
   "Toggle fold/collapse state of the hunk at ROW-IDX (default cursor row) in VIEW."
-  (let* ((rows (%dv-rows view))
-         (idx (or row-idx (diff-view-cursor-row view))))
-    (when (and (<= 0 idx) (< idx (length rows)))
-      (let* ((r (svref rows idx))
-             (fi (dbr-file-idx r))
-             (hi (dbr-hunk-idx r)))
+  (let* ((idx (or row-idx (diff-view-cursor-row view)))
+         (r (%dv-logical-row-at view idx)))
+    (when r
+      (let ((fi (dbr-file-idx r))
+            (hi (dbr-hunk-idx r)))
         (when (and (>= fi 0) (>= hi 0))
           (let* ((key (cons fi hi))
                  (tbl (%dv-collapsed view)))
@@ -544,8 +638,8 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
             (setf (%dv-visual-anchor view) nil)
             ;; Move cursor onto the hunk header before rebaking
             (loop for j from idx downto 0
-                  for jr = (svref rows j)
-                  when (and (eq :hunk-hdr (dbr-kind jr))
+                  for jr = (%dv-logical-row-at view j)
+                  when (and jr (eq :hunk-hdr (dbr-kind jr))
                             (= (dbr-file-idx jr) fi)
                             (= (dbr-hunk-idx jr) hi))
                     do (setf (diff-view-cursor-row view) j) (return))
@@ -572,33 +666,33 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
 
 (defun diff-view-jump-hunk (view delta)
   "Jump cursor to the next (DELTA > 0) or previous (DELTA < 0) hunk header in VIEW."
-  (let* ((rows (%dv-rows view))
-         (cnt (length rows))
+  (let* ((cnt (diff-view-row-count view))
          (cur (diff-view-cursor-row view)))
     (when (plusp cnt)
       (if (plusp delta)
           (loop for i from (1+ cur) below cnt
-                when (eq :hunk-hdr (dbr-kind (svref rows i)))
+                for r = (%dv-logical-row-at view i)
+                when (and r (eq :hunk-hdr (dbr-kind r)))
                   do (setf (diff-view-cursor-row view) i)
                      (%dv-reveal-cursor view)
                      (%dv-sync-presentation-slot view i)
                      (ui-invalidate view)
                      (when (diff-view-on-cursor-change view)
-                       (funcall (diff-view-on-cursor-change view) view (dbr-object (svref rows i))))
+                       (funcall (diff-view-on-cursor-change view) view (dbr-object r)))
                      (return t))
           (loop for i from (1- cur) downto 0
-                when (eq :hunk-hdr (dbr-kind (svref rows i)))
+                for r = (%dv-logical-row-at view i)
+                when (and r (eq :hunk-hdr (dbr-kind r)))
                   do (setf (diff-view-cursor-row view) i)
                      (%dv-reveal-cursor view)
                      (%dv-sync-presentation-slot view i)
                      (ui-invalidate view)
                      (when (diff-view-on-cursor-change view)
-                       (funcall (diff-view-on-cursor-change view) view (dbr-object (svref rows i))))
+                       (funcall (diff-view-on-cursor-change view) view (dbr-object r)))
                      (return t))))))
 
 (defun %dv-move-cursor (view target)
-  (let* ((rows (%dv-rows view))
-         (cnt (length rows)))
+  (let ((cnt (diff-view-row-count view)))
     (when (plusp cnt)
       (let ((clamped (max 0 (min (1- cnt) target))))
         (unless (= clamped (diff-view-cursor-row view))
@@ -607,7 +701,8 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
           (%dv-sync-presentation-slot view clamped)
           (ui-invalidate view)
           (when (diff-view-on-cursor-change view)
-            (funcall (diff-view-on-cursor-change view) view (dbr-object (svref rows clamped)))))
+            (let ((r (%dv-logical-row-at view clamped)))
+              (funcall (diff-view-on-cursor-change view) view (and r (dbr-object r))))))
         t))))
 
 ;;; ---------------------------------------------------------------------------
@@ -634,6 +729,72 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
                   "Stage / Unstage / Send to Agent"))
         (values "Diff View" "Focus Diff" "Splice" "Actions"))))
 
+(defun %dv-render-sbs-cell (canvas row cell-x ry cell-w rh side-kind
+                            gutter-bg muted-fg dim-bg add-bg add-fg add-wbg
+                            del-bg del-fg del-wbg cur-bg sel-bg sel-fg hairline
+                            focused is-cur is-vis)
+  "Render one left (old) or right (new) Side-by-Side cell with 0 B allocation."
+  (declare (type fixnum cell-x ry cell-w rh))
+  (if (null row)
+      ;; Filler cell for unmatched add/del partner
+      (progn
+        (canvas-fill-rect canvas cell-x ry +diff-sbs-gutter-w+ rh gutter-bg)
+        (canvas-fill-rect canvas (+ cell-x +diff-sbs-gutter-w+) ry 1 rh hairline)
+        (canvas-fill-rect canvas (+ cell-x +diff-sbs-gutter-w+ 1) ry
+                          (max 0 (- cell-w +diff-sbs-gutter-w+ 1)) rh dim-bg))
+      (let* ((kind (dbr-kind row))
+             (row-bg (cond
+                       (is-vis sel-bg)
+                       ((eq kind :add) add-bg)
+                       ((eq kind :del) del-bg)
+                       ((and focused is-cur) cur-bg)
+                       (t 0)))
+             (wrect-bg (cond
+                         (is-vis 0)
+                         ((eq kind :add) add-wbg)
+                         ((eq kind :del) del-wbg)
+                         (t 0)))
+             (sign-col (cond
+                         (is-vis sel-fg)
+                         ((eq kind :add) add-fg)
+                         ((eq kind :del) del-fg)
+                         (t muted-fg)))
+             (ln-str (if (eq side-kind :left) (dbr-old-no-str row) (dbr-new-no-str row)))
+             (code-x (+ cell-x +diff-sbs-gutter-w+ 4))
+             (code-w (max 0 (- cell-w +diff-sbs-gutter-w+ 4))))
+        (declare (type fixnum code-x code-w))
+        (canvas-fill-rect canvas cell-x ry +diff-sbs-gutter-w+ rh gutter-bg)
+        (canvas-fill-rect canvas (+ cell-x +diff-sbs-gutter-w+) ry 1 rh hairline)
+        (unless (zerop row-bg)
+          (canvas-fill-rect canvas (+ cell-x +diff-sbs-gutter-w+ 1) ry
+                            (max 0 (- cell-w +diff-sbs-gutter-w+ 1)) rh row-bg))
+        (when (and (eq side-kind :left) (or is-vis (and focused is-cur)))
+          (canvas-fill-rect canvas cell-x ry 3 rh sel-bg))
+        (canvas-draw-text canvas ln-str (+ cell-x 4) (+ ry 2) muted-fg :font :mono-small)
+        (canvas-draw-text canvas (dbr-sign-str row) (+ cell-x 46) (+ ry 2) sign-col :font :mono-small)
+        (with-widget-clip (canvas (+ cell-x +diff-sbs-gutter-w+ 1) ry (+ code-w 3) rh)
+          (unless (zerop wrect-bg)
+            (let* ((wrects (dbr-word-rects row))
+                   (wn (length wrects)))
+              (declare (type fixnum wn))
+              (loop for wi fixnum from 0 below wn by 2 do
+                (canvas-fill-rect canvas
+                                  (+ code-x (the fixnum (svref wrects wi)))
+                                  (+ ry 1)
+                                  (the fixnum (svref wrects (1+ wi)))
+                                  (max 1 (- rh 2))
+                                  wrect-bg))))
+          (let* ((spans (dbr-spans row))
+                 (sn (length spans)))
+            (declare (type fixnum sn))
+            (dotimes (si sn)
+              (let ((sp (svref spans si)))
+                (canvas-draw-text canvas (dps-text sp)
+                                  (+ code-x (dps-x-off sp))
+                                  (+ ry 2)
+                                  (if is-vis sel-fg (dps-color sp))
+                                  :font :mono-small))))))))
+
 (defmethod ui-render ((view ui-diff-view) canvas theme root)
   (%dv-ensure-baked view canvas theme)
   (let* ((x (ui-draw-x view root))
@@ -643,6 +804,7 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
          (r (theme-chrome-ramp theme))
          (well (theme-well-base theme))
          (gutter-bg (theme-gutter-bg theme))
+         (dim-bg (theme-well-dim-bg theme))
          (muted-fg (theme-muted-fg theme))
          (add-bg (theme-diff-add-bg theme))
          (add-fg (theme-diff-add-fg theme))
@@ -659,8 +821,10 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
          (file-hdr-fg (bevel-ramp-fg r))
          (file-hdr-muted-fg (theme-chrome-muted-fg theme))
          (hairline (theme-hairline theme))
+         (sbs-p (%dv-sbs-active-p view))
          (rows (%dv-rows view))
-         (cnt (length rows))
+         (srows (%dv-sbs-rows view))
+         (cnt (if sbs-p (length srows) (length rows)))
          (rh (%dv-row-h view))
          (sy (ui-scroll-y view))
          (cur-row (diff-view-cursor-row view))
@@ -681,100 +845,147 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
     ;; Outer sunken well chrome
     (paint-bevel canvas x y w h well (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
     (with-widget-clip (canvas inner-x inner-y inner-w inner-h)
-      ;; Continuous gutter column backdrop
-      (when (> content-w +diff-gutter-total-w+)
-        (canvas-fill-rect canvas inner-x inner-y +diff-gutter-total-w+ inner-h gutter-bg)
-        (canvas-fill-rect canvas (+ inner-x +diff-gutter-total-w+) inner-y 1 inner-h hairline))
       (let* ((first-row (max 0 (floor sy rh)))
              (last-row (min cnt (+ first-row (ceiling inner-h rh) 2))))
         (declare (type fixnum first-row last-row))
-        (loop for i fixnum from first-row below last-row
-              for row = (svref rows i)
-              for kind = (dbr-kind row)
-              for ry fixnum = (+ inner-y (- (* i rh) sy))
-              for is-cur = (= i cur-row)
-              for is-vis = (and vis-p (<= vis-lo i vis-hi))
-              do
-                (case kind
-                  (:file-hdr
-                   (canvas-fill-rect canvas inner-x ry content-w rh file-hdr-bg)
-                   (canvas-fill-rect canvas inner-x (+ ry rh -1) content-w 1 hairline)
-                   (when (and focused is-cur)
-                     (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
-                   (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 8) (+ ry 2)
-                                     file-hdr-fg :font :ui-bold)
-                   (let ((rx (- (+ inner-x content-w) (dbr-header-right-w row) 8)))
-                     (when (> rx (+ inner-x 120))
-                       (canvas-draw-text canvas (dbr-header-right row) rx (+ ry 3)
-                                         file-hdr-muted-fg :font :mono-small))))
-                  (:hunk-hdr
-                   (canvas-fill-rect canvas inner-x ry content-w rh (if is-vis sel-bg hunk-bg))
-                   (when (and focused is-cur)
-                     (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
-                   (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 8) (+ ry 2)
-                                     (if is-vis sel-fg hunk-fg) :font :mono-small)
-                   (let ((rx (- (+ inner-x content-w) (dbr-header-right-w row) 8)))
-                     (when (> rx (+ inner-x 140))
-                       (canvas-draw-text canvas (dbr-header-right row) rx (+ ry 2)
-                                         (if is-vis sel-fg hunk-fg) :font :mono-small))))
-                  (:notice
-                   (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 12) (+ ry 2)
-                                     muted-fg :font :mono-small))
-                  (otherwise
-                   ;; :ctx, :add, :del code line
-                   (let ((row-bg (cond
-                                   (is-vis sel-bg)
-                                   ((eq kind :add) add-bg)
-                                   ((eq kind :del) del-bg)
-                                   ((and focused is-cur) cur-bg)
-                                   (t 0)))
-                         (wrect-bg (cond
-                                     (is-vis 0)
-                                     ((eq kind :add) add-wbg)
-                                     ((eq kind :del) del-wbg)
-                                     (t 0)))
-                         (sign-col (cond
-                                     (is-vis sel-fg)
-                                     ((eq kind :add) add-fg)
-                                     ((eq kind :del) del-fg)
-                                     (t muted-fg))))
-                     (unless (zerop row-bg)
-                       (canvas-fill-rect canvas (+ inner-x +diff-gutter-total-w+ 1) ry
-                                         (max 0 (- content-w +diff-gutter-total-w+ 1)) rh row-bg))
-                     ;; Subtle gutter tint for add/del/cursor
-                     (when (or is-vis (and focused is-cur))
-                       (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
-                     ;; Intraline word-diff highlight rectangles (0 B)
-                     (unless (zerop wrect-bg)
-                       (let* ((wrects (dbr-word-rects row))
-                              (wn (length wrects)))
-                         (declare (type fixnum wn))
-                         (loop for wi fixnum from 0 below wn by 2 do
-                           (canvas-fill-rect canvas
-                                             (+ code-x (the fixnum (svref wrects wi)))
-                                             (+ ry 1)
-                                             (the fixnum (svref wrects (1+ wi)))
-                                             (max 1 (- rh 2))
-                                             wrect-bg))))
-                     ;; Pre-formatted gutter strings (0 B)
-                     (canvas-draw-text canvas (dbr-old-no-str row) (+ inner-x 4) (+ ry 2)
-                                       muted-fg :font :mono-small)
-                     (canvas-draw-text canvas (dbr-new-no-str row) (+ inner-x +diff-gutter-old-w+ 4) (+ ry 2)
-                                       muted-fg :font :mono-small)
-                     (canvas-draw-text canvas (dbr-sign-str row)
-                                       (+ inner-x +diff-gutter-old-w+ +diff-gutter-new-w+ 5) (+ ry 2)
-                                       sign-col :font :mono-small)
-                     ;; Pre-sliced syntax spans (0 B)
-                     (let* ((spans (dbr-spans row))
-                            (sn (length spans)))
-                       (declare (type fixnum sn))
-                       (dotimes (si sn)
-                         (let ((sp (svref spans si)))
-                           (canvas-draw-text canvas (dps-text sp)
-                                             (+ code-x (dps-x-off sp))
-                                             (+ ry 2)
-                                             (if is-vis sel-fg (dps-color sp))
-                                             :font :mono-small)))))))))
+        (if sbs-p
+            ;; Side-by-side layout (0 B steady-state)
+            (let* ((half-w (floor (- content-w 1) 2))
+                   (mid-x (+ inner-x half-w))
+                   (right-x (+ mid-x 1))
+                   (right-w (max 0 (- content-w half-w 1))))
+              (declare (type fixnum half-w mid-x right-x right-w))
+              ;; Vertical split rule
+              (canvas-fill-rect canvas mid-x inner-y 1 inner-h hairline)
+              (loop for i fixnum from first-row below last-row
+                    for sr = (svref srows i)
+                    for span = (dsr-span-row sr)
+                    for ry fixnum = (+ inner-y (- (* i rh) sy))
+                    for is-cur = (= i cur-row)
+                    for is-vis = (and vis-p (<= vis-lo i vis-hi))
+                    do
+                      (if span
+                          (case (dbr-kind span)
+                            (:file-hdr
+                             (canvas-fill-rect canvas inner-x ry content-w rh file-hdr-bg)
+                             (canvas-fill-rect canvas inner-x (+ ry rh -1) content-w 1 hairline)
+                             (when (and focused is-cur)
+                               (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
+                             (canvas-draw-text canvas (dbr-header-left span) (+ inner-x 8) (+ ry 2)
+                                               file-hdr-fg :font :ui-bold)
+                             (let ((rx (- (+ inner-x content-w) (dbr-header-right-w span) 8)))
+                               (when (> rx (+ inner-x 120))
+                                 (canvas-draw-text canvas (dbr-header-right span) rx (+ ry 3)
+                                                   file-hdr-muted-fg :font :mono-small))))
+                            (:hunk-hdr
+                             (canvas-fill-rect canvas inner-x ry content-w rh (if is-vis sel-bg hunk-bg))
+                             (when (and focused is-cur)
+                               (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
+                             (canvas-draw-text canvas (dbr-header-left span) (+ inner-x 8) (+ ry 2)
+                                               (if is-vis sel-fg hunk-fg) :font :mono-small)
+                             (let ((rx (- (+ inner-x content-w) (dbr-header-right-w span) 8)))
+                               (when (> rx (+ inner-x 140))
+                                 (canvas-draw-text canvas (dbr-header-right span) rx (+ ry 2)
+                                                   (if is-vis sel-fg hunk-fg) :font :mono-small))))
+                            (otherwise
+                             (canvas-draw-text canvas (dbr-header-left span) (+ inner-x 12) (+ ry 2)
+                                               muted-fg :font :mono-small)))
+                          (progn
+                            (%dv-render-sbs-cell canvas (dsr-left sr) inner-x ry half-w rh :left
+                                                 gutter-bg muted-fg dim-bg add-bg add-fg add-wbg
+                                                 del-bg del-fg del-wbg cur-bg sel-bg sel-fg hairline
+                                                 focused is-cur is-vis)
+                            (%dv-render-sbs-cell canvas (dsr-right sr) right-x ry right-w rh :right
+                                                 gutter-bg muted-fg dim-bg add-bg add-fg add-wbg
+                                                 del-bg del-fg del-wbg cur-bg sel-bg sel-fg hairline
+                                                 focused is-cur is-vis)))))
+            ;; Unified layout (0 B steady-state)
+            (progn
+              (when (> content-w +diff-gutter-total-w+)
+                (canvas-fill-rect canvas inner-x inner-y +diff-gutter-total-w+ inner-h gutter-bg)
+                (canvas-fill-rect canvas (+ inner-x +diff-gutter-total-w+) inner-y 1 inner-h hairline))
+              (loop for i fixnum from first-row below last-row
+                    for row = (svref rows i)
+                    for kind = (dbr-kind row)
+                    for ry fixnum = (+ inner-y (- (* i rh) sy))
+                    for is-cur = (= i cur-row)
+                    for is-vis = (and vis-p (<= vis-lo i vis-hi))
+                    do
+                      (case kind
+                        (:file-hdr
+                         (canvas-fill-rect canvas inner-x ry content-w rh file-hdr-bg)
+                         (canvas-fill-rect canvas inner-x (+ ry rh -1) content-w 1 hairline)
+                         (when (and focused is-cur)
+                           (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
+                         (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 8) (+ ry 2)
+                                           file-hdr-fg :font :ui-bold)
+                         (let ((rx (- (+ inner-x content-w) (dbr-header-right-w row) 8)))
+                           (when (> rx (+ inner-x 120))
+                             (canvas-draw-text canvas (dbr-header-right row) rx (+ ry 3)
+                                               file-hdr-muted-fg :font :mono-small))))
+                        (:hunk-hdr
+                         (canvas-fill-rect canvas inner-x ry content-w rh (if is-vis sel-bg hunk-bg))
+                         (when (and focused is-cur)
+                           (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
+                         (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 8) (+ ry 2)
+                                           (if is-vis sel-fg hunk-fg) :font :mono-small)
+                         (let ((rx (- (+ inner-x content-w) (dbr-header-right-w row) 8)))
+                           (when (> rx (+ inner-x 140))
+                             (canvas-draw-text canvas (dbr-header-right row) rx (+ ry 2)
+                                               (if is-vis sel-fg hunk-fg) :font :mono-small))))
+                        (:notice
+                         (canvas-draw-text canvas (dbr-header-left row) (+ inner-x 12) (+ ry 2)
+                                           muted-fg :font :mono-small))
+                        (otherwise
+                         (let ((row-bg (cond
+                                         (is-vis sel-bg)
+                                         ((eq kind :add) add-bg)
+                                         ((eq kind :del) del-bg)
+                                         ((and focused is-cur) cur-bg)
+                                         (t 0)))
+                               (wrect-bg (cond
+                                           (is-vis 0)
+                                           ((eq kind :add) add-wbg)
+                                           ((eq kind :del) del-wbg)
+                                           (t 0)))
+                               (sign-col (cond
+                                           (is-vis sel-fg)
+                                           ((eq kind :add) add-fg)
+                                           ((eq kind :del) del-fg)
+                                           (t muted-fg))))
+                           (unless (zerop row-bg)
+                             (canvas-fill-rect canvas (+ inner-x +diff-gutter-total-w+ 1) ry
+                                               (max 0 (- content-w +diff-gutter-total-w+ 1)) rh row-bg))
+                           (when (or is-vis (and focused is-cur))
+                             (canvas-fill-rect canvas inner-x ry 3 rh sel-bg))
+                           (unless (zerop wrect-bg)
+                             (let* ((wrects (dbr-word-rects row))
+                                    (wn (length wrects)))
+                               (declare (type fixnum wn))
+                               (loop for wi fixnum from 0 below wn by 2 do
+                                 (canvas-fill-rect canvas
+                                                   (+ code-x (the fixnum (svref wrects wi)))
+                                                   (+ ry 1)
+                                                   (the fixnum (svref wrects (1+ wi)))
+                                                   (max 1 (- rh 2))
+                                                   wrect-bg))))
+                           (canvas-draw-text canvas (dbr-old-no-str row) (+ inner-x 4) (+ ry 2)
+                                             muted-fg :font :mono-small)
+                           (canvas-draw-text canvas (dbr-new-no-str row) (+ inner-x +diff-gutter-old-w+ 4) (+ ry 2)
+                                             muted-fg :font :mono-small)
+                           (canvas-draw-text canvas (dbr-sign-str row)
+                                             (+ inner-x +diff-gutter-old-w+ +diff-gutter-new-w+ 5) (+ ry 2)
+                                             sign-col :font :mono-small)
+                           (let* ((spans (dbr-spans row))
+                                  (sn (length spans)))
+                             (declare (type fixnum sn))
+                             (dotimes (si sn)
+                               (let ((sp (svref spans si)))
+                                 (canvas-draw-text canvas (dps-text sp)
+                                                   (+ code-x (dps-x-off sp))
+                                                   (+ ry 2)
+                                                   (if is-vis sel-fg (dps-color sp))
+                                                   :font :mono-small)))))))))))
       ;; Slim scrollbar thumb when content exceeds viewport
       (when need-sb
         (let* ((sb-x (+ inner-x content-w))
@@ -789,7 +1000,7 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
 (defun %dv-row-at-y (view y)
   (let* ((rel (+ (- y (ui-y view) 2) (ui-scroll-y view)))
          (idx (floor rel (%dv-row-h view)))
-         (cnt (length (%dv-rows view))))
+         (cnt (diff-view-row-count view)))
     (if (and (plusp cnt) (<= 0 idx (1- cnt))) idx -1)))
 
 (defmethod ui-handle-pointer ((view ui-diff-view) phase x y button mods)
@@ -806,8 +1017,9 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
        (let ((row (%dv-row-at-y view y)))
          (when (>= row 0)
            (%dv-move-cursor view row)
-           (when (eq :hunk-hdr (dbr-kind (svref (%dv-rows view) row)))
-             (diff-view-toggle-hunk view row))))
+           (let ((r (%dv-logical-row-at view row)))
+             (when (and r (eq :hunk-hdr (dbr-kind r)))
+               (diff-view-toggle-hunk view row)))))
        (values t view)))
     (otherwise nil)))
 
@@ -882,13 +1094,17 @@ When visual mode is inactive, SELECTED-LINE-INDICES is NIL (meaning whole hunk).
                (setf (%dv-visual-anchor view) (diff-view-cursor-row view))
                (ui-invalidate view)))
          t)
+        ;; D -> toggle Unified vs Side-by-Side
+        ((and (not ctrl-p) (= ks #x44))
+         (diff-view-toggle-mode view) t)
         ;; Enter -> activate (jump to source)
         ((member ks '(#xff0d #xff8d))
          (when (and (diff-view-on-activate view) (plusp (diff-view-row-count view)))
-           (let* ((r (svref (%dv-rows view) (diff-view-cursor-row view)))
-                  (target-line (if (plusp (dbr-new-no r)) (dbr-new-no r) (max 1 (dbr-old-no r)))))
-             (funcall (diff-view-on-activate view) view (dbr-object r) (dbr-file-path r) target-line)
-             t)))
+           (let ((r (%dv-logical-row-at view (diff-view-cursor-row view))))
+             (when r
+               (let ((target-line (if (plusp (dbr-new-no r)) (dbr-new-no r) (max 1 (dbr-old-no r)))))
+                 (funcall (diff-view-on-activate view) view (dbr-object r) (dbr-file-path r) target-line)
+                 t)))))
         ;; s -> stage hunk or visual selection
         ((and (not ctrl-p) (= ks #x73))
          (%dv-fire-action view (diff-view-on-stage view)))
