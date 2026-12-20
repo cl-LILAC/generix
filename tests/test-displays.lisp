@@ -163,11 +163,13 @@
                 (namestring (let ((d:*displays-config-path* nil)) (d:displays-config-path)))))
   (check "A missing file means no profiles" (null (d:load-display-profiles path)))
   (let ((saved (list (laptop-profile) (desk-profile))))
+    (setf (d:output-window-layout (first (d:profile-outputs (second saved)))) :tabbed)
     (d:save-display-profiles saved path)
     (let ((text (file-text path)))
       (check "The file is a versioned lower-case plist without reader dispatch"
              (and (search "(:schema :lilac-display-profiles" text) (search ":version 1" text)
                   (search ":transform :normal" text) (search ":enabled t :primary t" text)
+                  (search ":window-layout :tabbed" text)
                   (search ":mode (:width 2560 :height 1440 :refresh-mhz 143998)" text)
                   (not (find #\# text)))))
     (let ((loaded (let ((*read-eval* t)) (d:load-display-profiles path))))
@@ -205,6 +207,7 @@
              (and (equal "Hand" (d:profile-name profile)) (d:output-primary-p output)
                   (d:output-enabled-p output) (= 60000 (d:output-refresh-mhz output))
                   (= 1.5 (d:output-scale output)) (eq :rotate-270 (d:output-transform output))
+                  (eq :activity (d:output-window-layout output))
                   (equal '(720 1280) (multiple-value-list (d:output-logical-size output)))))
       (d:save-display-profiles (list profile) path)
       (let ((again (first (d:load-display-profiles path))))
@@ -588,6 +591,16 @@ GRAB is how far across the monitor the pointer takes hold of it."
     (check "Transform Normal restores landscape"
            (and (eq :normal (d:output-transform left)) (= 2560 (d:output-x right))
                 (not (d:arranger-dirty-p app))))
+    (click-output s win app right)
+    (check "An unpinned output follows its Activity"
+           (equal "Window layout   Follow Activity" (text-of app :window-layout)))
+    (dolist (choice '(:bsp :tabbed :floating :activity))
+      (click s win app :window-layout)
+      (check (format nil "Only the selected monitor cycles to ~S" choice)
+             (and (eq choice (d:output-window-layout right))
+                  (eq :activity (d:output-window-layout left))
+                  (eq (not (eq choice :activity)) (d:arranger-dirty-p app)))))
+    (click-output s win app left)
     ;; Front Panel, primary and enable
     (check "The primary monitor already has SET PRIMARY and FRONT PANEL HERE greyed out"
            (and (not (enabled-p app :primary)) (not (enabled-p app :front-panel))))

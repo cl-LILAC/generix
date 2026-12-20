@@ -543,7 +543,7 @@ Returns true when there was something to run."
                  :command "SWITCH-THEME" :argument (theme-name theme) :checked (eq theme active))))
 
 (defun layout-checked-p (mode)
-  (lambda (engine) (and engine (eq mode (generix.tier1:engine-layout-mode engine)))))
+  (lambda (engine) (and engine (eq mode (generix.tier1:engine-focused-layout-mode engine)))))
 
 (defun default-desktop-menu ()
   (flet ((item (id label &rest initargs)
@@ -584,7 +584,7 @@ Returns true when there was something to run."
            :children (list (item :layout-bsp "BSP" :shortcut "Super+B"
                                  :command "SWITCH-LAYOUT-MODE" :argument :bsp
                                  :checked (layout-checked-p :bsp))
-                           (item :layout-tabbed "Tabbed" :shortcut "Super+W"
+                           (item :layout-tabbed "Tabbed" :shortcut "Super+M"
                                  :command "SWITCH-LAYOUT-MODE" :argument :tabbed
                                  :checked (layout-checked-p :tabbed))
                            (item :layout-floating "Floating" :shortcut "Super+Shift+F"

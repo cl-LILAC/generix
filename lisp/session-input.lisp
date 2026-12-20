@@ -116,7 +116,8 @@
   (let* ((eng (session-engine session)) (ids (switcher-ids session))
          (old-act (engine-active-activity eng))
          (old-foc (engine-focused-surface-id eng))
-         (target (and commit (generix.tier1::%find-surface-entry eng (nth (switcher-index session) ids)))))
+         (target (and commit (find (nth (switcher-index session) ids)
+                                   (engine-list-all-active-surfaces eng) :key #'surface-entry-id))))
     (setf (switcher-ids session) nil (engine-overlay-texture eng) +hal-handle-null+
           (getf (engine-ext eng) :switcher) nil)
     (when target
@@ -437,7 +438,11 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
             collect (cons (string-capitalize (symbol-name name)) name))
       (list (cons (if (surface-shaded-p entry) "Unshade" "Shade") :shade)
             (cons (if (surface-entry-floating-p entry) "Tile" "Float") :float)
-            '("Move to Activity  >" . :move) '("Inspect Window" . :inspect) '("Close" . :close))))
+            '("Move to Activity  >" . :move) '("Inspect Window" . :inspect)
+            '("Park in Shadow Realm" . :park)
+            (if (surface-park-on-close-p entry)
+                '("Close without parking" . :close-permanently)
+                '("Close" . :close)))))
 
 (defun draw-window-menu (session entry)
   (let* ((eng (session-engine session)) (items (menu-items session entry))
@@ -451,7 +456,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          (ow (if output (output-entry-width output) (engine-output-width eng)))
          (oh (if output (output-entry-height output) (engine-output-height eng)))
          (rows (min (length items) (max 1 (floor (- oh 8) 26))))
-         (w (min ow 196)) (h (+ 8 (* 26 rows)))
+         (w (min ow 228)) (h (+ 8 (* 26 rows)))
          (x (max left (min (+ px 4) (- (+ left ow) w))))
          (y (max top (min (+ py 24) (- (+ top oh) h))))
          (r (theme-chrome-ramp (active-theme))))
@@ -493,7 +498,9 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                           (activities (invoke-command 'move-window-to-activity entry action))
                           ((eq action :inspect) (%presentation-action s entry 'desktop-window "" :inspect))
                           (t (invoke-command (ecase action (:shade 'toggle-shade-window)
-                                                          (:float 'toggle-floating) (:close 'close-window))
+                                                          (:float 'toggle-floating) (:park 'park-in-shadow-realm)
+                                                          (:close-permanently 'close-window-without-parking)
+                                                          (:close 'close-window))
                                              entry))))))))))
 
 (defun inspect-at-point (session x y)
@@ -520,10 +527,11 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 (defun backdrop-menu-allowed-p (session x y)
   (let ((eng (session-engine session)))
     (and (not (inside-chrome-rect-p (engine-top-bar-texture eng) (engine-top-bar-rect eng) x y))
+         (not (and (session-front-panel session) (fp::extra-strip-at (session-front-panel session) x y)))
          (not (inside-chrome-rect-p (engine-front-panel-texture eng) (engine-front-panel-rect eng) x y))
          (not (inside-chrome-rect-p (engine-subpanel-texture eng) (engine-subpanel-rect eng) x y))
          (not (loop for e in (engine-list-active-surfaces eng)
-                    thereis (generix.tier1::%modal-app-id-p (surface-entry-app-id e)))))))
+                    thereis (generix.tier1::%modal-chooser-p e))))))
 
 (defun route-desktop-menu-input (session kind a b c d)
   (let ((menu (session-desktop-menu session)))
@@ -779,16 +787,27 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
        ;; Initial discovery runs before the session has allocated its chrome.
        (when (session-top-bar-canvas session)
          (%resize-top-bar session a)
+         ;; The first layout pass ran before the new head owned its strip.
+         (engine-reconfigure-surfaces eng)
          (%sync-backdrop session)
          (%sync-front-panel session :force t)
          (when (generix.overview:overview-visible-p (session-overview session))
            (%sync-overview session :force t))
          (%mark-all-native-dirty session)))
+      (:surface-parked
+       (let ((entry (generix.tier1::%find-surface-entry eng a)))
+         (when entry (finish-parking session entry))))
       (:surface-request
        ;; a=sid, b=req-kind, c=flags, d=edges
-       (let ((surf (find a (engine-list-all-active-surfaces eng) :key #'surface-entry-id)))
+       (let ((surf (generix.tier1::%find-surface-entry eng a)))
          (when surf
            (cond
+             ((surface-parked-p surf)
+              ;; Decline activation, move and resize. xdg-shell still requires
+              ;; a configure response for fullscreen and maximize requests.
+              (when (or (= b +hal-req-fullscreen+) (= b +hal-req-maximize+))
+                (generix.tier1::configure-entry eng surf (surface-entry-width surf)
+                                                (surface-entry-height surf) 0)))
              ((= b +hal-req-fullscreen+)
               (engine-set-fullscreen eng a (/= c 0))
               (%mark-all-native-dirty session))
@@ -954,7 +973,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
            ((and (= d 1) (= c 272) super-p)
             (let ((surf (unless (%overlay-at-point session a b) (engine-surface-at-point eng a b))))
               (when surf
-                (if (and (eq :bsp (engine-layout-mode eng)) (not (surface-entry-floating-p surf))
+                (if (and (eq :bsp (engine-output-layout-mode eng (surface-entry-output-id surf)))
+                         (not (surface-entry-floating-p surf))
                          (not (fullscreen-at-point eng a b)))
                     (progn
                       (setf (drag-button session) c (%session-drag-mode session) :bsp-swap
@@ -998,7 +1018,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                  (when (and fp (or (member box *top-bar-hit-boxes*) (member box *tab-bar-hit-boxes*)))
                    (front-panel-close-drawers fp))
                  (unless (and fp (member box *top-bar-hit-boxes*)
-                              (let ((r (engine-top-bar-rect eng)))
+                              (let* ((fp::*extra-strip* (fp::extra-strip-at fp a b))
+                                     (r (fp::strip-rect eng)))
                                 (generix.bar-widgets:top-bar-widgets-handle-click
                                  fp (- a (aref r 0)) (- b (aref r 1)) c)))
                    (when (functionp (presentation-box-action-fn box))

@@ -294,6 +294,12 @@ without overriding native apps on an empty :ALL query."
               (if specific-p 35 10)
               (if specific-p 18 5)))))))
 
+(defun parked-window-candidate-p (item)
+  (and item (eq :win (palette-item-kind item))
+       (let ((entry (palette-item-object item)))
+         (and (typep entry 'surface-entry) (surface-parked-p entry)
+              (eql (candidate-window-sid item) (surface-entry-id entry))))))
+
 (defun %rank-candidates (items term &key kinds bonus limit strict-detail reverse-ties context-ptype category)
   "Return the ITEMS that match TERM, the best first.
 KINDS, when given, admits only those kinds. A PATH executable is matched on the
@@ -313,7 +319,12 @@ commands matching an active hovered/focused presentation object."
         (when (or (null kinds) (member kind kinds))
           (let* ((needle (if (eq kind :bin) program term))
                  (detail (palette-item-detail item))
-                 (s1 (%fuzzy-score needle (palette-item-label item)))
+                 ;; Prefer the live parked client to its .desktop launcher, even
+                 ;; when the title only names a document.
+                 (s1 (if (and (plusp (length needle)) (parked-window-candidate-p item)
+                              (string-equal needle (surface-entry-app-id (palette-item-object item))))
+                         1100
+                         (%fuzzy-score needle (palette-item-label item))))
                  (s2 (cond ((eq kind :bin) nil)
                            ((not strict-detail) (%fuzzy-score needle detail))
                            ((zerop (length needle)) 100)
@@ -466,17 +477,25 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
 
 ;;; Candidate sources. Each returns new items in the order they are listed.
 
-(defun %command-items ()
-  (loop for cd in (list-commands)
-        collect (let ((cname (command-name cd)))
-                  (make-palette-item
-                   :kind :cmd
-                   :label (string-downcase (symbol-name cname))
-                   :detail (format nil "~@[ (~A)~] ~A"
-                                   (command-keybinding-hint cd)
-                                   (command-documentation cd))
-                   :object cd
-                   :action-fn (lambda () (invoke-command cname nil))))))
+(defun %command-items (&optional engine)
+  ;; The chooser itself holds focus until dismissal. Snapshot a handle so
+  ;; parking or closing cannot accidentally target the first remaining tile.
+  (let ((sid (and engine (engine-focused-surface-id engine))))
+    (loop for cd in (list-commands)
+          collect (let ((cname (command-name cd)))
+                    (make-palette-item
+                     :kind :cmd
+                     :label (string-downcase (symbol-name cname))
+                     :detail (format nil "~@[ (~A)~] ~A"
+                                     (command-keybinding-hint cd)
+                                     (command-documentation cd))
+                     :object cd
+                     :action-fn (if (and sid (member cname '(park-in-shadow-realm close-window
+                                                              close-window-without-parking)))
+                                    (lambda ()
+                                      (let ((entry (generix.tier1::%find-surface-entry engine sid)))
+                                        (when entry (invoke-command cname entry))))
+                                    (lambda () (invoke-command cname nil))))))))
 
 (defun %menu-command-items ()
   "Commands that the Run Launcher lists under the names of a desktop menu."
@@ -537,23 +556,25 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
   (let ((id (and (window-candidate-p item) (candidate-window-sid item))))
     (when id (generix.tier1::%find-surface-entry engine id))))
 
-(defun activate-window-item (item &optional bring-to)
+(defun activate-window-item (item &optional bring-to output-id)
   ;; Resolve the saved ID after dismissal. Only a live target may run a
   ;; row-specific action, such as selecting a particular editor buffer.
-  (when (generix.session:reveal-window (candidate-window-sid item) :bring-to bring-to)
+  (when (generix.session:reveal-window (candidate-window-sid item) :bring-to bring-to :output-id output-id)
     (when (palette-item-action-fn item) (funcall (palette-item-action-fn item)))
     item))
 
 (defun %window-items (engine &optional (excluded-app-ids '("command-palette")))
-  "Active windows across all Activities."
-  (loop for surf in (engine-list-all-active-surfaces engine)
+  "Live windows across all Activities and the Shadow Realm."
+  (loop for surf in (engine-list-all-active-surfaces engine :include-parked t)
         unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
           collect (make-palette-item
                    :kind :win :object surf :label (surface-entry-title surf)
-                   :detail (format nil "[~S] ~A~A"
-                                   (surface-entry-activity surf)
-                                   (surface-entry-kind surf)
-                                   (if (surface-entry-floating-p surf) " FLOAT" "")))))
+                   :detail (if (surface-parked-p surf)
+                               (format nil "Shadow Realm  ~A" (surface-entry-app-id surf))
+                               (format nil "[~S] ~A~A"
+                                       (surface-entry-activity surf)
+                                       (surface-entry-kind surf)
+                                       (if (surface-entry-floating-p surf) " FLOAT" ""))))))
 
 (defun %buffer-items (editor-app &optional plain window)
   "Open editor buffers. With PLAIN the label is the bare name and the detail says
@@ -685,7 +706,7 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
   "Populate live candidates across commands, apps, windows, buffers, files, and registries."
   (multiple-value-bind (disp xdisp) (%engine-displays engine)
     (setf (%palette-all-items app)
-          (append (%command-items)
+          (append (%command-items engine)
                   (loop for ad in (list-applications)
                         unless (eq (application-name ad) 'command-palette)
                           collect (native-launch-item ad engine :command-palette-p t))
@@ -904,8 +925,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (execute-candidate app (generix.ui::root-window (ui-app-root app)) (chooser-engine app) nil)))
 
 (defun refresh-candidate-rows (app)
-  (let ((results (chooser-results app)))
-    (setf (ui-label-text (chooser-count-label app)) (format nil "~D matches" (length results))
+  (let* ((results (chooser-results app)) (count (length results)))
+    (setf (ui-label-text (chooser-count-label app)) (format nil "~D ~A" count (if (= count 1) "match" "matches"))
           (ui-scroll-y (chooser-view app)) 0)
     (ui-rebuild-children
      (chooser-rows app)
@@ -1427,6 +1448,8 @@ presentation Target Lighting."))
 (defmethod chooser-hint ((app meta-run-app))
   (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
     (cond
+      ((parked-window-candidate-p sel)
+       "Enter  Recall here   Esc  Leave parked")
       ((litho-theme-p (active-theme))
        (%meta-run-litho-hint-text app))
       ((vault-candidate-p sel)
@@ -1726,7 +1749,7 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
                                       (let ((peer (surface-entry-peer entry)))
                                         (and (native-window-live-p peer) (eq editor-app (native-window-app peer)))))
                                     (engine-list-all-active-surfaces engine))))
-                    (%command-items)
+                    (%command-items engine)
                     desktop
                     (%firefox-items)
                     (%nyxt-items)
@@ -1746,8 +1769,15 @@ Nyxt candidates come from the bridge's cache alone; see %NYXT-ITEMS."
   (and (native-window-live-p win) (typep (native-window-app win) 'meta-run-app)))
 
 (defmethod app-window-closing :before ((app meta-run-app) win)
-  (declare (ignore win))
-  (meta-run-clear-target-lighting app (chooser-engine app)))
+  (let* ((engine (chooser-engine app)) (entry (window-entry win))
+         (sid (getf (surface-entry-ext entry) :meta-run-return-focus)))
+    (meta-run-clear-target-lighting app engine)
+    ;; Restore the original seat before unregistering the dialog. Otherwise
+    ;; Escape can leave the keyboard on the first tile on a different monitor.
+    (when (and engine sid (= (surface-entry-id entry) (engine-focused-surface-id engine)))
+      (let ((old (generix.tier1::%find-surface-entry engine sid)))
+        (when (and old (eq (surface-entry-activity old) (engine-active-activity engine)))
+          (setf (engine-focused-surface-id engine) sid))))))
 
 (defmethod app-render :before ((app meta-run-app) pane)
   (let ((win (pane-ctx-window pane))
@@ -1823,12 +1853,14 @@ nothing to run and the dialog stays open."
            (web-raw (and (not chosen) web-omnibox-p term)))
       (when (or chosen raw web-raw)
         ;; Capture the receiving Activity before dismissal restores focus.
-        (let ((here (engine-active-activity eng)))
+        (let ((here (engine-active-activity eng))
+              (output-id (and window-p (native-window-live-p win)
+                              (surface-entry-output-id (window-entry win)))))
           (dismiss-meta-run win eng)
           (when window-p
             (%firefox-reset-meta-run-target)
             (return-from meta-run-execute-selected
-              (activate-window-item item (and force-raw-p here)))))
+              (activate-window-item item (and force-raw-p here) output-id))))
         (cond (chosen
                (let ((fn (cond
                            ((and ctrl-p (functionp (palette-item-ctrl-action-fn chosen)))
@@ -1921,8 +1953,10 @@ session."
         (win (edit-query (native-window-app win) query))
         (t
          ;; Capture hovered presentation object or focused window BEFORE launching Meta-Run.
-         (let ((ctx-obj (%resolve-meta-run-context-object eng)))
+         (let ((ctx-obj (%resolve-meta-run-context-object eng))
+               (previous (engine-focused-surface-id eng)))
            (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
+                 (getf (surface-entry-ext (window-entry win)) :meta-run-return-focus) previous
                  *meta-run-window* win)
            (push win (generix.session:session-native-windows session))
            (let* ((entry (window-entry win))

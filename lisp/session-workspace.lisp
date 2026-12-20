@@ -133,7 +133,7 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
     (let* ((*active-session* session) (*window-mapped-hook* nil)
            (engine (session-engine session))
            (existing (workspace-native-windows engine))
-           (others (- (length (engine-list-all-active-surfaces engine)) (length existing)))
+           (others (- (length (engine-list-all-active-surfaces engine :include-parked t)) (length existing)))
            (reusable (loop for record in windows
                            for spec = (assoc (first record) *workspace-applications*)
                            for win = (find spec existing :key #'window-application-spec)

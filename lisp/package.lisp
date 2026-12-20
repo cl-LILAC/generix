@@ -95,6 +95,7 @@
    ;; Shared canonical desktop command symbols (usable across apps & session)
    #:focus-window
    #:close-window
+   #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
    #:eval-listener
    #:switch-layout-mode
@@ -323,6 +324,8 @@
    #:surface-client-decorated-p #:surface-shaded-p #:surface-visible-height #:bsp-layout
    #:engine-set-bsp-ratio #:surface-entry-output-id #:engine-focused-output-id
    #:engine-panel-output-id #:engine-find-output #:engine-panel-output #:engine-move-to-output
+   #:engine-output-layout-override #:engine-output-layout-mode #:engine-focused-layout-mode
+   #:engine-set-output-layout-mode #:engine-surface-presented-p
    #:engine-output-ready-p #:fullscreen-at-point #:activity-descriptor #:activity-name
    #:activity-layout #:engine-find-activity #:engine-create-activity #:engine-rename-activity
    #:engine-delete-activity #:*window-mapped-hook* #:engine-bsp-move-window
@@ -381,6 +384,8 @@
    #:engine-surface-at
    #:engine-list-active-surfaces
    #:engine-list-all-active-surfaces
+   #:surface-parked-p #:surface-park-on-close-p
+   #:engine-park-window #:engine-unpark-window
    #:engine-surface-at-point
    #:engine-register-native-window
    #:engine-unregister-window
@@ -1293,6 +1298,7 @@
            #:review-world-definition #:record-world-definition #:open-world-journal))
 
 (defpackage #:generix.session
+  (:local-nicknames (#:fp #:generix.front-panel))
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
         #:generix.tier1 #:generix.worker #:generix.canvas #:generix.theme
         #:generix.overlay #:generix.windows #:generix.apps
@@ -1356,6 +1362,7 @@
    #:run-standalone-session
    #:focus-window
    #:close-window
+   #:park-in-shadow-realm #:close-window-without-parking
    #:inspect-anything
    #:eval-listener
    #:switch-layout-mode

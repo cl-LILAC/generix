@@ -411,6 +411,9 @@ leaving unrelated windows across all Activities untouched."
     (let* ((eng (session-engine *active-session*))
            (old-foc (engine-focused-surface-id eng))
            (new-foc (surface-entry-id win)))
+      (when (surface-parked-p win)
+        (engine-unpark-window eng new-foc)
+        (%mark-all-native-dirty *active-session*))
       (setf (engine-focused-surface-id eng) new-foc)
       (when (surface-entry-floating-p win)
         (engine-raise-window eng new-foc))
@@ -570,9 +573,39 @@ unless the Super-Workbench is being stowed while keeping its model alive."
 
 (setf generix.windows::*on-native-window-destroyed* '%on-native-window-destroyed)
 
+(defun finish-parking (session entry)
+  (when (or (eq entry (%session-pending-drag-surf session))
+            (= (surface-entry-id entry) (%session-drag-surface-id session)))
+    (%end-window-drag session))
+  (when (and (hover-window session) (eq (surface-entry-peer entry) (hover-window session)))
+    (%change-hover-window session nil))
+  (when (eq entry (%session-shade-anim-entry session))
+    (setf (%session-shade-anim-entry session) nil))
+  (%sync-focus-to-backend session)
+  (%mark-all-native-dirty session)
+  entry)
+
+(define-command park-in-shadow-realm ((win desktop-window))
+    (:keybinding "Super+Shift+P")
+  "Hide this window on every monitor and keep it running. Bring it back with Meta-Run."
+  (when *active-session*
+    (let* ((engine (session-engine *active-session*))
+           (entry (or win (focused-entry engine))))
+      (when (and (typep entry 'surface-entry)
+                 (engine-park-window engine (surface-entry-id entry)))
+        (finish-parking *active-session* entry)))))
+
 (define-command close-window ((win desktop-window))
     (:keybinding "Super-q")
-  "Request WIN (or the currently focused window if NIL) to close cleanly."
+  "Close the window, or return a background app to the Shadow Realm."
+  (when *active-session*
+    (let ((entry (or win (focused-entry (session-engine *active-session*)))))
+      (if (and (typep entry 'surface-entry) (surface-park-on-close-p entry))
+          (park-in-shadow-realm entry)
+          (close-window-without-parking win)))))
+
+(define-command close-window-without-parking ((win desktop-window)) ()
+  "Ask this window to close cleanly, bypassing its Shadow Realm preference."
   (when *active-session*
     (let* ((eng (session-engine *active-session*))
            (target (if (typep win 'surface-entry)
@@ -605,32 +638,41 @@ unless the Super-Workbench is being stowed while keeping its model alive."
     (%session-inspect *active-session* obj))
   obj)
 
+(defun switch-output-layout (session oid mode)
+  "Cycle or set an explicitly pinned output, or the shared Activity layout it follows."
+  (let* ((eng (session-engine session))
+         (hud (session-hud session))
+         (output (and (engine-output-layout-override eng oid) (engine-find-output eng oid)))
+         (cur (engine-output-layout-mode eng oid))
+         (activity (engine-find-activity eng (engine-active-activity eng)))
+         (toggle (case mode ((:toggle-monocle :toggle-tabbed) :tabbed)
+                            (:toggle-floating-layout :floating)))
+         (previous (if output (getf (output-entry-ext output) :previous-layout :bsp)
+                       (generix.tier1::activity-previous-layout activity)))
+         (next (cond (toggle (if (eq cur toggle) (normalize-layout-mode previous) toggle))
+                     ((member mode '(nil :cycle))
+                      (ecase cur (:bsp :tabbed) (:tabbed :floating) (:floating :bsp)))
+                     (t (normalize-layout-mode mode)))))
+    (when (and toggle (not (eq cur toggle)))
+      (if output (setf (getf (output-entry-ext output) :previous-layout) cur)
+          (setf (generix.tier1::activity-previous-layout activity) cur)))
+    (if output (engine-set-output-layout-mode eng oid next)
+        (engine-set-layout-mode eng next))
+    (when hud
+      (setf (hud-last-action hud) (format nil "> (SWITCH-LAYOUT-MODE ~S)" next)
+            (hud-dirty-p hud) t))
+    (%mark-all-native-dirty session)
+    next))
+
 (define-command switch-layout-mode ((mode presentation-object))
     (:keybinding "Super-Tab")
-  "Select a layout or cycle BSP, tabbed and floating."
+  "Select or cycle the focused display's layout. Unpinned displays share the Activity layout."
   (when *active-session*
-    (let* ((eng (session-engine *active-session*))
-           (hud (session-hud *active-session*))
-           (cur (normalize-layout-mode (engine-layout-mode eng)))
-           (activity (engine-find-activity eng (engine-active-activity eng)))
-           (toggle (case mode ((:toggle-monocle :toggle-tabbed) :tabbed)
-                              (:toggle-floating-layout :floating)))
-           (next (cond (toggle
-                        (if (eq cur toggle)
-                            (normalize-layout-mode (generix.tier1::activity-previous-layout activity))
-                            (progn (setf (generix.tier1::activity-previous-layout activity) cur) toggle)))
-                       ((member mode '(nil :cycle))
-                        (ecase cur (:bsp :tabbed) (:tabbed :floating) (:floating :bsp)))
-                       (t (normalize-layout-mode mode)))))
-      (engine-set-layout-mode eng next)
-      (when hud
-        (setf (hud-last-action hud) (format nil "> (SWITCH-LAYOUT-MODE ~S)" next)
-              (hud-dirty-p hud) t))
-      (%mark-all-native-dirty *active-session*)
-      next)))
+    (switch-output-layout *active-session*
+                          (generix.tier1::new-window-output-id (session-engine *active-session*)) mode)))
 
 (define-command cycle-layout-mode ((object presentation-object)) ()
-  "Cycle BSP, tabbed and floating layouts in the current Activity."
+  "Cycle BSP, tabbed and floating on the focused display."
   (declare (ignore object)) (switch-layout-mode :cycle))
 
 (defun %trigger-bsp-swap-flash (session &optional entry)
@@ -996,7 +1038,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
 (defun move-focused-tile (direction snap-region)
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
-      (if (eq (engine-layout-mode eng) :bsp)
+      (if (eq (engine-focused-layout-mode eng) :bsp)
           (let ((res (engine-bsp-move-window eng direction)))
             (when res (%trigger-bsp-swap-flash *active-session*))
             res)
@@ -1098,9 +1140,10 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
   (when *active-session*
     (session-eval-listener-input *active-session*)))
 
-(defun reveal-window (target &key bring-to)
+(defun reveal-window (target &key bring-to output-id)
   "Follow a live native window or a saved surface ID in the active session.
-With BRING-TO, move it to that Activity first. Return TARGET on success,
+With BRING-TO, move it to that Activity first. Parked windows come to the
+current Activity and OUTPUT-ID (defaulting to the focused output). Return TARGET on success,
 or NIL for a stale reference or lost focus. A switch may already have run.
 Successful focus alone says nothing about shading or occlusion."
   (let* ((session *active-session*)
@@ -1119,6 +1162,10 @@ Successful focus alone says nothing about shading or occlusion."
                            (member target (session-native-windows session))))))
            (here-p () (eq (engine-active-activity engine) (surface-entry-activity entry))))
       (when (and entry (same-window-p))
+        (when (surface-parked-p entry)
+          (engine-unpark-window engine id :activity (or bring-to (engine-active-activity engine))
+                                          :output-id output-id)
+          (%mark-all-native-dirty session))
         (when (and bring-to (not (eq bring-to (surface-entry-activity entry))))
           (engine-move-surface-to-activity engine id bring-to)
           (%mark-all-native-dirty session))
@@ -1633,6 +1680,8 @@ presentation pills into scrollback."
     (#x44 #x6C   lock-session nil)
     (#x44 #x4C   lock-session nil)
     (#x40 #x71   close-window nil)
+    (#x41 #x70   park-in-shadow-realm nil)
+    (#x41 #x50   park-in-shadow-realm nil)
     (#x00 #x1008FF13 volume-up nil)
     (#x00 #x1008FF11 volume-down nil)
     (#x00 #x1008FF12 volume-mute nil)
@@ -1753,7 +1802,7 @@ presentation pills into scrollback."
         (%disarm-key-repeat *active-session*)
         (let* ((was-shaded (surface-shaded-p entry))
                (bsp-tiled-p (and (not (surface-entry-floating-p entry))
-                                 (eq (normalize-layout-mode (engine-layout-mode eng)) :bsp)))
+                                 (eq (engine-output-layout-mode eng (surface-entry-output-id entry)) :bsp)))
                (title-h (let ((generix.theme:*force-draw-window-titlebar* t))
                           (nth-value 1 (frame-content-geometry (active-theme) (surface-entry-width entry)
                                                                (surface-entry-height entry)))))
@@ -1919,6 +1968,10 @@ presentation pills into scrollback."
     (engine-mark-dirty (session-engine session))))
 
 (define-session-setting-handler :chrome-mode (session new-val)
+  (declare (ignore new-val))
+  (%sync-chrome-mode session))
+
+(define-session-setting-handler :top-bar-outputs (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
 
@@ -2391,6 +2444,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (when (eq session *active-session*) (setf *inspection-mode-p* nil))
     (cancel-ui-capture session)
     (free-desktop-menu-canvas session)
+    (when (session-front-panel session) (%resize-extra-strips session nil))
     (detach-session-bars session)
     (setf (session-running-p session) nil)
     ;; Wake any REPL thread blocked on the main-loop eval mailbox
@@ -2470,7 +2524,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
       (destroy-rgba-canvas (%session-screenshot-overlay-canvas session)))
     (%release-lock-screen-resources session)
     (when (session-engine session)
-      (dolist (s (engine-list-all-active-surfaces (session-engine session)))
+      (dolist (s (engine-list-all-active-surfaces (session-engine session) :include-parked t))
         (when (surface-entry-chrome-canvas s)
           (ignore-errors (destroy-rgba-canvas (surface-entry-chrome-canvas s)))
           (setf (surface-entry-chrome-canvas s) nil))))

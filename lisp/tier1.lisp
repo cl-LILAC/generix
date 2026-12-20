@@ -41,7 +41,7 @@
   (chrome-w 0 :type fixnum)
   (chrome-h 0 :type fixnum)
   (chrome-dirty-p t :type boolean)
-  (activity :dev :type symbol)           ;; Genera Activity / Workspace tag
+  (activity :dev :type symbol)           ;; An Activity keyword, or NIL while parked
   (peer nil)                             ;; Optional Tier 2 CLOS desktop-window-base
   (x 0 :type fixnum)
   (y 0 :type fixnum)
@@ -398,10 +398,26 @@ Exact identity when SCALE-FP <= 65536 (1.0x)."
   (or (engine-find-output engine (engine-panel-output-id engine))
       (engine-find-output engine (engine-output-id engine))))
 
+(defun engine-output-layout-override (engine oid)
+  "Return the explicit layout of output OID, or NIL when it follows the Activity.
+The HAL handle includes a generation. Only the display profile persists a choice."
+  (cdr (assoc oid (getf (engine-ext engine) :output-layouts))))
+
+(defun engine-output-layout-mode (engine oid &optional (fallback (engine-layout-mode engine)))
+  "Return OID's effective layout. FALLBACK is the relevant Activity's layout."
+  (or (engine-output-layout-override engine oid) (normalize-layout-mode fallback)))
+
+(defun output-top-rect (engine output)
+  "The status strip's logical rectangle on OUTPUT, or NIL when hidden."
+  (when (plusp (engine-top-bar-texture engine))
+    (if (eq output (engine-panel-output engine))
+        (engine-top-bar-rect engine)
+        (and output (third (assoc (output-entry-id output) (getf (engine-ext engine) :extra-top-quads)))))))
+
 (defun output-work-area (engine output)
   (let* ((primary (or (null output) (= (output-entry-id output) (engine-output-id engine))))
-         (top (if (and (eq output (engine-panel-output engine)) (/= (engine-top-bar-texture engine) +hal-handle-null+))
-                  (truncate (aref (engine-top-bar-rect engine) 3)) 0))
+         (top-rect (output-top-rect engine output))
+         (top (if top-rect (truncate (aref top-rect 3)) 0))
          (panel (if (and (not (getf (engine-ext engine) :front-panel-auto-hide))
                          (eq output (engine-panel-output engine))
                          (/= (engine-front-panel-texture engine) +hal-handle-null+))
@@ -559,7 +575,11 @@ Returns T if at least one quad was emitted."
     (when (/= top-tex +hal-handle-null+)
       (let ((r (engine-top-bar-rect engine)))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops top-tex
-                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))
+      (loop for (nil tex rect) in (getf (engine-ext engine) :extra-top-quads) do
+        (let ((r (the (simple-array single-float (4)) rect)))
+          (frame-buffer-emit-textured-quad fbuf-sap off-ops tex
+                                           (aref r 0) (aref r 1) (aref r 2) (aref r 3))))))
   ;; 2px per-Activity Jewel Hybrid accent strip across the top of each non-fullscreen output (0 B GC).
   (when (and (engine-chrome-jewel-p engine) (/= (engine-jewel-accent-rgba engine) 0))
     (let ((fs-id (engine-fullscreen-surface-id engine))
@@ -605,7 +625,36 @@ Returns T if at least one quad was emitted."
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
   (%emit-overlay engine fbuf-sap off-ops))
 
-(defun %emit-floating-windows (engine fbuf-sap off-ops)
+(defun %modal-chooser-p (entry)
+  (and (eq :native (surface-entry-kind entry))
+       (let ((app-id (surface-entry-app-id entry)))
+         (or (string= app-id "command-palette")
+             (string= app-id "run-launcher")
+             (string= app-id "meta-run")))))
+
+(defun %chooser-over-fullscreen (engine fullscreen focus)
+  ;; A native chooser owns the input grab until dismissal. Keep it above the
+  ;; fullscreen client without making Escape change the client's window state.
+  (and focus (not (eq focus fullscreen)) (%entry-floating-visible-p engine focus)
+       (= (surface-entry-output-id focus) (surface-entry-output-id fullscreen))
+       (%modal-chooser-p focus) focus))
+
+(defun %emit-one-floating-window (engine sap off entry)
+  (declare (type tier1-engine engine) (type surface-entry entry)
+           (type sb-sys:system-area-pointer sap) (type (unsigned-byte 32) off)
+           (optimize (speed 3) (safety 1)))
+  (let* ((offs *floating-shadow-offsets*) (cols *floating-shadow-colors*)
+         (focused (= (surface-entry-id entry) (engine-focused-surface-id engine)))
+         (x (float (surface-entry-x entry) 1f0)) (y (float (surface-render-y entry) 1f0))
+         (w (float (surface-entry-width entry) 1f0)) (h (float (surface-render-height entry) 1f0)))
+    (declare (type (simple-array single-float (4)) offs)
+             (type (simple-array (unsigned-byte 32) (2)) cols)
+             (type single-float x y w h))
+    (frame-buffer-emit-rect sap off (+ x (aref offs (if focused 0 2))) (+ y (aref offs (if focused 1 3))) w h
+                            :fill-rgba (aref cols (if focused 0 1)) :border-rgba 0 :border-w 0f0)
+    (%emit-one-window engine sap off entry x y w h)))
+
+(defun %emit-floating-windows (engine fbuf-sap off-ops &optional defer)
   "Emit visible floating windows in ascending Z-order (shadow + chrome + surface/quad)
 using only per-frame arena scratch (0 GC bytes). Foreign and native windows interleave
 cleanly in true painter's order."
@@ -643,35 +692,11 @@ cleanly in true painter's order."
               (decf b))
             (setf (aref indices (1+ b)) idx-key
                   (aref zvals (1+ b)) z-key)))
-        ;; Emit each floating window with drop shadow + chrome + content in painter's order
-        (let ((sync-fn *floating-shadow-params-fn*)
-              (offs *floating-shadow-offsets*)
-              (cols *floating-shadow-colors*)
-              (foc-id (engine-focused-surface-id engine)))
-          (declare (type (simple-array single-float (4)) offs)
-                   (type (simple-array (unsigned-byte 32) (2)) cols)
-                   (type (unsigned-byte 64) foc-id))
-          (when sync-fn
-            (funcall (the function sync-fn) offs cols))
-          (dotimes (m float-n)
-            (let* ((entry (the surface-entry (svref surfaces (aref indices m))))
-                   (foc-p (= (surface-entry-id entry) foc-id))
-                   (x (float (surface-entry-x entry) 1.0f0))
-                   (y (float (surface-render-y entry) 1.0f0))
-                   (w (float (surface-entry-width entry) 1.0f0))
-                   (h (float (surface-render-height entry) 1.0f0))
-                   (ox (aref offs (if foc-p 0 2)))
-                   (oy (aref offs (if foc-p 1 3)))
-                   (shadow-rgba (aref cols (if foc-p 0 1))))
-              (declare (type single-float x y w h ox oy)
-                       (type (unsigned-byte 32) shadow-rgba))
-              ;; Drop shadow right beneath this floating window (0 B GC)
-              (frame-buffer-emit-rect fbuf-sap off-ops
-                                      (+ x ox) (+ y oy) w h
-                                      :fill-rgba shadow-rgba
-                                      :border-rgba 0
-                                      :border-w 0.0f0)
-              (%emit-one-window engine fbuf-sap off-ops entry x y w h))))))))
+        ;; EMIT-DESKTOP-LAYOUT sampled the shadow parameters before drawing.
+        (dotimes (m float-n)
+          (let ((entry (the surface-entry (svref surfaces (aref indices m)))))
+            (unless (eq entry defer)
+              (%emit-one-floating-window engine fbuf-sap off-ops entry))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zero-Cons Arena Layouts (Tile Foreign + Native Windows, Float Above in Z-Order!)
@@ -702,16 +727,25 @@ cleanly in true painter's order."
       (surface-entry-id focus)
       (and output (getf (output-entry-ext output) :selected))))
 
+(defun engine-surface-presented-p (engine entry)
+  "True for a resident of the active Activity shown by its output's layout.
+Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
+  (and (%entry-visible-p engine entry)
+       (or (surface-entry-floating-p entry)
+           (not (eq :tabbed (engine-output-layout-mode engine (surface-entry-output-id entry))))
+           (let ((output (engine-find-output engine (surface-entry-output-id entry)))
+                 (focus (%find-surface-entry engine (engine-focused-surface-id engine))))
+             (eql (surface-entry-id entry) (selected-tile-id engine output focus))))))
+
 (defun emit-desktop-layout (engine sap)
   "Paint the same output-local geometries used for configure and pointer routing."
   (let ((sync-fn *floating-shadow-params-fn*))
     (when sync-fn
       (funcall (the function sync-fn) *floating-shadow-offsets* *floating-shadow-colors*)))
   (let* ((off (engine-fbuf-off-ops engine)) (n (engine-surface-count engine))
-         (stacked (member (engine-layout-mode engine) '(:monocle :tabbed)))
-         (focus (and stacked (%find-surface-entry engine (engine-focused-surface-id engine))))
+         (focus (%find-surface-entry engine (engine-focused-surface-id engine)))
          (chosen (make-array +max-managed-outputs+ :element-type 'fixnum :initial-element -1))
-         (fs nil))
+         (fs nil) (chooser nil))
     (when (engine-locked-p engine)
       (frame-buffer-emit-clear sap off #x0E1218FF)
       (let ((fallback (engine-lock-texture engine))
@@ -741,7 +775,8 @@ cleanly in true painter's order."
       (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
         (when (%entry-visible-p engine e)
           (when (= (surface-entry-id e) (engine-fullscreen-surface-id engine)) (setf fs e))
-          (when (and stacked (not (surface-entry-floating-p e)))
+          (when (and (not (surface-entry-floating-p e))
+                     (eq :tabbed (engine-output-layout-mode engine (surface-entry-output-id e))))
             (let ((slot (or (position (surface-entry-output-id e) (engine-outputs engine)
                                       :key #'output-entry-id :end (engine-output-count engine)) 0)))
               (when (or (minusp (aref chosen slot))
@@ -757,7 +792,9 @@ cleanly in true painter's order."
                (type (unsigned-byte 64) foc-id fs-id))
       (dotimes (i n)
         (let ((e (the surface-entry (svref (engine-surfaces engine) i))))
-          (when (and (%entry-tiled-visible-p engine e) (or (not stacked) (position i chosen)))
+          (when (and (%entry-tiled-visible-p engine e)
+                     (or (not (eq :tabbed (engine-output-layout-mode engine (surface-entry-output-id e))))
+                         (position i chosen)))
             (let ((x (float (surface-entry-x e) 1f0))
                   (y (float (surface-entry-y e) 1f0))
                   (w (float (surface-entry-width e) 1f0))
@@ -777,13 +814,14 @@ cleanly in true painter's order."
                                           :border-rgba 0
                                           :border-w 0.0f0)))
               (%emit-one-window engine sap off e x y w h))))))
-    (when (and (eq (engine-layout-mode engine) :tabbed) (eq engine *tab-bar-owner*) (plusp *tab-bar-texture*))
+    (when (and (eq engine *tab-bar-owner*) (plusp *tab-bar-texture*)
+               (eq (engine-output-layout-mode engine (engine-output-id engine)) :tabbed))
       (let ((r *tab-bar-rect*))
         (frame-buffer-emit-textured-quad sap off *tab-bar-texture* (aref r 0) (aref r 1) (aref r 2) (aref r 3))))
-    (when (eq (engine-layout-mode engine) :tabbed)
-      (loop for (texture x y w h) in (getf (engine-ext engine) :tab-quads) do
-        (frame-buffer-emit-textured-quad sap off texture x y w h)))
-    (%emit-floating-windows engine sap off)
+    (loop for (texture x y w h) in (getf (engine-ext engine) :tab-quads) do
+      (frame-buffer-emit-textured-quad sap off texture x y w h))
+    (when fs (setf chooser (%chooser-over-fullscreen engine fs focus)))
+    (%emit-floating-windows engine sap off chooser)
     (%emit-bars engine sap off)
     (when fs
       (let ((x (float (surface-entry-x fs) 1f0)) (y (float (surface-entry-y fs) 1f0))
@@ -792,6 +830,7 @@ cleanly in true painter's order."
         (if (eq (surface-entry-kind fs) :foreign)
             (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
             (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
+        (when chooser (%emit-one-floating-window engine sap off chooser))
         (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
     (when (plusp *target-light-count*)
       (%emit-target-lights sap off))
@@ -846,15 +885,30 @@ cleanly in true painter's order."
         for o = (svref (engine-outputs engine) i)
         when (output-entry-active-p o) collect o))
 
+(defun surface-parked-p (entry)
+  "True for a mapped window in the Shadow Realm. It belongs to no Activity or output."
+  (and (surface-entry-active-p entry) (null (surface-entry-activity entry))))
+
+(defun surface-park-on-close-p (entry)
+  "Match a foreign toplevel's exact app ID, never a document title or transient dialog."
+  (let ((id (surface-entry-app-id entry)))
+    (and (eq :foreign (surface-entry-kind entry))
+         (not (getf (surface-entry-ext entry) :transient))
+         (plusp (length id))
+         (loop for item in (uiop:split-string (setting-value :shadow-realm-apps) :separator '(#\,))
+               thereis (string-equal id (string-trim '(#\Space #\Tab) item))))))
+
 (defun translate-output-windows (engine old-id new-id dx dy)
   ;; Floating and unmaximize coordinates are global, including on inactive activities.
   (loop for i below (engine-surface-count engine) for e = (svref (engine-surfaces engine) i)
-        when (and (surface-entry-active-p e) (= old-id (surface-entry-output-id e))) do
+        when (and (surface-entry-active-p e) (surface-entry-activity e)
+                  (= old-id (surface-entry-output-id e))) do
           (setf (surface-entry-output-id e) new-id)
           (when (plusp (surface-entry-float-width e))
             (incf (surface-entry-float-x e) dx) (incf (surface-entry-float-y e) dy))
           (let ((saved (getf (surface-entry-ext e) :before-maximize)))
-            (when saved (incf (second saved) dx) (incf (third saved) dy)))))
+            (when saved (incf (second saved) dx) (incf (third saved) dy)))
+          (unless (= old-id new-id) (sync-resident-layout engine e))))
 
 (defun %upsert-output (engine oid ox oy ow oh scale-fp)
   (incf (engine-output-generation engine))
@@ -931,11 +985,11 @@ cleanly in true painter's order."
 (defun engine-surface-at (engine index)
   (svref (engine-surfaces engine) index))
 
-(defun engine-list-all-active-surfaces (engine)
-  "Return all active windows across all Activities."
+(defun engine-list-all-active-surfaces (engine &key include-parked)
+  "Return residents of all Activities. INCLUDE-PARKED also lists live windows in the Shadow Realm."
   (loop for i below (engine-surface-count engine)
         for entry = (svref (engine-surfaces engine) i)
-        when (surface-entry-active-p entry)
+        when (and (surface-entry-active-p entry) (or include-parked (surface-entry-activity entry)))
           collect entry))
 
 (defvar *listing-output* nil "Optional monitor filter for output-local tab presentations.")
@@ -967,8 +1021,6 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (let ((ix (the fixnum (truncate sx)))
         (iy (the fixnum (truncate sy)))
         (act (engine-active-activity engine))
-        (stacked-p (or (eq (engine-layout-mode engine) :monocle)
-                       (eq (engine-layout-mode engine) :tabbed)))
         (foc-id (engine-focused-surface-id engine))
         (surfaces (engine-surfaces engine))
         (count (engine-surface-count engine))
@@ -977,8 +1029,14 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (declare (type fixnum ix iy count best-z)
              (type (unsigned-byte 64) foc-id)
              (type simple-vector surfaces))
-    (let ((entry (fullscreen-at-point engine ix iy)))
-      (when entry (return-from engine-surface-at-point entry)))
+    (let ((fs (fullscreen-at-point engine ix iy)))
+      (when fs
+        (let ((chooser (%chooser-over-fullscreen engine fs (%find-surface-entry engine foc-id))))
+          (return-from engine-surface-at-point
+            (if (and chooser
+                     (<= (surface-entry-x chooser) ix) (< ix (+ (surface-entry-x chooser) (surface-entry-width chooser)))
+                     (<= (surface-entry-y chooser) iy) (< iy (+ (surface-entry-y chooser) (surface-visible-height chooser))))
+                chooser fs)))))
     ;; 1) Topmost floating window covering (ix, iy)
     (loop for i fixnum below count
           for entry = (the surface-entry (svref surfaces i))
@@ -1005,7 +1063,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
                       (< ix (+ (surface-entry-x entry) (surface-entry-width entry)))
                       (>= iy (surface-entry-y entry))
                       (< iy (+ (surface-entry-y entry) (the fixnum (surface-visible-height entry)))))
-              do (if (or (not stacked-p) (= (surface-entry-id entry) foc-id))
+              do (if (or (= (surface-entry-id entry) foc-id)
+                         (not (eq (engine-output-layout-mode engine (surface-entry-output-id entry)) :tabbed)))
                      (return-from engine-surface-at-point entry)
                      (when (or (null fallback-tiled)
                                (eql (surface-entry-id entry)
@@ -1159,7 +1218,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
     ;; monitor, mapping a window splits one leaf and preserves the other tiles.
     (unless (= focus +hal-handle-null+) (setf (bsp-workspace-startup-p ws) nil))
     (cond ((and (not (bsp-workspace-edited-p ws))
-                (or *repack-automatic-bsp*
+                (or (and *repack-automatic-bsp* (not (engine-output-layout-override engine oid)))
                     (and new (bsp-workspace-startup-p ws))
                     (and (null root) (rest entries))))
            (setf root (seed-bsp entries (length entries) (if (>= w h) :horizontal :vertical) ratio)))
@@ -1172,6 +1231,15 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (let* ((tiled (remove-if #'surface-entry-floating-p active))
            (floating (remove-if-not #'surface-entry-floating-p active))
            (n (length tiled)))
+      ;; Keep one valid selection on every nonempty head. A popup or focus on
+      ;; another monitor must not make a different tab appear in hit testing,
+      ;; X-Ray or the Workbench than in the compositor.
+      (when (and output (eq :tabbed (engine-output-layout-mode engine (output-entry-id output))))
+        (let ((selected (getf (output-entry-ext output) :selected)))
+          (unless (and selected (find selected tiled :key #'surface-entry-id))
+            (if tiled
+                (setf (getf (output-entry-ext output) :selected) (surface-entry-id (first tiled)))
+                (remf (output-entry-ext output) :selected)))))
       (flet ((apply-geom (entry tx ty w h &optional (cfg-flags 1))
                (when (or (/= (surface-entry-width entry) w)
                          (/= (surface-entry-height entry) h))
@@ -1192,7 +1260,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
                  (gap (min eff-gap (floor out-w (+ n 2)) (floor work-h (+ n 2))))
                  (inner-w (- out-w (* 2 gap)))
                  (inner-h (- work-h (* 2 gap))))
-            (ecase (normalize-layout-mode (engine-layout-mode engine))
+            (ecase (engine-output-layout-mode engine (if output (output-entry-id output) (engine-output-id engine)))
               (:floating
                (let ((tile-w (max 1 (truncate (- out-w (* gap (1+ n))) n)))
                      (tile-h (max 1 inner-h)))
@@ -1392,6 +1460,10 @@ Checks floating windows in descending Z-order first, then tiled windows."
           ((engine-find-output engine (engine-focused-output-id engine)) (engine-focused-output-id engine))
           (t (engine-output-id engine)))))
 
+(defun engine-focused-layout-mode (engine)
+  "Return the layout used by the focused window, or the output taking new windows."
+  (engine-output-layout-mode engine (new-window-output-id engine)))
+
 (defun engine-register-native-window (engine title &key (app-id "generix")
                                                         (activity (engine-active-activity engine))
                                                         peer)
@@ -1421,7 +1493,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-active-p entry) t
             (surface-entry-app-id entry) app-id
             (surface-entry-title entry) title)
-      (if (eq (activity-layout descriptor) :floating)
+      (if (eq (engine-output-layout-mode engine (surface-entry-output-id entry)
+                                         (activity-layout descriptor)) :floating)
           (%spawn-floated-entry engine nid)
           (engine-reconfigure-surfaces engine))
       (when *window-mapped-hook* (funcall *window-mapped-hook* engine entry))
@@ -1470,6 +1543,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
   "Enter or exit true edge-to-edge fullscreen for SID."
   (let* ((old-id (engine-fullscreen-surface-id engine))
          (target (and fullscreen-p (%find-surface-entry engine sid))))
+    (when (and target (surface-parked-p target)) (return-from engine-set-fullscreen nil))
     (setf (engine-fullscreen-surface-id engine)
           (if target sid +hal-handle-null+))
     (when (and (/= old-id +hal-handle-null+) (/= old-id (engine-fullscreen-surface-id engine)))
@@ -1490,12 +1564,33 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (when (/= target-id +hal-handle-null+)
           (engine-set-fullscreen engine target-id t)))))
 
-(defun %modal-app-id-p (app-id)
-  (or (string= app-id "command-palette")
-      (string= app-id "run-launcher")
-      (string= app-id "meta-run")))
+(defun engine-park-window (engine sid)
+  "Keep SID mapped without a workspace, output, keyboard focus or visible geometry.
+Return the parked entry, or NIL for a stale handle or a modal chooser."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when (and entry (not (%modal-chooser-p entry)))
+      (unless (surface-parked-p entry)
+        (let* ((oid (surface-entry-output-id entry))
+               (output (engine-find-output engine oid)))
+          (forget-resident engine entry)
+          (when (and output (eql sid (getf (output-entry-ext output) :selected)))
+            (remf (output-entry-ext output) :selected))
+          (when (= sid (engine-fullscreen-surface-id engine))
+            (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
+          (when (= sid (engine-highlighted-surface-id engine))
+            (setf (engine-highlighted-surface-id engine) +hal-handle-null+))
+          (setf (surface-entry-activity entry) nil
+                (surface-entry-output-id entry) +hal-handle-null+)
+          (when (= sid (engine-focused-surface-id engine))
+            (let* ((wins (engine-list-active-surfaces engine))
+                   (next (or (find oid wins :key #'surface-entry-output-id) (first wins))))
+              (setf (engine-focused-surface-id engine) (if next (surface-entry-id next) +hal-handle-null+))))
+          (when (eq :foreign (surface-entry-kind entry))
+            (configure-entry engine entry (surface-entry-width entry) (surface-entry-height entry) 0))
+          (engine-reconfigure-surfaces engine)))
+      entry)))
 
-(defun %spawn-floated-entry (engine sid &key width height)
+(defun %spawn-floated-entry (engine sid &key width height (automatic t) (reconfigure t))
   "Float a newly spawned window with centered, gently cascaded geometry."
   ;; Restore can float residents while another Activity owns the seat.
   (let* ((target (%find-surface-entry engine sid))
@@ -1516,7 +1611,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
              (fh (max 220 (min (- wh 24) (or height (truncate (* wh 66) 100)))))
              (fx (max 12 (min (- ow fw 12) (+ (truncate (- ow fw) 2) step))))
              (fy (max (+ wy 8) (min (- (+ wy wh) fh 8) (+ wy (truncate (- wh fh) 2) step)))))
-        (engine-set-floating engine sid t :x (+ left fx) :y fy :width fw :height fh)))))
+        (engine-set-floating engine sid t :x (+ left fx) :y fy :width fw :height fh
+                             :automatic automatic :reconfigure reconfigure)))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(engine-bsp-flip-split engine-bsp-toggle-split-axis engine-bsp-rotate-tree
@@ -1533,7 +1629,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (bsp-workspace-for engine oid))))
 
 (defun bsp-edit-target (engine)
-  (when (eq :bsp (engine-layout-mode engine))
+  (when (eq :bsp (engine-focused-layout-mode engine))
     (let* ((focus (%find-surface-entry engine (engine-focused-surface-id engine)))
            (oid (cond ((and focus (%entry-visible-p engine focus)) (surface-entry-output-id focus))
                       ((engine-find-output engine (engine-focused-output-id engine)) (engine-focused-output-id engine))
@@ -1618,19 +1714,45 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (setf (engine-layout-mode engine) mode)
     (update-guarded-hook (engine-layout-hook engine) hook)))
 
+(defun sync-resident-layout (engine entry)
+  ;; Advance the resident's policy without recursively reconfiguring the whole
+  ;; desktop. Manual floats (dialogs, pinned tools) survive a layout round trip.
+  (let* ((activity (engine-find-activity engine (surface-entry-activity entry)))
+         (mode (and activity (engine-output-layout-mode engine (surface-entry-output-id entry)
+                                                        (activity-layout activity)))))
+    (cond ((eq mode :floating)
+           (unless (surface-entry-floating-p entry)
+             (%spawn-floated-entry engine (surface-entry-id entry) :reconfigure nil)))
+          ((and mode (getf (surface-entry-ext entry) :layout-floating)
+                (not (%modal-chooser-p entry)))
+           (remf (surface-entry-ext entry) :layout-floating)
+           (setf (surface-entry-floating-p entry) nil)))))
+
 (defun %apply-resident-layout (engine name previous mode)
-  "Apply a transition into or out of the floating layout to one Activity."
+  "Apply an Activity transition only on displays that follow it."
   (when (or (eq mode :floating) (eq previous :floating))
     (dolist (entry (engine-list-all-active-surfaces engine))
-      (when (eq (surface-entry-activity entry) name)
-        (cond ((eq mode :floating)
-               (unless (surface-entry-floating-p entry)
-                 (%spawn-floated-entry engine (surface-entry-id entry))))
-              ((and (surface-entry-floating-p entry)
-                    (not (%modal-app-id-p (surface-entry-app-id entry))))
-               (remf (surface-entry-ext entry) :before-maximize)
-               (remf (surface-entry-ext entry) :maximized)
-               (setf (surface-entry-floating-p entry) nil)))))))
+      (when (and (eq (surface-entry-activity entry) name)
+                 (not (engine-output-layout-override engine (surface-entry-output-id entry))))
+        (sync-resident-layout engine entry)))))
+
+(defun engine-set-output-layout-mode (engine oid mode)
+  "Pin OID to MODE across Activities, or follow each Activity with :ACTIVITY or NIL.
+The handle may be waiting for the HAL's output-added event after a display apply."
+  (check-type oid (unsigned-byte 64))
+  (let* ((new (unless (member mode '(nil :activity)) (normalize-layout-mode mode)))
+         (overrides (getf (engine-ext engine) :output-layouts))
+         (cell (assoc oid overrides)))
+    (unless (eq new (cdr cell))
+      (cond ((null new) (setf (getf (engine-ext engine) :output-layouts) (delete cell overrides)))
+            (cell (setf (cdr cell) new))
+            (t (push (cons oid new) (getf (engine-ext engine) :output-layouts))))
+      (dolist (entry (engine-list-all-active-surfaces engine))
+        (when (= oid (surface-entry-output-id entry)) (sync-resident-layout engine entry)))
+      ;; Monitor geometry has not changed. Avoid a hotplug reprobe and a
+      ;; full repaint of the cached backdrops on every layout shortcut.
+      (engine-reconfigure-surfaces engine))
+    new))
 
 (defun engine-set-layout-mode (engine mode)
   "Hot-swap ENGINE's active layout hook among :BSP, :TABBED and :FLOATING.
@@ -1667,16 +1789,45 @@ with the BSP manipulation commands retain their splits across layout changes."
     (engine-reconfigure-surfaces engine)
     (activity-name target)))
 
+(defun engine-unpark-window (engine sid &key (activity (engine-active-activity engine)) output-id)
+  "Return a parked SID to ACTIVITY on the focused output, even after a hotplug.
+Keep the same native peer or Wayland client. The caller decides whether to focus it."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when (and entry (surface-parked-p entry))
+      (let* ((target (%ensure-activity engine activity))
+             (oid (if (and output-id (engine-find-output engine output-id))
+                      output-id (new-window-output-id engine)))
+             (fullscreen (%find-surface-entry engine (engine-fullscreen-surface-id engine))))
+        ;; Explicit recall must actually expose the window. Leave other heads alone.
+        (when (and fullscreen (= oid (surface-entry-output-id fullscreen))
+                   (eq (activity-name target) (surface-entry-activity fullscreen)))
+          (engine-set-fullscreen engine (surface-entry-id fullscreen) nil))
+        (setf (surface-entry-activity entry) (activity-name target)
+              (surface-entry-output-id entry) oid
+              (surface-entry-chrome-dirty-p entry) t
+              (getf (surface-entry-ext entry) :unparked) t)
+        (remf (surface-entry-ext entry) :shade-height)
+        (remf (surface-entry-ext entry) :shade-render-height)
+        (if (and (surface-entry-floating-p entry) (not (getf (surface-entry-ext entry) :layout-floating)))
+            ;; Previous global coordinates may now be off-screen.
+            (%spawn-floated-entry engine sid :width (surface-entry-float-width entry)
+                                           :height (surface-entry-float-height entry) :automatic nil)
+            (progn
+              (setf (surface-entry-floating-p entry) nil)
+              (sync-resident-layout engine entry)
+              (engine-reconfigure-surfaces engine)))
+        entry))))
+
 (defun engine-move-surface-to-activity (engine sid activity)
   "Move window SID to ACTIVITY and reconfigure."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
+      (when (surface-parked-p entry)
+        (return-from engine-move-surface-to-activity (engine-unpark-window engine sid :activity activity)))
       (setf activity (activity-name (%ensure-activity engine activity)))
       (unless (eq activity (surface-entry-activity entry)) (forget-resident engine entry))
       (setf (surface-entry-activity entry) activity)
-      (when (and (eq :floating (activity-layout (engine-find-activity engine activity)))
-                 (not (surface-entry-floating-p entry)))
-        (%spawn-floated-entry engine sid))
+      (sync-resident-layout engine entry)
       (when (and (= (engine-fullscreen-surface-id engine) sid)
                  (not (eq activity (engine-active-activity engine))))
         (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
@@ -1731,7 +1882,8 @@ with the BSP manipulation commands retain their splits across layout changes."
 
 (defun bsp-leaves (engine source)
   "Visible BSP leaves in partition order on SOURCE's unobscured output."
-  (when (and source (eq :bsp (engine-layout-mode engine)) (%entry-tiled-visible-p engine source))
+  (when (and source (%entry-tiled-visible-p engine source)
+             (eq :bsp (engine-output-layout-mode engine (surface-entry-output-id source))))
     (let ((output (surface-entry-output-id source))
           (fs (%find-surface-entry engine (engine-fullscreen-surface-id engine))))
       (unless (and fs (%entry-visible-p engine fs) (= output (surface-entry-output-id fs)))
@@ -1815,20 +1967,22 @@ with the BSP manipulation commands retain their splits across layout changes."
 
 (defun engine-promote-to-master (engine &optional sid)
   "Promote SID or the focused window to its output's first BSP leaf.
-Other layouts promote the surface into the active Activity's first table slot."
+Other layouts promote the surface into the first slot on its own output."
   (let* ((target-id (or sid (engine-focused-surface-id engine)))
          (act (engine-active-activity engine))
          (surfaces (engine-surfaces engine))
          (n (engine-surface-count engine))
+         (source (%find-surface-entry engine target-id))
          (first-idx nil)
          (target-idx nil))
-    (when (eq (engine-layout-mode engine) :bsp)
-      (let* ((source (%find-surface-entry engine target-id))
-             (first (first (bsp-leaves engine source))))
+    (unless source (return-from engine-promote-to-master nil))
+    (when (eq (engine-output-layout-mode engine (surface-entry-output-id source)) :bsp)
+      (let ((first (first (bsp-leaves engine source))))
         (when first (return-from engine-promote-to-master (swap-leaves engine source first)))))
     (dotimes (i n)
       (let ((e (svref surfaces i)))
-        (when (and (surface-entry-active-p e) (eq (surface-entry-activity e) act))
+        (when (and (surface-entry-active-p e) (eq (surface-entry-activity e) act)
+                   (= (surface-entry-output-id e) (surface-entry-output-id source)))
           (unless first-idx (setf first-idx i))
           (when (= (surface-entry-id e) target-id)
             (setf target-idx i)))))
@@ -1849,13 +2003,16 @@ Other layouts promote the surface into the active Activity's first table slot."
             (engine-scene-dirty-p engine) t)
       entry)))
 
-(defun engine-set-floating (engine sid floating-p &key x y width height maximized)
+(defun engine-set-floating (engine sid floating-p &key x y width height maximized automatic (reconfigure t))
   "Set whether window SID is floating. Initializes centered geometry on first float
 unless explicit X/Y/WIDTH/HEIGHT are supplied."
   (let ((entry (%find-surface-entry engine sid)))
     (when entry
       (setf (surface-entry-floating-p entry) (not (null floating-p))
             (getf (surface-entry-ext entry) :maximized) maximized)
+      (if automatic
+          (setf (getf (surface-entry-ext entry) :layout-floating) t)
+          (remf (surface-entry-ext entry) :layout-floating))
       (unless maximized (remf (surface-entry-ext entry) :before-maximize))
       (when floating-p
         (let* ((out (engine-find-output engine (surface-entry-output-id entry)))
@@ -1880,7 +2037,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                 (surface-entry-float-width entry) fw
                 (surface-entry-float-height entry) fh
                 (surface-entry-z-order entry) (incf (engine-next-z-order engine)))))
-      (engine-reconfigure-surfaces engine)
+      (when reconfigure (engine-reconfigure-surfaces engine))
       entry)))
 
 (defun engine-toggle-floating (engine &optional sid)
@@ -1968,11 +2125,13 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
           entry)))))
 
 (defun engine-move-to-output (engine entry dest)
+  (when (surface-parked-p entry) (return-from engine-move-to-output nil))
   (let ((old (engine-find-output engine (surface-entry-output-id entry))))
     (when (and old (surface-entry-floating-p entry))
       (incf (surface-entry-float-x entry) (- (output-entry-x dest) (output-entry-x old)))
       (incf (surface-entry-float-y entry) (- (output-entry-y dest) (output-entry-y old))))
     (setf (surface-entry-output-id entry) (output-entry-id dest))
+    (sync-resident-layout engine entry)
     (engine-reconfigure-surfaces engine)
     entry))
 
@@ -2022,6 +2181,10 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-active-p entry) t
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
+        (when transient-p (setf (getf (surface-entry-ext entry) :transient) t))
+        ;; Park before a first focus, BSP insertion or frame could reveal the client.
+        (when (surface-park-on-close-p entry)
+          (return-from %register-surface (engine-park-window engine sid)))
         (when (= (engine-focused-surface-id engine) +hal-handle-null+)
           (setf (engine-focused-surface-id engine) sid))
         (cond
@@ -2029,7 +2192,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
            (engine-set-floating engine sid t
                                 :width (when (> w 160) w)
                                 :height (when (> h 100) h)))
-          ((eq (engine-layout-mode engine) :floating)
+          ((eq (engine-output-layout-mode engine (surface-entry-output-id entry)) :floating)
            (%spawn-floated-entry engine sid
                                  :width (when (> w 220) (min w (truncate (* (engine-output-width engine) 75) 100)))
                                  :height (when (> h 160) (min h (truncate (* (engine-output-height engine) 75) 100)))))
@@ -2115,7 +2278,15 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                  (setf (getf (surface-entry-ext entry) :csd) (logtest 2 (event-flags ev-sap)))
                  (engine-reconfigure-surfaces engine))
                (setf (surface-entry-chrome-dirty-p entry) t)
-               (when (> (length app-id) 0) (setf (surface-entry-app-id entry) app-id))
+               (when (and (plusp (length app-id)) (not (string= app-id (surface-entry-app-id entry))))
+                 (setf (surface-entry-app-id entry) app-id)
+                 ;; Some clients supply their identity after the first commit.
+                 ;; Title updates and activation requests must never undo a reveal.
+                 (when (and (not (getf (surface-entry-ext entry) :unparked))
+                            (surface-park-on-close-p entry))
+                   (engine-park-window engine (surface-entry-id entry))
+                   (let ((cb (engine-input-callback engine)))
+                     (when cb (funcall cb :surface-parked (surface-entry-id entry) 0 0 0)))))
                (when (> (length title) 0) (setf (surface-entry-title entry) title))
                (setf (engine-scene-dirty-p engine) t))))))
       ((= kind +hal-ev-surface-unmap+)

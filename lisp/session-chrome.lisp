@@ -327,6 +327,36 @@ widget placements use the unified zone ordering, including multi-zone items."
     (engine-mark-dirty eng)
     (sync-input-grab session)))
 
+(defun %resize-extra-strips (session enabled)
+  "Reconcile secondary strip textures and widget trees by HAL output handle."
+  (let* ((backend (session-backend session)) (engine (session-engine session))
+         (fp (session-front-panel session)) (old (fp::extra-strips fp))
+         (next nil) (quads nil))
+    (when (and enabled (eq :all (setting-value :top-bar-outputs)))
+      (dolist (output (engine-list-outputs engine))
+        (unless (eq output (engine-panel-output engine))
+          (let* ((id (output-entry-id output))
+                 (strip (or (find id old :key #'fp::extra-strip-output-id)
+                            (fp::make-extra-strip :output-id id)))
+                 (r (fp::extra-strip-rect strip))
+                 (w (max 1 (output-entry-width output))))
+            (multiple-value-bind (canvas texture)
+                (ensure-overlay-surface backend (fp::extra-strip-canvas strip) (fp::extra-strip-texture strip)
+                                        w 24 (%output-clamped-scale-fp output))
+              (setf (fp::extra-strip-canvas strip) canvas (fp::extra-strip-texture strip) texture
+                    (fp::extra-strip-cache strip) nil (fp::extra-strip-boxes strip) nil
+                    (aref r 0) (float (output-entry-x output) 1f0)
+                    (aref r 1) (float (output-entry-y output) 1f0)
+                    (aref r 2) (float w 1f0) (aref r 3) 24f0)
+              (push strip next)
+              (push (list id texture r) quads))))))
+    (dolist (strip old)
+      (unless (member strip next)
+        (fp::forget-strip-mounts fp strip)
+        (backend-destroy-texture backend (fp::extra-strip-texture strip))
+        (destroy-rgba-canvas (fp::extra-strip-canvas strip))))
+    (setf (fp::extra-strips fp) next (getf (engine-ext engine) :extra-top-quads) quads)))
+
 (defun %resize-top-bar (session new-w)
   (let* ((backend (session-backend session))
          (eng (session-engine session))
@@ -336,7 +366,11 @@ widget placements use the unified zone ordering, including multi-zone items."
          (sfp (%output-clamped-scale-fp output))
          (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
     (when (session-front-panel session)
-      (setf (generix.front-panel::top-cache (session-front-panel session)) nil))
+      (let ((fp (session-front-panel session)))
+        (setf (fp::top-cache fp) nil (fp::top-widget-boxes fp) nil
+              *top-bar-hit-boxes* nil)
+        (unless show-top-p (fp::forget-strip-mounts fp nil))
+        (%resize-extra-strips session show-top-p)))
     (multiple-value-bind (bar-canvas bar-tex recreated-p)
         (ensure-overlay-surface backend
                                 (session-top-bar-canvas session)
@@ -354,17 +388,29 @@ widget placements use the unified zone ordering, including multi-zone items."
               (aref r 3) (float bar-h 1.0f0))))))
 
 (defun %sync-chrome-mode (session)
-  "Apply :CHROME-MODE (:front-panel pure CDE vs :front-panel+top-strip) live."
-  (let* ((eng (session-engine session))
-         (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
-    (setf (engine-top-bar-texture eng)
-          (if (and show-top-p (/= (session-top-bar-tex session) +hal-handle-null+))
-              (session-top-bar-tex session)
-              +hal-handle-null+))
-    (unless show-top-p
-      (setf *top-bar-hit-boxes* nil))
+  "Update top strips and work areas for the live chrome settings."
+  (let ((eng (session-engine session)))
+    (%resize-top-bar session (engine-output-width eng))
     (engine-reconfigure-surfaces eng)
     (%mark-all-native-dirty session)))
+
+(defun paint-session-strip (session strip)
+  "Paint one strip. Preserve canvas-local protocol boxes and return global presentation boxes."
+  (let* ((fp (session-front-panel session))
+         (fp::*extra-strip* strip)
+         (fp::*compose-top-widgets* #'generix.bar-widgets:render-top-bar-widgets)
+         (*top-bar-hit-boxes* nil)
+         (r (fp::strip-rect (session-engine session)))
+         (dx (round (aref r 0))) (dy (round (aref r 1))))
+    (upload-overlay-surface (session-backend session)
+                            (if strip (fp::extra-strip-texture strip) (session-top-bar-tex session))
+                            (if strip (fp::extra-strip-canvas strip) (session-top-bar-canvas session)))
+    (dolist (box *top-bar-hit-boxes*)
+      (incf (presentation-box-x box) dx) (incf (presentation-box-y box) dy))
+    (dolist (m (fp::panel-mounts fp))
+      (when (fp::same-bar-p m :top-strip)
+        (incf (fp::mount-x m) dx) (incf (fp::mount-y m) dy)))
+    *top-bar-hit-boxes*))
 
 (defun %active-activity-empty-p (eng)
   "True when the active Activity has zero visible windows (0 B GC)."
@@ -1511,8 +1557,8 @@ and any open pop-up subpanel drawer."
     (unless (or force (%session-tab-bar-dirty-p session) (/= (session-tab-generation session) generation))
       (return-from %sync-tab-bar nil))
     (let ((cache (session-tab-strips session)) (next nil) (quads nil) (boxes nil))
-      (when (eq (engine-layout-mode eng) :tabbed)
-        (dolist (output (engine-list-outputs eng))
+      (dolist (output (engine-list-outputs eng))
+        (when (eq (engine-output-layout-mode eng (output-entry-id output)) :tabbed)
           (let* ((id (output-entry-id output)) (generix.tier1::*listing-output* id)
                  (tiled (remove-if #'surface-entry-floating-p (engine-list-active-surfaces eng))))
             (when tiled
@@ -1537,8 +1583,10 @@ and any open pop-up subpanel drawer."
                                     (make-tab-strip :output-id id :canvas c :texture tex))))
                        (canvas (tab-strip-canvas strip)) (texture (tab-strip-texture strip))
                        (view (generix.tier1::copy-tier1-engine eng)))
-                  (setf (engine-focused-surface-id view)
-                        (or (generix.tier1::selected-tile-id eng output (focused-entry eng)) 0))
+                  ;; The view shares Activity descriptors. Merely painting a
+                  ;; tab must not update the real seat's remembered focus.
+                  (funcall #'(setf engine-focused-surface-id)
+                           (or (generix.tier1::selected-tile-id eng output (focused-entry eng)) 0) view)
                   (let ((*tab-bar-hit-boxes* nil))
                     (render-motif-tab-bar canvas view tx ty)
                     (setf boxes (nconc *tab-bar-hit-boxes* boxes)))
@@ -1869,7 +1917,8 @@ unified foreign Wayland SSD frames, and native Lisp windows."
     (when win (generix.workbench:workbench-sync (native-window-app win) (session-incidents session))))
   (let* ((eng (session-engine session))
          (changed nil)
-         (active-n (loop for i below (engine-surface-count eng) count (surface-entry-active-p (engine-surface-at eng i))))
+         (active-n (loop for i below (engine-surface-count eng) for entry = (engine-surface-at eng i)
+                         count (and (surface-entry-active-p entry) (surface-entry-activity entry))))
          (tgen (theme-generation)))
     (let* ((activities-changed (not (eq (engine-activities eng) (session-last-activities session))))
            (activity-changed (not (eq (engine-active-activity eng) (session-last-activity session))))
@@ -1882,7 +1931,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
           (let ((ids (switcher-ids session)))
             (when ids
               (let* ((old (nth (switcher-index session) ids))
-                     (live (remove-if-not (lambda (id) (generix.tier1::%find-surface-entry eng id)) ids)))
+                     (live (remove-if-not (lambda (id)
+                                            (let ((entry (generix.tier1::%find-surface-entry eng id)))
+                                              (and entry (not (surface-parked-p entry))))) ids)))
                 (if live
                     (progn (setf (switcher-ids session) live
                                  (switcher-index session) (or (position old live) 0))
@@ -1925,21 +1976,11 @@ unified foreign Wayland SSD frames, and native Lisp windows."
           (setf (session-segment-text session) text (session-top-bar-dirty-p session) t))))
     (when (and (/= (engine-top-bar-texture eng) +hal-handle-null+)
                (or force (session-top-bar-dirty-p session)))
-      ;; The Front Panel's top-strip upload hook composes the configured
-      ;; widgets, including the sampled status-segments widget, and their boxes.
-      (setf *top-bar-hit-boxes* nil)
-      (let ((tc (session-top-bar-canvas session))
-            (generix.front-panel::*compose-top-widgets* #'generix.bar-widgets:render-top-bar-widgets))
-        (upload-overlay-surface (session-backend session) (session-top-bar-tex session) tc))
-      ;; The bar and its upload hook produce canvas-local hit boxes.
-      (let* ((r (engine-top-bar-rect eng)) (dx (round (aref r 0))) (dy (round (aref r 1))))
-        (dolist (box *top-bar-hit-boxes*)
-          (incf (presentation-box-x box) dx) (incf (presentation-box-y box) dy))
-        (dolist (m (generix.front-panel::panel-mounts (session-front-panel session)))
-          (when (eq :top-strip (generix.front-panel::mount-surface m))
-            (incf (generix.front-panel::mount-x m) dx) (incf (generix.front-panel::mount-y m) dy))))
-      (setf (session-top-bar-dirty-p session) nil
-            changed t))
+      ;; Share widget polling and status providers, not caches or input geometry.
+      (let ((boxes (paint-session-strip session nil)))
+        (dolist (strip (fp::extra-strips (session-front-panel session)))
+          (setf boxes (nconc boxes (paint-session-strip session strip))))
+        (setf *top-bar-hit-boxes* boxes (session-top-bar-dirty-p session) nil changed t)))
     (when (%sync-front-panel session :force force)
       (setf changed t))
     (when (%sync-tab-bar session :force force)

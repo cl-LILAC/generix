@@ -253,7 +253,7 @@ using the active Motif/CDE theme tokens."
                         (format nil "GENERIX // SBCL ~A // ~A // ~A~A"
                                 (lisp-implementation-version)
                                 display-name
-                                (engine-layout-mode engine)
+                                (engine-focused-layout-mode engine)
                                 (if probe-p " [PROBE MODE]" ""))
                         12 8 (if probe-p (theme-chrome-warn-fg th) chrome-fg) :scale 2)
 
@@ -519,7 +519,7 @@ using the active Motif/CDE theme tokens."
                                                     "T" "NIL")
                                                 (truncate (engine-window-gap engine)))
                                  ix (+ by 50) kw-fg :scale 1)
-               (let* ((next-mode (if (eq (engine-layout-mode engine) :bsp) :tabbed :bsp))
+               (let* ((next-mode (if (eq (engine-focused-layout-mode engine) :bsp) :tabbed :bsp))
                       (btn-lbl (format nil "[LAYOUT -> ~A]" next-mode))
                       (bw (+ (measure-text btn-lbl :scale 1) 16))
                       (hl (equal hovered-label btn-lbl))
@@ -530,7 +530,10 @@ using the active Motif/CDE theme tokens."
                  (canvas-draw-text canvas btn-lbl (+ ix 8) (+ by 76) (bevel-ramp-fg br) :scale 1)
                  (record-box ix (+ by 72) bw 22 next-mode 'presentation-object btn-lbl
                              (lambda (h-st eng)
-                               (engine-set-layout-mode eng next-mode)
+                               (let ((id (generix.tier1::new-window-output-id eng)))
+                                 (if (engine-output-layout-override eng id)
+                                     (engine-set-output-layout-mode eng id next-mode)
+                                     (engine-set-layout-mode eng next-mode)))
                                (setf (hud-last-action h-st)
                                      (format nil "> (ENGINE-SET-LAYOUT-MODE ~S)" next-mode)))))))
 

@@ -258,6 +258,20 @@ open(sys.argv[2], 'wb').write(png)"
     (check "Boolean toggle writes NIL through the setting registry"
            (and (null (setting-value :auto-float-dialogs)) (null (ui-value toggle)))))
   (choose-option :xkb-options "Caps to Ctrl")
+  (let ((field (reveal (named-widget :shadow-realm-apps))))
+    (click field)
+    (key #x61 #x04)
+    (key #xff08)
+    (check "An empty draft survives repaint until Enter"
+           (and (equal "" (ui-value field)) (equal "silverbullet" (setting-value :shadow-realm-apps))))
+    (key #xff0d)
+    (check "Enter can opt out of automatic parking" (equal "" (setting-value :shadow-realm-apps)))
+    (loop for ch across "silverbullet, chat" do (key (char-code ch)))
+    (click (named-widget :apply-shadow-apps))
+    (check "Apply accepts multiple exact app IDs" (equal "silverbullet, chat" (setting-value :shadow-realm-apps))))
+  (choose-option :top-bar-outputs :panel)
+  (check "Top strip scope is selectable in Settings" (eq :panel (setting-value :top-bar-outputs)))
+  (choose-option :top-bar-outputs :all)
   (check "XKB preset writes the actual option string" (equal "ctrl:nocaps" (setting-value :xkb-options)))
   (check "XWayland scaling defaults to :scaled (HAL 0)"
          (and (eq :scaled (setting-value :xwayland-scaling))
