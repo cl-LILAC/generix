@@ -1,15 +1,20 @@
 (in-package #:generix.workbench)
 
 ;;; ---------------------------------------------------------------------------
-;;; Super-Workbench Live CL -> GLSL ES 3.00 Shader Playground (:shaders, Ctrl+8)
+;;; Super-Workbench Live CL -> GLSL Shader Playground (:shaders, Ctrl+8)
 ;;;
-;;; Interactive Genera-style Shader Studio with:
+;;; Interactive Genera-style Shader Studio backed by GENERIX.UI:UI-SHADER-VIEW:
 ;;;   - Editable Lisp shader source buffer (Ctrl+Enter live compile) & read-only
-;;;     generated GLSL ES 3.00 source toggle inside a headerless ui-deck
-;;;   - Retained ui-shader-preview widget (EGL/GLES3 -> pure-CL CPU fallback)
-;;;     with 0 B steady-state idle rendering when paused
-;;;   - Fault Guard retaining the last valid source on compiler errors and using CPU on GL errors
-;;;   - Auto-generated float uniform sliders synced live to the preview
+;;;     generated GLSL source toggle inside a headerless ui-deck
+;;;   - Retained ui-shader-preview (subclass of generix.ui:ui-shader-view):
+;;;     3-tier Tier 0 zero-copy GPU sub-quad -> glisp/egl -> CPU fallback,
+;;;     interactive u_mouse drag, live resolution & frame-time telemetry,
+;;;     Render Scale (1.0x / 0.5x / 0.25x) & FPS Cap (30 / 60 / 15) controls,
+;;;     and 0 B steady-state idle allocation when paused
+;;;   - Fault Guard retaining last valid source on compiler errors and falling
+;;;     back to CPU on GL driver errors
+;;;   - Auto-generated live uniform controls for :float, :int, :bool, and
+;;;     :vec3 / :vec4 colors synced to the preview
 ;;;   - One-click APPLY BACKDROP / CLEAR integration with :BACKDROP-SHADER
 ;;; ---------------------------------------------------------------------------
 
@@ -22,17 +27,24 @@
     (:litho-bevel-sheen "Bevel"     :shader-preset-litho-bevel-sheen))
   "Curated built-in presets displayed in the Shader Playground preset strip.")
 
+(defparameter *shader-playground-scale-presets* '(1.0f0 0.5f0 0.25f0)
+  "Cycle order for the Shader Playground render-scale button.")
+
+(defparameter *shader-playground-fps-presets* '(30 60 15)
+  "Cycle order for the Shader Playground animation FPS cap button.")
+
 (defstruct shader-playground-state
   app
   (shader-name :plasma-prism)
   (playing-p nil :type boolean)
   (preview-time 1.25f0 :type single-float)
-  (last-tick 0)
+  (render-scale 1.0f0 :type single-float)
+  (fps-cap 30 :type fixnum)
   (view-tab :lisp)                ; :lisp | :glsl
   (uniform-overrides nil)         ; alist ((:u-foo . value) ...)
-  (uniform-signature nil)         ; cached list of (name min max step) to avoid needless rebuilds
+  (uniform-signature nil)         ; cached list of (name type min max step)
   (status-kind :ok)               ; :ok | :err (source) | :gles-fault
-  (backend-tag "CPU")             ; "GLES3" | "CPU"
+  (backend-tag "CPU")             ; "TIER0" | "GLES3" | "GLES2" | "CPU"
   (error-text nil)
   ;; Retained widgets
   preview
@@ -46,6 +58,8 @@
   error-label
   uniforms-box
   play-btn
+  scale-btn
+  fps-btn
   glsl-btn)
 
 (defvar *shader-playground-states* (make-hash-table :test #'eq :weakness :key)
@@ -53,6 +67,19 @@
 
 (defun %get-shader-state (app)
   (gethash app *shader-playground-states*))
+
+(defun %backend-tag-string (backend)
+  (case backend
+    (:tier0-gpu "TIER0")
+    (:gles3 "GLES3")
+    (:gles2 "GLES2")
+    (otherwise "CPU")))
+
+(defun %format-scale-label (scale)
+  (cond
+    ((<= scale 0.3f0) "0.25x")
+    ((<= scale 0.7f0) "0.5x")
+    (t "1.0x")))
 
 (defun %ensure-shader-state (app)
   (or (%get-shader-state app)
@@ -64,13 +91,20 @@
                               :plasma-prism
                               (let ((all (gx.shader:list-shaders)))
                                 (if all (gx.shader:shader-name (first all)) :plasma-prism)))))
-             (tag (if (gx.shader-hal:egl-shader-available-p) "GLES3" "CPU")))
+             (tag (cond
+                    ((gx.shader-hal:egl-shader-available-p)
+                     (if (gx.shader-hal:egl-shader-gles3-p) "GLES3" "GLES2"))
+                    (t "CPU"))))
         (setf (gethash app *shader-playground-states*)
               (make-shader-playground-state :app app :shader-name initial :backend-tag tag)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Uniform Helpers (Theme-Synced Defaults + Live Slider Overrides)
+;;; Uniform Helpers (Theme-Synced Defaults + Live Control Overrides)
 ;;; ---------------------------------------------------------------------------
+
+(defun %clone-uniform-value (val)
+  "Copy vector uniform values so live widget edits never mutate shader default specs."
+  (if (vectorp val) (copy-seq val) val))
 
 (defun %playground-default-overrides (prog theme)
   "Initialize an override alist for PROG from its defaults merged with THEME colors."
@@ -80,11 +114,12 @@
            (defaults (gx.shader:shader-uniform-default-alist prog)))
       (mapcar (lambda (pair)
                 (let ((tpair (assoc (car pair) theme-alist :test #'eq)))
-                  (cons (car pair) (if tpair (cdr tpair) (cdr pair)))))
+                  (cons (car pair)
+                        (%clone-uniform-value (if tpair (cdr tpair) (cdr pair))))))
               defaults))))
 
 (defun %playground-build-uniforms (prog theme overrides)
-  "Combine PROG's declared uniforms with THEME defaults and slider OVERRIDES.
+  "Combine PROG's declared uniforms with THEME defaults and widget OVERRIDES.
 Returns (VALUES CPU-ALIST GPU-LIST)."
   (let* ((surface (if (eq (gx.shader:shader-kind prog) :finish) :chrome :backdrop))
          (theme-alist (gx.shader:shader-theme-uniforms theme :surface surface))
@@ -105,155 +140,59 @@ Returns (VALUES CPU-ALIST GPU-LIST)."
     (values (nreverse cpu-alist) (nreverse gpu-list))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Fast Zero-Alloc BGRA Canvas Blit (HiDPI & Clip-Rect Aware)
+;;; Retained Shader Preview Widget (UI-SHADER-PREVIEW < UI-SHADER-VIEW)
 ;;; ---------------------------------------------------------------------------
 
-(defun %blit-bgra-canvas-scaled (dst-canvas src-canvas rx ry rw rh)
-  "Nearest-neighbor blit of premultiplied BGRA8888 SRC-CANVAS into DST-CANVAS at logical rect
-(RX, RY, RW, RH), honoring DST-CANVAS's active clip bounds and HiDPI scale with 0 B heap allocation."
-  (declare (type fixnum rx ry rw rh)
-           (optimize (speed 3) (safety 1)))
-  (when (and dst-canvas src-canvas (plusp rw) (plusp rh))
-    (let ((sw (the fixnum (canvas-pixel-width src-canvas)))
-          (sh (the fixnum (canvas-pixel-height src-canvas)))
-          (sstride (the fixnum (canvas-stride src-canvas)))
-          (src-sap (canvas-sap src-canvas))
-          (dw (the fixnum (canvas-pixel-width dst-canvas)))
-          (dh (the fixnum (canvas-pixel-height dst-canvas)))
-          (dstride (the fixnum (canvas-stride dst-canvas)))
-          (dst-sap (canvas-sap dst-canvas))
-          (sfp (the (unsigned-byte 32) (canvas-scale-fp dst-canvas))))
-      (declare (type fixnum sw sh sstride dw dh dstride)
-               (type sb-sys:system-area-pointer src-sap dst-sap))
-      (when (and (plusp sw) (plusp sh) (plusp dw) (plusp dh))
-        (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds dst-canvas)
-          (declare (type fixnum cx0 cy0 cx1 cy1))
-          (let* ((hi-p (> sfp +canvas-scale-fp-one+))
-                 (prx (if hi-p (the fixnum (canvas-scale-px rx sfp)) rx))
-                 (pry (if hi-p (the fixnum (canvas-scale-px ry sfp)) ry))
-                 (prx1 (if hi-p (the fixnum (canvas-scale-px (the fixnum (+ rx rw)) sfp))
-                           (the fixnum (+ rx rw))))
-                 (pry1 (if hi-p (the fixnum (canvas-scale-px (the fixnum (+ ry rh)) sfp))
-                           (the fixnum (+ ry rh))))
-                 (prw (the fixnum (- prx1 prx)))
-                 (prh (the fixnum (- pry1 pry)))
-                 (pcx0 (if hi-p (the fixnum (canvas-scale-px cx0 sfp)) cx0))
-                 (pcy0 (if hi-p (the fixnum (canvas-scale-px cy0 sfp)) cy0))
-                 (pcx1 (if hi-p (the fixnum (canvas-scale-px cx1 sfp)) cx1))
-                 (pcy1 (if hi-p (the fixnum (canvas-scale-px cy1 sfp)) cy1))
-                 (x0 (max 0 pcx0 prx))
-                 (y0 (max 0 pcy0 pry))
-                 (x1 (min dw pcx1 prx1))
-                 (y1 (min dh pcy1 pry1)))
-            (declare (type fixnum prx pry prx1 pry1 prw prh pcx0 pcy0 pcx1 pcy1 x0 y0 x1 y1))
-            (when (and (< x0 x1) (< y0 y1) (plusp prw) (plusp prh))
-              (loop for py fixnum from y0 below y1
-                    for sy fixnum = (min (the fixnum (1- sh))
-                                         (the fixnum (floor (the fixnum (* (the fixnum (- py pry)) sh)) prh)))
-                    for srow fixnum = (the fixnum (* sy sstride))
-                    for drow fixnum = (the fixnum (* py dstride)) do
-                      (loop for px fixnum from x0 below x1
-                            for sx fixnum = (min (the fixnum (1- sw))
-                                                 (the fixnum (floor (the fixnum (* (the fixnum (- px prx)) sw)) prw)))
-                            do (setf (sb-sys:sap-ref-32 dst-sap (the fixnum (+ drow (the fixnum (ash px 2)))))
-                                     (sb-sys:sap-ref-32 src-sap (the fixnum (+ srow (the fixnum (ash sx 2)))))))))))))))
-
-;;; ---------------------------------------------------------------------------
-;;; Retained Shader Preview Widget (UI-SHADER-PREVIEW)
-;;; ---------------------------------------------------------------------------
-
-(defclass ui-shader-preview (ui-node)
-  ((state          :initarg :state :reader preview-state)
-   (canvas         :initform nil   :accessor shader-preview-canvas)
-   (dirty-p        :initform t     :accessor shader-preview-dirty-p)
-   (egl-prog-id    :initform 0     :accessor shader-preview-egl-prog-id)
-   (compiled-name  :initform nil   :accessor shader-preview-compiled-name)
-   (compiled-rev   :initform -1    :accessor shader-preview-compiled-rev)
-   (rendered-name  :initform nil   :accessor shader-preview-rendered-name)
-   (rendered-rev   :initform -1    :accessor shader-preview-rendered-rev)
-   (last-theme-gen :initform -1    :accessor shader-preview-last-theme-gen)
-   (backend        :initform :cpu  :accessor shader-preview-backend))
+(defclass ui-shader-preview (ui-shader-view)
+  ((state :initarg :state :reader preview-state))
   (:default-initargs :min-w 200 :min-h 220 :weight 1 :focusable-p nil)
-  (:documentation "Retained live shader preview widget rendering via EGL/GLES3 or CPU fallback with 0 B idle repaints."))
+  (:documentation "Retained live shader preview widget (subclass of GENERIX.UI:UI-SHADER-VIEW)
+rendering via Tier 0 GPU sub-quads, glisp/egl, or CPU fallback with 0 B idle repaints."))
 
-(setf (documentation 'shader-preview-canvas 'function)
-      "Return the off-heap RGBA-CANVAS holding the cached rendered frame of a UI-SHADER-PREVIEW."
-      (documentation 'shader-preview-backend 'function)
-      "Return the active rendering backend keyword (:GLES3 or :CPU) used by a UI-SHADER-PREVIEW.")
+(defun shader-preview-canvas (preview)
+  "Return the off-heap RGBA-CANVAS holding the cached rendered frame of a UI-SHADER-PREVIEW."
+  (shader-view-canvas preview))
+
+(defun (setf shader-preview-canvas) (val preview)
+  (setf (shader-view-canvas preview) val))
+
+(defun shader-preview-backend (preview)
+  "Return the active rendering backend keyword (:TIER0-GPU, :GLES3, :GLES2, or :CPU) used by a UI-SHADER-PREVIEW."
+  (shader-view-backend preview))
+
+(defun (setf shader-preview-backend) (val preview)
+  (setf (shader-view-backend preview) val))
+
+(defun shader-preview-dirty-p (preview)
+  (shader-view-dirty-p preview))
+
+(defun (setf shader-preview-dirty-p) (val preview)
+  (setf (shader-view-dirty-p preview) val))
+
+(defun shader-preview-egl-prog-id (preview)
+  (generix.ui::%sv-egl-prog-id preview))
+
+(defun (setf shader-preview-egl-prog-id) (val preview)
+  (setf (generix.ui::%sv-egl-prog-id preview) val))
+
+(defun shader-preview-rendered-name (preview)
+  (generix.ui::%sv-rendered-name preview))
+
+(defun shader-preview-rendered-rev (preview)
+  (generix.ui::%sv-rendered-rev preview))
 
 (defun destroy-shader-preview (preview)
-  "Release the off-heap RGBA-CANVAS and cached EGL shader program owned by PREVIEW."
-  (when preview
-    (let ((c (shader-preview-canvas preview)))
-      (when c
-        (ignore-errors (destroy-rgba-canvas c))
-        (setf (shader-preview-canvas preview) nil)))
-    (let ((pid (shader-preview-egl-prog-id preview)))
-      (when (and (integerp pid) (plusp pid))
-        (ignore-errors (gx.shader-hal:egl-shader-destroy-program pid))
-        (setf (shader-preview-egl-prog-id preview) 0)))
-    (setf (shader-preview-compiled-name preview) nil
-          (shader-preview-compiled-rev preview) -1
-          (shader-preview-rendered-name preview) nil
-          (shader-preview-rendered-rev preview) -1
-          (shader-preview-dirty-p preview) t))
-  (values))
+  "Release GPU targets, EGL shader programs, and off-heap RGBA-CANVAS owned by PREVIEW."
+  (destroy-shader-view preview))
 
 (defun %preview-ensure-egl-program (preview prog)
-  "Compile or reuse PREVIEW's cached EGL/GLES program handle for PROG.
-Auto-selects GLSL ES 3.00 vs ES 1.00 and honors :SHADER-PRECISION.
-On failure keep the previous handle cached for its own name and revision only.
-Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
-  (let ((name (gx.shader:shader-name prog))
-        (rev (gx.shader:shader-revision prog))
-        (old-id (shader-preview-egl-prog-id preview)))
-    (if (and (eq name (shader-preview-compiled-name preview))
-             (= rev (shader-preview-compiled-rev preview))
-             (integerp old-id) (plusp old-id))
-        (values old-id nil)
-        (let* ((ver (or (gx.shader-hal:egl-shader-glsl-version) :es300))
-               (pref (and (find-setting :shader-precision) (setting-value :shader-precision)))
-               (prec (case pref
-                       (:mediump :mediump)
-                       (:highp :highp)
-                       (otherwise (if (or (eq ver :es100) #+arm64 t #-arm64 nil)
-                                      :mediump :highp))))
-               (glsl (handler-case
-                         (gx.shader:shader-glsl-for prog :version ver :precision prec :premultiply t)
-                       (error () (gx.shader:shader-glsl prog)))))
-          (multiple-value-bind (new-id err)
-              (gx.shader-hal:egl-shader-compile glsl)
-            (cond
-              ((and new-id (plusp new-id))
-               (when (and (integerp old-id) (plusp old-id))
-                 (ignore-errors (gx.shader-hal:egl-shader-destroy-program old-id)))
-               (setf (shader-preview-egl-prog-id preview) new-id
-                     (shader-preview-compiled-name preview) name
-                     (shader-preview-compiled-rev preview) rev)
-               (values new-id nil))
-              (t
-               (values nil (or err "GLES3 compilation failed")))))))))
-
-(defun %preview-target-dims (iw ih scale-fp)
-  "Compute physical preview buffer dimensions from logical (IW, IH) and SCALE-FP, capped to 512x384."
-  (let* ((hi-p (> scale-fp +canvas-scale-fp-one+))
-         (pw (max 16 (if hi-p (canvas-scale-px iw scale-fp) iw)))
-         (ph (max 16 (if hi-p (canvas-scale-px ih scale-fp) ih)))
-         (max-w 512)
-         (max-h 384))
-    (if (or (> pw max-w) (> ph max-h))
-        (let ((ratio (min (/ (float max-w 1.0f0) (float pw 1.0f0))
-                          (/ (float max-h 1.0f0) (float ph 1.0f0)))))
-          (values (max 16 (round (* pw ratio)))
-                  (max 16 (round (* ph ratio)))))
-        (values pw ph))))
+  (generix.ui::%sv-ensure-egl-program preview prog))
 
 (defun %preview-current-p (preview prog)
-  (and (eq (gx.shader:shader-name prog) (shader-preview-rendered-name preview))
-       (= (gx.shader:shader-revision prog) (shader-preview-rendered-rev preview))))
+  (generix.ui::%sv-current-p preview prog))
 
 (defun %update-playground-status-widgets (st)
-  "Synchronize status LED, status badge, metadata readout, and Fault Guard banner on ST."
+  "Synchronize status LED, status badge, metadata/telemetry readout, and Fault Guard banner on ST."
   (let* ((prog (gx.shader:find-shader (shader-playground-state-shader-name st)))
          (kind (shader-playground-state-status-kind st))
          (faulted (not (eq kind :ok)))
@@ -279,14 +218,25 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
         (unless (equal (ui-label-text badge) new-txt)
           (setf (ui-label-text badge) new-txt))))
     (when meta
-      (let ((txt (if prog
-                     (format nil "~A  ·  ~(~A~)  ·  rev #~D  ·  t=~,2Fs  ·  ~A"
+      (let* ((tw (if preview (shader-view-target-width preview) 0))
+             (th (if preview (shader-view-target-height preview) 0))
+             (ms (if preview (shader-view-last-render-ms preview) 0.0f0))
+             (tsec (if preview (shader-view-time preview)
+                       (shader-playground-state-preview-time st)))
+             (txt (cond
+                    ((null prog) "No shader selected")
+                    ((and (plusp tw) (plusp th))
+                     (format nil "~A · ~(~A~) · rev #~D  · ~,2Fs · ~Dx~D · ~,1Fms · ~A"
                              (gx.shader:shader-title prog)
                              (gx.shader:shader-kind prog)
                              (gx.shader:shader-revision prog)
-                             (shader-playground-state-preview-time st)
-                             tag)
-                     "No shader selected")))
+                             tsec tw th ms tag))
+                    (t
+                     (format nil "~A · ~(~A~) · rev #~D  · ~,2Fs · ~A"
+                             (gx.shader:shader-title prog)
+                             (gx.shader:shader-kind prog)
+                             (gx.shader:shader-revision prog)
+                             tsec tag)))))
         (unless (equal (ui-label-text meta) txt)
           (setf (ui-label-text meta) txt))))
     (when (and ebox elbl)
@@ -300,91 +250,78 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
             (when (ui-visible-p ebox)
               (setf (ui-visible-p ebox) nil)))))))
 
+(defun %on-preview-rendered (preview prog backend gl-err)
+  "Post-render hook synchronizing Playground status widgets, Fault Guard, and telemetry."
+  (declare (ignore prog))
+  (let ((st (preview-state preview)))
+    (when st
+      (setf (shader-playground-state-preview-time st) (shader-view-time preview))
+      ;; Never clear a source error when repainting the retained last-good revision.
+      (unless (eq (shader-playground-state-status-kind st) :err)
+        (cond (gl-err
+               (setf (shader-playground-state-status-kind st) :gles-fault
+                     (shader-playground-state-error-text st) gl-err))
+              ((member backend '(:tier0-gpu :gles3 :gles2))
+               (setf (shader-playground-state-status-kind st) :ok
+                     (shader-playground-state-error-text st) nil))))
+      (let ((tag (%backend-tag-string backend)))
+        (unless (equal tag (shader-playground-state-backend-tag st))
+          (setf (shader-playground-state-backend-tag st) tag)))
+      (%update-playground-status-widgets st))))
+
 (defun %render-shader-preview (node tw th theme)
-  "Render the active shader into NODE's off-heap preview canvas at TW x TH pixels."
+  "Directly render NODE's active shader into its off-heap preview canvas at TW x TH pixels."
   (let* ((st (preview-state node))
          (prog (gx.shader:find-shader (shader-playground-state-shader-name st)))
-         (cur (shader-preview-canvas node)))
-    (unless (and cur
-                 (= (canvas-pixel-width cur) tw)
-                 (= (canvas-pixel-height cur) th))
-      (when cur (ignore-errors (destroy-rgba-canvas cur)))
-      (setf cur (make-rgba-canvas tw th)
-            (shader-preview-canvas node) cur))
-    (when prog
-      (let ((time (shader-playground-state-preview-time st))
-            (gl-err nil)
-            (new-backend :cpu))
-        (multiple-value-bind (cpu-alist gpu-list)
-            (%playground-build-uniforms prog theme (shader-playground-state-uniform-overrides st))
-          (when (gx.shader-hal:egl-shader-available-p)
-            (multiple-value-bind (pid err) (%preview-ensure-egl-program node prog)
-              (cond (err (setf gl-err err))
-                    ((gx.shader-hal:egl-shader-render-to-canvas pid cur time 1.0f0 gpu-list)
-                     (setf new-backend :gles3))
-                    (t (setf gl-err "GLES3 preview rendering failed")))))
-          (when (eq new-backend :cpu)
-            (gx.shader:shader-render-to-canvas prog cur
-                                               :time time
-                                               :uniforms cpu-alist
-                                               :downsample (if (> tw 320) 2 1))))
-        ;; A driver retry can succeed on a later paint. Never clear a source
-        ;; error when repainting the retained revision.
-        (unless (eq (shader-playground-state-status-kind st) :err)
-          (cond (gl-err
-                 (setf (shader-playground-state-status-kind st) :gles-fault
-                       (shader-playground-state-error-text st) gl-err))
-                ((eq new-backend :gles3)
-                 (setf (shader-playground-state-status-kind st) :ok
-                       (shader-playground-state-error-text st) nil))))
-        (setf (shader-preview-backend node) new-backend)
-        (let ((tag (if (eq new-backend :gles3) "GLES3" "CPU")))
-          (unless (equal tag (shader-playground-state-backend-tag st))
-            (setf (shader-playground-state-backend-tag st) tag)))
-        (setf (shader-preview-rendered-name node) (gx.shader:shader-name prog)
-              (shader-preview-rendered-rev node) (gx.shader:shader-revision prog))))
-    (setf (shader-preview-dirty-p node) nil
-          (shader-preview-last-theme-gen node) (theme-generation))
-    (%update-playground-status-widgets st)))
+         (saved-scale (shader-view-render-scale node)))
+    (setf (shader-view-shader node) (shader-playground-state-shader-name st)
+          (shader-view-time node) (shader-playground-state-preview-time st))
+    (unwind-protect
+         (progn
+           (setf (shader-view-render-scale node) 1.0f0)
+           (when prog
+             (generix.ui::%sv-render-canvas-now node prog tw th +canvas-scale-fp-one+ theme)))
+      (setf (shader-view-render-scale node) saved-scale))
+    (%on-preview-rendered node prog (shader-view-backend node) (shader-view-last-error node))))
 
-(defmethod ui-measure ((node ui-shader-preview) w h)
+;;; ---------------------------------------------------------------------------
+;;; Compact Color Swatch Widget for :VEC3 / :VEC4 Uniform Rows
+;;; ---------------------------------------------------------------------------
+
+(defclass ui-color-swatch (ui-node)
+  ((color-fn :initarg :color-fn :reader swatch-color-fn))
+  (:default-initargs :min-w 18 :min-h 18 :focusable-p nil)
+  (:documentation "Compact live RGB/RGBA color swatch indicator for shader vector uniforms."))
+
+(defmethod ui-measure ((node ui-color-swatch) w h)
   (declare (ignore w h))
-  (values (max 200 (ui-min-w node)) (max 220 (ui-min-h node))))
+  (values (max 16 (ui-min-w node)) (max 16 (ui-min-h node))))
 
-(defmethod ui-render ((node ui-shader-preview) c theme root)
+(defun %vec-to-rgba32 (vec)
+  (let* ((n (if (vectorp vec) (length vec) 0))
+         (r (if (> n 0) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 0) 1.0f0))))) 0))
+         (g (if (> n 1) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 1) 1.0f0))))) 0))
+         (b (if (> n 2) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 2) 1.0f0))))) 0)))
+    (logior (ash r 24) (ash g 16) (ash b 8) #xFF)))
+
+(defun %format-vec-hex (vec)
+  (let* ((n (if (vectorp vec) (length vec) 0))
+         (r (if (> n 0) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 0) 1.0f0))))) 0))
+         (g (if (> n 1) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 1) 1.0f0))))) 0))
+         (b (if (> n 2) (max 0 (min 255 (round (* 255.0f0 (float (aref vec 2) 1.0f0))))) 0)))
+    (format nil "#~2,'0X~2,'0X~2,'0X" r g b)))
+
+(defmethod ui-render ((node ui-color-swatch) c theme root)
   (let* ((x (ui-draw-x node root))
          (y (ui-draw-y node root))
          (w (ui-w node))
          (h (ui-h node))
-         (ix (+ x 2))
-         (iy (+ y 2))
-         (iw (max 0 (- w 4)))
-         (ih (max 0 (- h 4))))
-    (if (litho-theme-p theme)
-        (progn
-          (canvas-fill-rect c x y w h (theme-well-base theme))
-          (when (and (> w 1) (> h 1))
-            (canvas-stroke-rect c x y w h 1 (theme-hairline theme))))
-        (let ((r (theme-chrome-ramp theme)))
-          (paint-bevel c x y w h (theme-well-base theme)
-                       (bevel-ramp-hi r) (bevel-ramp-lo r)
-                       :bevel 2 :sunken-p t)))
-    (when (and (plusp iw) (plusp ih))
-      (with-widget-clip (c ix iy iw ih)
-        (multiple-value-bind (tw th) (%preview-target-dims iw ih (canvas-scale-fp c))
-          (let* ((st (preview-state node))
-                 (prog (gx.shader:find-shader (shader-playground-state-shader-name st)))
-                 (cur (shader-preview-canvas node))
-                 (need-render (or (shader-preview-dirty-p node)
-                                  (null cur)
-                                  (/= (canvas-pixel-width cur) tw)
-                                  (/= (canvas-pixel-height cur) th)
-                                  (/= (shader-preview-last-theme-gen node) (theme-generation))
-                                  (and prog (not (%preview-current-p node prog))))))
-            (when need-render
-              (%render-shader-preview node tw th theme))
-            (when (shader-preview-canvas node)
-              (%blit-bgra-canvas-scaled c (shader-preview-canvas node) ix iy iw ih))))))))
+         (sz (max 12 (min w h 18)))
+         (sx (+ x (floor (- w sz) 2)))
+         (sy (+ y (floor (- h sz) 2)))
+         (rgba (%vec-to-rgba32 (and (swatch-color-fn node) (funcall (swatch-color-fn node))))))
+    (canvas-fill-rect c sx sy sz sz rgba)
+    (canvas-stroke-rect c sx sy sz sz 1 (theme-hairline theme))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shader Code Viewport (Subclass of UI-CODE-VIEW with Ctrl+Enter Live Compile)
@@ -439,7 +376,7 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
            t))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Uniform Sliders Builder & Playground Actions
+;;; Uniform Controls Builder (:FLOAT, :INT, :BOOL, :VEC3/:VEC4) & Actions
 ;;; ---------------------------------------------------------------------------
 
 (defun %format-uniform-float (val step)
@@ -447,16 +384,163 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
       (format nil "~,3F" val)
       (format nil "~,2F" val)))
 
+(defun %uniform-set-override (st uname val)
+  (let ((ov (assoc uname (shader-playground-state-uniform-overrides st) :test #'eq)))
+    (if ov
+        (setf (cdr ov) val)
+        (push (cons uname val) (shader-playground-state-uniform-overrides st))))
+  (when (shader-playground-state-preview st)
+    (shader-view-mark-dirty (shader-playground-state-preview st))))
+
+(defun %uniform-get-override (st uname default)
+  (let ((ov (assoc uname (shader-playground-state-uniform-overrides st) :test #'eq)))
+    (if ov (cdr ov) default)))
+
 (defun %uniform-specs-signature (prog)
   (loop for spec in (and prog (gx.shader:shader-uniform-specs prog))
-        when (eq (gx.shader:shader-uniform-type spec) :float)
+        when (member (gx.shader:shader-uniform-type spec) '(:float :int :bool :vec3 :vec4))
           collect (list (gx.shader:shader-uniform-name spec)
+                        (gx.shader:shader-uniform-type spec)
                         (gx.shader:shader-uniform-min spec)
                         (gx.shader:shader-uniform-max spec)
                         (gx.shader:shader-uniform-step spec))))
 
+(defun %make-float-uniform-row (st spec)
+  (let* ((uname (gx.shader:shader-uniform-name spec))
+         (lo (float (or (gx.shader:shader-uniform-min spec) 0.0f0) 1.0f0))
+         (hi (float (or (gx.shader:shader-uniform-max spec) (max 1.0f0 (+ lo 1.0f0))) 1.0f0))
+         (raw-step (or (gx.shader:shader-uniform-step spec)
+                       (max 0.01f0 (/ (- hi lo) 100.0f0))))
+         (step (max 0.001f0 (float raw-step 1.0f0)))
+         (nsteps (max 1 (min 1000 (round (- hi lo) step))))
+         (cur (float (or (%uniform-get-override st uname (gx.shader:shader-uniform-default spec)) lo)
+                     1.0f0))
+         (init-idx (max 0 (min nsteps (round (- cur lo) step))))
+         (sid (intern (format nil "SHADER-UNIFORM-~A" (symbol-name uname)) :keyword))
+         (val-lbl (make-instance 'ui-badge
+                                 :id (intern (format nil "SHADER-UNIFORM-VAL-~A" (symbol-name uname)) :keyword)
+                                 :text (%format-uniform-float cur step)
+                                 :min-w 54 :font :mono-small))
+         (slider (make-instance 'ui-slider
+                                :id sid
+                                :min 0 :max nsteps :value init-idx
+                                :min-w 100 :weight 1
+                                :action (lambda (node)
+                                          (let* ((idx (ui-value node))
+                                                 (v (min hi (max lo (+ lo (* (float idx 1.0f0) step))))))
+                                            (%uniform-set-override st uname v)
+                                            (setf (ui-label-text val-lbl) (%format-uniform-float v step))
+                                            (ui-invalidate val-lbl))))))
+    (make-instance 'ui-hstack :padding 0 :gap 6
+      :children (list (make-instance 'ui-label
+                                     :text (string-downcase (symbol-name uname))
+                                     :font :mono-small :min-w 98)
+                      slider
+                      val-lbl))))
+
+(defun %make-int-uniform-row (st spec)
+  (let* ((uname (gx.shader:shader-uniform-name spec))
+         (lo (round (or (gx.shader:shader-uniform-min spec) -16)))
+         (hi (round (or (gx.shader:shader-uniform-max spec) (max 16 (+ lo 16)))))
+         (step (max 1 (round (or (gx.shader:shader-uniform-step spec) 1))))
+         (cur (max lo (min hi (round (or (%uniform-get-override st uname
+                                                                (gx.shader:shader-uniform-default spec))
+                                         0)))))
+         (val-lbl (make-instance 'ui-badge
+                                 :id (intern (format nil "SHADER-UNIFORM-VAL-~A" (symbol-name uname)) :keyword)
+                                 :text (format nil "~D" cur)
+                                 :min-w 46 :font :mono-small))
+         (apply-delta
+           (lambda (delta)
+             (let* ((prev (round (or (%uniform-get-override st uname cur) cur)))
+                    (next (max lo (min hi (+ prev delta)))))
+               (%uniform-set-override st uname next)
+               (setf (ui-label-text val-lbl) (format nil "~D" next))
+               (ui-invalidate val-lbl))))
+         (dec-btn (button "-" (lambda () (funcall apply-delta (- step)))
+                          :id (intern (format nil "SHADER-UNIFORM-DEC-~A" (symbol-name uname)) :keyword)
+                          :hint (format nil "Decrease ~A by ~D" (string-downcase (symbol-name uname)) step)))
+         (inc-btn (button "+" (lambda () (funcall apply-delta step))
+                          :id (intern (format nil "SHADER-UNIFORM-INC-~A" (symbol-name uname)) :keyword)
+                          :hint (format nil "Increase ~A by ~D" (string-downcase (symbol-name uname)) step))))
+    (make-instance 'ui-hstack
+                   :id (intern (format nil "SHADER-UNIFORM-~A" (symbol-name uname)) :keyword)
+                   :padding 0 :gap 6
+                   :children (list (make-instance 'ui-label
+                                                  :text (string-downcase (symbol-name uname))
+                                                  :font :mono-small :min-w 98)
+                                   dec-btn val-lbl inc-btn))))
+
+(defun %make-bool-uniform-row (st spec)
+  (let* ((uname (gx.shader:shader-uniform-name spec))
+         (cur (not (null (%uniform-get-override st uname (gx.shader:shader-uniform-default spec)))))
+         (sid (intern (format nil "SHADER-UNIFORM-~A" (symbol-name uname)) :keyword))
+         (toggle (make-instance 'ui-toggle
+                                :id sid
+                                :value cur
+                                :label (if cur "ON" "OFF")
+                                :action (lambda (node)
+                                          (let ((v (not (null (ui-value node)))))
+                                            (%uniform-set-override st uname v)
+                                            (setf (ui-label-text node) (if v "ON" "OFF"))
+                                            (ui-invalidate node))))))
+    (make-instance 'ui-hstack :padding 0 :gap 6
+      :children (list (make-instance 'ui-label
+                                     :text (string-downcase (symbol-name uname))
+                                     :font :mono-small :min-w 98)
+                      toggle))))
+
+(defun %make-color-uniform-row (st spec)
+  (let* ((uname (gx.shader:shader-uniform-name spec))
+         (utype (gx.shader:shader-uniform-type spec))
+         (dim (if (eq utype :vec3) 3 4))
+         (raw (%uniform-get-override st uname (gx.shader:shader-uniform-default spec)))
+         (vec (if (and (vectorp raw) (>= (length raw) dim))
+                  (copy-seq raw)
+                  (if (= dim 3)
+                      (vector 0.5f0 0.5f0 0.5f0)
+                      (vector 0.5f0 0.5f0 0.5f0 1.0f0)))))
+    ;; Ensure the mutable copy is stored in overrides
+    (let ((ov (assoc uname (shader-playground-state-uniform-overrides st) :test #'eq)))
+      (if ov
+          (setf (cdr ov) vec)
+          (push (cons uname vec) (shader-playground-state-uniform-overrides st))))
+    (let* ((swatch (make-instance 'ui-color-swatch
+                                  :id (intern (format nil "SHADER-UNIFORM-SWATCH-~A" (symbol-name uname)) :keyword)
+                                  :color-fn (lambda () (%uniform-get-override st uname vec))))
+           (hex-lbl (make-instance 'ui-badge
+                                   :id (intern (format nil "SHADER-UNIFORM-VAL-~A" (symbol-name uname)) :keyword)
+                                   :text (%format-vec-hex vec)
+                                   :min-w 62 :font :mono-small))
+           (make-ch-slider
+             (lambda (idx suffix)
+               (let ((init (max 0 (min 100 (round (* 100.0f0 (float (aref vec idx) 1.0f0)))))))
+                 (make-instance 'ui-slider
+                                :id (intern (format nil "SHADER-UNIFORM-~A-~A" (symbol-name uname) suffix) :keyword)
+                                :min 0 :max 100 :value init
+                                :min-w 38 :weight 1
+                                :action (lambda (node)
+                                          (let* ((cur-vec (%uniform-get-override st uname vec))
+                                                 (v (/ (float (ui-value node) 1.0f0) 100.0f0)))
+                                            (setf (aref cur-vec idx) v)
+                                            (%uniform-set-override st uname cur-vec)
+                                            (setf (ui-label-text hex-lbl) (%format-vec-hex cur-vec))
+                                            (ui-invalidate swatch)
+                                            (ui-invalidate hex-lbl))))))))
+      (make-instance 'ui-hstack
+                     :id (intern (format nil "SHADER-UNIFORM-~A" (symbol-name uname)) :keyword)
+                     :padding 0 :gap 4
+                     :children (list (make-instance 'ui-label
+                                                    :text (string-downcase (symbol-name uname))
+                                                    :font :mono-small :min-w 72)
+                                     swatch
+                                     (funcall make-ch-slider 0 "R")
+                                     (funcall make-ch-slider 1 "G")
+                                     (funcall make-ch-slider 2 "B")
+                                     hex-lbl)))))
+
 (defun %rebuild-shader-uniform-sliders (st &key force)
-  "Populate the Uniforms card with live UI-SLIDER controls for every :FLOAT uniform on the active shader."
+  "Populate the Uniforms card with live controls for :FLOAT, :INT, :BOOL, and :VEC3/:VEC4 uniforms."
   (let* ((box (shader-playground-state-uniforms-box st))
          (prog (gx.shader:find-shader (shader-playground-state-shader-name st)))
          (sig (%uniform-specs-signature prog)))
@@ -464,55 +548,16 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
       (setf (shader-playground-state-uniform-signature st) sig)
       (let ((rows nil))
         (dolist (spec (and prog (gx.shader:shader-uniform-specs prog)))
-          (when (eq (gx.shader:shader-uniform-type spec) :float)
-            (let* ((uname (gx.shader:shader-uniform-name spec))
-                   (lo (float (or (gx.shader:shader-uniform-min spec) 0.0f0) 1.0f0))
-                   (hi (float (or (gx.shader:shader-uniform-max spec) (max 1.0f0 (+ lo 1.0f0))) 1.0f0))
-                   (raw-step (or (gx.shader:shader-uniform-step spec)
-                                 (max 0.01f0 (/ (- hi lo) 100.0f0))))
-                   (step (max 0.001f0 (float raw-step 1.0f0)))
-                   (nsteps (max 1 (min 1000 (round (- hi lo) step))))
-                   (pair (assoc uname (shader-playground-state-uniform-overrides st) :test #'eq))
-                   (cur (float (or (and pair (cdr pair))
-                                   (gx.shader:shader-uniform-default spec)
-                                   lo)
-                               1.0f0))
-                   (init-idx (max 0 (min nsteps (round (- cur lo) step))))
-                   (sid (intern (format nil "SHADER-UNIFORM-~A" (symbol-name uname)) :keyword))
-                   (val-lbl (make-instance 'ui-badge
-                                           :id (intern (format nil "SHADER-UNIFORM-VAL-~A" (symbol-name uname)) :keyword)
-                                           :text (%format-uniform-float cur step)
-                                           :min-w 54 :font :mono-small))
-                   (slider (make-instance 'ui-slider
-                                          :id sid
-                                          :min 0 :max nsteps :value init-idx
-                                          :min-w 100 :weight 1
-                                          :action (lambda (node)
-                                                    (let* ((idx (ui-value node))
-                                                           (v (min hi (max lo (+ lo (* (float idx 1.0f0) step)))))
-                                                           (ov (assoc uname (shader-playground-state-uniform-overrides st)
-                                                                      :test #'eq)))
-                                                      (if ov
-                                                          (setf (cdr ov) v)
-                                                          (push (cons uname v)
-                                                                (shader-playground-state-uniform-overrides st)))
-                                                      (setf (ui-label-text val-lbl) (%format-uniform-float v step))
-                                                      (when (shader-playground-state-preview st)
-                                                        (setf (shader-preview-dirty-p (shader-playground-state-preview st)) t)
-                                                        (ui-invalidate (shader-playground-state-preview st)))
-                                                      (ui-invalidate val-lbl))))))
-              (push (make-instance 'ui-hstack :padding 0 :gap 6
-                      :children (list (make-instance 'ui-label
-                                                     :text (string-downcase (symbol-name uname))
-                                                     :font :mono-small :min-w 98)
-                                      slider
-                                      val-lbl))
-                    rows))))
+          (case (gx.shader:shader-uniform-type spec)
+            (:float (push (%make-float-uniform-row st spec) rows))
+            (:int   (push (%make-int-uniform-row st spec) rows))
+            (:bool  (push (%make-bool-uniform-row st spec) rows))
+            ((:vec3 :vec4) (push (%make-color-uniform-row st spec) rows))))
         (ui-rebuild-children box
                              (if rows
                                  (nreverse rows)
                                  (list (make-instance 'ui-label
-                                                      :text "This shader has no float uniform parameters."
+                                                      :text "This shader has no editable uniform parameters."
                                                       :font :ui-small :color-role :muted))))
         (when (and (shader-playground-state-app st) (ui-app-root (shader-playground-state-app st)))
           (ui-invalidate (ui-app-root (shader-playground-state-app st)) :layout t))))))
@@ -529,7 +574,7 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
           (generix.tier1:engine-mark-dirty (generix.session:session-engine sess)))))))
 
 (defun shader-playground-select-preset (app name)
-  "Load registered shader NAME into APP's Shader Playground editor, GLSL view, sliders, and preview."
+  "Load registered shader NAME into APP's Shader Playground editor, GLSL view, uniforms, and preview."
   (let* ((st (%ensure-shader-state app))
          (prog (gx.shader:find-shader name)))
     (when prog
@@ -554,13 +599,20 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
                 (ed:buffer-cursor-col buf) 0
                 (ed:buffer-scroll-line buf) 0)))
       (%rebuild-shader-uniform-sliders st :force t)
-      (when (shader-playground-state-preview st)
-        (setf (shader-preview-dirty-p (shader-playground-state-preview st)) t))
+      (let ((preview (shader-playground-state-preview st)))
+        (when preview
+          (setf (shader-view-shader preview) (gx.shader:shader-name prog)
+                (shader-view-dirty-p preview) t)))
       (%update-playground-status-widgets st)
       (when (ui-app-root app)
         (ui-invalidate (ui-app-root app) :layout t))
       (status app (format nil "Shader: ~A (~(~A~))" (gx.shader:shader-title prog) (gx.shader:shader-name prog)))
       prog)))
+
+(defun %compatible-override-p (old-val fresh-val)
+  (or (and (numberp old-val) (numberp fresh-val))
+      (and (typep old-val 'boolean) (typep fresh-val 'boolean))
+      (and (vectorp old-val) (vectorp fresh-val) (= (length old-val) (length fresh-val)))))
 
 (defun shader-playground-compile (app)
   "Compile the Lisp shader editor buffer in APP's Shader Playground with Fault Guard protection."
@@ -577,16 +629,16 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
             (ok-p
              (let ((prev-ov (shader-playground-state-uniform-overrides st))
                    (fresh-ov (%playground-default-overrides prog (active-theme))))
-               ;; Keep existing slider overrides for matching uniform names across recompiles.
+               ;; Keep existing widget overrides for matching uniform names across recompiles.
                (dolist (pair fresh-ov)
                  (let ((old (assoc (car pair) prev-ov :test #'eq)))
-                   (when (and old (numberp (cdr old)) (numberp (cdr pair)))
-                     (setf (cdr pair) (cdr old)))))
+                   (when (and old (%compatible-override-p (cdr old) (cdr pair)))
+                     (setf (cdr pair) (%clone-uniform-value (cdr old))))))
                (setf (shader-playground-state-shader-name st) (gx.shader:shader-name prog)
                      (shader-playground-state-uniform-overrides st) fresh-ov))
              (when gview
                (ed:buffer-replace-text (code-buffer gview) (gx.shader:shader-glsl prog)))
-             ;; Validate EGL/GLES3 shader compilation immediately when available (Fault Guard).
+             ;; Validate EGL/GLES shader compilation immediately when available (Fault Guard).
              (let ((gl-err nil))
                (when (and preview (gx.shader-hal:egl-shader-available-p))
                  (multiple-value-bind (pid err) (%preview-ensure-egl-program preview prog)
@@ -605,7 +657,9 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
                                          (gx.shader:shader-title prog)
                                          (gx.shader:shader-revision prog))))))
              ;; Both paths registered a new CPU program.
-             (when preview (setf (shader-preview-dirty-p preview) t))
+             (when preview
+               (setf (shader-view-shader preview) (gx.shader:shader-name prog)
+                     (shader-view-dirty-p preview) t))
              (%rebuild-shader-uniform-sliders st)
              (%update-playground-status-widgets st)
              (when (ui-app-root app)
@@ -622,7 +676,7 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
              (values prog nil err-str))))))))
 
 (defun shader-playground-toggle-glsl (app)
-  "Toggle APP's Shader Playground code pane between editable Lisp source and generated GLSL ES 3.00."
+  "Toggle APP's Shader Playground code pane between editable Lisp source and generated GLSL."
   (let* ((st (%ensure-shader-state app))
          (deck (shader-playground-state-editor-deck st))
          (next (if (eq (shader-playground-state-view-tab st) :lisp) :glsl :lisp)))
@@ -636,29 +690,67 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
     next))
 
 (defun shader-playground-toggle-play (app)
-  "Toggle live 30 Hz animation playback in APP's Shader Playground (0 B idle when paused)."
+  "Toggle live animation playback in APP's Shader Playground (0 B idle when paused)."
   (let* ((st (%ensure-shader-state app))
+         (preview (shader-playground-state-preview st))
          (next (not (shader-playground-state-playing-p st))))
-    (setf (shader-playground-state-playing-p st) next
-          (shader-playground-state-last-tick st) (get-internal-real-time))
+    (setf (shader-playground-state-playing-p st) next)
+    (when preview
+      (setf (shader-view-playing-p preview) next
+            (generix.ui::%sv-last-tick preview) (get-internal-real-time)))
     (when (shader-playground-state-play-btn st)
       (setf (ui-label-text (shader-playground-state-play-btn st))
             (if next "PAUSE" "PLAY"))
       (ui-invalidate (shader-playground-state-play-btn st)))
     next))
 
+(defun shader-playground-cycle-scale (app)
+  "Cycle APP's Shader Playground preview render scale (1.0x -> 0.5x -> 0.25x)."
+  (let* ((st (%ensure-shader-state app))
+         (cur (shader-playground-state-render-scale st))
+         (tail (member cur *shader-playground-scale-presets*
+                       :test (lambda (a b) (< (abs (- a b)) 0.05f0))))
+         (next (if (and tail (cdr tail)) (cadr tail) (first *shader-playground-scale-presets*)))
+         (preview (shader-playground-state-preview st)))
+    (setf (shader-playground-state-render-scale st) next)
+    (when preview
+      (setf (shader-view-render-scale preview) next)
+      (shader-view-mark-dirty preview))
+    (when (shader-playground-state-scale-btn st)
+      (setf (ui-label-text (shader-playground-state-scale-btn st)) (%format-scale-label next))
+      (ui-invalidate (shader-playground-state-scale-btn st)))
+    (status app (format nil "Shader preview scale: ~A" (%format-scale-label next)))
+    next))
+
+(defun shader-playground-cycle-fps (app)
+  "Cycle APP's Shader Playground animation FPS cap (30 -> 60 -> 15 FPS)."
+  (let* ((st (%ensure-shader-state app))
+         (cur (shader-playground-state-fps-cap st))
+         (tail (member cur *shader-playground-fps-presets* :test #'=))
+         (next (if (and tail (cdr tail)) (cadr tail) (first *shader-playground-fps-presets*)))
+         (preview (shader-playground-state-preview st)))
+    (setf (shader-playground-state-fps-cap st) next)
+    (when preview
+      (setf (shader-view-fps-cap preview) next))
+    (when (shader-playground-state-fps-btn st)
+      (setf (ui-label-text (shader-playground-state-fps-btn st)) (format nil "~D FPS" next))
+      (ui-invalidate (shader-playground-state-fps-btn st)))
+    (status app (format nil "Shader preview FPS cap: ~D FPS" next))
+    next))
+
 (defun shader-playground-step-time (app &optional (delta 0.25f0))
   "Advance APP's Shader Playground preview u-time by DELTA seconds and repaint."
-  (let ((st (%ensure-shader-state app)))
+  (let* ((st (%ensure-shader-state app))
+         (preview (shader-playground-state-preview st)))
     (incf (shader-playground-state-preview-time st) (float delta 1.0f0))
-    (when (shader-playground-state-preview st)
-      (setf (shader-preview-dirty-p (shader-playground-state-preview st)) t)
-      (ui-invalidate (shader-playground-state-preview st)))
+    (when preview
+      (setf (shader-view-time preview) (shader-playground-state-preview-time st))
+      (shader-view-mark-dirty preview))
     (%update-playground-status-widgets st)
     (shader-playground-state-preview-time st)))
 
 (defun shader-playground-reset-uniforms (app)
-  "Reset all Shader Playground uniform sliders for APP to theme-synced shader defaults."
+  "Reset all Shader Playground uniform controls for APP to theme-synced shader defaults."
   (let* ((st (%ensure-shader-state app))
          (prog (gx.shader:find-shader (shader-playground-state-shader-name st))))
     (when prog
@@ -666,8 +758,7 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
             (%playground-default-overrides prog (active-theme)))
       (%rebuild-shader-uniform-sliders st :force t)
       (when (shader-playground-state-preview st)
-        (setf (shader-preview-dirty-p (shader-playground-state-preview st)) t)
-        (ui-invalidate (shader-playground-state-preview st)))
+        (shader-view-mark-dirty (shader-playground-state-preview st)))
       (status app "Reset shader uniforms to defaults")
       t)))
 
@@ -695,18 +786,26 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
   (let* ((st (%ensure-shader-state app))
          (compile-btn (button "COMPILE" (lambda () (shader-playground-compile app))
                               :id :shader-compile :primary t
-                              :hint "Ctrl+Enter · Compile CL shader -> GLSL ES 3.00"))
+                              :hint "Ctrl+Enter · Compile CL shader -> GLSL ES"))
          (glsl-btn (make-instance 'ui-button :id :shader-toggle-glsl :label "GLSL"
-                                  :hint "Toggle between Lisp shader source and generated GLSL ES 3.00"
+                                  :hint "Toggle between Lisp shader source and generated GLSL"
                                   :active-fn (lambda () (eq (shader-playground-state-view-tab st) :glsl))
                                   :on-click (lambda () (shader-playground-toggle-glsl app))))
          (play-btn (make-instance 'ui-button :id :shader-play-toggle :label "PLAY"
-                                  :hint "Play/Pause 30 Hz live preview animation (0 B idle when paused)"
+                                  :hint "Play/Pause live preview animation (0 B idle when paused)"
                                   :active-fn (lambda () (shader-playground-state-playing-p st))
                                   :on-click (lambda () (shader-playground-toggle-play app))))
          (step-btn (button "+0.25s" (lambda () (shader-playground-step-time app 0.25f0))
                            :id :shader-step
                            :hint "Advance preview u-time by +0.25 seconds"))
+         (scale-btn (button (%format-scale-label (shader-playground-state-render-scale st))
+                            (lambda () (shader-playground-cycle-scale app))
+                            :id :shader-scale-cycle
+                            :hint "Cycle preview render resolution scale (1.0x / 0.5x / 0.25x)"))
+         (fps-btn (button (format nil "~D FPS" (shader-playground-state-fps-cap st))
+                          (lambda () (shader-playground-cycle-fps app))
+                          :id :shader-fps-cycle
+                          :hint "Cycle animation FPS cap (30 / 60 / 15 FPS)"))
          (apply-btn (button "APPLY BACKDROP" (lambda () (shader-playground-apply-backdrop app))
                             :id :shader-apply-backdrop
                             :hint "Set this shader as the live desktop :BACKDROP-SHADER"))
@@ -719,10 +818,13 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
                                :surface :pill :color-role :ok :min-w 82)))
     (setf (shader-playground-state-glsl-btn st) glsl-btn
           (shader-playground-state-play-btn st) play-btn
+          (shader-playground-state-scale-btn st) scale-btn
+          (shader-playground-state-fps-btn st) fps-btn
           (shader-playground-state-status-led st) led
           (shader-playground-state-status-badge st) badge)
     (make-instance 'ui-hstack :padding 0 :gap 4
-      :children (list compile-btn glsl-btn play-btn step-btn apply-btn clear-btn led badge))))
+      :children (list compile-btn glsl-btn play-btn step-btn scale-btn fps-btn
+                      apply-btn clear-btn led badge))))
 
 (defun build-shaders-body (app)
   "Build the 2-column Shader Playground workspace (Lisp/GLSL deck | Live Preview + Uniforms)."
@@ -752,7 +854,19 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
                                      :selected-index 0
                                      :min-w 220 :weight 1
                                      :children (list lisp-view glsl-view)))
-         (preview (make-instance 'ui-shader-preview :id :shader-preview :state st))
+         (preview (make-instance 'ui-shader-preview
+                                 :id :shader-preview
+                                 :state st
+                                 :shader (shader-playground-state-shader-name st)
+                                 :time (shader-playground-state-preview-time st)
+                                 :playing-p (shader-playground-state-playing-p st)
+                                 :render-scale (shader-playground-state-render-scale st)
+                                 :fps-cap (shader-playground-state-fps-cap st)
+                                 :uniform-fn (lambda (view p theme)
+                                               (declare (ignore view))
+                                               (%playground-build-uniforms
+                                                p theme (shader-playground-state-uniform-overrides st)))
+                                 :on-render #'%on-preview-rendered))
          (meta-lbl (make-instance 'ui-label :id :shader-meta
                                   :text "" :font :mono-small :color-role :muted))
          (preview-card (make-instance 'ui-section-card
@@ -773,7 +887,7 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
          (uniforms-box (make-instance 'ui-vstack :id :shader-uniforms-box :padding 2 :gap 4))
          (reset-btn (button "RESET" (lambda () (shader-playground-reset-uniforms app))
                             :id :shader-uniforms-reset
-                            :hint "Reset float uniforms to shader defaults"))
+                            :hint "Reset shader uniforms to theme-synced defaults"))
          (uniforms-card (make-instance 'ui-section-card
                                        :id :shader-uniforms-card
                                        :title "Uniforms"
@@ -834,27 +948,17 @@ Return (VALUES NIL ERR-STRING) so the preview uses PROG on the CPU."
         (ui-focus (ui-app-root app) (shader-playground-state-lisp-view st))))))
 
 (defun poll-shaders-state (app)
-  "Advance live Shader Playground animation at ~30 Hz when playing.
+  "Advance live Shader Playground animation via UI-SHADER-VIEW:SHADER-VIEW-POLL when playing.
 Strictly 0 B allocated when paused (the default) or not active."
   (let ((st (%get-shader-state app)))
     (when (and st (shader-playground-state-playing-p st))
-      (let* ((now (get-internal-real-time))
-             (last (shader-playground-state-last-tick st))
-             (step (max 1 (floor internal-time-units-per-second 30)))
-             (dt-ticks (- now last)))
-        (when (>= dt-ticks step)
-          (setf (shader-playground-state-last-tick st) now)
-          (incf (shader-playground-state-preview-time st)
-                (min 0.25f0 (/ (float dt-ticks 1.0f0)
-                               (float internal-time-units-per-second 1.0f0))))
-          (let ((preview (shader-playground-state-preview st)))
-            (when preview
-              (setf (shader-preview-dirty-p preview) t)
-              (ui-invalidate preview)))
+      (let ((preview (shader-playground-state-preview st)))
+        (when (and preview (shader-view-poll preview))
+          (setf (shader-playground-state-preview-time st) (shader-view-time preview))
           t)))))
 
 (defun close-shader-playground (app)
-  "Clean up off-heap preview canvas and cached EGL shader program for APP's Shader Playground."
+  "Clean up GPU targets, off-heap preview canvas, and cached EGL shader program for APP's Shader Playground."
   (let ((st (%get-shader-state app)))
     (when st
       (destroy-shader-preview (shader-playground-state-preview st))
@@ -863,12 +967,12 @@ Strictly 0 B allocated when paused (the default) or not active."
   (values))
 
 (define-command open-shader-playground ((target presentation-object)) ()
-  "Open the live CL -> GLSL ES 3.00 Shader Playground in Super-Workbench."
+  "Open the live CL -> GLSL ES Shader Playground in Super-Workbench."
   (open-mode target :shaders))
 
 (let ((*registering-builtins* t))
   (define-workbench-mode :shaders :label "Shaders" :order 55 :key-chord "Ctrl+8" :icon :shaders
-    :description "Ctrl+8 · Live CL -> GLSL ES 3.00 Shader Playground & Backdrop Studio"
+    :description "Ctrl+8 · Live CL -> GLSL ES Shader Playground & Backdrop Studio"
     :header-builder #'build-shaders-header
     :body-builder   #'build-shaders-body
     :on-enter       #'enter-shaders-mode

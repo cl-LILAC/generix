@@ -197,6 +197,7 @@ has NOT been closed or recycled by another window (foreign or native)."
   (app-window-closing (native-window-app win) win)
   (let ((entry (window-entry win)))
     (when (and entry (eq (surface-entry-peer entry) win))
+      (surface-entry-clear-gpu-quads entry)
       (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
         (ignore-errors (backend-destroy-texture (engine-backend engine)
                                                 (surface-entry-texture-id entry)))

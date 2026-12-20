@@ -497,6 +497,8 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
 (defvar *input-host* nil)
 (defvar *captured-target* nil)
 (defvar *input-engine* nil)
+(defvar *render-engine* nil
+  "Bound dynamically to the active TIER1-ENGINE during UI-WINDOW-APP rendering.")
 
 (defun ensure-layout (root w h)
   (when (or (root-layout-dirty-p root) (not (eql (root-layout-theme root) (theme-generation)))
@@ -508,8 +510,21 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     (setf (root-layout-theme root) (theme-generation))
     (incf (ui-layout-count root))))
 
+(defun %sync-window-gpu-quad-visibility (win root)
+  "Keep embedded Tier 0 GPU-SUB-QUAD visibility synced with widget tree eligibility (0 B GC)."
+  (let* ((entry (and win (window-entry win)))
+         (quads (and entry (surface-entry-gpu-quads entry))))
+    (when quads
+      (dolist (q quads)
+        (let ((owner (gpu-sub-quad-owner q)))
+          (when (typep owner 'ui-node)
+            (let ((vis (not (null (eligible-p owner root)))))
+              (unless (eq (gpu-sub-quad-visible-p q) vis)
+                (setf (gpu-sub-quad-visible-p q) vis)))))))))
+
 (defmethod app-render ((app ui-window-app) pane)
   (let* ((root (ui-app-root app)) (win (pane-ctx-window pane))
+         (*render-engine* (pane-ctx-engine pane))
          (*window-focused-p* (= (surface-entry-id (window-entry win))
                                 (engine-focused-surface-id (pane-ctx-engine pane)))))
     (pane-header pane (app-title app))
@@ -517,6 +532,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
           (root-origin-y root) (pane-ctx-content-y pane))
     (ensure-layout root (pane-ctx-content-w pane) (pane-ctx-content-h pane))
     (ui-render root (pane-ctx-canvas pane) (active-theme) root)
+    (%sync-window-gpu-quad-visibility win root)
     (incf (ui-paint-count root))))
 (defmethod app-content-uploaded ((app ui-window-app)) (incf (ui-upload-count (ui-app-root app))))
 (defmethod app-wants-keyboard-grab-p ((app ui-window-app)) t)

@@ -505,6 +505,90 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
                      (check "Mutating :u-freq uniform slider updates rendered preview pixels"
                        (/= before-hash after-hash)))))
 
+               ;; M2 Playground Render Scale & FPS Cap cycle buttons + telemetry readout
+               (let ((full-w (shader-view-target-width preview))
+                     (scale-btn (find-id :shader-scale-cycle))
+                     (fps-btn (find-id :shader-fps-cycle)))
+                 (check "Shader Playground meta readout includes live WxH and ms telemetry"
+                   (let ((meta (ui-label-text (find-id :shader-meta))))
+                     (and (plusp full-w)
+                          (search (format nil "~Dx~D" full-w (shader-view-target-height preview)) meta)
+                          (search "ms" meta))))
+                 (click-node scale-btn)
+                 (pump 4)
+                 (let ((half-w (shader-view-target-width preview)))
+                   (check "Render Scale cycle button switches 1.0x -> 0.5x and halves preview resolution"
+                     (and (string= "0.5x" (ui-label-text scale-btn))
+                          (= 0.5f0 (shader-view-render-scale preview))
+                          (< half-w full-w))))
+                 (click-node scale-btn)
+                 (pump 4)
+                 (check "Render Scale cycle button switches 0.5x -> 0.25x"
+                   (and (string= "0.25x" (ui-label-text scale-btn))
+                        (= 0.25f0 (shader-view-render-scale preview))))
+                 (click-node scale-btn)
+                 (pump 4)
+                 (check "Render Scale cycle button wraps back to 1.0x"
+                   (and (string= "1.0x" (ui-label-text scale-btn))
+                        (= 1.0f0 (shader-view-render-scale preview))))
+                 (click-node fps-btn)
+                 (pump 2)
+                 (check "FPS Cap cycle button switches 30 -> 60 -> 15 -> 30 FPS"
+                   (and (string= "60 FPS" (ui-label-text fps-btn))
+                        (= 60 (shader-view-fps-cap preview))
+                        (progn (click-node fps-btn) (pump 2)
+                               (and (string= "15 FPS" (ui-label-text fps-btn))
+                                    (= 15 (shader-view-fps-cap preview))))
+                        (progn (click-node fps-btn) (pump 2)
+                               (and (string= "30 FPS" (ui-label-text fps-btn))
+                                    (= 30 (shader-view-fps-cap preview)))))))
+
+               ;; M2 Non-float uniform controls (:int stepper, :bool toggle, :vec4 color swatch/sliders)
+               (let ((lbuf (wb:code-buffer (find-id :shader-lisp-editor))))
+                 (ed:buffer-replace-text
+                  lbuf
+                  "(define-shader :plasma-prism
+                     (:title \"Multi Uniform\" :kind :effect :animated-p nil
+                      :uniforms ((u-tint :vec4 #(0.20 0.30 0.80 1.0))
+                                 (u-steps :int 1 :min 1 :max 8 :step 1)
+                                 (u-invert :bool nil)))
+                     (let* ((f (* (float u-steps) 0.12))
+                            (c (clamp (+ (swizzle u-tint rgb) (vec3 f)) 0.0 1.0))
+                            (out (if u-invert (- (vec3 1.0) c) c)))
+                       (vec4 out 1.0)))")
+                 (click-node (find-id :shader-compile))
+                 (pump 4)
+                 (let ((r-slider (find-id :shader-uniform-u-tint-r))
+                       (swatch (find-id :shader-uniform-swatch-u-tint))
+                       (inc-btn (find-id :shader-uniform-inc-u-steps))
+                       (int-val (find-id :shader-uniform-val-u-steps))
+                       (bool-tog (find-id :shader-uniform-u-invert))
+                       (c0 (nth-value 1 (canvas-sample-signature (wb:shader-preview-canvas preview)))))
+                   (check "Playground generates :vec4 swatch/RGB sliders, :int stepper, and :bool toggle"
+                     (and r-slider swatch inc-btn int-val bool-tog
+                          (string= "1" (ui-label-text int-val))
+                          (string= "OFF" (ui-label-text bool-tog))))
+                   (when (and r-slider inc-btn bool-tog)
+                     (generix.ui::set-slider r-slider 100)
+                     (pump 4)
+                     (let ((c1 (nth-value 1 (canvas-sample-signature (wb:shader-preview-canvas preview)))))
+                       (click-node inc-btn)
+                       (pump 4)
+                       (let ((c2 (nth-value 1 (canvas-sample-signature (wb:shader-preview-canvas preview)))))
+                         (click-node bool-tog)
+                         (pump 4)
+                         (let ((c3 (nth-value 1 (canvas-sample-signature (wb:shader-preview-canvas preview)))))
+                           (check "Mutating :vec4 color slider, :int stepper, and :bool toggle updates preview live"
+                             (and (/= c0 c1)
+                                  (string= "2" (ui-label-text int-val))
+                                  (/= c1 c2)
+                                  (string= "ON" (ui-label-text bool-tog))
+                                  (/= c2 c3))))))))
+                 ;; Restore original :plasma-prism
+                 (ed:buffer-replace-text lbuf orig-plasma-src)
+                 (click-node (find-id :shader-compile))
+                 (pump 4))
+
                ;; APPLY BACKDROP & CLEAR buttons
                (let ((*shader-backdrop-animate-p* nil))
                  (click-node (find-id :shader-apply-backdrop))
@@ -551,7 +635,150 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
         (sh:compile-shader-from-string orig-plasma-src :name :plasma-prism)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 3. Docstring Audit for Newly Exported Symbols
+;;; 3. M2 Tier 0 GPU Sub-Quads & Reusable UI-SHADER-VIEW Widget Tests
+;;; ---------------------------------------------------------------------------
+
+(defun test-tier0-gpu-sub-quads ()
+  ;; Low-level surface-entry GPU sub-quad lifecycle & emission count
+  (let* ((eng (session-engine *session*))
+         (be (session-backend *session*))
+         (win (make-native-lisp-window eng (make-instance 'ui-window-app :title "GPU Sub-Quad Test"
+                                                          :root (make-instance 'ui-root))
+                                       :title "GPU Sub-Quad Test"))
+         (entry (window-entry win))
+         (tex (backend-create-texture be 32 32)))
+    (unwind-protect
+         (progn
+           (engine-mark-dirty eng)
+           (engine-tick eng)
+           (let ((ops-base (if *wlroots-p* 0 (hal-mock-get-last-op-count be))))
+             (surface-entry-upsert-gpu-quad entry :owner-a tex -10 12 80 60 :visible-p t)
+             (surface-entry-upsert-gpu-quad entry :owner-a tex 10 12 80 60 :visible-p t)
+             (check "surface-entry-upsert-gpu-quad updates existing owner in place without duplicates"
+               (and (= 1 (length (surface-entry-gpu-quads entry)))
+                    (= 10.0f0 (gpu-sub-quad-x (first (surface-entry-gpu-quads entry))))))
+             (engine-mark-dirty eng)
+             (engine-tick eng)
+             (let ((ops-with-quad (if *wlroots-p* 1 (hal-mock-get-last-op-count be))))
+               (setf (gpu-sub-quad-visible-p (first (surface-entry-gpu-quads entry))) nil)
+               (engine-mark-dirty eng)
+               (engine-tick eng)
+               (let ((ops-hidden (if *wlroots-p* 0 (hal-mock-get-last-op-count be))))
+                 (check "Visible GPU sub-quad emits into Tier 0 frame ops and hides cleanly when invisible"
+                   (or *wlroots-p*
+                       (and (= ops-with-quad (1+ ops-base))
+                            (= ops-hidden ops-base)))))))
+           (surface-entry-remove-gpu-quad entry :owner-a)
+           (check "surface-entry-remove-gpu-quad removes quad cleanly"
+             (null (surface-entry-gpu-quads entry))))
+      (ignore-errors (destroy-native-lisp-window win eng))
+      (when (and tex (plusp tex))
+        (ignore-errors (backend-destroy-texture be tex)))))
+
+  ;; Simulated Tier 0 zero-copy UI-SHADER-VIEW inside a live UI-WINDOW-APP:
+  ;; verifies :tier0-gpu upgrade, 0 CPU canvas, 0 window SHM uploads during poll,
+  ;; automatic visibility sync, and clean destroy.
+  (let* ((eng (session-engine *session*))
+         (be (session-backend *session*))
+         (hooks '(shal:hal-shader-supported-p shal:hal-shader-gles-version
+                  shal:hal-shader-compile shal:hal-shader-destroy
+                  shal:hal-shader-target-create shal:hal-shader-render))
+         (originals (mapcar #'symbol-function hooks))
+         (fbo-tex (backend-create-texture be 64 64))
+         (render-calls 0)
+         (last-scale 0.0f0)
+         (destroyed-progs nil)
+         (view (make-instance 'ui-shader-view :id :t0-view :shader :plasma-prism :render-scale 0.5f0))
+         (app (make-instance 'ui-window-app :title "Tier0 Shader App"
+                             :root (make-instance 'ui-root :children (list view))))
+         (win nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'shal:hal-shader-supported-p) (constantly t)
+                 (symbol-function 'shal:hal-shader-gles-version) (constantly 3)
+                 (symbol-function 'shal:hal-shader-compile) (lambda (b s) (declare (ignore b s)) (values 42 nil))
+                 (symbol-function 'shal:hal-shader-destroy) (lambda (b id) (declare (ignore b)) (push id destroyed-progs) t)
+                 (symbol-function 'shal:hal-shader-target-create) (lambda (b w h) (declare (ignore b w h)) fbo-tex)
+                 (symbol-function 'shal:hal-shader-render)
+                 (lambda (b pid tid tm sc unis)
+                   (declare (ignore b pid tid tm unis))
+                   (incf render-calls)
+                   (setf last-scale sc)
+                   t))
+           (setf win (make-native-lisp-window eng app :title "Tier0 Shader Win"))
+           (native-window-sync win eng :force t)
+           (let* ((entry (window-entry win))
+                  (root (ui-app-root app))
+                  (quad (first (surface-entry-gpu-quads entry))))
+             (check "ui-shader-view upgrades to :tier0-gpu zero-copy sub-quad with no CPU canvas"
+               (and (eq :tier0-gpu (shader-view-backend view))
+                    (null (shader-view-canvas view))
+                    quad
+                    (= fbo-tex (gpu-sub-quad-texture-id quad))
+                    (gpu-sub-quad-visible-p quad)
+                    (= 0.5f0 last-scale)
+                    (plusp render-calls)))
+             ;; Zero-SHM-upload animated poll tick on Tier 0!
+             (setf (shader-view-playing-p view) t
+                   (generix.ui::%sv-last-tick view) 0)
+             (let ((uploads-before (ui-upload-count root))
+                   (renders-before render-calls))
+               (check "Tier 0 shader-view-poll renders FBO directly with 0 window SHM uploads"
+                 (and (shader-view-poll view)
+                      (= (1+ renders-before) render-calls)
+                      (engine-scene-dirty-p eng)
+                      (= uploads-before (ui-upload-count root)))))
+             ;; Hiding widget hides its GPU sub-quad on next app-render
+             (setf (ui-visible-p view) nil)
+             (ui-invalidate root :layout t)
+             (native-window-sync win eng :force t)
+             (check "Hiding ui-shader-view automatically hides its embedded Tier 0 GPU sub-quad"
+               (not (gpu-sub-quad-visible-p quad)))
+             ;; Cleanup releases program, FBO target, and quad
+             (destroy-shader-view view)
+             (check "destroy-shader-view removes Tier 0 quad and destroys cached GPU program"
+               (and (null (surface-entry-gpu-quads entry))
+                    (member 42 destroyed-progs)))))
+      (ignore-errors (destroy-shader-view view))
+      (when win (ignore-errors (destroy-native-lisp-window win eng)))
+      (mapc (lambda (name fn) (setf (symbol-function name) fn)) hooks originals))))
+
+(defun test-ui-shader-view-widget ()
+  ;; Standalone ui-shader-view: u_mouse pointer drag (0 B) + 0 B paused poll
+  (let ((view (make-instance 'ui-shader-view :id :standalone-sv :shader :plasma-prism
+                             :render-scale 0.5f0 :fps-cap 30)))
+    (unwind-protect
+         (progn
+           (ui-layout view 10 20 200 100)
+           (ui-handle-pointer view :press 110 70 272 0)
+           (let ((mv (generix.ui::%sv-mouse-vec view)))
+             (check "ui-shader-view pointer press sets normalized u_mouse vec4"
+               (and (< (abs (- (aref mv 0) 0.5f0)) 0.05f0)
+                    (< (abs (- (aref mv 1) 0.5f0)) 0.05f0)
+                    (> (aref mv 2) 0.0f0))))
+           ;; Drag motion must allocate 0 B
+           (sb-ext:gc :full t)
+           (let ((b0 (sb-ext:get-bytes-consed)))
+             (ui-handle-pointer view :motion 150 80 0 0)
+             (let ((drag-bytes (- (sb-ext:get-bytes-consed) b0)))
+               (ui-handle-pointer view :release 150 80 272 0)
+               (let ((mv (generix.ui::%sv-mouse-vec view)))
+                 (check "ui-shader-view pointer drag updates u_mouse with 0 B allocation and negates click on release"
+                   (and (zerop drag-bytes)
+                        (< (aref mv 2) 0.0f0)
+                        (< (aref mv 3) 0.0f0))))))
+           ;; Paused shader-view-poll must allocate strictly 0 B across 4,096 calls
+           (setf (shader-view-playing-p view) nil)
+           (sb-ext:gc :full t)
+           (let ((b0 (sb-ext:get-bytes-consed)))
+             (dotimes (i 4096) (shader-view-poll view))
+             (let ((poll-bytes (- (sb-ext:get-bytes-consed) b0)))
+               (check "Paused ui-shader-view shader-view-poll allocates 0 B across 4,096 calls"
+                 (zerop poll-bytes)))))
+      (destroy-shader-view view))))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Docstring Audit for Exported Shader, Sub-Quad & UI-SHADER-VIEW Symbols
 ;;; ---------------------------------------------------------------------------
 
 (defun test-exported-docstrings ()
@@ -564,12 +791,33 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
                     (generix.workbench:ui-shader-preview type)
                     (generix.workbench:shader-preview-canvas function)
                     (generix.workbench:shader-preview-backend function)
-                    (generix.workbench:close-shader-playground function)))
+                    (generix.workbench:close-shader-playground function)
+                    (generix.tier1:gpu-sub-quad type)
+                    (generix.tier1:surface-entry-upsert-gpu-quad function)
+                    (generix.tier1:surface-entry-remove-gpu-quad function)
+                    (generix.tier1:surface-entry-clear-gpu-quads function)
+                    (generix.ui:ui-shader-view type)
+                    (generix.ui:shader-view-shader function)
+                    (generix.ui:shader-view-time function)
+                    (generix.ui:shader-view-playing-p function)
+                    (generix.ui:shader-view-fps-cap function)
+                    (generix.ui:shader-view-render-scale function)
+                    (generix.ui:shader-view-prefer-tier0-p function)
+                    (generix.ui:shader-view-mouse-enabled-p function)
+                    (generix.ui:shader-view-canvas function)
+                    (generix.ui:shader-view-backend function)
+                    (generix.ui:shader-view-last-render-ms function)
+                    (generix.ui:shader-view-target-width function)
+                    (generix.ui:shader-view-target-height function)
+                    (generix.ui:shader-view-poll function)
+                    (generix.ui:shader-view-set-mouse function)
+                    (generix.ui:destroy-shader-view function)
+                    (generix.ui:blit-bgra-canvas-scaled function)))
       (destructuring-bind (sym kind) spec
         (let ((doc (documentation sym kind)))
           (unless (and (stringp doc) (plusp (length doc)))
             (push spec missing)))))
-    (check "Every newly exported Phase 2 symbol has a non-empty docstring"
+    (check "Every exported Phase 2 & M2 shader symbol has a non-empty docstring"
       (null missing))))
 
 ;;; ---------------------------------------------------------------------------
@@ -577,7 +825,7 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
 ;;; ---------------------------------------------------------------------------
 
 (ensure-directories-exist "build/")
-(with-checks ("Phase 2 Shader Desktop Backdrops & Workbench Shader Playground")
+(with-checks ("Phase 2 + M2 Shader Backdrops, Tier 0 Sub-Quads, UI-SHADER-VIEW & Playground")
   (with-temp-dir (home "shader-desktop-" :in "build/")
     (let* ((*wlroots-p* (not (null (probe-file "build/libhal_wlroots.so"))))
            (wb:*notes-dir* (merge-pathnames "notes/" home))
@@ -600,6 +848,8 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
                (pump 6)
                (test-desktop-backdrop-shaders)
                (test-workbench-shader-playground)
+               (test-tier0-gpu-sub-quads)
+               (test-ui-shader-view-widget)
                (test-exported-docstrings))
           (ignore-errors (invoke-command 'set-backdrop-shader nil))
           (ignore-errors (destroy-desktop-session *session*)))))))

@@ -314,7 +314,30 @@ exported symbol with no binding at all."
       (equal (syntax-fold-ranges engine lines) '((0 . 3) (4 . 5) (9 . 10) (12 . 13)))
       (equal (syntax-fold-ranges (pure :lisp)
                                  (doc "(progn" " (defun a ()" "   1)" " (list 1" "  2))" "#|" "x" "|#"))
-             '((0 . 4) (1 . 2) (5 . 7))))))
+             '((0 . 4) (1 . 2) (5 . 7))))
+    (run-check "Lisp: shader DSL definers, control forms, vector types and builtins highlight"
+      (and (expect-line :lisp "(define-shader :demo (:kind :effect) (let ((c (vec4 1.0 0.0 0.0 1.0))) (while (< i 4) (break)) (mix c (texel-fetch u-tex p 0) (smoothstep 0.0 1.0 x))))"
+                        "define-shader" :keyword
+                        "vec4" :type
+                        "while" :keyword
+                        "break" :keyword
+                        "mix" :function
+                        "texel-fetch" :function
+                        "smoothstep" :function)
+           (equal (mapcar (lambda (e) (list (getf e :name) (getf e :kind)))
+                          (syntax-document-outline
+                           (pure :lisp)
+                           (doc "(define-shader :plasma () (vec4 1.0))"
+                                "(define-shader-fn hash21 ((p :vec2)) :float 0.5)"
+                                "(define-shader-macro rot2 (a) `(mat2 ,a))")))
+                  '((":plasma" :define-shader)
+                    ("hash21" :define-shader-fn)
+                    ("rot2" :define-shader-macro)))
+           (eq (detect-language "shader.frag") :c)
+           (eq (detect-language "pass.glsl") :c)
+           (expect-line :c "precision highp float; uniform vec4 u_base; uniform sampler2D u_tex;"
+                        "precision" :keyword "highp" :keyword "uniform" :keyword
+                        "vec4" :type "sampler2D" :type)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; C

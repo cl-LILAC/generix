@@ -375,6 +375,20 @@
    #:surface-entry-app-id
    #:surface-entry-title
    #:surface-entry-ext
+   #:gpu-sub-quad
+   #:make-gpu-sub-quad
+   #:gpu-sub-quad-p
+   #:gpu-sub-quad-owner
+   #:gpu-sub-quad-texture-id
+   #:gpu-sub-quad-x
+   #:gpu-sub-quad-y
+   #:gpu-sub-quad-w
+   #:gpu-sub-quad-h
+   #:gpu-sub-quad-visible-p
+   #:surface-entry-gpu-quads
+   #:surface-entry-upsert-gpu-quad
+   #:surface-entry-remove-gpu-quad
+   #:surface-entry-clear-gpu-quads
    #:engine-ext
    #:tier1-engine
    #:make-tier1-engine

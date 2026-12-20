@@ -190,7 +190,7 @@
                              (asdf:component-children wb-mod)
                              (asdf:component-children ide-mod))))
       (check (format nil "All ~D core source files resolve to existing .lisp files" (length all-files))
-        (and (= (length all-files) 74)
+        (and (= (length all-files) 83)
              (every (lambda (c) (probe-file (asdf:component-pathname c))) all-files))))
 
     ;; 2) Non-serial DAG structure and acyclicity
@@ -227,22 +227,23 @@
       ;;   backend-fb: 42, icons: 38, image-codec: 37, overview: 35,
       ;;   desktop-menu: 34, screenshot-overlay: 32, editor: 27, editor-view: 26,
       ;;   shell: 25, terminal: 24, palette: 23.
-      (dolist (spec '(("json"               54 14)
-                      ("async-jobs"         53 27)
+      (dolist (spec '(("json"               54 15)
+                      ("async-jobs"         53 33)
                       ("brightness"         48  6)
-                      ("sound"              46 12)
-                      ("motion"             45 10)
+                      ("sound"              46 13)
+                      ("motion"             45 12)
                       ("backend-fb"         42  0)
-                      ("icons"              38 26)
-                      ("image-codec"        37 25)
+                      ("icons"              38 32)
+                      ("image-codec"        37 31)
                       ("overview"           35  6)
-                      ("desktop-menu"       34 16)
+                      ("desktop-menu"       34 20)
                       ("screenshot-overlay" 32  6)
-                      ("editor"             27 15)
+                      ("editor"             27 17)
                       ("editor-view"        26  0)
-                      ("shell"              25  8)
+                      ("shell"              25 11)
                       ("terminal"           24  0)
-                      ("palette"            23  6)))
+                      ("palette"            23  6)
+                      ("ui-shader-view"      1  0)))
         (destructuring-bind (comp old-fanout max-fanout) spec
           (let* ((deps (transitive-dependents lc-table comp))
                  (n (length deps)))

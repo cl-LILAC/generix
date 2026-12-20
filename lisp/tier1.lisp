@@ -31,6 +31,28 @@
   (active-p nil :type boolean)
   (ext nil))
 
+(defstruct (gpu-sub-quad (:conc-name gpu-sub-quad-))
+  "Embedded Tier 0 GPU-resident textured sub-quad attached to a native window's SURFACE-ENTRY.
+Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-ENTRY-X, SURFACE-ENTRY-Y)."
+  (owner nil)
+  (texture-id +hal-handle-null+ :type (unsigned-byte 64))
+  (x 0.0f0 :type single-float)
+  (y 0.0f0 :type single-float)
+  (w 0.0f0 :type single-float)
+  (h 0.0f0 :type single-float)
+  (visible-p t :type boolean))
+
+(dolist (pair '((make-gpu-sub-quad        . "Construct a GPU-SUB-QUAD attached to a native window surface.")
+                (gpu-sub-quad-p           . "Return true if object is a GPU-SUB-QUAD.")
+                (gpu-sub-quad-owner       . "Return or set the owning widget/object key of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-texture-id  . "Return or set the HAL texture handle of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-x           . "Return or set the window-local X offset of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-y           . "Return or set the window-local Y offset of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-w           . "Return or set the logical width of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-h           . "Return or set the logical height of a GPU-SUB-QUAD.")
+                (gpu-sub-quad-visible-p   . "Return or set whether a GPU-SUB-QUAD is currently emitted.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
 (defstruct surface-entry
   (output-id 0 :type (unsigned-byte 64))
   (id 0 :type (unsigned-byte 64))
@@ -56,7 +78,49 @@
   (active-p nil :type boolean)
   (app-id "" :type simple-string)
   (title "" :type simple-string)
+  (gpu-quads nil :type list)             ;; Embedded Tier 0 GPU sub-quads (0 B when NIL)
   (ext nil))
+
+(setf (documentation 'surface-entry-gpu-quads 'function)
+      "Return or set the list of GPU-SUB-QUAD entries embedded inside a native SURFACE-ENTRY.")
+
+(defun surface-entry-upsert-gpu-quad (entry owner texture-id x y w h &key (visible-p t))
+  "Attach or update in place (0 B when already registered) an embedded Tier 0 GPU-SUB-QUAD
+owned by OWNER on SURFACE-ENTRY ENTRY at window-local rect (X, Y, W, H). Returns the GPU-SUB-QUAD."
+  (when entry
+    (let ((fx (float x 1.0f0))
+          (fy (float y 1.0f0))
+          (fw (max 0.0f0 (float w 1.0f0)))
+          (fh (max 0.0f0 (float h 1.0f0)))
+          (tex (or texture-id +hal-handle-null+))
+          (vis (not (null visible-p))))
+      (dolist (q (surface-entry-gpu-quads entry))
+        (when (eq (gpu-sub-quad-owner q) owner)
+          (setf (gpu-sub-quad-texture-id q) tex
+                (gpu-sub-quad-x q) fx
+                (gpu-sub-quad-y q) fy
+                (gpu-sub-quad-w q) fw
+                (gpu-sub-quad-h q) fh
+                (gpu-sub-quad-visible-p q) vis)
+          (return-from surface-entry-upsert-gpu-quad q)))
+      (let ((q (make-gpu-sub-quad :owner owner :texture-id tex
+                                  :x fx :y fy :w fw :h fh :visible-p vis)))
+        (setf (surface-entry-gpu-quads entry)
+              (nconc (surface-entry-gpu-quads entry) (list q)))
+        q))))
+
+(defun surface-entry-remove-gpu-quad (entry owner)
+  "Remove any embedded GPU-SUB-QUAD owned by OWNER from SURFACE-ENTRY ENTRY."
+  (when (and entry (surface-entry-gpu-quads entry))
+    (setf (surface-entry-gpu-quads entry)
+          (delete owner (surface-entry-gpu-quads entry) :key #'gpu-sub-quad-owner :test #'eq)))
+  (values))
+
+(defun surface-entry-clear-gpu-quads (entry)
+  "Remove all embedded GPU-SUB-QUAD entries from SURFACE-ENTRY ENTRY."
+  (when entry
+    (setf (surface-entry-gpu-quads entry) nil))
+  (values))
 
 (defmethod present-object ((obj surface-entry))
   (values 'desktop-window
@@ -514,6 +578,31 @@ Returns T if at least one quad was emitted."
                             :border-rgba border-col
                             :border-w bw)))
 
+(defun %emit-window-gpu-quads (fbuf-sap off-ops entry x y w rh)
+  "Emit any visible Tier 0 GPU-SUB-QUADs embedded inside native window ENTRY, clipped to [0,W]x[0,RH] (0 B GC)."
+  (declare (type sb-sys:system-area-pointer fbuf-sap)
+           (type (unsigned-byte 32) off-ops)
+           (type surface-entry entry)
+           (type single-float x y w rh)
+           (optimize (speed 3) (safety 1)))
+  (let ((quads (surface-entry-gpu-quads entry)))
+    (when quads
+      (dolist (q quads)
+        (let ((gq (the gpu-sub-quad q)))
+          (when (and (gpu-sub-quad-visible-p gq)
+                     (/= (gpu-sub-quad-texture-id gq) +hal-handle-null+))
+            (let* ((qx0 (max 0.0f0 (gpu-sub-quad-x gq)))
+                   (qy0 (max 0.0f0 (gpu-sub-quad-y gq)))
+                   (qx1 (min w (+ (gpu-sub-quad-x gq) (gpu-sub-quad-w gq))))
+                   (qy1 (min rh (+ (gpu-sub-quad-y gq) (gpu-sub-quad-h gq))))
+                   (qw (- qx1 qx0))
+                   (qh (- qy1 qy0)))
+              (declare (type single-float qx0 qy0 qx1 qy1 qw qh))
+              (when (and (> qw 0.0f0) (> qh 0.0f0))
+                (frame-buffer-emit-textured-quad fbuf-sap off-ops
+                                                 (gpu-sub-quad-texture-id gq)
+                                                 (+ x qx0) (+ y qy0) qw qh)))))))))
+
 (defun %emit-one-window (engine fbuf-sap off-ops entry x y w h)
   "Emit a single native or foreign window with unified Motif SSD frame or legacy fallback (0 B GC)."
   (declare (type tier1-engine engine)
@@ -555,7 +644,8 @@ Returns T if at least one quad was emitted."
             (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
               (frame-buffer-emit-textured-quad fbuf-sap off-ops
                                                (surface-entry-texture-id entry)
-                                               x y w rh)))))))
+                                               x y w rh))
+            (%emit-window-gpu-quads fbuf-sap off-ops entry x y w rh))))))
 
 (defun %emit-overlay (engine fbuf-sap off-ops)
   (declare (type tier1-engine engine) (type (unsigned-byte 32) off-ops)
@@ -829,7 +919,9 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
         (frame-buffer-emit-rect sap off x y w h :fill-rgba #x000000ff :border-rgba 0 :border-w 0f0)
         (if (eq (surface-entry-kind fs) :foreign)
             (frame-buffer-emit-foreign-surface sap off (surface-entry-id fs) x y w h)
-            (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h))
+            (progn
+              (frame-buffer-emit-textured-quad sap off (surface-entry-texture-id fs) x y w h)
+              (%emit-window-gpu-quads sap off fs x y w h)))
         (when chooser (%emit-one-floating-window engine sap off chooser))
         (when (getf (engine-ext engine) :switcher) (%emit-overlay engine sap off))))
     (when (plusp *target-light-count*)

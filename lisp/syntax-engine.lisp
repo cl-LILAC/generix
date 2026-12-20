@@ -155,7 +155,11 @@ escapes. Returns the index after the closing quote, or NIL."
     ("define-modify-macro" . :define-modify-macro)
     ("define-setf-expander" . :define-setf-expander)
     ("define-symbol-macro" . :define-symbol-macro)
-    ("define-method-combination" . :define-method-combination))
+    ("define-method-combination" . :define-method-combination)
+    ;; CL -> GLSL shader DSL definers
+    ("define-shader" . :define-shader)
+    ("define-shader-fn" . :define-shader-fn)
+    ("define-shader-macro" . :define-shader-macro))
   "Defining forms whose own name is the outline kind. Others are :DEFINITION.")
 
 (defparameter *lisp-not-definers*
@@ -180,7 +184,23 @@ escapes. Returns the index after the closing quote, or NIL."
             ;; CHROMA GBC DSL & SM83 macro-assembler special forms
             "goal" "go-state" "with-chroma-program" "with-section"
             "wait-vblank" "lcd-off" "lcd-on" "emit-oam-dma-routine"
-            "import-uge-song" "org" "db" "dw" "ds" "lbl"))
+            "import-uge-song" "org" "db" "dw" "ds" "lbl"
+            ;; glisp / CL shader DSL control forms
+            "while" "break" "continue" "for" "discard" "swizzle"))
+
+(defparameter *lisp-shader-types*
+  (word-set 'equalp
+            "vec2" "vec3" "vec4" "ivec2" "ivec3" "ivec4" "bvec2" "bvec3" "bvec4"
+            "mat2" "mat3" "mat4" "sampler2d")
+  "Vector, matrix, and sampler constructors in the CL shader DSL.")
+
+(defparameter *lisp-shader-builtins*
+  (word-set 'equalp
+            "mix" "smoothstep" "clamp" "fract" "step" "sample" "texel-fetch"
+            "texture-lod" "tex-size" "dot" "cross" "normalize" "length" "distance"
+            "reflect" "refract" "fwidth" "dfdx" "dfdy" "inversesqrt" "radians"
+            "degrees" "transpose" "determinant" "inverse" "imod")
+  "Built-in GLSL math and sampling functions in the CL shader DSL.")
 
 (declaim (inline lisp-terminator-p))
 (defun lisp-terminator-p (ch)
@@ -411,7 +431,11 @@ paint the defined name with."
                                    ((or (gethash name *lisp-specials*)
                                         (and (> (length name) 5)
                                              (string-equal name "with-" :end1 5)))
-                                    (mark buffer i end (k :keyword)))))))
+                                    (mark buffer i end (k :keyword)))
+                                   ((gethash name *lisp-shader-types*)
+                                    (mark buffer i end (k :type)))
+                                   ((gethash name *lisp-shader-builtins*)
+                                    (mark buffer i end (k :function)))))))
                         ((or (token-equal line i end "t") (token-equal line i end "nil"))
                          (mark buffer i end (k :constant)))
                         ((and (> (- end i) 2) (char= ch #\+) (char= (schar line (1- end)) #\+))
@@ -437,13 +461,18 @@ paint the defined name with."
             "operator" "or" "or_eq" "override" "private" "protected" "public"
             "reinterpret_cast" "requires" "static_assert" "static_cast" "template" "this"
             "thread_local" "throw" "try" "typeid" "typename" "using" "virtual" "xor"
-            "xor_eq"))
+            "xor_eq"
+            ;; GLSL ES qualifiers & control keywords
+            "uniform" "precision" "highp" "mediump" "lowp" "discard" "varying" "attribute" "layout"))
 
 (defparameter *c-types*
   (word-set 'equal
             "void" "char" "short" "int" "long" "float" "double" "signed" "unsigned" "bool"
             "_Bool" "_Complex" "_Imaginary" "wchar_t" "char8_t" "char16_t" "char32_t"
-            "FILE" "va_list" "DIR"))
+            "FILE" "va_list" "DIR"
+            ;; GLSL ES vector, matrix, and sampler types
+            "vec2" "vec3" "vec4" "ivec2" "ivec3" "ivec4" "bvec2" "bvec3" "bvec4"
+            "mat2" "mat3" "mat4" "sampler2D"))
 
 (defparameter *c-constants*
   (word-set 'equal "NULL" "true" "false" "nullptr" "EOF" "stdin" "stdout" "stderr" "errno"))
@@ -1519,7 +1548,8 @@ above it: a bracket in the first column around a bare name."
 
 (defparameter *extension-languages*
   '((:lisp "lisp" "lsp" "cl" "asd" "el" "scm" "ss" "sexp" "ros")
-    (:c "c" "h" "cc" "cpp" "cxx" "c++" "hh" "hpp" "hxx" "h++" "inl" "ipp" "tcc" "ino")
+    (:c "c" "h" "cc" "cpp" "cxx" "c++" "hh" "hpp" "hxx" "h++" "inl" "ipp" "tcc" "ino"
+        "glsl" "frag" "vert" "fs" "vs")
     (:markdown "md" "markdown" "mdown" "mkd" "mkdn")
     (:shell "sh" "bash" "zsh" "ksh" "ash" "dash" "bats")
     (:toml "toml")
