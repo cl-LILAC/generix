@@ -62,6 +62,7 @@
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
      (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
      (:file "ui-primitives"      :pathname "lisp/ui-primitives"      :depends-on ("ui-widgets"))
+     (:file "ui-diff"            :pathname "lisp/ui-diff"            :depends-on ("syntax-engine" "ui-primitives"))
      (:file "apps"               :pathname "lisp/apps"               :depends-on ("worker" "ui-primitives"))
      (:file "editor"             :pathname "lisp/editor"             :depends-on ("lisp-structural" "syntax-engine" "world" "worker" "desktop-menu" "windows"))
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
@@ -488,6 +489,18 @@
                  (:file "backends")
                  (:file "passwords")))))
 
+(asdf:defsystem "generix/git-core"
+  :description "Bounded async Git CLI plumbing, unified diff parser, intraline word-diff, Lisp outline resolver, partial-patch synthesizer, and typed Git presentations"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic")
+  :components
+  ((:module "apps/git-workbench"
+    :serial t
+    :components ((:file "package")
+                 (:file "git-model")
+                 (:file "git-diff-parser")
+                 (:file "git-plumbing")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -501,6 +514,7 @@
                "generix/displays"
                "generix/agentic"
                "generix/agent-bus"
+               "generix/git-core"
                "generix/hardware-rack"
                "generix/microbench"
                "generix/gbc-studio"

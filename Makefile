@@ -450,6 +450,12 @@ test-service-manager: mock wlroots font
 test-passwords: mock wlroots font
 	$(TEST_SBCL) --load tests/test-passwords.lisp
 
+test-git-core:
+	$(TEST_SBCL) --load tests/test-git-core.lisp
+
+test-ui-diff: mock font
+	$(TEST_SBCL) --load tests/test-ui-diff.lisp
+
 test-input-power: mock wlroots font
 	$(TEST_SBCL) --load tests/test-input-power.lisp
 

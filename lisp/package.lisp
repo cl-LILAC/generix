@@ -595,6 +595,14 @@
    #:theme-ok-bg
    #:theme-warn-bg
    #:theme-err-bg
+   #:theme-diff-add-bg
+   #:theme-diff-add-fg
+   #:theme-diff-add-word-bg
+   #:theme-diff-del-bg
+   #:theme-diff-del-fg
+   #:theme-diff-del-word-bg
+   #:theme-diff-hunk-bg
+   #:theme-diff-hunk-fg
    #:theme-hairline
    ;; Chroma Lithograph theme CLOS class, tokens & presentation accents
    #:litho-theme
@@ -858,7 +866,18 @@
            #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
            #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button #:cycle-options
            #:ui-row #:ui-col #:ui-scroll #:ui-well #:ui-toolbar #:ui-status-bar
-           #:ui-btn #:ui-lbl))
+           #:ui-btn #:ui-lbl
+           ;; Reusable syntax-highlighted unified diff viewer (0 B idle render)
+           #:ui-diff-view #:ui-diff-coerce-file
+           #:diff-view-files #:diff-view-set-unified-text
+           #:diff-view-cursor-row #:diff-view-row-count
+           #:diff-view-visual-p #:diff-view-clear-visual
+           #:diff-view-selected-hunk-and-lines
+           #:diff-view-toggle-hunk #:diff-view-toggle-all-hunks
+           #:diff-view-jump-hunk
+           #:diff-view-on-activate #:diff-view-on-stage
+           #:diff-view-on-unstage #:diff-view-on-discard
+           #:diff-view-on-cursor-change #:diff-view-empty-text))
 
 (defpackage #:generix.apps
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
