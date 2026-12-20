@@ -260,6 +260,7 @@ widget placements use the unified zone ordering, including multi-zone items."
                      (engine-panel-output engine))))
     (when (and output (not (engine-locked-p engine)) (not (quit-confirmation-p session)))
       (close-desktop-menu session)
+      (close-keymap-overlay session)
       (when (session-front-panel session)
         (front-panel-close-drawers (session-front-panel session)))
       (%disarm-key-repeat session)
@@ -297,6 +298,79 @@ widget placements use the unified zone ordering, including multi-zone items."
       (sync-presentation-menu session t)
       (session-presentation-menu session))))
 
+(defun free-keymap-overlay-canvas (session)
+  (when (session-keymap-overlay-canvas session)
+    (destroy-rgba-canvas (session-keymap-overlay-canvas session))
+    (backend-destroy-texture (session-backend session) (session-keymap-overlay-texture session))
+    (setf (session-keymap-overlay-canvas session) nil
+          (session-keymap-overlay-texture session) +hal-handle-null+)))
+
+(defun sync-keymap-overlay (session &optional force)
+  "Render or clear the compositor overlay surface for the Super+/ Keymap Cheat-Sheet (0 B when closed)."
+  (let ((ov (session-keymap-overlay session))
+        (eng (session-engine session)))
+    (cond
+      ((generix.keymap-overlay:keymap-overlay-open-p ov)
+       (when (or force (generix.keymap-overlay:keymap-overlay-dirty-p ov))
+         (multiple-value-bind (x y w h) (generix.keymap-overlay:keymap-overlay-bounds ov)
+           (let ((backend (session-backend session))
+                 (sfp (%output-scale-fp-at eng x y)))
+             (multiple-value-bind (canvas tex recreated-p)
+                 (ensure-overlay-surface backend
+                                         (session-keymap-overlay-canvas session)
+                                         (session-keymap-overlay-texture session)
+                                         w h sfp)
+               (when recreated-p
+                 (setf (session-keymap-overlay-canvas session) canvas
+                       (session-keymap-overlay-texture session) tex))
+               (generix.keymap-overlay:keymap-overlay-render ov canvas (active-theme))
+               (upload-overlay-surface backend tex canvas)
+               (let ((r (engine-overlay-rect eng)))
+                 (setf (aref r 0) (float x 1f0) (aref r 1) (float y 1f0)
+                       (aref r 2) (float w 1f0) (aref r 3) (float h 1f0)))
+               (setf (engine-overlay-texture eng) tex
+                     (getf (engine-ext eng) :switcher) t)
+               (engine-mark-dirty eng))))))
+      ((and (plusp (session-keymap-overlay-texture session))
+            (= (engine-overlay-texture eng) (session-keymap-overlay-texture session)))
+       (setf (engine-overlay-texture eng) +hal-handle-null+
+             (getf (engine-ext eng) :switcher) nil)
+       (engine-mark-dirty eng)))))
+
+(defun close-keymap-overlay (session)
+  "Close SESSION's Super+/ Contextual Keymap Cheat-Sheet overlay if open."
+  (when (generix.keymap-overlay:keymap-overlay-close (session-keymap-overlay session))
+    (sync-keymap-overlay session)
+    (sync-input-grab session)
+    t))
+
+(defun open-keymap-overlay (&optional (session *active-session*))
+  "Open SESSION's Contextual Keymap Cheat-Sheet overlay (Super+/) live-reading active window and global keymaps."
+  (when session
+    (let* ((eng (session-engine session))
+           (out (or (engine-find-output eng (engine-focused-output-id eng))
+                    (engine-panel-output eng))))
+      (when (and out (not (engine-locked-p eng)) (not (quit-confirmation-p session)))
+        (close-desktop-menu session)
+        (close-presentation-menu session)
+        (generix.palette:meta-run-cancel-target-pick eng)
+        (let ((mr (generix.palette:meta-run-window)))
+          (when mr (generix.palette:meta-run-close-if-open (native-window-app mr))))
+        (when (session-front-panel session)
+          (front-panel-close-drawers (session-front-panel session)))
+        (%disarm-key-repeat session)
+        (generix.keymap-overlay:keymap-overlay-open
+         (session-keymap-overlay session)
+         :focused-entry (focused-entry eng)
+         :screen-w (output-entry-width out)
+         :screen-h (output-entry-height out)
+         :screen-x (output-entry-x out)
+         :screen-y (output-entry-y out)
+         :global-keymap *global-keymap*)
+        (sync-input-grab session)
+        (sync-keymap-overlay session t)
+        (session-keymap-overlay session)))))
+
 (defun open-desktop-menu (session x y &optional panel-top)
   (let* ((engine (session-engine session))
          (output (find-if (lambda (o)
@@ -305,6 +379,7 @@ widget placements use the unified zone ordering, including multi-zone items."
                           (engine-list-outputs engine))))
     (when (and output (not (engine-locked-p engine)) (not (quit-confirmation-p session)))
       (close-presentation-menu session)
+      (close-keymap-overlay session)
       (front-panel-close-drawers (session-front-panel session))
       (%disarm-key-repeat session)
       (generix.desktop-menu:desktop-menu-open-at (session-desktop-menu session) x y
@@ -2007,6 +2082,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
         (close-window-menu session))))
   (sync-desktop-menu session force)
   (sync-presentation-menu session force)
+  (sync-keymap-overlay session force)
   (validate-input-owners session)
   (%poll-workers session)
   (%sync-side2 session)

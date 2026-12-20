@@ -26,6 +26,7 @@
          (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
          (modal (or locked (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
                     (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session))
+                    (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay session))
                     (generix.palette:meta-run-target-pick-active-p)
                     (quit-confirmation-p session) (menu-target session) (switcher-ids session)
                     (generix.overview:overview-active-p (session-overview session))
@@ -584,6 +585,31 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
           (%mark-bar-dirty session)))
       t)))
 
+(defun route-keymap-overlay-input (session kind a b c d)
+  "Give the Super+/ Contextual Keymap Cheat-Sheet overlay first refusal on input while open."
+  (let ((ov (session-keymap-overlay session)))
+    (when (and (generix.keymap-overlay:keymap-overlay-open-p ov)
+               (not (engine-locked-p (session-engine session)))
+               (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe)))
+      (unwind-protect
+           (case kind
+             (:key
+              (when (or (= d +hal-key-pressed+) (= d +hal-key-repeat+))
+                (generix.keymap-overlay:keymap-overlay-handle-key ov b c)))
+             (:pointer-button
+              (generix.keymap-overlay:keymap-overlay-handle-button ov a b c (plusp d))
+              (when (and (plusp d) (not (generix.keymap-overlay:keymap-overlay-open-p ov)))
+                (pushnew c (cancelled-buttons session))))
+             (:pointer-axis
+              (let ((delta (normalize-scroll-steps b c)))
+                (unless (zerop delta)
+                  (generix.keymap-overlay:keymap-overlay-handle-scroll ov delta)))))
+        (sync-keymap-overlay session)
+        (unless (generix.keymap-overlay:keymap-overlay-open-p ov)
+          (sync-input-grab session)
+          (%mark-bar-dirty session)))
+      t)))
+
 (defun route-target-pick-input (session kind a b c d)
   "Give Meta-Run Target-Pick Mode first refusal on pointer & keyboard events while active."
   (when (and (generix.palette:meta-run-target-pick-active-p)
@@ -682,6 +708,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (%end-window-drag session)
       (close-desktop-menu session)
       (close-presentation-menu session)
+      (close-keymap-overlay session)
       (generix.palette:meta-run-cancel-target-pick eng)
       (when (menu-target session) (close-window-menu session))
       (when (switcher-ids session) (finish-switcher session nil))
@@ -797,6 +824,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (setf (%session-pointer-moved-p session) t))
     (when (route-screenshot-overlay-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
+    (when (route-keymap-overlay-input session kind a b c d)
+      (return-from %dispatch-workspace-input t))
     (when (route-presentation-menu-input session kind a b c d)
       (return-from %dispatch-workspace-input t))
     (when (route-desktop-menu-input session kind a b c d)
@@ -840,6 +869,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
        (sync-session-xwayland-scaling session)
        (close-desktop-menu session)
        (close-presentation-menu session)
+       (close-keymap-overlay session)
        (generix.palette:meta-run-cancel-target-pick eng)
        (when (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
          (close-screenshot-overlay session :cancel-p t))

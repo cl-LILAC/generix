@@ -144,6 +144,7 @@
    #:focus-prev-window
    #:reset-layout-hook
    #:toggle-probe-mode
+   #:toggle-keymap-cheatsheet
    #:launch-docs-window
    #:open-handbook
    #:open-editor
@@ -1353,6 +1354,7 @@
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
    #:session-desktop-menu #:session-presentation-menu #:open-presentation-menu #:close-presentation-menu
+   #:session-keymap-overlay #:open-keymap-overlay #:close-keymap-overlay #:toggle-keymap-cheatsheet
    #:session-overview #:toggle-mission-control
    #:session-screenshot-overlay #:screenshot-region-overlay
    #:sync-session-xwayland-scaling
@@ -1434,6 +1436,7 @@
    #:focus-prev-window
    #:reset-layout-hook
    #:toggle-probe-mode
+   #:toggle-keymap-cheatsheet
    #:launch-docs-window
    #:open-handbook
    #:open-editor
@@ -1464,8 +1467,41 @@
    #:cycle-backdrop-shader))
 
 (defpackage #:generix-user
-  (:use #:cl #:generix.protocol)
-  (:documentation "Curated high-level Common Lisp surface for interactive desktop users."))
+  (:nicknames #:gx)
+  (:use #:cl)
+  (:shadow #:inspect)
+  (:documentation "Curated high-level Common Lisp scripting facade (:GX) for interactive Generix desktop users.")
+  (:export
+   ;; Windows & Activities
+   #:focused-window
+   #:windows
+   #:activities
+   #:current-activity
+   #:switch-activity
+   #:focus-window
+   #:float-window
+   #:park-window
+   #:recall-window
+   ;; Apps & UI
+   #:open-app
+   #:notify
+   #:set-theme
+   #:set-backdrop-shader
+   #:reload-desktop
+   ;; Presentations & REPL
+   #:inspect
+   #:splice
+   #:clip
+   #:paste
+   #:present-to-agent
+   ;; Customization & Blueprints
+   #:bind-key
+   #:set-setting
+   #:get-setting
+   #:define-activity-blueprint
+   #:apply-blueprint
+   #:save-session-state
+   #:restore-session-state))
 
 ;; Preserve installed panel callbacks when an H1 image upgrades the legacy
 ;; package name to the shared session registry. Fresh images have no old cell.

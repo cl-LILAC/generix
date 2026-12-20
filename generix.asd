@@ -54,6 +54,7 @@
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
      (:file "presentation-menu"  :pathname "lisp/presentation-menu"  :depends-on ("desktop-menu"))
+     (:file "keymap-overlay"     :pathname "lisp/keymap-overlay"     :depends-on ("presentation-menu"))
      (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
      (:file "screenshot-overlay" :pathname "lisp/screenshot-overlay" :depends-on ("async-jobs" "sound" "tier1" "image-codec" "theme"))
      ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings
@@ -93,7 +94,8 @@
      (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-workbench" "world-session" "litho-overlays" "plugins"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "session" "shader-hal" "shader-library"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
-     (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))))))
+     (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))
+     (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))))))
 
 (asdf:defsystem "generix/workbench"
   :description "Super-Workbench feature modules (Notes, Terminal, Logs, Pins, Quick-Jump, Settings, MCP)"

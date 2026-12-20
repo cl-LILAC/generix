@@ -146,6 +146,10 @@
                       :reader session-presentation-menu)
    (presentation-menu-canvas :initform nil :accessor session-presentation-menu-canvas)
    (presentation-menu-texture :initform +hal-handle-null+ :accessor session-presentation-menu-texture)
+   (keymap-overlay :initform (generix.keymap-overlay:make-keymap-overlay-state)
+                   :reader session-keymap-overlay)
+   (keymap-overlay-canvas :initform nil :accessor session-keymap-overlay-canvas)
+   (keymap-overlay-texture :initform +hal-handle-null+ :accessor session-keymap-overlay-texture)
    (next-widget-poll :initform (+ (get-internal-real-time) internal-time-units-per-second) :accessor next-widget-poll)
    (menu-target :initform nil :accessor menu-target)
    (menu-activities :initform nil :accessor menu-activities-p)
@@ -193,6 +197,8 @@
 
 (setf (documentation #'session-presentation-menu 'function)
       "Return the live PRESENTATION-MENU-STATE overlay for right-click presentation actions."
+      (documentation #'session-keymap-overlay 'function)
+      "Return the live KEYMAP-OVERLAY-STATE for the Super+/ Contextual Keymap Cheat-Sheet."
       (documentation #'session-overview 'function)
       "Return SESSION's Mission Control / Exposé overview state.")
 
@@ -512,6 +518,7 @@ leaving unrelated windows across all Activities untouched."
       (when (quit-confirmation-p *active-session*) (dismiss-quit-confirmation *active-session*))
       (close-desktop-menu *active-session*)
       (close-presentation-menu *active-session*)
+      (close-keymap-overlay *active-session*)
       (generix.palette:meta-run-cancel-target-pick eng)
       (when (menu-target *active-session*) (close-window-menu *active-session*))
       (when (generix.overview:overview-visible-p (session-overview *active-session*))
@@ -806,6 +813,7 @@ unless the Super-Workbench is being stowed while keeping its model alive."
           (%end-window-drag s)
           (close-desktop-menu s)
           (close-presentation-menu s)
+          (close-keymap-overlay s)
           (generix.palette:meta-run-cancel-target-pick eng)
           (when (menu-target s) (close-window-menu s))
           (when (switcher-ids s) (finish-switcher s nil))
@@ -941,6 +949,7 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
       (unless activity (return-from switch-activity nil))
       (close-desktop-menu *active-session*)
       (close-presentation-menu *active-session*)
+      (close-keymap-overlay *active-session*)
       (generix.palette:meta-run-cancel-target-pick eng)
       (engine-set-activity eng activity)
       (when (fboundp 'generix.workbench:sync-super-workbench-activity)
@@ -1445,6 +1454,7 @@ Return the native window. Omitting EXISTING always creates a new instance."
              (%end-window-drag s)
              (close-desktop-menu s)
              (close-presentation-menu s)
+             (close-keymap-overlay s)
              (generix.palette:meta-run-cancel-target-pick (session-engine s))
              (when (menu-target s) (close-window-menu s))
              (when (switcher-ids s) (finish-switcher s nil))
@@ -1631,6 +1641,16 @@ presentation pills into scrollback."
                  (eq (lookup-key km #x41 key) 'quit-session))
         (unbind-key km #x41 key)))))
 
+(define-command toggle-keymap-cheatsheet ((ignored presentation-object))
+    (:keybinding "Super-/")
+  "Toggle the Contextual Keymap Cheat-Sheet overlay showing active window and global WM chords."
+  (declare (ignore ignored))
+  (let ((s *active-session*))
+    (when (and s (eq (session-workspace-mode s) :workspace))
+      (if (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay s))
+          (progn (close-keymap-overlay s) nil)
+          (open-keymap-overlay s)))))
+
 (defun %define-global-keymap ()
   (define-keymap :global-wm
     "Live introspectable global WM keymap (Super = #x40, Shift = #x01). Rebind live via BIND-KEY."
@@ -1641,7 +1661,7 @@ presentation pills into scrollback."
     (#x40 #x73 toggle-shade-window nil)
     (#x40 #x3F   toggle-inspection-mode nil)
     (#x41 #x3F   toggle-inspection-mode nil)
-    (#x40 #x2F   toggle-inspection-mode nil)
+    (#x40 #x2F   toggle-keymap-cheatsheet nil)
     (#x41 #x2F   toggle-inspection-mode nil)
     (#x41 #xFF0D promote-master nil)
     (#x41 #x20   toggle-floating nil)
@@ -2459,6 +2479,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
     (cancel-ui-capture session)
     (free-desktop-menu-canvas session)
     (free-presentation-menu-canvas session)
+    (free-keymap-overlay-canvas session)
     (generix.palette:meta-run-cancel-target-pick (session-engine session))
     (when (session-front-panel session) (%resize-extra-strips session nil))
     (detach-session-bars session)
@@ -2629,6 +2650,7 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                  (null (switcher-ids session))
                  (not (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session)))
                  (not (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session)))
+                 (not (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay session)))
                  (not (generix.palette:meta-run-target-pick-active-p))
                  (null (generix.palette:meta-run-window))
                  (not (generix.overview:overview-active-p ov))
