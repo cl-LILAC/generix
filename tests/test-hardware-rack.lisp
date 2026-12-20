@@ -859,6 +859,28 @@ done")
       (let ((scan (bt-read-scan-state *hardware-backend*)))
         (and (not (bt-scan-scanning-p scan)) (not (bt-scan-target scan)))))))
 
+(defun hostd-timeout-tests (dir)
+  ;; Queue connections without accepting them. This mimics a busy hostd
+  ;; without racing the client against a sleeping mock server thread.
+  (let* ((path (format nil "/tmp/gx-hostd-busy-~D-~D.sock"
+                       (sb-posix:getpid) (random 1000000)))
+         (server (make-instance 'sb-bsd-sockets:local-socket :type :stream))
+         (generix.hostd:*hostd-socket-path* path)
+         (generix.hostd:*hostd-timeout* 0.05)
+         (generix.brightness:*brightness-sysfs-root* (merge-pathnames "empty/" dir)))
+    (sb-bsd-sockets:socket-bind server path)
+    (unwind-protect
+         (progn
+           (sb-bsd-sockets:socket-listen server 4)
+           (run-check "A stalled power RPC returns a transport error"
+             (multiple-value-bind (result ok message kind) (generix.hostd:hostd-power-status)
+               (and (null result) (null ok) (eq kind :transport-error)
+                    (search "timed out" message :test #'char-equal))))
+           (run-check "The brightness widget can poll while hostd is busy forking a World"
+             (null (generix.brightness:brightness-available-p))))
+      (sb-bsd-sockets:socket-close server)
+      (delete-file path))))
+
 (defun hostd-rpc-tests (dir)
   "Exercise generix.hostd, generix.brightness, and Hardware Rack over a live loopback AF_UNIX socket."
   (let* ((sock-path (format nil "/tmp/gx-hostd-test-~D-~D.sock"
@@ -1029,6 +1051,7 @@ done")
       (pairing-parser-tests)
       (mock-pairing-tests)
       (pipe-tests dir)
+      (hostd-timeout-tests dir)
       (hostd-rpc-tests dir)
       (let ((app (make-instance 'hardware-rack-app :backend (make-instance 'mock-hardware-backend))))
         (exercise-controls app)
