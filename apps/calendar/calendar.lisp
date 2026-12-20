@@ -929,3 +929,17 @@ Allocates 0 B in headless tests and on non-tick frames."
 
 (unless generix.front-panel:*clock-click-fn*
   (setf generix.front-panel:*clock-click-fn* '%front-panel-clock-click))
+
+(defun calendar-package-version ()
+  "Return the active Calendar package version string."
+  "0.1.0")
+
+(defun calendar-package-self-check ()
+  "Verify Calendar app instantiation and date/ICS primitives for Tier 2 worker precompile checks."
+  (let* ((today (calendar-date-today))
+         (app (make-instance 'calendar-app)))
+    (list :ok (and (typep today 'calendar-date)
+                   (typep app 'calendar-app)
+                   (not (null (calendar-app-grid app))))
+          :app :calendar
+          :version (calendar-package-version))))

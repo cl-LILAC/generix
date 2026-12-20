@@ -1,0 +1,185 @@
+;;;; Tier 2 Live Generix Packages test suite (Slice 2: worker precompile,
+;;;; generation-keyed FASL cache, live hot-load, :base rollback, startup fail-safe,
+;;;; docstring audit, and 0 B steady-state render after hot-load)
+
+(require :asdf)
+(asdf:load-asd (merge-pathnames "../generix.asd" *load-truename*))
+(asdf:load-system "generix/base")
+(asdf:load-system "generix/workbench")
+(asdf:load-system "generix/calendar")
+
+(defpackage #:generix.packages.tests
+  (:use #:cl #:generix.packages))
+
+(in-package #:generix.packages.tests)
+
+(defvar *pass* 0)
+(defvar *fail* 0)
+
+(defun check (label cond)
+  (if cond
+      (progn (incf *pass*) (format t "  [PASS] ~A~%" label))
+      (progn (incf *fail*) (format t "  [FAIL] ~A~%" label))))
+
+(defun %write-text (path text)
+  (ensure-directories-exist path)
+  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+    (write-string text out))
+  path)
+
+(defun %read-text (path)
+  (with-open-file (in path :direction :input :external-format :utf-8)
+    (let ((s (make-string-output-stream)))
+      (loop for line = (read-line in nil nil)
+            while line do (write-string line s) (write-char #\Newline s))
+      (get-output-stream-string s))))
+
+(defun %rm-rf (path)
+  (ignore-errors
+    (sb-ext:run-program "/usr/bin/chmod" (list "-R" "u+w" path) :output nil :error nil :wait t)
+    (sb-ext:run-program "/usr/bin/rm" (list "-rf" path) :output nil :error nil :wait t)))
+
+(defun run-tests ()
+  (format t "~&Running Generix Tier 2 live packages test suite...~%")
+
+  ;; 1. Exported docstring audit
+  (let ((missing (generix.workbench:audit-exported-docstrings '(:generix.packages))))
+    (check "all exported symbols in generix.packages have docstrings"
+           (null missing)))
+
+  ;; 2. Generation-keyed FASL cache path isolation
+  (let* ((tmp (format nil "/tmp/generix-pkg-test-~D" (sb-posix:getpid)))
+         (*package-fasl-cache-root* (format nil "~A/fasl-cache/" tmp))
+         (*package-worker-preload-system* "generix/base")
+         (cal-src (merge-pathnames "apps/calendar/" (asdf:system-source-directory :generix)))
+         (v011-dir (format nil "~A/sealed/calendar/0.1.1/" tmp))
+         (bad-dir (format nil "~A/sealed/broken/0.0.1/" tmp))
+         (ledger-dir (format nil "~A/gens/pkg/~~users/~D/" tmp (sb-posix:getuid)))
+         (ledger-path (format nil "~Astate.sexp" ledger-dir)))
+    (unwind-protect
+         (progn
+           (let ((p1 (package-fasl-directory "calendar" "0.1.1" :gen-key "gen-012" :sbcl-version "2.6.11"))
+                 (p2 (package-fasl-directory "calendar" "0.1.1" :gen-key "gen-013" :sbcl-version "2.6.11"))
+                 (p3 (package-fasl-directory "calendar" "0.1.1" :gen-key "gen-012" :sbcl-version "2.6.4.debian")))
+             (check "FASL cache partitions by generation key and SBCL version"
+                    (and (not (equal p1 p2))
+                         (not (equal p1 p3))
+                         (search "gen-012" (namestring p1))
+                         (search "sbcl-2.6.4.debian" (namestring p3)))))
+
+           ;; Prepare a real sealed Calendar v0.1.1 overlay directory (with a new feature!)
+           (ensure-directories-exist v011-dir)
+           (let* ((ics-text (%read-text (merge-pathnames "ics.lisp" cal-src)))
+                  (cal-text (%read-text (merge-pathnames "calendar.lisp" cal-src)))
+                  (asd-text (%read-text (merge-pathnames "generix-pkg-calendar.asd" cal-src)))
+                  (pos (search "(defun calendar-package-version ()" cal-text))
+                  (cal-v011
+                    (concatenate
+                     'string
+                     (subseq cal-text 0 pos)
+                     "(defun calendar-package-version () \"Return version.\" \"0.1.1\")
+(defun calendar-iso-week-marker () \"ISO week pilot marker.\" :iso-week-v011)
+(defun calendar-package-self-check ()
+  \"Self-check for v0.1.1.\"
+  (let ((app (make-instance 'calendar-app)))
+    (list :ok (typep app 'calendar-app)
+          :app :calendar
+          :version (calendar-package-version)
+          :feature (calendar-iso-week-marker))))
+")))
+             (%write-text (format nil "~Agenerix-pkg-calendar.asd" v011-dir) asd-text)
+             (%write-text (format nil "~Aics.lisp" v011-dir) ics-text)
+             (%write-text (format nil "~Acalendar.lisp" v011-dir) cal-v011)
+             (%write-text (format nil "~Apackage.sexp" v011-dir)
+                          "(:format 1 :slot :pkg :id \"calendar\" :version \"0.1.1\" :arch :any :generix-api 1 :systems (\"generix-pkg-calendar\") :entry-asd \"generix-pkg-calendar.asd\" :reload-mode :hot :check-fn \"generix.calendar:calendar-package-self-check\" :files ())"))
+
+           ;; Make v011-dir read-only to prove FASLs never touch the sealed subvolume!
+           (sb-ext:run-program "/usr/bin/chmod" (list "-R" "a-w" v011-dir) :wait t)
+
+           ;; Prepare a broken package whose :check-fn fails
+           (ensure-directories-exist bad-dir)
+           (%write-text (format nil "~Agenerix-pkg-broken.asd" bad-dir)
+                        "(asdf:defsystem \"generix-pkg-broken\" :serial t :components ((:file \"broken\")))")
+           (%write-text (format nil "~Abroken.lisp" bad-dir)
+                        "(defpackage #:generix.broken.test (:use #:cl) (:export #:check))
+(in-package #:generix.broken.test)
+(defun check () (error \"intentional self-check failure\"))
+")
+           (%write-text (format nil "~Apackage.sexp" bad-dir)
+                        "(:format 1 :slot :pkg :id \"broken\" :version \"0.0.1\" :arch :any :generix-api 1 :systems (\"generix-pkg-broken\") :entry-asd \"generix-pkg-broken.asd\" :reload-mode :hot :check-fn \"generix.broken.test:check\" :files ())")
+
+           ;; 3. Baseline Calendar is 0.1.0
+           (check "baseline generix/calendar reports version 0.1.0"
+                  (string= (generix.calendar:calendar-package-version) "0.1.0"))
+
+           ;; 4. Worker failure aborts cleanly without touching live image
+           (multiple-value-bind (ok detail)
+               (hot-load-live-package bad-dir :notify-p nil)
+             (check "broken package fails in isolated worker and does not pollute live image"
+                    (and (null ok)
+                         (stringp detail)
+                         (null (find-package :generix.broken.test))
+                         (string= (generix.calendar:calendar-package-version) "0.1.0"))))
+
+           ;; 5. Live hot-load upgrade v0.1.0 -> v0.1.1 from read-only sealed directory!
+           (multiple-value-bind (ok st)
+               (hot-load-live-package v011-dir :notify-p nil)
+             (check "hot-load-live-package precompiles in worker and upgrades Calendar live to 0.1.1"
+                    (and ok
+                         (typep st 'live-package-state)
+                         (eq (live-package-status st) :loaded)
+                         (string= (live-package-version st) "0.1.1")
+                         (string= (generix.calendar:calendar-package-version) "0.1.1")
+                         (let ((sym (find-symbol "CALENDAR-ISO-WEEK-MARKER" :generix.calendar)))
+                           (and sym (fboundp sym) (eq (funcall sym) :iso-week-v011)))))
+             (check "FASLs written to generation-keyed cache, zero FASLs in read-only sealed dir"
+                    (and (plusp (length (uiop:directory-files (live-package-fasl-dir st) "*.fasl")))
+                         (null (uiop:directory-files v011-dir "*.fasl")))))
+
+           ;; 6. Zero steady-state allocation after live hot-load (185 frames)
+           (let* ((app (make-instance 'generix.calendar:calendar-app))
+                  (root (generix.ui:ui-app-root app))
+                  (canvas (generix.canvas:make-rgba-canvas 960 640)))
+             (unwind-protect
+                  (progn
+                    (generix.ui::ensure-layout root 960 640)
+                    (dotimes (i 3)
+                      (generix.ui:ui-render root canvas (generix.theme:active-theme) root))
+                    (let ((before (sb-ext:get-bytes-consed)))
+                      (dotimes (i 185)
+                        (generix.ui:ui-render root canvas (generix.theme:active-theme) root))
+                      (let ((delta (- (sb-ext:get-bytes-consed) before)))
+                        (check (format nil "0 B steady-state render across 185 frames after hot-load (got ~D B)" delta)
+                               (zerop delta)))))
+               (generix.canvas:destroy-rgba-canvas canvas)))
+
+           ;; 7. Live rollback to :base restores 0.1.0 immediately
+           (multiple-value-bind (ok st)
+               (rollback-live-package "calendar" :target-dir :base :notify-p nil)
+             (check "rollback-live-package :base restores built-in Calendar 0.1.0 live"
+                    (and ok
+                         (eq (live-package-status st) :base)
+                         (string= (generix.calendar:calendar-package-version) "0.1.0"))))
+
+           ;; 8. Startup fail-safe loader: good package loads, broken package caught cleanly
+           (%write-text ledger-path
+                        (format nil "(:format 1 :packages ((:id \"broken\" :active \"0.0.1\" :installed ((:version \"0.0.1\" :path ~S))) (:id \"calendar\" :active \"0.1.1\" :installed ((:version \"0.1.1\" :path ~S)))))~%"
+                                bad-dir v011-dir))
+           (let* ((failed-ids nil)
+                  (results (load-active-live-packages
+                            :ledger-path ledger-path
+                            :on-failure (lambda (id ver err)
+                                          (declare (ignore ver err))
+                                          (push id failed-ids)))))
+             (check "load-active-live-packages loads healthy overlay and isolates broken overlay without crashing"
+                    (and (= (length results) 2)
+                         (member "broken" failed-ids :test #'string=)
+                         (eq (live-package-status (find-live-package "broken")) :failed)
+                         (eq (live-package-status (find-live-package "calendar")) :loaded)
+                         (string= (generix.calendar:calendar-package-version) "0.1.1")))))
+      (%rm-rf tmp)))
+
+  (format t "~&Generix live packages tests complete: ~D passed, ~D failed.~%" *pass* *fail*)
+  (sb-ext:exit :code (if (zerop *fail*) 0 1)))
+
+(run-tests)
