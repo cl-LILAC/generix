@@ -45,6 +45,14 @@ LAZY_ATTACH_METHODS = frozenset(
     ("tools/call", "resources/read", "resources/list", "tools/list", "prompts/list", "prompts/get")
 )
 HEADLESS_ROM_LOADER_TOOLS = frozenset(("gbc_load_rom", "chroma_compile", "gbc_load_state"))
+GBC_CORE_TOOLS = frozenset((
+    "gbc_status", "gbc_load_rom", "gbc_reload_rom",
+    "gbc_step", "gbc_tap", "gbc_run_until",
+    "gbc_screenshot", "gbc_read_memory", "gbc_write_memory",
+    "gbc_disassemble", "gbc_breakpoints", "gbc_symbols",
+    "gbc_capture_audio", "gbc_studio_ui",
+    "chroma_compile", "chroma_run_scenario",
+))
 
 
 def default_socket_path() -> str:
@@ -98,6 +106,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-chroma",
         action="store_true",
         help="Load only generix/gbc-studio without generix/chroma (when running without core).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("full", "core"),
+        default=os.environ.get("GENERIX_GBC_MCP_PROFILE", "full"),
+        help="Tool catalog profile in --mode auto: full (all 45 tools, default) or core (16 essential tools).",
     )
     return parser.parse_args(argv)
 
@@ -1007,6 +1021,14 @@ class AutoModeRouter:
                     or (payload.get("rom_crc32") or 0) != 0
                 ):
                     self.headless_has_active_rom = True
+            if self.args.profile == "core":
+                result = parsed.get("result")
+                if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                    result["tools"] = [
+                        t for t in result["tools"]
+                        if isinstance(t, dict) and t.get("name") in GBC_CORE_TOOLS
+                    ]
+                    raw_line = (json.dumps(parsed, separators=(",", ":")) + "\n").encode("utf-8")
         self.stdout.write(raw_line)
         self.stdout.flush()
         self.had_unrecovered_error = False

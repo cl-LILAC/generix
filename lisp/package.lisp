@@ -1,6 +1,7 @@
 (defpackage #:generix.json
   (:use #:cl)
-  (:export #:parse-json #:json-field #:json-records))
+  (:export #:parse-json #:json-field #:json-records
+           #:encode-json #:json-object #:json-array #:json-bool #:json-truthy-p))
 
 (defpackage #:generix.async
   (:use #:cl)

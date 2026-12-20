@@ -183,10 +183,142 @@
       (prog1 (value 0) (spaces) (unless (= pos end) (invalid-json pos))))))
 
 (defun json-field (object key &optional default)
+  "Look up KEY in JSON hash-table OBJECT, returning DEFAULT if absent or not a hash-table."
   (if (hash-table-p object) (gethash key object default) default))
 
 (defun json-records (object key)
+  "Return the vector of JSON objects stored at KEY in OBJECT, signalling on invalid types."
   (let ((v (json-field object key)))
     (unless (typep v 'simple-vector) (error "Expected JSON array in ~A" key))
     (loop for record across v unless (hash-table-p record) do (error "Invalid ~A record" key))
     v))
+
+(defun json-object (&rest pairs)
+  "Construct a JSON object as an EQUAL hash-table from alternating key/value PAIRS."
+  (let ((ht (make-hash-table :test 'equal)))
+    (loop for (k v) on pairs by #'cddr
+          do (setf (gethash (if (stringp k) k (string-downcase (symbol-name k))) ht) v))
+    ht))
+
+(defun json-array (&rest elements)
+  "Construct a JSON array as a simple-vector from ELEMENTS."
+  (coerce elements 'vector))
+
+(defun json-bool (value)
+  "Convert Lisp generalized boolean VALUE to JSON true (T) or false (:FALSE)."
+  (if value t :false))
+
+(defun json-truthy-p (value)
+  "Return T unless VALUE is JSON null (NIL) or JSON false (:FALSE)."
+  (not (or (null value) (eq value :false))))
+
+(defun %write-json-string (string stream)
+  (write-char #\" stream)
+  (loop for ch across string
+        for code = (char-code ch)
+        do (cond
+             ((char= ch #\") (write-string "\\\"" stream))
+             ((char= ch #\\) (write-string "\\\\" stream))
+             ((char= ch #\Backspace) (write-string "\\b" stream))
+             ((char= ch #\Page) (write-string "\\f" stream))
+             ((char= ch #\Newline) (write-string "\\n" stream))
+             ((char= ch #\Return) (write-string "\\r" stream))
+             ((char= ch #\Tab) (write-string "\\t" stream))
+             ((< code 32) (format stream "\\u~4,'0X" code))
+             (t (write-char ch stream))))
+  (write-char #\" stream))
+
+(defun %write-json-float (num stream)
+  (let ((d (float num 1.0d0)))
+    (cond
+      ((or (sb-ext:float-nan-p d) (sb-ext:float-infinity-p d))
+       (write-string "null" stream))
+      ((zerop d)
+       (write-string "0.0" stream))
+      (t
+       (let* ((*read-default-float-format* 'double-float)
+              (*print-base* 10)
+              (*print-radix* nil)
+              (raw (prin1-to-string d))
+              (clean (map 'string
+                          (lambda (c) (if (find c "dDfFsSlLE") #\e c))
+                          raw)))
+         (write-string clean stream))))))
+
+(defun %json-plist-p (list)
+  (let ((len (ignore-errors (list-length list))))
+    (and len (plusp len) (evenp len)
+         (loop for k in list by #'cddr always (keywordp k)))))
+
+(defun %json-alist-p (list)
+  (let ((len (ignore-errors (list-length list))))
+    (and len (plusp len)
+         (every (lambda (entry)
+                  (and (consp entry)
+                       (or (stringp (car entry))
+                           (and (symbolp (car entry)) (not (null (car entry)))))))
+                list))))
+
+(defun %json-key-string (key)
+  (cond
+    ((stringp key) key)
+    ((symbolp key) (string-downcase (symbol-name key)))
+    (t (princ-to-string key))))
+
+(defun %write-json-object-pairs (pairs stream)
+  (write-char #\{ stream)
+  (loop for (k . v) in pairs
+        for i from 0
+        do (when (plusp i) (write-char #\, stream))
+           (%write-json-string (%json-key-string k) stream)
+           (write-char #\: stream)
+           (%write-json-value v stream))
+  (write-char #\} stream))
+
+(defun %write-json-value (obj stream)
+  (cond
+    ((null obj) (write-string "null" stream))
+    ((eq obj t) (write-string "true" stream))
+    ((eq obj :false) (write-string "false" stream))
+    ((eq obj :null) (write-string "null" stream))
+    ((stringp obj) (%write-json-string obj stream))
+    ((integerp obj)
+     (let ((*print-base* 10) (*print-radix* nil))
+       (format stream "~D" obj)))
+    ((floatp obj) (%write-json-float obj stream))
+    ((rationalp obj) (%write-json-float obj stream))
+    ((hash-table-p obj)
+     (let ((pairs nil))
+       (maphash (lambda (k v) (push (cons (%json-key-string k) v) pairs)) obj)
+       (setf pairs (sort pairs #'string< :key #'car))
+       (%write-json-object-pairs pairs stream)))
+    ((vectorp obj)
+     (write-char #\[ stream)
+     (loop for i from 0 below (length obj)
+           do (when (plusp i) (write-char #\, stream))
+              (%write-json-value (aref obj i) stream))
+     (write-char #\] stream))
+    ((consp obj)
+     (cond
+       ((%json-plist-p obj)
+        (%write-json-object-pairs
+         (loop for (k v) on obj by #'cddr collect (cons (%json-key-string k) v))
+         stream))
+       ((%json-alist-p obj)
+        (%write-json-object-pairs obj stream))
+       (t
+        (write-char #\[ stream)
+        (loop for elem in obj
+              for i from 0
+              do (when (plusp i) (write-char #\, stream))
+                 (%write-json-value elem stream))
+        (write-char #\] stream))))
+    ((symbolp obj)
+     (%write-json-string (string-downcase (symbol-name obj)) stream))
+    (t
+     (%write-json-string (princ-to-string obj) stream))))
+
+(defun encode-json (value)
+  "Serialize VALUE to an RFC 8259 JSON string matching PARSE-JSON conventions."
+  (with-output-to-string (out)
+    (%write-json-value value out)))

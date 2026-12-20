@@ -9,8 +9,7 @@
   (:local-nicknames (#:bus #:generix.agent-bus) (#:agent #:generix.agentic)
                     (#:proto #:generix.protocol) (#:net #:sb-bsd-sockets)
                     (#:session #:generix.session) (#:tier #:generix.tier1))
-  (:import-from #:generix.json #:parse-json)
-  (:import-from #:generix.lsp #:encode-json))
+  (:import-from #:generix.json #:parse-json #:encode-json))
 (in-package #:generix.agent-bus-tests)
 
 (defun field (obj &rest path)
@@ -52,17 +51,20 @@
     (and (= -32700 (field (parse-json (handle-bus-mcp-json-line "{")) "error" "code"))
          (= -32601 (field (rpc "missing") "error" "code"))
          (= -32602 (field (call-result "unknown") "error" "code"))
-         (= -32602 (field (call-result "bus_register_agent" "id" 123) "error" "code"))))
+         (= -32602 (field (call-result "sys_launch_app" "name" 123) "error" "code"))))
   (let* ((catalog (field (rpc "tools/list") "result" "tools"))
          (names (map 'list (lambda (d) (field d "name")) catalog)))
-    (run-check "All system and merge tools plus federated Workbench names appear once"
-      (and (= (length names) (length (remove-duplicates names :test #'equal)))
+    (run-check "Unified 18-tool catalog (12 sys_* + 6 wb_*) with zero bus_* or merge_* MCP tools"
+      (and (= 18 (length names))
+           (= (length names) (length (remove-duplicates names :test #'equal)))
            (every (lambda (name) (member name names :test #'equal))
                   '("sys_status" "sys_list_windows" "sys_focus_window" "sys_notify" "sys_list_apps"
-                    "sys_launch_app" "sys_screenshot" "bus_register_agent" "bus_unregister_agent" "bus_list_agents"
-                    "bus_post_event" "bus_list_events" "merge_scan_worktrees" "merge_overlaps"
-                    "merge_queue_status" "merge_queue_enqueue" "merge_queue_claim"
-                    "merge_queue_release" "merge_queue_reorder" "wb_status")))))
+                    "sys_launch_app" "sys_screenshot" "sys_inspect_ui" "sys_list_commands"
+                    "sys_run_command" "sys_meta_run" "sys_staged_context"
+                    "wb_status" "wb_ui" "wb_eval_lisp" "wb_buffers" "wb_query_logs" "wb_handbook"))
+           (notany (lambda (name) (or (uiop:string-prefix-p "bus_" name)
+                                      (uiop:string-prefix-p "merge_" name)))
+                   names))))
   (let ((custom (register-bus-tool "wb_status" "Local override" (bus::schema)
                                  (lambda (args) (declare (ignore args)) (bus::object "local" t))
                                  :namespace "extension")))
@@ -90,22 +92,38 @@
       (prog1 (find id (generix.notifications:list-notifications) :key #'generix.notifications:notification-id)
         (generix.notifications:dismiss-notification id))))
   (bus-clear-events)
-  (tool "bus_register_agent" "id" "explicit" "harness" "codex" "state" "waiting" "pid" 123)
-  (run-check "MCP registration merges a passive record by PID and retains declared state"
+  (bus-register-agent "explicit" :harness :codex :state :waiting :pid 123)
+  (run-check "Internal agent table merges a passive record by PID and retains declared state"
     (let ((found (make-instance 'bus-agent :id "proc:123" :source :proc :pid 123
                                 :worktree "/fixture" :branch "topic")))
       (bus::refresh-processes (list found))
-      (let ((rows (field (tool "bus_list_agents") "agents")))
-        (and (= 1 (length rows)) (equal "topic" (field (aref rows 0) "branch"))
-             (equal "waiting" (field (aref rows 0) "state"))))))
+      (let ((rows (bus-list-agents)))
+        (and (= 1 (length rows)) (equal "topic" (agent-branch (first rows)))
+             (eq :waiting (agent-state (first rows)))))))
   (check-record (first (bus-list-agents)))
-  (tool "bus_post_event" "source" "explicit" "summary" "Review λ" "kind" "merge")
+  (bus-post-event :merge "explicit" "Review λ")
   (check-record (first (bus-list-events)))
-  (run-check "Events are newest first, bounded, and agents can be removed"
+  (run-check "Events are newest first, bounded, and internal agents can be removed"
     (and (equal "Review λ" (bus-event-summary (first (bus-list-events))))
-         (= 2 (length (field (tool "bus_list_events" "limit" 2) "events")))
-         (eq t (field (tool "bus_unregister_agent" "id" "explicit") "removed"))
+         (= 2 (length (bus-list-events :limit 2)))
+         (bus-unregister-agent "explicit")
          (null (bus-list-agents))))
+  (run-check "sys_list_commands returns registered commands and filters by query"
+    (let* ((all (tool "sys_list_commands" "limit" 20))
+           (hit (tool "sys_list_commands" "query" "inspector")))
+      (and (plusp (field all "total"))
+           (plusp (length (field hit "commands"))))))
+  (run-check "sys_run_command refuses destructive commands and unknown names"
+    (and (eq t (field (call-result "sys_run_command" "name" "nonexistent-command-xyz") "result" "isError"))
+         (eq t (field (call-result "sys_run_command" "name" "quit-generix") "result" "isError"))))
+  (run-check "sys_staged_context reads staged agentic packets and resolves attention items"
+    (let* ((att (agent:enqueue-attention-item :agent-id "test-ag" :agent-name "Tester"
+                                              :kind :approval :title "Ship?" :summary "Confirm"))
+           (ctx (tool "sys_staged_context" "detail_level" "brief"))
+           (res (tool "sys_staged_context" "resolve_attention_id" (agent:attention-item-id att)
+                      "resolution" "approve")))
+      (and (>= (field ctx "pending_attention_count") 1)
+           (eq t (field res "resolved")))))
   (run-check "Executable detection ignores arbitrary arguments"
     (and (eq :claude (bus::command-harness "/usr/bin/claude"))
          (eq :agy (bus::command-harness "/usr/local/bin/agy"))
@@ -190,26 +208,24 @@
         (and (= 4 (length trees)) (= 1 (count-if #'wt-main-p trees))
              (= 1 (wt-dirty-count second)) (= 1 (wt-ahead second)) (zerop (wt-behind second))
              (equal '("draft notes" "second file.txt") (wt-touched-files second))))
-      (run-check "Both Lisp and MCP report Makefile overlap"
+      (run-check "Lisp worktree overlap detector reports Makefile overlap"
         (and (equal '("Makefile") (mapcar #'overlap-file overlaps))
-             (equal '("one" "three") (overlap-worktrees (first overlaps)))
-             (= 4 (length (field (tool "merge_scan_worktrees" "repo" repo) "worktrees")))
-             (equal "Makefile" (field (aref (field (tool "merge_overlaps" "repo" repo) "overlaps") 0) "file"))))
+             (equal '("one" "three") (overlap-worktrees (first overlaps)))))
       (check-record second)
       (check-record (first overlaps)))
     (delete-file (format nil "~A/draft notes" two))
     (let* ((a (merge-queue-enqueue repo one "one" :gate-command "make test"))
            (b (merge-queue-enqueue repo two "two"))
-           (c (tool "merge_queue_enqueue" "repo" repo "worktree" three "branch" "three"))
-           (id1 (train-entry-id a)) (id2 (train-entry-id b)) (id3 (field c "id")))
+           (c (merge-queue-enqueue repo three "three"))
+           (id1 (train-entry-id a)) (id2 (train-entry-id b)) (id3 (train-entry-id c)))
       (check-record a)
-      (run-check "MCP reorder and hold are reversible"
-        (and (eq t (field (tool "merge_queue_reorder" "entry_id" id2 "action" "promote") "changed"))
+      (run-check "Queue reorder and hold are reversible"
+        (and (merge-queue-promote id2)
              (equal id2 (train-entry-id (first (merge-queue-list repo))))
              (merge-queue-demote id2)
              (eq :held (train-entry-status (merge-queue-toggle-hold id1)))
-             (equal id2 (field (tool "merge_queue_claim" "repo" repo) "entry" "id"))
-             (equal "queued" (field (tool "merge_queue_release" "entry_id" id2) "entry" "status"))
+             (equal id2 (train-entry-id (merge-queue-claim-next repo)))
+             (eq :queued (train-entry-status (merge-queue-release id2)))
              (eq :queued (train-entry-status (merge-queue-toggle-hold id1)))))
       (multiple-value-bind (trees overlaps queue) (merge-queue-refresh-repo repo)
         (run-check "Refresh joins per-branch overlap evidence into the queue"
@@ -252,7 +268,7 @@
                (equal '(:merged :merged :blocked) (mapcar #'train-entry-status (merge-queue-list repo)))
                (equal "Resolve Makefile" (train-entry-note (third (merge-queue-list repo))))
                (equal "make test" (train-entry-gate-command (first (merge-queue-list repo))))
-               (= 3 (length (field (tool "merge_queue_status" "repo" repo) "queue")))
+               (= 3 (length (merge-queue-list repo)))
                (merge-queue-remove id3) (not (merge-queue-remove id3))))))))
 
 (defun focus-identity-tests ()
@@ -261,7 +277,7 @@
   (let* ((bus::*surface->mcp-window-id* (make-hash-table :test 'eql))
          (bus::*mcp-window-id->surface* (make-hash-table :test 'eql))
          (bus::*next-mcp-window-id* 0)
-         (bus::*socket-worker* nil)
+         (generix.mcp-core:*mcp-in-worker-thread-p* nil)
          (proto::*commands* (make-hash-table :test 'eq))
          (sid #x8000000000000001)
          (id (bus::mcp-window-id sid))
@@ -313,10 +329,24 @@
            (let* ((launched (tool "sys_launch_app" "name" "object-inspector"))
                   (id (field launched "id")) (title (field launched "title")))
              (run-check "Live window and output discovery, launch and focus by title and id"
-               (and (plusp (length (field (tool "sys_status") "outputs")))
-                    (find id (field (tool "sys_list_windows") "windows") :key (lambda (w) (field w "id")))
-                    (= id (field (tool "sys_focus_window" "title" title) "id"))
-                    (= id (field (tool "sys_focus_window" "id" id) "id"))))
+               (let* ((wins (field (tool "sys_list_windows") "windows"))
+                      (w (find id wins :key (lambda (x) (field x "id")))))
+                 (and (plusp (length (field (tool "sys_status") "outputs")))
+                      w
+                      (equal "native" (field w "kind"))
+                      (integerp (field w "width"))
+                      (eq :false (field w "shadow_realm"))
+                      (= id (field (tool "sys_focus_window" "title" title) "id"))
+                      (= id (field (tool "sys_focus_window" "id" id) "id")))))
+             (run-check "sys_inspect_ui dumps native widget tree and bounds"
+               (let ((ui-dump (tool "sys_inspect_ui" "window_id" id "max_depth" 4)))
+                 (and (plusp (field ui-dump "node_count"))
+                      (hash-table-p (field ui-dump "tree"))
+                      (equal id (field ui-dump "window" "id")))))
+             (run-check "sys_meta_run searches live candidates without flashing UI"
+               (let ((mr (tool "sys_meta_run" "query" "inspector" "limit" 10)))
+                 (and (plusp (field mr "total"))
+                      (plusp (length (field mr "results"))))))
              ;; sys_screenshot tests: full screen (+ inline MCP image/png), window, region, validation
              (let* ((screen-path (namestring (merge-pathnames "mcp-screen.png" dir)))
                     (win-path (namestring (merge-pathnames "mcp-window.png" dir)))
@@ -440,52 +470,35 @@
              (sb-thread:join-thread worker)
              (run-check "Delayed %session-enqueue-eval survives >100ms condition-wait timeouts cleanly"
                (and (null err) (equal vals '(42)))))
-           ;; Regression: workbench-handler bypasses desktop-call for wb_eval_lisp target="sandbox"
-           ;; (and omitted default target) while routing target="live" through desktop-call.
-           (let ((sandbox-args (let ((h (make-hash-table :test #'equal)))
-                                 (setf (gethash "code" h) "(+ 1 2)"
-                                       (gethash "target" h) "sandbox")
-                                 h))
-                 (default-args (let ((h (make-hash-table :test #'equal)))
-                                 (setf (gethash "code" h) "(+ 1 2)")
-                                 h))
-                 (live-args (let ((h (make-hash-table :test #'equal)))
-                              (setf (gethash "code" h) "(+ 1 2)"
-                                    (gethash "target" h) "live")
-                              h)))
-             (run-check "workbench-handler classifies sandbox/default wb_eval_lisp off main thread and live on main thread"
-               (and (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" sandbox-args)
-                    (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" default-args)
-                    (not (generix.agent-bus::%sandbox-eval-call-p "wb_eval_lisp" live-args))
-                    (not (generix.agent-bus::%sandbox-eval-call-p "wb_status" sandbox-args)))))
-           ;; Verify off-main-thread sandbox call succeeds even while main thread is NOT draining
-           (let* ((dispatched-on-worker nil)
-                  (handler (generix.agent-bus::workbench-handler
-                            "wb_eval_lisp"
-                            (lambda (req)
-                              (declare (ignore req))
-                              (setf dispatched-on-worker sb-thread:*current-thread*)
-                              (let ((resp (make-hash-table :test #'equal))
-                                    (res (make-hash-table :test #'equal)))
-                                (setf (gethash "ok" res) t
-                                      (gethash "result" resp) res)
-                                resp))))
-                  (wthread nil)
-                  (werr nil))
-             (setf wthread
-                   (sb-thread:make-thread
-                    (lambda ()
-                      (handler-case
-                          (let ((generix.agent-bus::*socket-worker* t)
-                                (args (make-hash-table :test #'equal)))
-                            (setf (gethash "code" args) "(+ 1 2)"
-                                  (gethash "target" args) "sandbox")
-                            (funcall handler args))
-                        (error (c) (setf werr (princ-to-string c)))))
-                    :name "test-sandbox-off-main"))
+           ;; Regression: wb_eval_lisp(target="sandbox") runs directly on the MCP worker
+           ;; thread (never blocking on %session-enqueue-eval), while live target marshals.
+           (let ((sandbox-req (bus::object "method" "tools/call"
+                                           "params" (bus::object "name" "wb_eval_lisp"
+                                                                 "arguments" (bus::object "code" "(+ 1 2)" "target" "sandbox"))))
+                 (default-req (bus::object "method" "tools/call"
+                                           "params" (bus::object "name" "wb_eval_lisp"
+                                                                 "arguments" (bus::object "code" "(+ 1 2)"))))
+                 (live-req (bus::object "method" "tools/call"
+                                        "params" (bus::object "name" "wb_eval_lisp"
+                                                              "arguments" (bus::object "code" "(+ 1 2)" "target" "live")))))
+             (run-check "Workbench MCP classifies sandbox/default wb_eval_lisp off main thread and live on main thread"
+               (and (generix.workbench::%wb-sandbox-eval-request-p sandbox-req)
+                    (generix.workbench::%wb-sandbox-eval-request-p default-req)
+                    (not (generix.workbench::%wb-sandbox-eval-request-p live-req)))))
+           (let* ((worker-res nil)
+                  (werr nil)
+                  (wthread
+                    (sb-thread:make-thread
+                     (lambda ()
+                       (handler-case
+                           (let ((generix.mcp-core:*mcp-in-worker-thread-p* t))
+                             (setf worker-res (tool "wb_eval_lisp" "code" "(+ 20 22)" "target" "sandbox")))
+                         (error (c) (setf werr (princ-to-string c)))))
+                     :name "test-sandbox-off-main")))
              (sb-thread:join-thread wthread)
-             (run-check "wb_eval_lisp(target=sandbox) runs directly on MCP worker thread without main-thread drain"
-               (and (null werr) (eq dispatched-on-worker wthread))))
+             (run-check "wb_eval_lisp(target=sandbox) completes directly on MCP worker thread without main-thread drain"
+               (and (null werr) (eq t (field worker-res "ok"))
+                    (equal "42" (field worker-res "value")))))
            (dotimes (i 16) (session:session-step s :timeout-ms 8))
            (sb-ext:gc :full t)
            (sleep 0.05)

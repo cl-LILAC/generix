@@ -2407,19 +2407,15 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                       (fn (and pkg (find-symbol "FIREFOX-START-EVENT-LISTENER" pkg))))
                  (when (and fn (fboundp fn))
                    (ignore-errors (funcall fn :sync-if-present-p t))))
-               ;; Optional subsystem. Leave a manually started bus to its owner.
+               ;; Auto-start the single unified Generix Desktop MCP server (sys_* + wb_*).
+               ;; Leave a manually started listener to its owner.
                (let ((pkg (find-package :generix.agent-bus)))
                  (when (and pkg (fboundp (find-symbol "START-AGENT-BUS-SERVER" pkg))
                             (not (funcall (find-symbol "AGENT-BUS-RUNNING-P" pkg))))
                    (handler-case
                        (progn (funcall (find-symbol "START-AGENT-BUS-SERVER" pkg))
                               (setf (session-bus-stop session) (find-symbol "STOP-AGENT-BUS-SERVER" pkg)))
-                     (error (e) (format *error-output* "~&Agent bus unavailable. ~A~%" e)))))
-               (let* ((wb-pkg (find-package :generix.workbench))
-                      (wb-fn (and wb-pkg (find-symbol "START-WORKBENCH-MCP-SERVER" wb-pkg))))
-                 (when (and wb-fn (fboundp wb-fn))
-                   (handler-case (funcall wb-fn)
-                     (error (e) (format *error-output* "~&Workbench MCP unavailable. ~A~%" e))))))
+                     (error (e) (format *error-output* "~&Generix Desktop MCP unavailable. ~A~%" e))))))
              (setf completed-p t)
              session)
         (unless completed-p

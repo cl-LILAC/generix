@@ -1,0 +1,21 @@
+#!/usr/bin/env -S sbcl --script
+;;;; Standalone headless Generix Merge Master CLI & optional stdio MCP (--mcp).
+;;;; Works without a running Wayland desktop while sharing merge-trains.sexp via flock.
+(setf *standard-output* *error-output*
+      *trace-output* *error-output*
+      *compile-verbose* nil *load-verbose* nil)
+(require :sb-posix)
+(defparameter *protocol-output*
+  (sb-sys:make-fd-stream (sb-posix:dup 1) :output t :external-format :utf-8))
+(sb-posix:fcntl (sb-sys:fd-stream-fd *protocol-output*) sb-posix:f-setfd 1)
+(sb-posix:dup2 2 1)
+(require :asdf)
+(asdf:load-asd (truename (merge-pathnames "../generix.asd" *load-truename*)))
+(asdf:load-system "generix/merge-train")
+(handler-case
+    (sb-ext:exit :code (generix.merge-train:run-merge-train-cli
+                        (rest sb-ext:*posix-argv*)
+                        :out *protocol-output*))
+  (error (e)
+    (format *error-output* "generix-merge-train: ~A~%" e)
+    (sb-ext:exit :code 1)))

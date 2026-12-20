@@ -84,9 +84,9 @@
     (let* ((modes (wb:list-workbench-modes))
            (spec (wb:find-workbench-mode :agent-bus))
            (chords (remove nil (mapcar #'generix.workbench::extension-key-chord modes))))
-      (check "Super-Workbench registers distinct :agent-bus mode with unique key-chord"
+      (check "Super-Workbench registers distinct :agent-bus (Merge Train) mode with unique key-chord"
         (and spec
-             (string= "Agent Bus" (wb:extension-label spec))
+             (string= "Merge Train" (wb:extension-label spec))
              (= (length chords) (length (remove-duplicates chords :test #'string-equal)))))
       (check "open-agent-bus command is registered in generix.protocol"
         (not (null (find-command 'bus:open-agent-bus)))))

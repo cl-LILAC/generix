@@ -1,8 +1,10 @@
 ;;;; Standalone MicroBench MCP. Reuse lisp/json.lisp without loading the
 ;;;; desktop's lisp/package.lisp or any of generix/base.
-(defpackage #:generix.json
-  (:use #:cl)
-  (:export #:parse-json #:json-field #:json-records))
+(unless (find-package :generix.json)
+  (defpackage #:generix.json
+    (:use #:cl)
+    (:export #:parse-json #:json-field #:json-records
+             #:encode-json #:json-object #:json-array #:json-bool #:json-truthy-p)))
 
 (in-package #:generix.microbench)
 

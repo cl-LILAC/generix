@@ -28,6 +28,7 @@
      (:file "package"            :pathname "lisp/package")
      (:file "local-listener"     :pathname "lisp/local-listener"     :depends-on ("package"))
      (:file "json"               :pathname "lisp/json"               :depends-on ("package"))
+     (:file "mcp-core"           :pathname "lisp/mcp-core"           :depends-on ("json" "local-listener"))
      (:file "async-jobs"         :pathname "lisp/async-jobs"         :depends-on ("package"))
      (:file "lisp-structural"    :pathname "lisp/lisp-structural")
      (:file "syntax-engine"      :pathname "lisp/syntax-engine")
@@ -207,6 +208,15 @@
   ((:module "apps/agentic"
     :serial t
     :components ((:file "agentic")))))
+
+(asdf:defsystem "generix/merge-train"
+  :description "Standalone headless Merge Master worktree queue CLI and optional stdio MCP"
+  :version "0.1.0"
+  :depends-on ("uiop" "sb-posix")
+  :serial t
+  :components ((:file "apps/merge-train/package")
+               (:file "lisp/json")
+               (:file "apps/merge-train/merge-train")))
 
 (asdf:defsystem "generix/agent-bus"
   :description "System MCP endpoint, local agent discovery and Merge Master worktree trains"
