@@ -378,6 +378,15 @@
     :components ((:file "ics")
                  (:file "calendar")))))
 
+(asdf:defsystem "generix/relay"
+  :description "Personal phone companion with an isolated KDE Connect v8 worker"
+  :depends-on ("generix/base" "generix/agentic" "generix/file-browser"
+               "generix/image-studio" "generix/firefox-bridge" "generix/nyxt-bridge" "generix/lispamp")
+  :serial t
+  :components ((:module "apps/relay" :serial t
+                :components ((:file "policy") (:file "backend") (:file "model")
+                             (:file "relay") (:static-file "worker.lisp") (:static-file "alpine.png")))))
+
 (asdf:defsystem "generix/weather"
   :description "Native Weather app & Top Strip/Front Panel instrument with keyless Open-Meteo + NWS backends, popover card, hourly sparkline, alerts, and explicit SilverBullet Daily Note clipping"
   :version "0.1.0"
@@ -602,6 +611,7 @@
                "generix/chroma"
                "generix/calendar"
                "generix/weather"
+               "generix/relay"
                "generix/handbook"
                "generix/smallweb"
                "generix/hacker-news"

@@ -2302,7 +2302,9 @@ and optional OBJ-FN returns OBJECT directly in O(1) without touching cells."
                    (vh (max 16 (- (ui-h vp) 16)))
                    (iw (max 1 (generix.image:image-width img)))
                    (ih (max 1 (generix.image:image-height img))))
-              (max 0.05f0 (min 32.0f0 (float (min (/ vw iw) (/ vh ih)) 1.0f0))))
+              ;; Divide in the target type. Exact rational intermediates would
+              ;; otherwise allocate twice on every fitted-image paint.
+              (max 0.05f0 (min 32.0f0 (/ (float vw 1.0f0) iw) (/ (float vh 1.0f0) ih))))
             (max 0.125f0 (min 32.0f0 (float (viewport-zoom vp) 1.0f0)))))))
 
 (defun viewport-image-rect (vp draw-x draw-y)

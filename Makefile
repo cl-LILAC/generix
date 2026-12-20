@@ -54,7 +54,17 @@ TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
 .PHONY: all mock wlroots shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots shader font pty term microbench side2 gbc gamepad ts
+all: mock wlroots shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
+
+.PHONY: relay test-relay
+relay: $(BUILD_DIR)/libgenerix_relay.so
+
+$(BUILD_DIR)/libgenerix_relay.so: c/relay_tls.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp $< $$(pkg-config --cflags --libs openssl) && mv -f $@.tmp $@
+
+test-relay: mock wlroots font relay
+	$(TEST_SBCL) --load tests/test-relay.lisp
+	python3 tests/test-relay-wire.py --desktop
 
 .PHONY: folio-tls
 ifneq ($(shell pkg-config --atleast-version=3.0 openssl && echo yes),)

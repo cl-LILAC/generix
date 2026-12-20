@@ -11,7 +11,7 @@
                 1.0d8 1.0d9 1.0d10 1.0d11 1.0d12 1.0d13 1.0d14 1.0d15
                 1.0d16 1.0d17 1.0d18 1.0d19 1.0d20 1.0d21 1.0d22)))
 
-(defun parse-json (text)
+(defun parse-json (text &key reject-duplicates)
   "Read JSON without interning keys. Arrays are vectors, false is :FALSE, null is NIL."
   (let ((pos 0) (end (length text)) (pow10 *pow10-table*))
     (declare (type fixnum pos end)
@@ -111,6 +111,7 @@
                            for c = (char text pos)
                            while (and (char<= #\0 c) (char<= c #\9))
                            do (let ((d (- (char-code c) 48)))
+                                (when (>= (- pos start) 128) (invalid-json pos))
                                 (setf acc (+ (* acc 10) d))
                                 (when (or (plusp sig-digits) (plusp d))
                                   (incf sig-digits))
@@ -168,6 +169,8 @@
                       (let ((object (make-hash-table :test 'equal)))
                         (unless (accept #\})
                           (loop for key = (quoted) do (spaces) (unless (accept #\:) (invalid-json pos))
+                                (when (and reject-duplicates (nth-value 1 (gethash key object)))
+                                  (invalid-json pos))
                                 (setf (gethash key object) (value (1+ depth)))
                                 (spaces) (when (accept #\}) (return))
                                 (unless (accept #\,) (invalid-json pos)) (spaces)))

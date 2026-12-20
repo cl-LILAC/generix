@@ -23,6 +23,7 @@ The Linux hardware abstraction layer connects SBCL to `wlroots`. The [compositor
 
 - [Folio](apps/smallweb/README.md) — Read RSS and Atom, browse Gopher, Gemini and NomadNet, and keep local copies.
 - [Native Handbook](apps/handbook/README.md) — Read by question, open a live definition and stage an offline edition.
+- [Generix Relay](docs/relay.md) — Try the phone inbox, pair an Android device and share an annotated screenshot.
 - [Generix Epoch](docs/EPOCH.md) — Manage desktop generations, Herbarium, private transfers and OS recovery.
 - [Save World](docs/SAVE_WORLD.md) — Edit a private LILAC generation, reload Lisp, record reviewed LIVE definitions and try or roll back a desktop.
 - [CHROMA Studio field guide](docs/chroma-guide.md) — Play and debug Game Boy Color games, write games in CHROMA and edit palettes, tiles and rooms in CHROMA Asset Editors.
