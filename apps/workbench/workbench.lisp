@@ -8,6 +8,7 @@
             toggle-super-workbench pop-out-super-workbench dock-super-workbench sync-super-workbench-activity
             workbench-mode select-mode drawer-open-p toggle-drawer
             rail-open-p toggle-rail rail-mode toggle-slim-rail cycle-rail-mode
+            workbench-show-repl-in-rail-p sync-repl-rail-visibility
             notes-sidebar-open-p toggle-notes-sidebar zen-mode-p toggle-zen-mode
             set-mode-led mode-led-rgba
             list-workbench-pins pin-workbench-item unpin-workbench-item
@@ -398,6 +399,34 @@ TITLE aliases LABEL, BUILDER aliases BODY-BUILDER, and REFRESH aliases POLL-FN/O
 (defun rail-slim-p (app)
   (eq :slim (rail-mode app)))
 
+(defun workbench-show-repl-in-rail-p ()
+  "Return T when the :REPL mode button is configured to stay visible in the Workbench mode rail."
+  (and (find-setting :workbench-show-repl-in-rail)
+       (not (null (setting-value :workbench-show-repl-in-rail)))))
+
+(defun %repl-rail-button-visible-p (app)
+  "Return T when APP's :RAIL-REPL button should be shown (setting enabled, or :REPL currently active/split)."
+  (or (workbench-show-repl-in-rail-p)
+      (and app
+           (widget app :center)
+           (or (eq :repl (ignore-errors (workbench-mode app)))
+               (eq :repl (workbench-split-mode app))))))
+
+(defun sync-repl-rail-visibility (app)
+  "Synchronize APP's :RAIL-REPL button visibility with :WORKBENCH-SHOW-REPL-IN-RAIL and active mode."
+  (let ((btn (and app (widget app :rail-repl))))
+    (when btn
+      (let ((want (not (null (%repl-rail-button-visible-p app)))))
+        (unless (eq want (ui-visible-p btn))
+          (setf (ui-visible-p btn) want)
+          (let ((rail (widget app :rail))
+                (root (ui-app-root app)))
+            (when rail (setf (rail-last-mode rail) nil))
+            (when root
+              (ui-repair-root root)
+              (ui-invalidate root :layout t)))))))
+  app)
+
 (defclass mode-deck (deck) ((app :initarg :app :reader deck-app)))
 (defun workbench-mode (app)
   "Return the stable keyword of the selected workspace in APP."
@@ -593,7 +622,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
       (setf (rail-last-mode rail) mode (rail-last-height rail) h)
       (let ((button (if (and focus (eq items (ui-parent focus))) focus
                         (third (gethash (find-workbench-mode mode) (extension-views app))))))
-        (when button (reveal-rail-button rail button))))))
+        (when (and button (ui-visible-p button)) (reveal-rail-button rail button))))))
 
 (defmethod ui-handle-key ((rail mode-rail) kc ks mods state)
   (declare (ignore kc))
@@ -965,6 +994,7 @@ primary and secondary so MODE becomes primary while keeping the split open."
                (call-extension old-spec (extension-on-leave old-spec) app)))
            (%restore-stashed-split-pane app))
          (%mount-secondary-split-pane app mode idx direction :secondary)
+         (sync-repl-rail-visibility app)
          (set-mode-led app mode nil)
          (when spec
            (call-extension spec (extension-on-enter spec) app))
@@ -1001,6 +1031,7 @@ KEEP may be :FOCUSED (default), :PRIMARY, or :SECONDARY."
         (when spec
           (call-extension spec (extension-on-leave spec) app))))
     (%restore-stashed-split-pane app)
+    (sync-repl-rail-visibility app)
     (setf (workbench-focused-split app) :primary)
     (when ws
       (setf (split-collapsed-p ws) t
@@ -1032,6 +1063,7 @@ KEEP may be :FOCUSED (default), :PRIMARY, or :SECONDARY."
       (setf (workbench-focused-split app) :primary)
       (setf (ui-selected-index (widget app :center)) idx2)
       (%mount-secondary-split-pane app m1 idx1 dir focused)
+      (sync-repl-rail-visibility app)
       (ui-repair-root root)
       (focus-workspace app)
       (ui-invalidate root :layout t)
@@ -2023,6 +2055,7 @@ One column stays free for the cursor after the last character of a row."
       (setf (rail-last-mode (widget app :rail)) nil)
       (setf (ui-selected-index (widget app :actions)) index)
       (unless (eq :docs (extension-id spec)) (setf (docs-change-test app) nil))
+      (sync-repl-rail-visibility app)
       (call-extension spec (extension-on-enter spec) app)
       (update-header app))))
 
@@ -2906,6 +2939,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                     (list body header
                           (control app 'rail-button (intern (format nil "RAIL-~A" id) :keyword)
                                    :app app :mode-id id
+                                   :visible-p (or (not (eq id :repl)) (%repl-rail-button-visible-p app))
                                    :min-h 34 :label (extension-label spec)
                                    :icon (or (workbench-mode-icon spec)
                                              (and (workbench-icon-known-p id) id))
@@ -2987,6 +3021,7 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                   (setf (split-collapsed-p ws) t
                         (slot-value ws 'position) nil))))))
       (refresh-extension-badges app)
+      (sync-repl-rail-visibility app)
       (%refresh-active-drawer app)
       ;; A studio laid out before a live reload gets the machined header now.
       (let ((header (ui-parent (widget app :actions))))
@@ -3003,6 +3038,17 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
              (declare (ignore ignored))
              (when (widget app :rail-items) (refresh-one-workbench app)))
            *live-workbenches*))
+
+(when (find-setting :workbench-show-repl-in-rail)
+  (register-setting-observer
+   :workbench-show-repl-in-rail
+   (lambda (name value)
+     (declare (ignore name value))
+     (maphash (lambda (app ignored)
+                (declare (ignore ignored))
+                (sync-repl-rail-visibility app))
+              *live-workbenches*))
+   :key 'workbench-repl-rail-observer))
 
 (let ((*registering-builtins* t))
   (define-workbench-mode :code :label "Editor" :order 10 :key-chord "Ctrl+1" :icon :workbench

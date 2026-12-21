@@ -345,11 +345,15 @@ worker-thread calls onto the active desktop main loop."
       (ignore-errors (ev:close-evaluator *workbench-mcp-sandbox-evaluator*))
       (setf *workbench-mcp-sandbox-evaluator* nil))))
 
-(defun %wb-eval-sandbox (code timeout-ms)
+(defun %wb-eval-sandbox (code timeout-ms &optional package)
   (sb-thread:with-mutex (*workbench-mcp-eval-lock*)
     (let* ((owner (%wb-ensure-sandbox-evaluator))
+           (pkg-name (if (and (stringp package)
+                              (plusp (length (string-trim '(#\Space #\Tab) package))))
+                         (string-upcase (string-left-trim ":" (string-trim '(#\Space #\Tab) package)))
+                         "CL-USER"))
            (timeout-sec (/ (float timeout-ms 1.0d0) 1000.0d0))
-           (job (ev:submit-evaluation owner code :target :sandbox :package "CL-USER"
+           (job (ev:submit-evaluation owner code :target :sandbox :package pkg-name
                                       :timeout timeout-sec))
            (deadline (+ (get-internal-real-time)
                         (ceiling (* (+ timeout-sec 3.0d0) internal-time-units-per-second)))))
@@ -394,10 +398,23 @@ worker-thread calls onto the active desktop main loop."
                                "error" "Evaluation timed out")))
             (t (sleep 0.005))))))))
 
-(defun %wb-eval-live (code timeout-ms)
-  (let* ((pkg (or (find-package :generix.session) (find-package :cl-user)))
+(defun %wb-eval-live (code timeout-ms &optional package)
+  (let* ((pkg-req (and (stringp package)
+                       (let ((s (string-left-trim ":" (string-trim '(#\Space #\Tab) package))))
+                         (when (plusp (length s)) (string-upcase s)))))
+         (pkg (if pkg-req
+                  (find-package pkg-req)
+                  (or (find-package :generix.session) (find-package :cl-user))))
          (timeout-sec (/ (float timeout-ms 1.0d0) 1000.0d0))
          (out (make-string-output-stream)))
+    (unless pkg
+      (return-from %wb-eval-live
+        (%wb-jobj "ok" :false
+                  "target" "live"
+                  "value" nil
+                  "values" (%wb-jarr)
+                  "output" ""
+                  "error" (format nil "Package not found: ~A" pkg-req))))
     (handler-case
         (sb-ext:with-timeout timeout-sec
           (let* ((*package* pkg)
@@ -492,6 +509,8 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
               "code" (%wb-jobj "type" "string" "minLength" 1 "description" "Common Lisp expression(s) to evaluate.")
               "target" (%wb-jobj "type" "string" "enum" (%wb-jarr "sandbox" "live") "default" "sandbox"
                                  "description" "'sandbox' (isolated worker off desktop thread, default) or 'live' (in-process generix.session).")
+              "package" (%wb-jobj "type" "string" "minLength" 1
+                                  "description" "Optional package name for evaluation (defaults to GENERIX.SESSION for live, CL-USER for sandbox).")
               "timeout_ms" (%wb-jobj "type" "integer" "minimum" 100 "maximum" 60000 "default" 5000
                                      "description" "Evaluation timeout in milliseconds (100..60000)."))
              :required '("code")))
@@ -674,11 +693,12 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
   (declare (ignore app))
   (let* ((code (%wb-require-string args "code"))
          (target-raw (or (%wb-arg args "target") "sandbox"))
+         (pkg-raw (%wb-arg args "package"))
          (timeout-ms (or (%wb-arg args "timeout_ms") 5000)))
     (let ((target (string-downcase (string-trim '(#\Space #\Tab) target-raw))))
       (cond
-        ((string= target "sandbox") (%wb-eval-sandbox code timeout-ms))
-        ((string= target "live")    (%wb-eval-live code timeout-ms))
+        ((string= target "sandbox") (%wb-eval-sandbox code timeout-ms pkg-raw))
+        ((string= target "live")    (%wb-eval-live code timeout-ms pkg-raw))
         (t (%wb-invalid-params "Unknown eval target ~S (expected \"sandbox\" or \"live\")" target-raw))))))
 
 (defun %tool-wb-buffers (app args)

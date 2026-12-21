@@ -142,6 +142,8 @@
         term:*glish-executable-override* nil
         *logd-socket-path* nil)
   (%safe-set-setting-value :terminal-typing-juice :subtle)
+  (%safe-set-setting-value :workbench-show-repl-in-rail nil)
+  (sync-repl-rail-visibility app)
   (update-header app)
   (%invalidate-workbench-layout app)
   (%refresh-settings-ui app)
@@ -524,6 +526,19 @@
                                    (%choice-btn app :set-rail-hidden "Hidden"
                                                 (lambda () (eq (rail-mode app) :hidden))
                                                 (lambda () (setf (rail-mode app) :hidden))))
+                                 (%setting-row "Show REPL in rail"
+                                   (%choice-btn app :set-repl-rail-hide "Hidden"
+                                                (lambda () (not (workbench-show-repl-in-rail-p)))
+                                                (lambda ()
+                                                  (%safe-set-setting-value :workbench-show-repl-in-rail nil)
+                                                  (sync-repl-rail-visibility app))
+                                                "Hide legacy :repl from the mode rail (still reachable via open-workbench-shell and Ctrl+2)")
+                                   (%choice-btn app :set-repl-rail-show "Show"
+                                                (lambda () (workbench-show-repl-in-rail-p))
+                                                (lambda ()
+                                                  (%safe-set-setting-value :workbench-show-repl-in-rail t)
+                                                  (sync-repl-rail-visibility app))
+                                                "Always show the legacy :repl mode button in the Workbench mode rail"))
                                  (%setting-row "Context Drawer"
                                    (%choice-btn app :set-drawer-open "Open"
                                                 (lambda () (drawer-open-p app))

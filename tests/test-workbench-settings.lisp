@@ -187,6 +187,13 @@
   ;; Layout controls
   (wb::%set-settings-category *app* :layout)
   (pump 2)
+  (check "Show REPL in rail defaults to NIL and keeps :rail-repl hidden"
+    (and (not (wb:workbench-show-repl-in-rail-p))
+         (not (ui-visible-p (find-id :rail-repl)))))
+  (click (find-id :set-repl-rail-show)) (pump 2)
+  (check "Clicking Show REPL in rail immediately reveals :rail-repl and updates setting"
+    (and (wb:workbench-show-repl-in-rail-p)
+         (ui-visible-p (find-id :rail-repl))))
   (click (find-id :set-rail-slim)) (pump 2)
   (click (find-id :set-prose-920)) (pump 2)
   (check "Layout controls switch rail to :slim and Notes prose width to 920px"
@@ -237,6 +244,8 @@
          (= 13 wb:*lisp-shell-default-font-size*)
          (= 24 (generix.ui::ui-control-height))
          (eq :full (wb:rail-mode *app*))
+         (not (wb:workbench-show-repl-in-rail-p))
+         (not (ui-visible-p (find-id :rail-repl)))
          (null wb:*notes-prose-max-width*)
          (ed:editor-line-wrap-p)
          (eq :sandbox (wb::run-target *app*))
@@ -253,6 +262,8 @@
          (= 15 generix.shell:*shell-font-size*)
          (= 17 wb:*lisp-shell-default-font-size*)
          (eq :slim (wb:rail-mode *app*))
+         (wb:workbench-show-repl-in-rail-p)
+         (ui-visible-p (find-id :rail-repl))
          (eql 920 wb:*notes-prose-max-width*)
          (not wb:*workbench-sparks-enabled-p*)
          (= 15000 wb:*notes-idle-sync-ms*)
