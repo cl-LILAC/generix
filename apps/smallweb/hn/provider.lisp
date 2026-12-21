@@ -1,5 +1,21 @@
 (in-package #:generix.folio-hn)
 
+(defun network-id (v)
+  (cond ((lemmy-view-p v) :lemmy) ((lobsters-p v) :lobsters) (t :hn)))
+
+(defun network-name (v)
+  (ecase (network-id v) (:lemmy "Lemmy") (:lobsters "Lobsters") (:hn "Hacker News")))
+
+(defun last-key (network)
+  (ecase network (:lemmy :last-lemmy) (:lobsters :last-lobsters) (:hn :last-hn)))
+
+(defun listing-subject (v)
+  (cond ((lemmy-view-p v)
+         (list (lemmy-view-instance v) (view-feed v) (view-query v) (lemmy-view-sort v) (lemmy-view-page v)))
+        ((lobsters-p v) (list (view-feed v) (view-query v) (lobsters-view-page v)))
+        ((eq (view-feed v) :search) (view-query v))
+        (t (view-feed v))))
+
 (defun bounded-backend (backend req result)
   (if (or (not (typep backend 'firebase-hn-backend)) (backend-json-reader backend))
       backend
@@ -35,9 +51,10 @@
          (result (f::make-result)) (backend (bounded-backend (operation-backend op) req result)))
     (let ((answer
             (catch 'stop-fetch
-              (if (typep backend 'lobsters-backend)
-                  (fetch-lobsters backend op req result)
-                  (fetch-hn backend op subject)))))
+              (typecase backend
+                (lemmy-backend (fetch-lemmy backend op req result))
+                (lobsters-backend (fetch-lobsters backend op req result))
+                (t (fetch-hn backend op subject))))))
       (when (stringp answer) (error "~A" answer))
       (setf (f::result-data result) answer)
       result)))
@@ -50,7 +67,7 @@
   (f::required (not (or (f::offline-p app) (f::closed-p app))) "Offline · local copies only")
   (let* ((v (f::source app))
          (op (make-operation :kind kind :backend (view-backend v)
-                             :subject (if (and (lobsters-p v) (eq kind :feed)) (listing-subject v) subject)))
+                             :subject (if (eq kind :feed) (listing-subject v) subject)))
          (list-p (member kind '(:search :feed)))
          (req (f::make-request :kind op :lane (if list-p :list :detail))))
     (if list-p (setf (view-list-token v) op) (setf (view-detail-token v) op))

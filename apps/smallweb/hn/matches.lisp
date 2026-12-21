@@ -3,31 +3,6 @@
 
 (declaim (ftype function open-post show-mode request))
 
-(defun public-article-host-p (host)
-  (let ((labels (f::split host #\.)))
-    (and (rest labels)
-         (not (member (car (last labels))
-                      '("localhost" "local" "localdomain" "internal" "lan" "home" "arpa" "onion" "invalid" "test")
-                      :test #'equal))
-         (or (and (some #'alpha-char-p (car (last labels)))
-                  (not (f::prefix "0x" (car (last labels)))))
-             (and (= (length labels) 4)
-                  (every (lambda (s) (and (<= (length s) 3) (every #'digit-char-p s))) labels)
-                  (let ((ip (map 'vector #'parse-integer labels)))
-                    (and (every (lambda (n) (<= n 255)) ip)
-                         (equal host (f::address-string ip)) (f::public-ip-p ip))))))))
-
-(defun article-key (url)
-  ;; Use the original suffix. ENDPOINT strips fragments and supplies a slash,
-  ;; both of which would change equivalence for these deliberately strict keys.
-  (ignore-errors
-    (multiple-value-bind (scheme host port path origin) (f::endpoint url)
-      (declare (ignore path))
-      (when (and (member scheme '("http" "https") :test #'equal) (public-article-host-p host))
-        (format nil "~A://~A~@[:~D~]~A" scheme host
-                (unless (= port (cdr (assoc scheme f::+ports+ :test #'equal))) port)
-                (subseq url (length origin)))))))
-
 (defun entry-key (entry)
   ;; A linkless RSS item falls back to the subscription URL. Only a real
   ;; article link (also present after a cache round trip) can form a match.
@@ -56,7 +31,7 @@
     ;; Do not keep entire lists or trees alive after the window evicts them.
     (let ((keep (make-hash-table)))
       (setf (gethash loc keep) t)
-      (dolist (key '(:last-hn :last-lobsters))
+      (dolist (key '(:last-hn :last-lobsters :last-lemmy))
         (setf (gethash (gethash key (f::source-data app)) keep) t))
       (dolist (entry (f::past app)) (setf (gethash entry keep) t))
       (dolist (entry (f::future app)) (setf (gethash entry keep) t))
@@ -65,7 +40,7 @@
                index))
     (flet ((remember (s detail restricted)
              (let* ((id (story-id s)) (old (gethash id index))
-                    (url (and (not restricted) (article-key (story-url s)))))
+                    (url (and (not restricted) (not (sensitive-p s)) (article-key (story-url s)))))
                (cond ((not url) (remhash id index))
                      ((or detail (not old) (not (equal url (reference-url old)))
                           (null (view-story (f::location-source (reference-location old)))))
@@ -91,7 +66,7 @@
 
 (defun matched-url (app v)
   (let ((s (view-story v)))
-    (and s (not (view-restricted v)) (not (view-excerpt v))
+    (and s (not (sensitive-p s)) (not (view-restricted v)) (not (view-excerpt v))
          (not (separated-p app s)) (article-key (story-url s)))))
 
 (defun matched-entry (app v)
@@ -100,7 +75,7 @@
 
 (defun match-control (app v)
   (let ((s (view-story v)))
-    (when (and (not (view-restricted v)) (not (view-excerpt v)) (article-key (story-url s))
+    (when (and (not (sensitive-p s)) (not (view-restricted v)) (not (view-excerpt v)) (article-key (story-url s))
                (or (separated-p app s) (ui-visible-p (f::widget app :related))))
       (when (eq :unavailable (gethash :separate (f::source-data app)))
         (return-from match-control (f::text-block "Matching disabled. Check separate.json." :warning)))
@@ -131,8 +106,8 @@
              (unless (or (view-loaded v) (f::offline-p app) (eq (view-feed v) :saved))
                (request app :thread s)))))))
 
-(defun discussion-choice (app refs lobsters)
-  (let* ((name (if lobsters "Lobsters" "HN"))
+(defun discussion-choice (app refs network)
+  (let* ((name (ecase network (:hn "HN") (:lobsters "Lobsters") (:lemmy "Lemmy")))
          (s (reference-story (first refs)))
          (v (f::source app)))
     (ui-btn (if (rest refs) (format nil "~A (~D)" name (length refs))
@@ -143,29 +118,32 @@
               (f::prompt app (f::cat name " discussions")
                 (loop for item in refs collect
                   (let ((ref item) (post (reference-story item)))
-                    (ui-btn (format nil "~A · ~A · ~D repl~:@P" (story-by post)
+                    (ui-btn (format nil "~A · ~A · ~D repl~:@P"
+                                    (if (typep post 'lemmy-story) (item-server (story-id post)) (story-by post))
                                     (story-title post) (story-descendants post))
                             (lambda () (f::safely app (open-reference app ref)))))))
               (open-reference app (first refs)))))
-      :weight 1 :id (if lobsters :match-lobsters :match-hn)
+      :weight 1 :id (ecase network (:lemmy :match-lemmy) (:lobsters :match-lobsters) (:hn :match-hn))
       :tooltip (format nil "~A · ~A" name (story-title s))
-      :active-fn (lambda () (and (view-p v) (eq :discussion (view-mode v)) (eq lobsters (lobsters-p v)))))))
+      :active-fn (lambda () (and (view-p v) (eq :discussion (view-mode v)) (eq network (network-id v)))))))
 
 (defun choices (app url &optional entry)
   (when (and url (plusp (hash-table-count (f::article-index app))))
-    (let ((feed (or entry (local-entry app url))) (hn nil) (lobsters nil))
+    (let ((feed (or entry (local-entry app url))) (hn nil) (lobsters nil) (lemmy nil))
       (loop for ref being the hash-values of (f::article-index app)
             for s = (reference-story ref)
             when (and (equal url (reference-url ref)) (not (separated-p app s)))
-              do (if (typep s 'lobster-story) (push ref lobsters) (push ref hn)))
-      (when (or (and feed (or hn lobsters)) (and hn lobsters) (rest hn) (rest lobsters))
+              do (typecase s (lemmy-story (push ref lemmy)) (lobster-story (push ref lobsters))
+                          (t (push ref hn))))
+      (when (> (+ (if feed 1 0) (length hn) (length lobsters) (length lemmy)) 1)
         (remove nil
           (list (when feed
                   (ui-btn "Feed" (lambda () (f::safely app (f::visit app feed)))
                           :id :match-feed :weight 1 :tooltip (f:document-source feed)
                           :active-fn (lambda () (eq feed (f::shown app)))))
-                (when hn (discussion-choice app hn nil))
-                (when lobsters (discussion-choice app lobsters t))))))))
+                (when hn (discussion-choice app hn :hn))
+                (when lobsters (discussion-choice app lobsters :lobsters))
+                (when lemmy (discussion-choice app lemmy :lemmy))))))))
 
 (defmethod f::related-actions (app (v view))
   (choices app (matched-url app v)))

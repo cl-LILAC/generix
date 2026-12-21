@@ -1,6 +1,6 @@
 # Folio Networks
 
-**Hacker News and Lobsters now open in Folio.** The [native reader guide](../apps/smallweb/README.md#lobsters-and-matching-articles) covers matching, offline saves and switching discussions. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Later networks remain proposals.
+**Hacker News, Lobsters and Lemmy now open in Folio.** The [native reader guide](../apps/smallweb/README.md#lobsters-and-matching-articles) covers matching, offline saves and switching discussions. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Mastodon remains a proposal.
 
 ## Try the reading loop
 
@@ -40,15 +40,13 @@ The [article matcher](../apps/smallweb/hn/matches.lisp) compares public HTTP(S) 
 
 The [reading loop test](../tests/folio-lobsters.lisp) links one RSS entry, one HN submission and one Lobsters submission, switches between the folded discussions and reopens a saved reply offline. Selection, scroll, scores, read flags and replies stay independent. Two identical titles with different URLs remain separate.
 
+## Third milestone — Lemmy communities
+
+The [public Lemmy 0.19 provider](../apps/smallweb/hn/lemmy.lisp) uses [API v3](https://join-lemmy.org/docs/contributors/09-api-v4.html). Choose a server, community, sort and page in [Folio](../apps/smallweb/README.md#lemmy-communities). Community, Local and All use the selected server. Folio checks both the server-local ID and original federated URL before attaching replies. Posts marked NSFW require an explicit reveal.
+
+[Local communities](../apps/smallweb/hn/communities.lisp) update Inbox and Unread only when explicitly included. Removing a community leaves saved copies intact. The [v3 fixtures](../tests/fixtures/folio-lemmy/v3/) and [reader tests](../tests/folio-lemmy.lisp) exercise reused IDs on two servers, duplicate federated posts, missing parents, inaccessible communities, unsupported versions and offline removal.
+
 ## Subsequent milestones
-
-### 3 · Lemmy communities
-
-Choose a browsing instance and a community explicitly. Support Community, Local and All, with server-supported sorting and pagination. Preserve both the browsing instance’s local ID and the original federated URL. Scope local IDs to the instance. Show which server supplied the conversation.
-
-Use the [Lemmy API](https://join-lemmy.org/docs/contributors/04-api.html) with separate fixtures for supported [API versions](https://join-lemmy.org/docs/contributors/09-api-v4.html). Start with one supported version and explain unsupported servers. Test duplicate remote posts, missing parents, instance changes, NSFW labels and inaccessible communities.
-
-**Ready when** switching between two servers with overlapping item IDs never mixes threads. Adding a community changes only the local inbox. Removing it leaves saved copies intact.
 
 ### 4 · Mastodon timelines and replies
 

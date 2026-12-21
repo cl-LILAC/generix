@@ -4,18 +4,20 @@
                 fold-comments clip-preview browser handoff action-post))
 
 (defun node (app id) (f::widget app id))
-(defun data (app &optional (lobsters (lobsters-p (f::source app))))
-  (let ((key (if lobsters :lobsters-store :hn-store)))
+(defun store-key (network)
+  (ecase network (:hn :hn-store) (:lobsters :lobsters-store) (:lemmy :lemmy-store)))
+
+(defun data (app &optional (network (network-id (f::source app))))
+  (let ((key (store-key network)))
     (or (gethash key (f::source-data app))
-        (setf (gethash key (f::source-data app)) (load-store lobsters)))))
+        (setf (gethash key (f::source-data app)) (load-store network)))))
 
 (defun update-data (app fn)
   ;; Serialize on the desktop thread. Base each edit on the committed state
   ;; so a second Folio window cannot overwrite a save from the first.
-  (let* ((lobsters (lobsters-p (f::source app)))
-         (fresh (load-store lobsters)) (answer (funcall fn fresh)))
-    (setf (gethash (if lobsters :lobsters-store :hn-store) (f::source-data app))
-          (commit-store fresh lobsters))
+  (let* ((network (network-id (f::source app)))
+         (fresh (load-store network)) (answer (funcall fn fresh)))
+    (setf (gethash (store-key network) (f::source-data app)) (commit-store fresh network))
     answer))
 
 (defun article-url (story)
@@ -35,7 +37,7 @@
         (progn
           (dolist (s posts)
             (hn-decorate-story-with-state state s))
-          (if (or (lobsters-p v) (eq :saved (view-feed v))) posts
+          (if (or (not (eq (network-id v) :hn)) (eq :saved (view-feed v))) posts
               (hn-apply-filters posts :boosted-only-p (view-boosted v)))))))
 
 (defun rebuild-list (app)
@@ -84,8 +86,11 @@
         (action "Inspect" :inspect-post (lambda (a) (handoff a :inspect)))
         (action "Agent" :agent (lambda (a) (handoff a :agent)))))))
 
+(defun view-page (v)
+  (typecase v (lemmy-view (lemmy-view-page v)) (lobsters-view (lobsters-view-page v)) (t 1)))
+
 (defun page-buttons (app v)
-  (let ((page (lobsters-view-page v)))
+  (let ((page (view-page v)))
     (flet ((go-to (n)
              (f::safely app (open-feed app (view-feed v) :query (view-query v) :page n))))
       (ui-row :padding 0
@@ -94,8 +99,8 @@
         (ui-btn "Next" (lambda () (go-to (1+ page))) :id :next-page :weight 1)))))
 
 (defmethod f::source-install ((v view) app)
-  (setf (gethash (if (lobsters-p v) :last-lobsters :last-hn) (f::source-data app)) (f::current app)
-        (gethash :selected (f::source-data app)) (if (lobsters-p v) :lobsters :hacker-news))
+  (setf (gethash (last-key (network-id v)) (f::source-data app)) (f::current app)
+        (gethash :selected (f::source-data app)) (if (eq (network-id v) :hn) :hacker-news (network-id v)))
   (flet ((choose (feed) (f::safely app (open-feed app feed)))
          (submit (n)
            (let ((q (f::trim (ui-value n))))
@@ -104,7 +109,9 @@
                    (open-feed app (if (plusp (length q)) :tag :hottest) :query (string-downcase q))
                    (open-feed app (if (plusp (length q)) :search :top) :query q))))))
     (ui-rebuild-children (node app :source-list)
-      (remove nil (list
+      (remove nil (append
+       (if (lemmy-view-p v) (lemmy-controls app v)
+        (list
         (make-instance 'ui-segmented-bar :id :feeds :value (view-feed v)
           :options (if (lobsters-p v) '((:hottest "Hottest") (:newest "Newest") (:active "Active"))
                        '((:top "Top") (:new "New") (:best "Best") (:ask "Ask") (:show "Show") (:jobs "Jobs")))
@@ -115,40 +122,45 @@
                                                        "Search Hacker News with Enter"))
           (ui-btn (if (lobsters-p v) "Tag" "Search") (lambda () (submit (node app :search))) :id :search-hn))
         (when (and (lobsters-p v) (not (member (view-feed v) '(:saved :replies))))
-          (page-buttons app v))
+          (page-buttons app v))))
+       (list
         (make-instance 'f::reading-scroll :id :source-scroll :auto-hide-p t :weight 1 :shrink-p t
           :well-p t :children
           (list (make-instance 'hn-story-list :id :hn-list :min-w 100
                   :on-select (lambda (story) (f::safely app (open-post app story))))))
         (ui-row :padding 0
-          (unless (lobsters-p v)
+          (when (eq (network-id v) :hn)
             (ui-btn "Boosted" (lambda () (toggle-boost app)) :id :boost :weight 1
                   :active-fn (lambda () (view-boosted v))))
           (ui-btn "Saved" (lambda () (choose :saved)) :id :saved-stories :weight 1
                   :active-fn (lambda () (eq (view-feed v) :saved)))
           (ui-btn "Replies" (lambda () (choose :replies)) :id :saved-replies :weight 1
-                  :active-fn (lambda () (eq (view-feed v) :replies))))))))
+                  :active-fn (lambda () (eq (view-feed v) :replies)))))))))
   (ui-rebuild-children (node app :source-actions) (toolbar app v))
   (setf (f::jump (node app :source-scroll)) (f::location-list-y (f::current app)))
   (rebuild-list app)
   (f::status app (if (view-excerpt v) "Saved reply · parent context" (network-name v))))
 
 (defmethod f::source-sync ((v view) app)
-  (let* ((s (view-story v)) (c (selected v)) (ok (and s (not (f::modal-p app))))
+  (let* ((s (view-story v)) (c (selected v)) (ok (and s (not (hidden-story-p v)) (not (f::modal-p app))))
          (store (data app)) (state (store-state store)) (online (not (f::offline-p app))))
     (setf (ui-value (node app :address))
-          (if s (permalink s) (format nil "~A  /  ~A" (network-name v) (string-capitalize (view-feed v))))
+          (cond (s (permalink s))
+                ((and (lemmy-view-p v) (f::nonempty (lemmy-view-instance v)))
+                 (format nil "Lemmy  /  ~A  /  ~A" (lemmy-view-instance v) (string-capitalize (view-feed v))))
+                (t (format nil "~A  /  ~A" (network-name v) (string-capitalize (view-feed v)))))
           (ui-enabled-p (node app :mode)) (not (null ok))
           (ui-enabled-p (node app :feeds)) online
           (ui-enabled-p (node app :search-hn)) online
           (ui-label-text (node app :save-post))
           (if (and s (hn-story-saved-in-state-p state (story-id s))) "Unsave" "Save"))
+    (when (lemmy-view-p v) (sync-lemmy-controls app v online))
     (when (node app :boost)
       (setf (ui-enabled-p (node app :boost)) (not (member (view-feed v) '(:saved :replies)))))
     (when (node app :prev-page)
-      (setf (ui-enabled-p (node app :prev-page)) (and online (> (lobsters-view-page v) 1))
-            (ui-enabled-p (node app :next-page)) (and online (view-posts v)
-                                                      (< (lobsters-view-page v) +last-page+))))
+      (setf (ui-enabled-p (node app :prev-page)) (and online (> (view-page v) 1))
+            (ui-enabled-p (node app :next-page)) (and online (< (view-page v) +last-page+)
+              (if (lemmy-view-p v) (lemmy-view-more v) (view-posts v)))))
     (dolist (id '(:save-post :clip-post :agent :inspect-post))
       (setf (ui-enabled-p (node app id)) (and ok (or (eq id :inspect-post) (not (view-restricted v))))))
     (dolist (id '(:submitter :profile :default-browser :thread-browser :bridge))
@@ -249,7 +261,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
              (ui-btn label (lambda ()
                              (f::safely app
                                (setf (view-focus v) :reader)
-                               (funcall fn))) :id id :weight (if (eq :discussion (view-mode v)) 1 0))))
+                               (funcall fn))) :id id :weight (if (and (eq :discussion (view-mode v)) (not (hidden-story-p v))) 1 0))))
       (cond
         ((not s)
          (f::article-column
@@ -257,7 +269,21 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                 (f::text-block (case (view-feed v)
                                  (:saved "Saved submissions are available offline. Save individual replies separately.")
                                  (:replies "Each saved reply includes the chain of comments leading to it.")
+                                 (:community
+                                  (cond ((equal "" (lemmy-view-instance v))
+                                         "Enter a server such as lemmy.world. Type a community such as technology or !technology@lemmy.world and press Go. Choose Local or All to browse without adding anything to Inbox.")
+                                        ((view-posts v) "Select a post to read. Add to Inbox keeps this community locally. Refresh with r.")
+                                        (t "Public communities only. Folio supports Lemmy 0.19 (API v3).")))
                                  (t "Select a story to open its discussion. Use j and k to browse the list and Enter to read."))))))
+        ((hidden-story-p v)
+         (f::article-column
+          (list (f::text-block (lemmy-header s) :section)
+                (f::text-block "Sensitive content" :title)
+                (f::text-block "This post or its community is marked NSFW. The story and replies are hidden.")
+                (button "Show content"
+                  (lambda ()
+                    (setf (lemmy-view-revealed v) t)
+                    (show-mode app (view-mode v))) :reveal-post))))
         ((eq (view-mode v) :story)
          (f::article-column
           (append (let ((feed (matched-entry app v)))
@@ -266,10 +292,11 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
         ((eq (view-mode v) :source)
          (f::article-column
           (remove nil (list (match-control app v)
-                (f::text-block "SUBMISSION" :section)
+                (f::text-block (if (lemmy-view-p v) (lemmy-header s) "SUBMISSION") :section)
+                (when (lemmy-view-p v) (f::text-block (f::cat "Local copy   " (local-post-url s)) :caption))
                 (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
                 (f::text-block (permalink s))
-                (button (if (lobsters-p v) "Open Lobsters discussion" "Open HN discussion") (lambda () (browser app t)) :thread-browser)
+                (button (case (network-id v) (:lemmy "Open original discussion") (:lobsters "Open Lobsters discussion") (t "Open HN discussion")) (lambda () (browser app t)) :thread-browser)
                 (f::text-block "ARTICLE" :section)
                 (f::text-block (or (story-url s) (f::cat "Self-post on " (network-name v))))
                 (button "Default browser" (lambda () (browser app)) :default-browser)
@@ -278,17 +305,18 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
          ;; The tree already draws its own inset and indentation guides.
          (ui-col :id :article :padding 0 :gap 0
           (ui-col :padding 10 :gap 10
-           (f::text-block (format nil "~A    /    ~A~@[    ~{#~A~^ ~}~]"
+           (f::text-block (if (lemmy-view-p v) (lemmy-header s)
+                             (format nil "~A    /    ~A~@[    ~{#~A~^ ~}~]"
                                  (string-upcase (network-name v)) (or (f::nonempty (story-domain s)) "Self-post")
-                                 (when (lobsters-p v) (story-tags s))) :section)
+                                 (when (lobsters-p v) (story-tags s)))) :section)
            (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
            (f::text-block (format nil "~A~@[   ·   ~A~]   ·   ~D point~:P   ·   ~D comment~:P"
                                   (story-by s) (f::nonempty (hn-format-age (story-time s))) (story-score s)
                                   (story-descendants s)) :caption)
            (ui-toolbar :padding 0
-             (unless (lobsters-p v)
+             (when (eq (network-id v) :hn)
                (button "Submitter" (lambda () (request app :user (story-by s))) :submitter))
-             (when (and comments (not (lobsters-p v))) (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
+             (when (and comments (eq (network-id v) :hn)) (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
              (when comments (button "Fold all" (lambda () (fold-comments app t))))
              (button "Save reply" (lambda () (save-comment app)) :save-comment))
            (f::text-block
@@ -307,7 +335,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
           (view-mode v) mode (ui-value (node app :mode)) mode)
     (f::draw-page app nil (getf (view-positions v) mode 0))
     (focus-reader app)
-    (when (and (view-story v) (eq mode :discussion) (not (view-loaded v)) (not (f::active app)) (not (f::offline-p app)))
+    (when (and (view-story v) (not (hidden-story-p v)) (eq mode :discussion) (not (view-loaded v)) (not (f::active app)) (not (f::offline-p app)))
       (request app :thread (view-story v)))))
 
 (defun open-feed (app feed &key backend (query "") (page 1))
@@ -316,11 +344,17 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                       (make-instance 'firebase-hn-backend)))
          (lobsters (typep backend 'lobsters-backend))
          (local (member feed '(:saved :replies))))
+    (when (typep backend 'lemmy-backend)
+      (let* ((last (gethash :last-lemmy (f::source-data app)))
+             (v (and last (f::location-source last))))
+        (return-from open-feed
+          (open-lemmy app backend feed :host (if v (lemmy-view-instance v) "")
+                       :query (if v (view-query v) "") :sort (if v (lemmy-view-sort v) :hot) :page page))))
     (unless local
       (if lobsters (lobsters-list-url feed query page)
           (f::required (member feed '(:top :best :new :ask :show :jobs :search)) "Unknown HN list.")))
     (f::required (<= (length query) 512) "Search is too long.")
-    (data app lobsters)
+    (data app (if lobsters :lobsters :hn))
     (f::visit app nil :source
       (if lobsters
           (make-lobsters-view :backend backend :feed feed :query query :page page)
@@ -332,18 +366,23 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
           (f::status app "Offline · open Saved or Replies")
           (if (eq feed :search) (request app :search query) (request app :feed feed))))))
 
-(defun resume-network (app lobsters)
-  (let ((loc (gethash (if lobsters :last-lobsters :last-hn) (f::source-data app))))
+(defun new-backend (network)
+  (ecase network (:hn (or *hn-backend* (make-instance 'firebase-hn-backend)))
+                 (:lobsters (make-instance 'lobsters-backend)) (:lemmy (make-instance 'lemmy-backend))))
+
+(defun resume-network (app network)
+  (let ((loc (gethash (last-key network) (f::source-data app))))
     (cond ((and loc (eq loc (f::current app)))
            (setf (f::rail (node app :panel)) :auto)
            (focus-list app))
           (loc (f::visit app nil :source (f::location-source loc) :restore loc :position (f::location-offset loc)))
-          (t (open-feed app (cond ((f::offline-p app) :saved) (lobsters :hottest) (t :top))
-                        :backend (if lobsters (make-instance 'lobsters-backend)
-                                     (or *hn-backend* (make-instance 'firebase-hn-backend))))))))
+          ((eq network :lemmy) (open-lemmy app (new-backend network) :community :initial t))
+          (t (open-feed app (cond ((f::offline-p app) :saved) ((eq network :lobsters) :hottest) (t :top))
+                        :backend (new-backend network))))))
 
-(defun resume-hn (app) (resume-network app nil))
-(defun resume-lobsters (app) (resume-network app t))
+(defun resume-hn (app) (resume-network app :hn))
+(defun resume-lobsters (app) (resume-network app :lobsters))
+(defun resume-lemmy (app) (resume-network app :lemmy))
 
 (defun open-post (app story &key from)
   (let* ((v (if from (f::location-source from) (f::source app))) (id (item-id story))
@@ -358,23 +397,35 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                (or (view-loaded v) (and (view-detail-token v) (f::active app))))
       (show-mode app :discussion)
       (return-from open-post))
-    (let ((next (apply (if (lobsters-p v) #'make-lobsters-view #'make-view)
+    (let ((next (apply (typecase v (lemmy-view #'make-lemmy-view) (lobsters-view #'make-lobsters-view)
+                                    (t #'make-view))
                            :backend (view-backend v) :feed (view-feed v) :query (view-query v)
                            :boosted (view-boosted v) :posts (view-posts v) :highlighted id
                            :list-restricted (view-list-restricted v) :restricted (view-list-restricted v)
                            :story s :mode (if (and local (not reply)) :story :discussion)
                            :excerpt reply :selected (when reply id) :loaded (not (null reply))
                            :comments (when reply (mapcar #'%copy-comment (reply-chain reply)))
-                           :focus :reader (when (lobsters-p v) (list :page (lobsters-view-page v)))))
+                           :focus :reader
+                           (typecase v
+                             (lobsters-view (list :page (view-page v)))
+                             (lemmy-view (list :instance (lemmy-view-instance v) :sort (lemmy-view-sort v)
+                                               :more (lemmy-view-more v) :verified (lemmy-view-verified v)
+                                               :page (view-page v))))))
           (y (if from (f::location-list-y from) (ui-scroll-y (node app :source-scroll)))))
       (f::visit app nil :source next)
       (setf (f::jump (node app :source-scroll)) y)
       (focus-reader app)
-      (unless local (request app :thread s)))))
+      (cond ((hidden-story-p next) (f::status app "NSFW · hidden until you choose Show content."))
+            ((not local) (request app :thread s))
+            ((and (lemmy-view-p next) (not (view-restricted next)))
+             (update-data app (lambda (store) (hn-mark-story-read (store-state store) s)))
+             (rebuild-list app))))))
 
 (defmethod f::source-refresh ((v view) app)
-  (cond ((view-story v) (request app :thread (view-story v)))
+  (cond ((hidden-story-p v) (f::status app "Reveal this post before loading replies."))
+        ((view-story v) (request app :thread (view-story v)))
         ((member (view-feed v) '(:saved :replies)) (rebuild-list app))
+        ((lemmy-view-p v) (open-feed app (view-feed v) :page (view-page v)))
         ((eq :search (view-feed v)) (request app :search (view-query v)))
         (t (request app :feed (view-feed v)))))
 
@@ -390,6 +441,12 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (etypecase body
         (listing
          (setf (view-posts v) (listing-stories body) (view-list-restricted v) (f::result-no-store result))
+         (when (lemmy-listing-p body)
+           (setf (lemmy-view-verified v) t (lemmy-view-more v) (lemmy-listing-more body))
+           (when (and (not (view-list-restricted v)) (find-community v (communities app)))
+             (update-communities app v :refresh))
+           (f::draw-page app)
+           (when (eq (view-focus v) :list) (focus-list app)))
          (rebuild-list app)
          (f::sync-controls app)
          (f::status app (format nil "~A · ~D stor~:@P" (network-name v) (length (s-list-rows (node app :hn-list))))))
@@ -400,13 +457,13 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
            (dolist (c comments)
              (let ((previous (find (comment-id c) old :key #'comment-id :test #'equal)))
                (when previous (setf (comment-collapsed-p c) (comment-collapsed-p previous)))))
-           (setf (view-story v) s (view-comments v) comments (view-loaded v) t (view-excerpt v) nil
+           (setf (view-story v) s (view-comments v) comments (view-loaded v) (not (hidden-story-p v)) (view-excerpt v) nil
                  (view-restricted v) (or (view-list-restricted v) (f::result-no-store result)))
            (index-view app v nil)
            (f::draw-page app nil y)
            (if (eq (view-focus v) :reader) (focus-reader app) (focus-list app))
            (f::status app (format nil "~A · ~D repl~:@P loaded" (network-name v) (reply-count comments)))
-           (unless (view-restricted v)
+           (unless (or (hidden-story-p v) (view-restricted v))
              (update-data app (lambda (store) (hn-mark-story-read (store-state store) s)))
              (rebuild-list app))))
         (hn-user
@@ -422,15 +479,15 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (rebuild-list app) (focus-list app))))
 
 (defun action-post (app)
-  (let ((v (f::source app)))
-    (f::required
-      (if (eq (view-focus v) :list)
-          (let ((item (hn-story-list-selected (node app :hn-list))))
-            (if (typep item 'hn-comment)
+  (let* ((v (f::source app))
+         (item (if (eq (view-focus v) :list) (hn-story-list-selected (node app :hn-list)) (view-story v)))
+         (s (if (typep item 'hn-comment)
                 (reply-story (find (comment-id item) (store-replies (data app)) :key #'saved-reply-id :test #'equal))
-                item))
-          (view-story v))
-      "Select a story first.")))
+                item)))
+    (f::required s "Select a story first.")
+    (when (sensitive-p s)
+      (f::required (and (eq :reader (view-focus v)) (lemmy-view-revealed v)) "Reveal this post first."))
+    s))
 
 (defun shareable (app)
   (let ((v (f::source app)))
@@ -446,7 +503,9 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
 (defun save-comment (app)
   (shareable app)
   (let* ((v (f::source app)) (c (f::required (selected v) "Choose a reply."))
-         (saved (update-data app (lambda (store) (toggle-reply store (view-story v) (view-comments v) c)))))
+         (saved (progn
+                  (f::required (not (typep c 'unavailable-parent)) "This parent was not loaded.")
+                  (update-data app (lambda (store) (toggle-reply store (view-story v) (view-comments v) c))))))
     (rebuild-list app) (f::sync-controls app)
     (f::status app (if saved "Saved reply with parent context." "Removed saved reply."))))
 
@@ -457,6 +516,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
         (action-post app))))
 
 (defun handoff (app kind)
+  (action-post app)
   (let ((object (target app)))
     (ecase kind
       (:agent (shareable app) (agent:present-to-agent object :notify nil)
@@ -468,9 +528,10 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   ;; local labels, validated IDs and network permalinks become Markdown syntax.
   (when comment (f::required (equal (comment-story-id comment) (story-id story)) "Mismatched reply."))
   (with-output-to-string (out)
-    (format out (if (typep story 'lobster-story)
-                    "---~%tags: [clipping, lobsters]~%lobsters_id: ~A~%date: ~A~%---~%# "
-                    "---~%tags: [clipping, hacker-news]~%hn_id: ~D~%date: ~A~%---~%# ")
+    (format out (typecase story
+                  (lemmy-story "---~%tags: [clipping, lemmy]~%lemmy_id: ~A~%date: ~A~%---~%# ")
+                  (lobster-story "---~%tags: [clipping, lobsters]~%lobsters_id: ~A~%date: ~A~%---~%# ")
+                  (t "---~%tags: [clipping, hacker-news]~%hn_id: ~D~%date: ~A~%---~%# "))
             (story-id story) (hn-format-iso-date))
     (f::escape-markdown (f::safe-label (story-title story)) out)
     (format out "~%~%<~A>~%~%" (permalink story))
@@ -494,19 +555,20 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   (shareable app)
   (let* ((s (action-post app)) (obj (target app)) (c (when (typep obj 'hn-comment) obj))
          (text (clip-markdown s c))
-         (lobsters (typep s 'lobster-story))
-         (path (merge-pathnames (format nil "~A-~A-~8,'0X.md" (if lobsters "lobsters" "hn")
-                                            (if lobsters (subseq (story-id s) 2) (story-id s))
-                                            (random #x100000000))
-                                (if lobsters (f::clipping-directory "Clippings/Lobsters/")
-                                    (resolve-hn-notes-directory)))))
+         (network (network-id (f::source app)))
+         (dir (ecase network (:hn "Clippings/HN") (:lobsters "Clippings/Lobsters") (:lemmy "Clippings/Lemmy")))
+         (number (ecase network (:hn (story-id s)) (:lobsters (subseq (story-id s) 2))
+                                (:lemmy (local-number (story-id s)))))
+         (path (merge-pathnames (format nil "~(~A~)-~A-~8,'0X.md" network number (random #x100000000))
+                                (if (eq network :hn) (resolve-hn-notes-directory)
+                                    (f::clipping-directory (f::cat dir "/"))))))
     (f::stop-request app)
-    (f::prompt app (if lobsters "Clippings/Lobsters" "Clippings/HN") (list (f::text-block text :code)) "Write to Notes"
+    (f::prompt app dir (list (f::text-block text :code)) "Write to Notes"
       (lambda ()
         (f::safely app
           (f::atomic-write path text :exclusive t)
           (f::draw-page app nil (f::before-prompt app))
-          (when (and (not lobsters) *hn-open-note-fn*) (funcall *hn-open-note-fn* path s))
+          (when (and (eq network :hn) *hn-open-note-fn*) (funcall *hn-open-note-fn* path s))
           (f::status app "Clipped to Notes." :ok))))))
 
 (defun fold-comments (app &optional all)
@@ -552,9 +614,13 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
     (case ks
       (47 (focus-list app) (f::focus app :search))
       ((49 50 51 52 53 54)
-       (let ((feed (nth (- ks 49) (if (lobsters-p v) '(:hottest :newest :active :saved :replies)
-                                      '(:top :best :new :ask :show :saved)))))
-         (when feed (open-feed app feed))))
+       (let ((feed (nth (- ks 49) (case (network-id v)
+                                    (:lemmy '(:community :local :all :saved :replies))
+                                    (:lobsters '(:hottest :newest :active :saved :replies))
+                                    (:hn '(:top :best :new :ask :show :saved))))))
+         (when feed
+           (if (and (lemmy-view-p v) (not (member feed '(:saved :replies))))
+               (browse-lemmy app v feed) (open-feed app feed)))))
       ((104 #xff51) (focus-list app))
       ((108 #xff53) (focus-reader app))
       (#xff09 (if list-p (focus-reader app) (focus-list app)))
@@ -570,7 +636,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (122 (unless list-p (fold-comments app)))
       (90 (unless list-p (fold-comments app t)))
       (115 (f::toggle-list app))
-      (102 (cond (list-p (unless (lobsters-p v) (toggle-boost app)))
+      (102 (cond (list-p (when (eq (network-id v) :hn) (toggle-boost app)))
                  ((eq :story (view-mode v))
                   (f::draw-page app t (f::offset app))
                   (f::status app (if (f::hints app) "Type a link number and press Enter." "No links on this page.")))))
@@ -582,26 +648,26 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (105 (handoff app :inspect))
       (114 (if (and list-p (view-story v))
                (open-feed app (view-feed v) :query (view-query v)
-                          :page (if (lobsters-p v) (lobsters-view-page v) 1))
+                          :page (view-page v))
                (f::source-refresh v app)))
       (otherwise (return-from f::source-key nil)))
     t))
 
-(defun saved-buttons (app &optional lobsters)
+(defun saved-buttons (app &optional (network :hn))
   (flet ((open-saved (feed)
-           (let ((last (gethash (if lobsters :last-lobsters :last-hn) (f::source-data app))))
+           (let ((last (gethash (last-key network) (f::source-data app))))
              (f::safely app
                (open-feed app feed :backend
-                 (cond (last (view-backend (f::location-source last)))
-                       (lobsters (make-instance 'lobsters-backend))
-                       (t (or *hn-backend* (make-instance 'firebase-hn-backend)))))))))
+                          (if last (view-backend (f::location-source last)) (new-backend network)))))))
     (ui-row :padding 0
       (ui-btn "Stories" (lambda () (open-saved :saved)) :weight 1
-              :id (if lobsters :lobsters-saved :hn-saved))
+              :id (ecase network (:lemmy :lemmy-saved) (:lobsters :lobsters-saved) (:hn :hn-saved)))
       (ui-btn "Replies" (lambda () (open-saved :replies)) :weight 1
-              :id (if lobsters :lobsters-replies :hn-replies)))))
+              :id (ecase network (:lemmy :lemmy-replies) (:lobsters :lobsters-replies) (:hn :hn-replies))))))
 
-(f::register-source :lobsters "Lobsters" #'resume-lobsters :saved (lambda (app) (saved-buttons app t)))
+(f::register-source :lemmy "Lemmy" #'resume-lemmy
+                    :saved (lambda (app) (saved-buttons app :lemmy)) :inbox #'lemmy-inbox)
+(f::register-source :lobsters "Lobsters" #'resume-lobsters :saved (lambda (app) (saved-buttons app :lobsters)))
 (f::register-source :hacker-news "Hacker News" #'resume-hn :saved #'saved-buttons)
 
 (defun open-hacker-news (&key backend (feed :top))
@@ -609,11 +675,11 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   (let ((w (invoke-command 'f:open-smallweb nil)))
     (when w
       (let* ((app (win:native-window-app w)) (v (f::source app)) (requested (or backend *hn-backend*)))
-        (unless (and (view-p v) (not (lobsters-p v)) (eq feed (view-feed v))
+        (unless (and (view-p v) (eq (network-id v) :hn) (eq feed (view-feed v))
                      (or (null requested) (eq requested (view-backend v))))
           (f::safely app
             (open-feed app feed :backend
-              (or requested (when (lobsters-p v) (make-instance 'firebase-hn-backend))))))))
+              (or requested (when (not (eq (network-id v) :hn)) (make-instance 'firebase-hn-backend))))))))
     w))
 
 (define-command generix.front-panel::open-hacker-news ((object presentation-object)) ()
@@ -631,6 +697,8 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
          (store (make-store)))
     (assert (assoc :hacker-news f::*sources*))
     (assert (assoc :lobsters f::*sources*))
+    (assert (assoc :lemmy f::*sources*))
+    (assert (equal "lemmy/example.org/post/42" (native-id (lemmy-id "example.org" "post" 42))))
     (assert (equal (article-key "HTTPS://Example.org:443/a#b") "https://example.org/a#b"))
     (let ((post (lobsters-story (json:parse-json
                   "{\"short_id\":\"abc123\",\"score\":2,\"title\":\"Test\",\"comment_count\":0,\"tags\":[\"c++\"]}")

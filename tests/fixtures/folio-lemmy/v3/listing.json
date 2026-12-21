@@ -1,0 +1,125 @@
+{
+  "posts": [
+    {
+      "post": {
+        "id": 42,
+        "ap_id": "https://radio.example.org/post/342",
+        "name": "Tracing a missed frame in a Lisp compositor",
+        "nsfw": false,
+        "community_id": 19,
+        "published": "2026-12-21T12:00:00.000Z",
+        "deleted": false,
+        "removed": false,
+        "url": "https://sbcl.org/blog/generix-wayland-compositor"
+      },
+      "creator": {
+        "name": "nora",
+        "actor_id": "https://radio.example.org/u/nora"
+      },
+      "community": {
+        "name": "mesh",
+        "actor_id": "https://radio.example.org/c/mesh",
+        "id": 19,
+        "visibility": "Public",
+        "removed": false,
+        "deleted": false,
+        "nsfw": false
+      },
+      "counts": {
+        "score": 46,
+        "comments": 4
+      }
+    },
+    {
+      "post": {
+        "id": 92,
+        "ap_id": "https://radio.example.org/post/342",
+        "name": "Tracing a missed frame in a Lisp compositor",
+        "nsfw": false,
+        "community_id": 19,
+        "published": "2026-12-21T12:00:00.000Z",
+        "deleted": false,
+        "removed": false,
+        "url": "https://sbcl.org/blog/generix-wayland-compositor"
+      },
+      "creator": {
+        "name": "nora",
+        "actor_id": "https://radio.example.org/u/nora"
+      },
+      "community": {
+        "name": "mesh",
+        "actor_id": "https://radio.example.org/c/mesh",
+        "id": 19,
+        "visibility": "Public",
+        "removed": false,
+        "deleted": false,
+        "nsfw": false
+      },
+      "counts": {
+        "score": 46,
+        "comments": 4
+      }
+    },
+    {
+      "post": {
+        "id": 43,
+        "ap_id": "https://radio.example.org/post/343",
+        "name": "How do you measure radio link quality?",
+        "nsfw": false,
+        "community_id": 19,
+        "published": "2026-12-21T12:00:00.000Z",
+        "deleted": false,
+        "removed": false,
+        "body": "I can record signal strength at each relay. Which packet counters are worth keeping?"
+      },
+      "creator": {
+        "name": "nora",
+        "actor_id": "https://radio.example.org/u/nora"
+      },
+      "community": {
+        "name": "mesh",
+        "actor_id": "https://radio.example.org/c/mesh",
+        "id": 19,
+        "visibility": "Public",
+        "removed": false,
+        "deleted": false,
+        "nsfw": false
+      },
+      "counts": {
+        "score": 46,
+        "comments": 0
+      }
+    },
+    {
+      "post": {
+        "id": 44,
+        "ap_id": "https://radio.example.org/post/344",
+        "name": "Hidden headline",
+        "nsfw": true,
+        "community_id": 19,
+        "published": "2026-12-21T12:00:00.000Z",
+        "deleted": false,
+        "removed": false,
+        "body": "Hidden post"
+      },
+      "creator": {
+        "name": "nora",
+        "actor_id": "https://radio.example.org/u/nora"
+      },
+      "community": {
+        "name": "mesh",
+        "actor_id": "https://radio.example.org/c/mesh",
+        "id": 19,
+        "visibility": "Public",
+        "removed": false,
+        "deleted": false,
+        "nsfw": false
+      },
+      "counts": {
+        "score": 46,
+        "comments": 0
+      }
+    }
+  ],
+  "next_page": "opaque"
+}

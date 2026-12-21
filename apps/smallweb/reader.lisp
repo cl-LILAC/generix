@@ -46,8 +46,8 @@
   (:documentation "Build local article and discussion choices for the visible item."))
 (defmethod related-actions (app object) (declare (ignore app object)) nil)
 (defvar *sources* nil)
-(defun register-source (id label open &key saved)
-  (setf *sources* (acons id (list label open saved) (remove id *sources* :key #'first))))
+(defun register-source (id label open &key saved inbox)
+  (setf *sources* (acons id (list label open saved inbox) (remove id *sources* :key #'first))))
 (defgeneric source-install (view app))
 (defgeneric source-body (view app hinting)
   (:documentation "Return the widget to lay out in the reader viewport."))
@@ -94,7 +94,13 @@
 (defun offline-p (app) (shelf-offline (library-of app)))
 (defun example-p (d) (prefix "sample:" (document-url d)))
 (defun member-doc (d docs) (find (doc-id d) docs :key #'doc-id :test #'equal))
-(defun read-p (app doc) (member (doc-id doc) (shelf-read (library-of app)) :test #'equal))
+(defclass network-entry (feed-entry)
+  ((read :initarg :read :reader network-read-p)
+   (open :initarg :open :reader network-open)))
+
+(defun read-p (app doc)
+  (if (typep doc 'network-entry) (network-read-p doc)
+      (member (doc-id doc) (shelf-read (library-of app)) :test #'equal)))
 (defun source (app) (when (current app) (location-source (current app))))
 (defun shown (app) (when (current app) (location-doc (current app))))
 (defun offset (app) (ui-scroll-y (widget app :scroll)))
@@ -168,14 +174,21 @@
     (when (source app) (source-focus (source app) app (if (eq (sidebar panel) :show) :list :reader)))
     (ui-invalidate panel :layout t)))
 
+(defun network-inbox-p (app)
+  (some (lambda (source) (and (fifth source) (funcall (fifth source) app))) *sources*))
+
 (defun sources-pane (app)
   (flet ((local (tab)
            (let ((last (find-if-not #'location-source (cons (current app) (past app)))))
+             (when (and (network-inbox-p app) (or (source app) (demo-p app)))
+               (setf (demo-p app) nil)
+               (when (and last (location-doc last) (example-p (location-doc last))) (setf last nil)))
              (when (or (source app) (modal-p app))
                (visit app (and last (location-doc last)) :position (if last (location-offset last) 0)))
              (setf (ui-value (widget app :tabs)) tab
                    (ui-value (widget app :filter)) "")
              (refresh-list app)
+             (sync-controls app)
              (setf (rail (widget app :panel)) :auto)
              (setf (sidebar (widget app :panel)) :show)
              (ui-invalidate (widget app :panel) :layout t))))
@@ -183,7 +196,7 @@
       (ui-col :gap 5 :padding 4
         (ui-lbl "LIBRARY" :font :ui-bold :color-role :muted)
         (ui-btn "Inbox" (lambda () (local :all)) :id :inbox)
-        (ui-btn "Unread" (lambda () (local :unread)))
+        (ui-btn "Unread" (lambda () (local :unread)) :id :unread)
         (ui-btn "Saved" (lambda () (local :saved)))
         (ui-lbl "NETWORKS" :font :ui-bold :color-role :muted)
         (ui-col :padding 0 :children
@@ -267,9 +280,13 @@
                            (push (ui-lbl title :font :ui-bold :color-role :muted) items)
                            (setf header t))
                          (push d docs)
-                         (push (make-instance 'entry-row :object d :ptype (type-of d) :app app
+                         (push (make-instance 'entry-row :object d :ptype (if (typep d 'network-entry) 'feed-entry (type-of d)) :app app
                                                :unread new :tag tag :tooltip (document-title d)) items))))))))
       (group "FEED ENTRIES" (all-entries app) t)
+      (unless (demo-p app)
+        (dolist (source *sources*)
+          (when (fifth source)
+            (group (string-upcase (second source)) (funcall (fifth source) app) t))))
       (case mode
         (:saved
          (dolist (source *sources*)
@@ -283,6 +300,8 @@
     (setf (rows app) (nreverse docs)
           (segmented-options (widget app :tabs))
           (list '(:all "All") (list :unread (format nil "Unread ~D" unread)) '(:saved "Saved")))
+    (when (typep (selection app) 'network-entry)
+      (setf (selection app) (find (doc-id (selection app)) (rows app) :test #'equal :key #'doc-id)))
     (unless (member (selection app) (rows app)) (setf (selection app) nil))
     (ui-rebuild-children (widget app :items)
       (or (nreverse items)

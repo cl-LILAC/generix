@@ -62,6 +62,10 @@
 (define-condition rate-limited (error) ()
   (:report (lambda (c s) (declare (ignore c)) (write-string "Rate limited. Try again later." s))))
 
+(define-condition http-failure (error)
+  ((status :initarg :status :reader http-status))
+  (:report (lambda (c s) (format s "Feed returned HTTP ~D." (http-status c)))))
+
 (defun http-result (bytes url validators)
   (loop with marker = (utf8 (crlf (crlf ""))) with start = 0
         for end = (required (search marker bytes :start2 start :end2 (min 65536 (length bytes)))
@@ -94,7 +98,7 @@
                         :validators (list url (or etag (and (= status 304) (second validators)) "")
                                          (or last-modified (and (= status 304) (third validators)) ""))))
                      (429 (error 'rate-limited))
-                     (otherwise (error "Feed returned HTTP ~D." status)))))))))
+                     (otherwise (error 'http-failure :status status)))))))))
 
 (defmethod sw-fetch ((b feed) req)
   (let ((url (request-url req)))

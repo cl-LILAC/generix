@@ -726,15 +726,19 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
    :by (story-by s) :score (story-score s) :time (story-time s)
    :descendants (story-descendants s) :text (story-text s)
    :kids (copy-list (story-kids s)) :kind (story-kind s) :feed (story-feed s)
-   (when (typep s 'lobster-story) (list :tags (story-tags s)))))
+   (typecase s
+     (lobster-story (list :tags (story-tags s)))
+     (lemmy-story (list :origin (lemmy-origin s) :community (lemmy-community s)
+                        :sensitive (lemmy-sensitive-p s))))))
 
 (defun %copy-comment (c)
-  (make-instance (type-of c)
+  (apply #'make-instance (type-of c)
    :id (comment-id c) :parent-id (comment-parent-id c) :story-id (comment-story-id c)
    :by (comment-by c) :time (comment-time c) :text (comment-text c)
    :kids (copy-list (comment-kids c)) :depth (comment-depth c)
    :collapsed-p (comment-collapsed-p c) :op-p (comment-op-p c)
-   :deleted-p (comment-deleted-p c) :children-loaded-p (comment-children-loaded-p c)))
+   :deleted-p (comment-deleted-p c) :children-loaded-p (comment-children-loaded-p c)
+   (when (typep c 'lemmy-comment) (list :origin (lemmy-origin c)))))
 
 (defmethod hn-fetch-feed ((b mock-hn-backend) feed &key (limit 30))
   (let* ((all (mock-stories b))

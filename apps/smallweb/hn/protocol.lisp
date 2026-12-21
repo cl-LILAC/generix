@@ -200,9 +200,73 @@
 (defun lobster-item-p (id)
   (or (lobster-id-p id "s/") (lobster-id-p id "c/")))
 
+(defun public-article-host-p (host)
+  (let ((labels (f::split host #\.)))
+    (and (rest labels)
+         (not (member (car (last labels))
+                      '("localhost" "local" "localdomain" "internal" "lan" "home" "arpa" "onion" "invalid" "test")
+                      :test #'equal))
+         (or (and (some #'alpha-char-p (car (last labels)))
+                  (not (f::prefix "0x" (car (last labels)))))
+             (and (= (length labels) 4)
+                  (every (lambda (s) (and (<= (length s) 3) (every #'digit-char-p s))) labels)
+                  (let ((ip (map 'vector #'parse-integer labels)))
+                    (and (every (lambda (n) (<= n 255)) ip)
+                         (equal host (f::address-string ip)) (f::public-ip-p ip))))))))
+
+(defun article-key (url)
+  ;; Use the original suffix. ENDPOINT strips fragments and supplies a slash,
+  ;; both of which would change equivalence for these deliberately strict keys.
+  (ignore-errors
+    (multiple-value-bind (scheme host port path origin) (f::endpoint url)
+      (declare (ignore path))
+      (when (and (member scheme '("http" "https") :test #'equal) (public-article-host-p host))
+        (format nil "~A://~A~@[:~D~]~A" scheme host
+                (unless (= port (cdr (assoc scheme f::+ports+ :test #'equal))) port)
+                (subseq url (length origin)))))))
+
+(defclass lemmy-item ()
+  ((origin :initarg :origin :reader lemmy-origin)))
+
+(defclass lemmy-story (hn-story lemmy-item)
+  ((community :initarg :community :reader lemmy-community)
+   (sensitive :initarg :sensitive :initform nil :reader lemmy-sensitive-p)))
+
+(defclass lemmy-comment (hn-comment lemmy-item) ())
+
+(defun instance-p (host)
+  (and (stringp host) (f::clean-host-p host) (equal host (string-downcase host))
+       (public-article-host-p host)))
+
+(defun lemmy-id-p (id kind)
+  (when (and (stringp id) (<= (length id) 300) (f::prefix "lemmy/" id))
+    (let* ((parts (f::split id #\/)) (n (fourth parts)))
+      (and (= 4 (length parts)) (instance-p (second parts)) (equal kind (third parts))
+           (<= 1 (length n) 10) (not (char= (char n 0) #\0)) (every #'digit-char-p n)))))
+
+(defun item-server (id) (second (f::split id #\/)))
+(defun local-number (id) (subseq id (1+ (position #\/ id :from-end t))))
+
+(defun local-post-url (s)
+  (f::cat "https://" (item-server (story-id s)) "/post/" (local-number (story-id s))))
+
+(defun sensitive-p (s)
+  (and (typep s 'lemmy-story) (lemmy-sensitive-p s)))
+
+(defun community-name-p (s)
+  (and (stringp s) (<= 1 (length s) 64)
+       (every (lambda (c) (or (f::ascii-word-p c) (char= c #\_))) s)))
+
+(defun community-address-p (s)
+  (and (stringp s) (<= (length s) 318)
+       (let ((parts (f::split s #\@)))
+         (and (= (length parts) 2) (community-name-p (first parts)) (instance-p (second parts))))))
+
 (defun permalink (item)
   (let ((id (etypecase item (hn-story (story-id item)) (hn-comment (comment-id item)))))
-    (if (lobster-item-p id) (f::cat "https://lobste.rs/" id) (hn-story-hn-url id))))
+    (cond ((typep item 'lemmy-item) (lemmy-origin item))
+          ((lobster-item-p id) (f::cat "https://lobste.rs/" id))
+          (t (hn-story-hn-url id)))))
 
 (defclass hn-user ()
   ((id :initarg :id :initform "" :accessor user-id)
@@ -231,6 +295,12 @@
 (define-presentation-type hn-comment (presentation-object)
   "A Hacker News comment in a nested thread.")
 
+(define-presentation-type lemmy-story (presentation-object)
+  "A Lemmy post with a browsing server, community and original federated link.")
+
+(define-presentation-type lemmy-comment (presentation-object)
+  "A Lemmy comment belonging to one server's copy of a post.")
+
 (define-presentation-type lobster-story (presentation-object)
   "A Lobsters submission with its original tags, score and discussion.")
 
@@ -248,7 +318,7 @@
   (let* ((txt (comment-text c))
          (nl (position #\Newline txt))
          (head (subseq txt 0 (min (or nl (length txt)) 72))))
-    (values (if (typep c 'lobster-comment) 'lobster-comment 'hn-comment)
+    (values (typecase c (lemmy-comment 'lemmy-comment) (lobster-comment 'lobster-comment) (t 'hn-comment))
             (format nil "~A~:[~; [OP]~]: ~A" (comment-by c) (comment-op-p c) head))))
 
 (defmethod present-object ((u hn-user))
@@ -262,6 +332,7 @@
             (format nil "Title       ~A" (story-title s))
             (format nil "URL         ~A" (or (story-url s) (permalink s)))
             (format nil "Thread      ~A" (permalink s))
+            (when (typep s 'lemmy-story) (format nil "Community   !~A" (lemmy-community s)))
             (format nil "Domain      ~A" (story-domain s))
             (format nil "Author      ~A" (story-by s))
             (format nil "Score       ~D pts" (story-score s))
@@ -297,11 +368,12 @@
   (let* ((brief (eq detail-level :brief))
          (body (when (and (not brief) (plusp (length (story-text s))))
                  (story-text s))))
-    (agent:make-context-packet (if (typep s 'lobster-story) :lobster-story :hn-story) (story-title s)
+    (agent:make-context-packet (typecase s (lemmy-story :lemmy-story) (lobster-story :lobster-story) (t :hn-story)) (story-title s)
       :fields (agent:context-fields
                "ID" (story-id s)
                "URL" (or (story-url s) (permalink s))
                "Thread" (permalink s)
+               "Community" (when (typep s 'lemmy-story) (lemmy-community s))
                "Domain" (story-domain s)
                "Author" (story-by s)
                "Score" (story-score s)
@@ -317,8 +389,8 @@
   (let* ((limit (ecase detail-level (:brief 320) (:standard 1800) (:full 6000)))
          (txt (comment-text c))
          (clipped (if (> (length txt) limit) (subseq txt 0 limit) txt)))
-    (agent:make-context-packet (if (typep c 'lobster-comment) :lobster-comment :hn-comment)
-      (format nil "~A comment by ~A~:[~; [OP]~]" (if (typep c 'lobster-comment) "Lobsters" "HN") (comment-by c) (comment-op-p c))
+    (agent:make-context-packet (typecase c (lemmy-comment :lemmy-comment) (lobster-comment :lobster-comment) (t :hn-comment))
+      (format nil "~A comment by ~A~:[~; [OP]~]" (typecase c (lemmy-comment "Lemmy") (lobster-comment "Lobsters") (t "HN")) (comment-by c) (comment-op-p c))
       :fields (agent:context-fields
                "Comment ID" (comment-id c)
                "Story ID" (comment-story-id c)

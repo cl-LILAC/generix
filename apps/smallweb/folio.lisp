@@ -162,6 +162,7 @@
   (stop-request app)
   (prompt app "Shortcuts"
     (list (text-block "Reading in Folio" :title)
+          (text-block "Lemmy    / Community    1 Community    2 Local    3 All    4 Saved    5 Replies")
           (text-block "Lobsters    / Tag    1 Hottest    2 Newest    3 Active    h List    l Discussion    z Fold")
           (text-block "Hacker News    / Search    h List    l Discussion    z Fold    Z Fold all    n/p Top-level    f Boosted in list    a Agent    o Article    O Thread")
           (text-block "Ctrl+L   Address      /   Filter library      j / k   Highlight next or previous")
@@ -358,7 +359,8 @@
 
 (defun open-row (app d)
   (setf (selection app) d)
-  (cond ((or (example-p d) (typep d 'feed-entry) (eq :saved (ui-value (widget app :tabs)))) (visit app d))
+  (cond ((typep d 'network-entry) (safely app (funcall (network-open d) app)))
+        ((or (example-p d) (typep d 'feed-entry) (eq :saved (ui-value (widget app :tabs)))) (visit app d))
         ((typep d 'feed-source) (manage-source app d))
         (t (follow-link app (document-url d)))))
 
@@ -447,9 +449,10 @@
 (defmethod initialize-instance :after ((app folio-app) &key)
   (ui-attach (ui-app-root app) (build-panel app))
   (let* ((s (library-of app))
-         (empty (not (or (shelf-sources s) (shelf-bookmarks s) (shelf-saved s) (shelf-resume s))))
+         (has-inbox (network-inbox-p app))
+         (empty (not (or has-inbox (shelf-sources s) (shelf-bookmarks s) (shelf-saved s) (shelf-resume s))))
          (last (shelf-resume s))
-         (recent (and last (or (find last (examples app) :key #'doc-id :test #'equal)
+         (recent (and last (or (unless has-inbox (find last (examples app) :key #'doc-id :test #'equal))
                                (find last (shelf-saved s) :key #'doc-id :test #'equal)
                                (loop for r in (shelf-revisions s)
                                      thereis (find last (revision-docs r) :key #'doc-id :test #'equal))))))
@@ -467,7 +470,7 @@
   (unless *readers* (session:unregister-session-poller :folio)))
 
 (define-application folio (:title "Folio" :default-activity :dev)
-  "Browse feeds, small-web pages, Hacker News and Lobsters discussions."
+  "Browse feeds, small-web pages, Hacker News, Lobsters and Lemmy discussions."
   (make-instance 'folio-app))
 
 (define-command open-smallweb ((target presentation-object)) ()

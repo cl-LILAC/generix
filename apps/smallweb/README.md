@@ -93,7 +93,7 @@ in `lobsters.json` beside the HN store. **Clip** previews a file under
 `Clippings/Lobsters/`.
 
 When a feed entry and a submission, or multiple submissions, link to the
-same public article, choose **Feed**, **HN** or **Lobsters** above the
+same public article, choose **Feed**, **HN**, **Lobsters** or **Lemmy** above the
 reader. A number gives the reply count. A parenthesized number opens a
 choice of several submissions on that network. Each thread keeps its own
 selection, folds, scroll position, score, read flag and saves. Opening
@@ -107,6 +107,32 @@ query order and fragments stay intact. Titles are never used as keys.
 To dismiss a false match, use **Source → Separate this submission**.
 Folio records the submission ID in `separate.json`. Choose **Restore article
 matches** on the same submission to undo it.
+
+## Lemmy communities
+
+Choose **Sources → Lemmy** and enter a server name such as `lemmy.world`.
+Folio supports public HTTPS servers running [Lemmy 0.19 (API v3)](https://join-lemmy.org/docs/contributors/09-api-v4.html).
+In the **!** field, enter `technology` for a local community or
+`!technology@lemmy.world` for a specific community. Press **Go**. The
+browsing server must know the community. If access is restricted, try a
+different public community. Folio does not sign in.
+
+Use `1` for **Community**, `2` for **Local** or `3` for **All**. Choose
+**Hot**, **New**, **Active** or **Top day**. **Prev** and **Next** browse up
+to 100 pages of 25 posts. Highlighting sends no request. **Discussion**
+names the browsing server. **Source** shows its local post address and the
+original federated link. Only the browsing server receives reader requests.
+Up to 120 reply rows are displayed, through depth eight. Missing parents
+appear as placeholders. Posts marked NSFW stay hidden until **Show content**.
+
+**Add to Inbox** keeps a local copy of this community. Only the community
+pages you load or refresh with `r` update it. **Local** and **All** never
+fill **Unread**. **Communities** lets you open or remove a copy offline.
+Folio keeps up to 100 recent posts per server and community in
+`lemmy-inbox.json`, excluding NSFW and display-only responses. Removing
+a community leaves read flags, **Saved** (`4`) and **Replies** (`5`) in
+`lemmy.json`. Clips go to `Clippings/Lemmy/`. No action subscribes you on
+a server or schedules automatic refreshes.
 
 ## Network reader checks
 

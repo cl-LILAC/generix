@@ -1,0 +1,84 @@
+{
+  "comments": [
+    {
+      "comment": {
+        "path": "0.11.12",
+        "id": 12,
+        "ap_id": "https://radio.example.org/comment/22",
+        "post_id": 42,
+        "content": "The trace includes the whole panel. I added a separate counter for the list, and it stays flat between updates.",
+        "deleted": false,
+        "removed": false,
+        "published": "2026-12-21T14:04:00Z"
+      },
+      "post": {
+        "id": 42,
+        "ap_id": "https://radio.example.org/post/342"
+      },
+      "creator": {
+        "name": "nora",
+        "actor_id": "https://radio.example.org/u/nora"
+      }
+    },
+    {
+      "comment": {
+        "path": "0.11",
+        "id": 11,
+        "ap_id": "https://radio.example.org/comment/21",
+        "post_id": 42,
+        "content": "Did you measure the panel separately from the text? A blinking cursor used to trigger an upload of the entire window on my laptop.",
+        "deleted": false,
+        "removed": false,
+        "published": "2026-12-21T14:04:00Z"
+      },
+      "post": {
+        "id": 42,
+        "ap_id": "https://radio.example.org/post/342"
+      },
+      "creator": {
+        "name": "robin",
+        "actor_id": "https://radio.example.org/u/robin"
+      }
+    },
+    {
+      "comment": {
+        "path": "0.13",
+        "id": 13,
+        "ap_id": "https://radio.example.org/comment/23",
+        "post_id": 42,
+        "content": "Removed text",
+        "deleted": true,
+        "removed": false,
+        "published": "2026-12-21T14:04:00Z"
+      },
+      "post": {
+        "id": 42,
+        "ap_id": "https://radio.example.org/post/342"
+      },
+      "creator": {
+        "name": "dev",
+        "actor_id": "https://radio.example.org/u/dev"
+      }
+    },
+    {
+      "comment": {
+        "path": "0.17.18",
+        "id": 18,
+        "ap_id": "https://radio.example.org/comment/28",
+        "post_id": 42,
+        "content": "I tried the same test on a small display with two tiled windows. The width of the reading pane makes a difference.",
+        "deleted": false,
+        "removed": false,
+        "published": "2026-12-21T14:04:00Z"
+      },
+      "post": {
+        "id": 42,
+        "ap_id": "https://radio.example.org/post/342"
+      },
+      "creator": {
+        "name": "amie",
+        "actor_id": "https://radio.example.org/u/amie"
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "community_view": {
+    "community": {
+      "name": "mesh",
+      "actor_id": "https://radio.example.org/c/mesh",
+      "id": 19,
+      "visibility": "Public",
+      "removed": false,
+      "deleted": false,
+      "nsfw": false
+    }
+  }
+}

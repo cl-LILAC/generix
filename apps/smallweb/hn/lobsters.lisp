@@ -9,14 +9,6 @@
 (defun lobsters-p (v)
   (and (view-p v) (typep (view-backend v) 'lobsters-backend)))
 
-(defun network-name (v)
-  (if (lobsters-p v) "Lobsters" "Hacker News"))
-
-(defun listing-subject (v)
-  (cond ((lobsters-p v) (list (view-feed v) (view-query v) (lobsters-view-page v)))
-        ((eq (view-feed v) :search) (view-query v))
-        (t (view-feed v))))
-
 (defconstant +last-page+ 100)
 
 (defun lobsters-list-url (feed query page)
@@ -69,7 +61,8 @@
           :score (field "score") :descendants (field "comment_count") :feed feed
           :text (or (field "description_plain") (hn-decode-html (field "description"))))))))
 
-(defclass unavailable-parent (lobster-comment) ())
+(defclass unavailable-parent () ())
+(defclass missing-lobster-comment (lobster-comment unavailable-parent) ())
 
 (defun reply-count (comments)
   (count-if-not (lambda (c) (typep c 'unavailable-parent)) comments))
@@ -79,7 +72,7 @@
          (deleted (or missing (eq t (json:json-field row "is_deleted"))
                               (eq t (json:json-field row "is_moderated"))))
          (by (if deleted "[deleted]" (or (json:json-field row "commenting_user") "[deleted]"))))
-    (make-instance (if missing 'unavailable-parent 'lobster-comment)
+    (make-instance (if missing 'missing-lobster-comment 'lobster-comment)
       :story-id (story-id story) :id id :parent-id parent :depth depth
       :deleted-p deleted :by by :op-p (and (not deleted) (equal by (story-by story)))
       :time (if deleted 0 (lobsters-time (json:json-field row "created_at")))
@@ -89,21 +82,26 @@
                          (hn-decode-html (json:json-field row "comment"))))))))
 
 (defun lobsters-comments (story rows)
-  ;; The wire format is flat. Rebuild preorder from parent IDs, independent of
-  ;; arrival order or reported depth. Never attach an orphan to a nearby reply.
   (f::required (and (vectorp rows) (not (stringp rows)) (<= (length rows) 4096))
                "Missing or oversized Lobsters discussion.")
+  (ordered-comments story rows
+    (lambda (row)
+      (let ((raw (json:json-field row "parent_comment")))
+        (values (lobsters-id "c/" (json:json-field row "short_id"))
+                (if raw (lobsters-id "c/" raw) (story-id story)))))
+    #'lobsters-comment))
+
+(defun ordered-comments (story rows identify build)
+  ;; Rebuild preorder from flat wire records, irrespective of arrival order.
   (let ((by-id (make-hash-table :test 'equal)) (children (make-hash-table :test 'equal))
         (root (story-id story)) (parents nil) (result nil) (visited 0) (left 120))
     (flet ((remember (id parent row)
-             (f::required (not (gethash id by-id)) "Duplicate Lobsters comment.")
+             (f::required (not (gethash id by-id)) "Duplicate comment.")
              (setf (gethash id by-id) row)
              (push id (gethash parent children))))
-      (loop for row across rows
-            for id = (lobsters-id "c/" (json:json-field row "short_id"))
-            for raw = (json:json-field row "parent_comment")
-            for parent = (if raw (lobsters-id "c/" raw) root)
-            do (remember id parent row) (push parent parents))
+      (loop for row across rows do
+        (multiple-value-bind (id parent) (funcall identify row)
+          (remember id parent row) (push parent parents)))
       (dolist (parent (nreverse parents))
         (unless (or (equal parent root) (gethash parent by-id)) (remember parent root :missing))))
     ;; Visit even the portion beyond the display limit to detect cycles.
@@ -116,8 +114,8 @@
           (incf visited)
           (when (and (<= depth 8) (plusp left))
             (decf left)
-            (push (lobsters-comment story id parent depth (gethash id by-id)) result)))))
-    (f::required (= visited (hash-table-count by-id)) "Cycle in Lobsters discussion.")
+            (push (funcall build story id parent depth (gethash id by-id)) result)))))
+    (f::required (= visited (hash-table-count by-id)) "Cycle in discussion.")
     (setf (story-descendants story) (max (length rows) (story-descendants story)))
     (validate-tree story (nreverse result))))
 

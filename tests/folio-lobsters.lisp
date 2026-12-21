@@ -82,7 +82,7 @@
     (run-check "Lobsters saves cannot be imported as HN records"
       (let ((store (hn::make-store)))
         (hn::toggle-reply store s comments (third comments))
-        (let* ((data (hn::records store)) (copy (hn::restore-records data t)))
+        (let* ((data (hn::records store)) (copy (hn::restore-records data :lobsters)))
           (and (fails (lambda () (hn::restore-records data)))
                (= 3 (length (hn::reply-chain (first (hn::store-replies copy)))))
                (not (hn::toggle-reply copy s comments (third comments)))))))
@@ -202,7 +202,7 @@
                     (and (node :match-hn) (eq entry (hn::matched-entry app (v)))))
                   (hn::show-mode app :discussion) (pump s)
                   (hn::save-comment app) (hn::save-post app)
-                  (let ((fresh (hn::load-store t)) (other (hn::load-store)))
+                  (let ((fresh (hn::load-store :lobsters)) (other (hn::load-store)))
                     (run-check "Offline saves and read flags remain provider-scoped"
                       (and (equal '("s/aa0bx1") (mapcar #'hn:story-id (hn:hn-saved-stories-list (hn::store-state fresh))))
                            (gethash "s/aa0bx1" (hn:hn-state-read-ids (hn::store-state fresh)))
