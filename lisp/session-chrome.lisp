@@ -1869,6 +1869,91 @@ and any open pop-up subpanel drawer."
             (getf (engine-ext eng) :tab-quads) quads)
       (when (or cache next) (engine-mark-dirty eng) t))))
 
+(defstruct foreign-strip-provider
+  "Registered compositor bottom-strip provider attached to matching foreign windows."
+  (name nil :type symbol)
+  (sync-fn nil)
+  (hit-test-fn nil)
+  (hover-fn nil)
+  (click-fn nil)
+  (scroll-fn nil))
+
+(defvar *foreign-strip-providers* nil
+  "List of registered FOREIGN-STRIP-PROVIDER instances (0 B traversal when idle).")
+
+(defun unregister-foreign-strip-provider (name)
+  "Remove foreign bottom-strip provider NAME from the compositor registry."
+  (setf *foreign-strip-providers*
+        (delete name *foreign-strip-providers* :key #'foreign-strip-provider-name :test #'eq))
+  t)
+
+(defun register-foreign-strip-provider (name &key sync-fn hit-test-fn hover-fn click-fn scroll-fn)
+  "Register a compositor foreign-window bottom-strip provider under keyword NAME.
+SYNC-FN takes (session force) and returns T if quads changed.
+HIT-TEST-FN takes (session surf lx ly) and returns a PRESENTATION-BOX or NIL.
+HOVER-FN takes (session surf lx ly) and returns T if hover highlight changed.
+CLICK-FN takes (session surf lx ly button mods) and returns T if handled.
+SCROLL-FN takes (session surf lx ly delta) and returns T if handled."
+  (unregister-foreign-strip-provider name)
+  (let ((prov (make-foreign-strip-provider :name name
+                                           :sync-fn sync-fn
+                                           :hit-test-fn hit-test-fn
+                                           :hover-fn hover-fn
+                                           :click-fn click-fn
+                                           :scroll-fn scroll-fn)))
+    (setf *foreign-strip-providers* (nconc *foreign-strip-providers* (list prov)))
+    prov))
+
+(defun %foreign-strip-hit-test (session surf lx ly)
+  "Hit-test registered foreign bottom-strip providers at surface-local (LX, LY) (0 B when absent)."
+  (when (and *foreign-strip-providers*
+             surf
+             (eq (surface-entry-kind surf) :foreign)
+             (not (surface-shaded-p surf))
+             (plusp (surface-entry-extra-bottom-inset surf))
+             (/= (engine-fullscreen-surface-id (session-engine session)) (surface-entry-id surf)))
+    (dolist (p *foreign-strip-providers*)
+      (let ((fn (foreign-strip-provider-hit-test-fn p)))
+        (when fn
+          (let ((hit (funcall fn session surf lx ly)))
+            (when hit (return hit))))))))
+
+(defun %foreign-strip-hover (session surf lx ly)
+  "Notify registered foreign bottom-strip providers of pointer motion (0 B steady state)."
+  (when *foreign-strip-providers*
+    (let ((changed nil))
+      (dolist (p *foreign-strip-providers*)
+        (let ((fn (foreign-strip-provider-hover-fn p)))
+          (when (and fn (funcall fn session surf lx ly))
+            (setf changed t))))
+      changed)))
+
+(defun %foreign-strip-click (session surf lx ly button mods)
+  "Dispatch a pointer button press to registered foreign bottom-strip providers."
+  (when (and *foreign-strip-providers*
+             surf
+             (eq (surface-entry-kind surf) :foreign)
+             (not (surface-shaded-p surf))
+             (plusp (surface-entry-extra-bottom-inset surf))
+             (/= (engine-fullscreen-surface-id (session-engine session)) (surface-entry-id surf)))
+    (dolist (p *foreign-strip-providers*)
+      (let ((fn (foreign-strip-provider-click-fn p)))
+        (when (and fn (funcall fn session surf lx ly button mods))
+          (return t))))))
+
+(defun %foreign-strip-scroll (session surf lx ly delta)
+  "Dispatch a pointer scroll event to registered foreign bottom-strip providers."
+  (when (and *foreign-strip-providers*
+             surf
+             (eq (surface-entry-kind surf) :foreign)
+             (not (surface-shaded-p surf))
+             (plusp (surface-entry-extra-bottom-inset surf))
+             (/= (engine-fullscreen-surface-id (session-engine session)) (surface-entry-id surf)))
+    (dolist (p *foreign-strip-providers*)
+      (let ((fn (foreign-strip-provider-scroll-fn p)))
+        (when (and fn (funcall fn session surf lx ly delta))
+          (return t))))))
+
 (defun %sync-foreign-ssd-frames (session &key force)
   "Render unified 5px Motif SSD frames for active foreign Wayland surfaces (0 B GC steady state)."
   (let* ((eng (session-engine session))
@@ -2093,7 +2178,8 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
                          (multiple-value-bind (tip-owner tip) (%resolve-ui-node-tooltip node)
                            (generix.litho-overlays:note-widget-tooltip (or tip-owner node) tip sx sy))
                          (return-from %update-mouse-doc-for-point node))))
-                   (let* ((box (when nw (native-window-hit-test nw sx sy)))
+                   (let* ((box (or (when nw (native-window-hit-test nw sx sy))
+                                   (%foreign-strip-hit-test session surf lx ly)))
                           (foreign-ssd-p (and (eq (surface-entry-kind surf) :foreign)
                                               (not (surface-client-decorated-p surf))))
                           (w (surface-entry-width surf))
@@ -2270,6 +2356,10 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (setf changed t))
     (when (%sync-foreign-ssd-frames session :force force)
       (setf changed t))
+    (dolist (p *foreign-strip-providers*)
+      (let ((fn (foreign-strip-provider-sync-fn p)))
+        (when (and fn (funcall fn session force))
+          (setf changed t))))
     (dolist (nw (session-native-windows session))
       (when (and (native-window-live-p nw) (not (surface-shaded-p (window-entry nw)))
                  (eq (surface-entry-activity (window-entry nw))

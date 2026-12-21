@@ -73,6 +73,14 @@ class TestFirefoxNativeHost(unittest.TestCase):
             {"op": "tab-step", "direction": "prev"},
         )
         self.assertEqual(
+            hostmod.command_sexp_to_request(hostmod.parse_sexp('("focus-tab-index" 3)')),
+            {"op": "focus-tab-index", "index": 3},
+        )
+        self.assertEqual(
+            hostmod.event_json_to_sexp({"event": "cycle-tab-bar"}),
+            '("cycle-tab-bar")',
+        )
+        self.assertEqual(
             hostmod.command_sexp_to_request(hostmod.parse_sexp('("reopen-tab")')),
             {"op": "reopen-tab"},
         )
@@ -93,6 +101,8 @@ class TestFirefoxNativeHost(unittest.TestCase):
             '("open-url" #.(+ 1 2))',
             '("open-url" "javascript:alert(1)")',
             '("eval" "(+ 1 2)")',
+            '("focus-tab-index" 0)',
+            '("focus-tab-index" "3")',
             "(unquoted-sym)",
         ):
             with self.assertRaises(hostmod.SexpParseError):
@@ -103,6 +113,24 @@ class TestFirefoxNativeHost(unittest.TestCase):
         encoded = hostmod.to_sexp(["snapshot", "1", [["1", "2", 'Line1\n"Quoted"', "https://example.com", "active", ""]], [], []])
         self.assertNotIn("\n", encoded)
         self.assertIn('\\"Quoted\\"', encoded)
+
+    def test_snapshot_encodes_tab_status_flags(self) -> None:
+        encoded = hostmod.format_snapshot_sexp(
+            {
+                "activeId": "10",
+                "tabs": [
+                    {"id": "10", "windowId": "1", "title": "Docs", "url": "https://a.test/", "active": True, "pinned": True, "audible": True},
+                    {"id": "11", "windowId": "1", "title": "Stream", "url": "https://b.test/", "muted": True, "loading": True},
+                    {"id": "12", "windowId": "1", "title": "Plain", "url": "https://c.test/"},
+                ],
+                "bookmarks": [],
+                "history": [],
+            }
+        )
+        parsed = hostmod.parse_sexp(encoded)
+        self.assertEqual(parsed[2][0][4], "active pinned audible")
+        self.assertEqual(parsed[2][1][4], "muted loading")
+        self.assertEqual(parsed[2][2][4], "")
 
     def test_live_bidirectional_sockets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gx-ff-host-") as tmp:

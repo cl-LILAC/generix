@@ -1,0 +1,165 @@
+/* Generix Chroma Lithograph / Motif — Minimal 20px Vim-Modeline Tab Bar for Firefox.
+ *
+ * Optional in-browser stylesheet installed by:
+ *   apps/firefox-bridge/install.sh --userchrome --modeline-tabs
+ *
+ * Pairs best with (setf (setting-value :firefox-tab-bar-mode) :hidden) when you
+ * prefer Firefox's own XUL #TabsToolbar styled as a razor-thin 20px monospace
+ * Vim statusline/tabline instead of Generix's compositor-attached modeline.
+ * All colours inherit dynamically from Generix's browser.theme.update() palette.
+ */
+
+:root {
+  --tab-min-height: 20px !important;
+  --tab-border-radius: 0px !important;
+  --toolbarbutton-border-radius: 0px !important;
+  --urlbar-border-radius: 0px !important;
+  --arrowpanel-border-radius: 0px !important;
+  --tab-block-margin: 0px !important;
+  --urlbar-min-height: 22px !important;
+  --urlbar-toolbar-height: 26px !important;
+  font-family: "Generix CADR UI", "Generix CADR Mono", system-ui, sans-serif !important;
+}
+
+/* Generix tiles windows — hide native CSD window buttons and titlebar spacers. */
+.titlebar-buttonbox-container,
+.titlebar-spacer,
+#firefox-view-button,
+#alltabs-button,
+#star-button-box,
+#reader-mode-button[hidden="true"],
+#save-to-pocket-button {
+  display: none !important;
+}
+
+#navigator-toolbox {
+  border-bottom: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.28)) !important;
+}
+
+/* Razor-thin 20px Vim-modeline tab strip. */
+#TabsToolbar {
+  min-height: 20px !important;
+  max-height: 20px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-bottom: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.28)) !important;
+  font-family: "Generix CADR Mono", monospace !important;
+  font-size: 11px !important;
+}
+
+#tabbrowser-tabs {
+  --tab-min-height: 20px !important;
+  min-height: 20px !important;
+  max-height: 20px !important;
+  border-inline-start: none !important;
+  margin-inline-start: 0 !important;
+  padding-inline-start: 0 !important;
+}
+
+.tabbrowser-tab {
+  min-height: 20px !important;
+  max-height: 20px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  max-width: 180px !important;
+}
+
+.tabbrowser-tab[selected="true"] {
+  max-width: 260px !important;
+}
+
+.tab-background {
+  border-radius: 0px !important;
+  margin-block: 0 !important;
+  min-height: 20px !important;
+  box-shadow: none !important;
+  border-right: 1px solid var(--chrome-content-separator-color, rgba(128, 128, 128, 0.28)) !important;
+}
+
+.tab-background[selected="true"] {
+  border-top: 2px solid var(--lwt-tab-line-color, #d44d28) !important;
+}
+
+.tab-content {
+  padding: 0 6px !important;
+  gap: 4px !important;
+}
+
+.tab-icon-image {
+  width: 12px !important;
+  height: 12px !important;
+}
+
+.tab-label-container {
+  height: 18px !important;
+  line-height: 18px !important;
+}
+
+.tab-label {
+  font-family: "Generix CADR Mono", monospace !important;
+  font-size: 11px !important;
+  line-height: 18px !important;
+}
+
+.tab-close-button {
+  width: 14px !important;
+  height: 14px !important;
+  padding: 2px !important;
+  margin-inline-end: -2px !important;
+  opacity: 0.55 !important;
+}
+
+.tabbrowser-tab:not([selected="true"]):not(:hover) .tab-close-button {
+  display: none !important;
+}
+
+#tabs-newtab-button,
+#new-tab-button {
+  min-height: 20px !important;
+  max-height: 20px !important;
+  padding: 0 3px !important;
+}
+
+/* Slim flat ink-ruled navigation bar. */
+#nav-bar {
+  min-height: 26px !important;
+  max-height: 28px !important;
+  padding-block: 1px !important;
+  padding-inline: 4px !important;
+  box-shadow: none !important;
+  border-top: none !important;
+  border-bottom: none !important;
+}
+
+#urlbar-container {
+  --urlbar-container-height: 24px !important;
+  min-height: 24px !important;
+  padding-block: 0px !important;
+}
+
+#urlbar {
+  min-height: 22px !important;
+  top: 0px !important;
+  font-family: "Generix CADR Mono", monospace !important;
+  font-size: 12px !important;
+}
+
+#urlbar-background {
+  border-radius: 0px !important;
+  box-shadow: none !important;
+}
+
+#urlbar[breakout][breakout-extend] > #urlbar-background {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22) !important;
+}
+
+.toolbarbutton-1 {
+  --toolbarbutton-inner-padding: 3px !important;
+  padding: 0 1px !important;
+}
+
+menupopup,
+panel {
+  --panel-border-radius: 0px !important;
+  font-family: "Generix CADR UI", "Generix CADR Mono", sans-serif !important;
+}

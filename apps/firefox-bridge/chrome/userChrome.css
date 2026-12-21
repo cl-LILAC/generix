@@ -1,9 +1,12 @@
 /* Generix Chroma Lithograph / Motif — Very Minimal Single-Bar Firefox Chrome.
  *
  * Design:
- * - Hides the duplicate horizontal tab strip (#TabsToolbar): tabs are surfaced
- *   in Generix Meta-Run (Super+Space / % / T), stepped via J/K, and counted live
- *   on the Generix Bridge toolbar badge.
+ * - Hides Firefox's chunky horizontal tab strip (#TabsToolbar): tabs live in
+ *   Generix's native 20px Vim-modeline tab bar attached to every Firefox window
+ *   (:firefox-tab-bar-mode :modeline, toggled with SPC b t) as well as Meta-Run
+ *   (Super+Space / % / T), J/K, g1..g9, and the toolbar badge count.
+ * - Prefer an in-browser 20px Vim-modeline tab bar inside Firefox itself?
+ *   Install with: apps/firefox-bridge/install.sh --userchrome --modeline-tabs
  * - Keeps one flat, razor-thin ink-ruled navigation/URL bar in Generix CADR.
  * - All colours inherit from Firefox's live WebExtension theme variables pushed
  *   by Generix (browser.theme.update), so every light/dark theme switch repaints

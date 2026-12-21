@@ -151,10 +151,10 @@
       <div class="gx-help-row"><span class="gx-k">j k h l / d u</span><span>Scroll / half-page</span></div>
       <div class="gx-help-row"><span class="gx-k">gg / G / gi</span><span>Top / bottom / focus first input</span></div>
       <div class="gx-help-row"><span class="gx-k">H / L / r / R</span><span>Back / forward / reload / hard reload</span></div>
-      <div class="gx-help-row"><span class="gx-k">J K / x X</span><span>Prev/next tab / close / reopen</span></div>
+      <div class="gx-help-row"><span class="gx-k">J K / g1..g9 / x X</span><span>Prev/next tab / jump tab# / close / reopen</span></div>
       <div class="gx-help-row"><span class="gx-k">yy / yt</span><span>Copy URL / title (+ Wayland)</span></div>
       <div class="gx-help-row"><span class="gx-k">SPC g w/n/a/i/d/t</span><span>Workbench/Notes/Agent/Inspect/Desk/Theme</span></div>
-      <div class="gx-help-row"><span class="gx-k">SPC b p/m/c/w/d/u</span><span>Pin / mute / dup / detach / close / undo</span></div>
+      <div class="gx-help-row"><span class="gx-k">SPC b t/p/m/c/w/d/u</span><span>Tab bar / pin / mute / dup / detach / close / undo</span></div>
       <div class="gx-help-row"><span class="gx-k">Alt+Z / SPC z</span><span>Toggle Passthrough mode</span></div>
     `;
 
@@ -550,6 +550,7 @@
         if (k === "f") { startHints("bg"); return; }
         if (k === "t") { sendBg({ action: "tab-step", direction: "next" }); return; }
         if (k === "T") { sendBg({ action: "tab-step", direction: "prev" }); return; }
+        if (k >= "1" && k <= "9") { sendBg({ action: "focus-tab-index", index: Number(k) }); return; }
         return;
       }
 
@@ -564,7 +565,7 @@
       if (seq === "SPC") {
         if (k === " ") { clearPrefix(); sendBg({ action: "open-meta-run", mode: "open-new", prefill: "" }); return; }
         if (k === "g") { setPrefix("SPC g", "SPC g:  [w]orkbench  [n]otes  [a]gent  [i]nspect  [d]esk  [t]heme"); return; }
-        if (k === "b") { setPrefix("SPC b", "SPC b:  [p]in  [m]ute  [c]lone  [w]indow  [d]elete  [u]ndo"); return; }
+        if (k === "b") { setPrefix("SPC b", "SPC b:  [t]ab-bar  [p]in  [m]ute  [c]lone  [w]indow  [d]elete  [u]ndo"); return; }
         if (k === "z") { clearPrefix(); togglePassthrough(); return; }
         if (k === "?") { clearPrefix(); setHelp(!helpVisible); return; }
         clearPrefix();
@@ -584,6 +585,7 @@
 
       if (seq === "SPC b") {
         clearPrefix();
+        if (k === "t") { sendBg({ action: "cycle-tab-bar" }); showPill("Cycled tab bar mode"); return; }
         if (k === "p") { sendBg({ action: "toggle-pin" }); showPill("Toggled pin"); return; }
         if (k === "m") { sendBg({ action: "toggle-mute" }); showPill("Toggled mute"); return; }
         if (k === "c") { sendBg({ action: "duplicate-tab" }); showPill("Duplicated tab"); return; }
@@ -624,7 +626,7 @@
       case "O": eat(); sendBg({ action: "open-meta-run", mode: "open-new", prefill: "" }); break;
       case "T": eat(); sendBg({ action: "open-meta-run", mode: "tabs", prefill: "" }); break;
       case "b": eat(); sendBg({ action: "open-meta-run", mode: "bookmarks", prefill: "" }); break;
-      case "g": eat(); setPrefix("g", "g:  [g] top  [o] edit URL  [f] bg hint  [i] input  [t/T] tab"); break;
+      case "g": eat(); setPrefix("g", "g:  [g] top  [o] edit URL  [f] bg hint  [i] input  [t/T] tab  [1-9] tab#"); break;
       case "y": eat(); setPrefix("y", "y:  [y] URL  [t] title  [f] yank link"); break;
       case " ": eat(); setPrefix("SPC", "SPC:  [SPC] Meta-Run  [g] Generix  [b] buffer  [z] passthrough  [?] help"); break;
       case "?": eat(); setHelp(!helpVisible); break;

@@ -20,15 +20,20 @@
            #:firefox-tab #:firefox-bookmark #:firefox-history-entry #:firefox-resource
            #:firefox-id #:firefox-window-id #:firefox-title #:firefox-url
            #:firefox-mode #:firefox-excerpt
+           #:firefox-tab-pinned-p #:firefox-tab-audible-p #:firefox-tab-muted-p
+           #:firefox-tab-loading-p #:firefox-tab-active-p
            #:firefox-tabs #:firefox-bookmarks #:firefox-history #:active-firefox-tab
            #:firefox-palette-candidates #:on-generix-theme-switched #:firefox-theme-colors
            #:firefox-resolve-url-or-search #:firefox-execute-web-query #:firefox-open-meta-run
            #:firefox-bridge-app #:open-firefox-bridge #:firefox-open-url #:firefox-navigate-tab
-           #:firefox-focus-tab #:firefox-close-tab #:firefox-reopen-tab
+           #:firefox-focus-tab #:firefox-focus-tab-index #:firefox-close-tab #:firefox-reopen-tab
            #:firefox-tab-next #:firefox-tab-prev
            #:firefox-history-back #:firefox-history-forward #:firefox-reload-tab
            #:firefox-toggle-pin #:firefox-toggle-mute #:firefox-duplicate-tab #:firefox-detach-tab
-           #:firefox-sync-theme #:firefox-splice-tab-to-workbench))
+           #:firefox-sync-theme #:firefox-splice-tab-to-workbench
+           #:firefox-tab-bar-mode #:firefox-cycle-tab-bar-mode
+           #:firefox-modeline-height #:firefox-modeline-sync
+           #:firefox-modeline-render #:firefox-modeline-cleanup))
 
 (in-package #:generix.firefox-bridge)
 
@@ -205,7 +210,7 @@
                     (valid-tab-row-p (second data)))
          (error "Invalid Firefox splice"))
        data)
-      ((:focus :open :navigate :tab-step :reopen :detach)
+      ((:focus :focus-index :open :navigate :tab-step :reopen :detach)
        (unless (and (>= (length data) 1) (equal "ok" (first data))
                     (every #'stringp (rest data)))
          (error "Firefox command failed"))
@@ -226,7 +231,7 @@
        (unless (and (= (length data) 2) (valid-tab-row-p (second data)))
          (error "Invalid Firefox tab event"))
        data)
-      ((member tag '("open-desk" "cycle-theme") :test #'equal)
+      ((member tag '("open-desk" "cycle-theme" "cycle-tab-bar") :test #'equal)
        (unless (= (length data) 1) (error "Invalid Firefox action event"))
        data)
       ((equal tag "open-meta-run")
@@ -313,6 +318,43 @@
 (defmethod present-object ((item firefox-resource))
   (values (class-name (class-of item)) (display-title item)))
 
+(defmethod describe-pointer-actions ((item firefox-tab))
+  (values (format nil "#<FIREFOX-TAB ~S>" (display-title item))
+          "Focus Tab"
+          "Close Tab"
+          "Toggle Pin / Super+Right: inspect"))
+
+(defun %mode-flag-p (mode flag)
+  "Return true when whitespace-delimited token FLAG appears in MODE (0 B allocation)."
+  (declare (type simple-string flag))
+  (when (and (stringp mode) (plusp (length mode)))
+    (let ((mlen (length mode))
+          (flen (length flag)))
+      (loop with pos = 0
+            for idx = (search flag mode :start2 pos :test #'char-equal)
+            while idx
+            for before-ok = (or (zerop idx) (char= (char mode (1- idx)) #\Space))
+            for after-idx = (+ idx flen)
+            for after-ok = (or (= after-idx mlen) (char= (char mode after-idx) #\Space))
+            when (and before-ok after-ok) return t
+            do (setf pos (1+ idx))))))
+
+(defun firefox-tab-pinned-p (tab)
+  "Return true when Firefox tab TAB is pinned."
+  (and (typep tab 'firefox-resource) (%mode-flag-p (firefox-mode tab) "pinned")))
+
+(defun firefox-tab-audible-p (tab)
+  "Return true when Firefox tab TAB is actively playing audio."
+  (and (typep tab 'firefox-resource) (%mode-flag-p (firefox-mode tab) "audible")))
+
+(defun firefox-tab-muted-p (tab)
+  "Return true when Firefox tab TAB is muted."
+  (and (typep tab 'firefox-resource) (%mode-flag-p (firefox-mode tab) "muted")))
+
+(defun firefox-tab-loading-p (tab)
+  "Return true when Firefox tab TAB is currently loading."
+  (and (typep tab 'firefox-resource) (%mode-flag-p (firefox-mode tab) "loading")))
+
 (defmethod inspect-object ((item firefox-resource) (body generix.apps::item-list))
   (generix.apps::show-rows body
     (list (display-title item)
@@ -331,8 +373,13 @@
 (defvar *bookmarks* nil)
 (defvar *history* nil)
 (defvar *active* nil)
+(defvar *snapshot-generation* 0)
+(declaim (type fixnum *snapshot-generation*))
 (defvar *interned* (make-hash-table :test 'equal :weakness :value))
 (defvar *desks* nil)
+
+(defun %bump-snapshot-generation ()
+  (setf *snapshot-generation* (logand #x3FFFFFFF (1+ *snapshot-generation*))))
 
 (defun firefox-connected-p ()
   "Return true when the Firefox bridge has an active connection or recent live snapshot."
@@ -353,6 +400,11 @@
 (defun active-firefox-tab ()
   "Return the currently active FIREFOX-TAB object, or NIL when disconnected."
   *active*)
+
+(defun firefox-tab-active-p (tab)
+  "Return true when Firefox tab TAB is active in its window or is the global active tab."
+  (and (typep tab 'firefox-resource)
+       (or (eq tab *active*) (%mode-flag-p (firefox-mode tab) "active"))))
 
 (defun intern-tab-row (ep row)
   (destructuring-bind (id window-id title url mode excerpt) row
@@ -389,7 +441,8 @@
           *history* (mapcar (lambda (row) (intern-link-row ep 'firefox-history-entry row)) history-rows)
           *active* (or (find active-id *tabs* :key #'firefox-id :test #'equal) (first *tabs*))
           *message* (format nil "~D tabs, ~D bookmarks, ~D history"
-                            (length *tabs*) (length *bookmarks*) (length *history*)))))
+                            (length *tabs*) (length *bookmarks*) (length *history*)))
+    (%bump-snapshot-generation)))
 
 (defun firefox-surface-p (entry)
   "Return true when compositor surface ENTRY belongs to Firefox or a Gecko fork."
@@ -547,6 +600,9 @@
        (inspect-row-in-desktop (second event)))
       ((equal tag "open-desk")
        (invoke-command 'open-firefox-bridge nil))
+      ((equal tag "cycle-tab-bar")
+       (when (fboundp 'firefox-cycle-tab-bar-mode)
+         (funcall 'firefox-cycle-tab-bar-mode nil)))
       ((equal tag "open-meta-run")
        (firefox-open-meta-run (second event) (third event)))
       ((equal tag "set-clipboard")
@@ -602,6 +658,8 @@
     (when (and thread (sb-thread:thread-alive-p thread)
                (not (eq thread sb-thread:*current-thread*)))
       (ignore-errors (sb-thread:terminate-thread thread))))
+  (when (fboundp 'firefox-modeline-cleanup)
+    (ignore-errors (funcall 'firefox-modeline-cleanup)))
   t)
 
 (defun firefox-start-event-listener (&key path sync-if-present-p restart-p)
@@ -703,11 +761,13 @@ Zero allocation when idle; never blocks."
            (setf *status* :connected
                  *message* "Firefox reply exceeds 512 KiB. Kept the previous view."))
           ((keywordp result)
+           (unless (eq *status* :offline) (%bump-snapshot-generation))
            (setf *status* :offline
                  *message* (if (eq result :timeout)
                                "Timed out. Check the Firefox Generix Bridge extension."
                                *offline-message*)))
           (t
+           (unless (eq *status* :connected) (%bump-snapshot-generation))
            (setf *status* :connected)
            (ecase op
              (:snapshot (publish-snapshot (request-endpoint job) result))
@@ -717,7 +777,7 @@ Zero allocation when idle; never blocks."
                                (request-expected-title job))))
                 (focus-firefox-window title)
                 (refresh-firefox)))
-             ((:tab-step :detach)
+             ((:tab-step :focus-index :detach)
               (let ((title (and (stringp (second result)) (second result))))
                 (focus-firefox-window title)
                 (refresh-firefox)))
@@ -958,6 +1018,15 @@ Zero allocation when idle; never blocks."
   (declare (ignore ignored))
   (submit :tab-step (wire-sexp '("tab-step" "prev"))))
 
+(define-command firefox-focus-tab-index ((index presentation-object)) ()
+  "Switch to the 1-based tab INDEX (1..999) in the active Firefox window."
+  (let ((idx (typecase index
+               (integer index)
+               (string (ignore-errors (parse-integer index :junk-allowed nil)))
+               (t nil))))
+    (when (and (integerp idx) (<= 1 idx 999))
+      (submit :focus-index (wire-sexp (list "focus-tab-index" idx))))))
+
 (define-command firefox-reopen-tab ((ignored presentation-object)) ()
   "Reopen the most recently closed Firefox tab."
   (declare (ignore ignored))
@@ -1064,10 +1133,14 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
            (let ((item resource))
              (make-instance 'generix.palette:palette-item
                             :kind :firefox-tab
-                            :label (format nil "~A~A" (display-title item)
-                                           (cond ((eq item *active*) "  [active]")
-                                                 ((equal (firefox-mode item) "pinned") "  [pinned]")
-                                                 (t "")))
+                            :label (format nil "~A~A~A~A~A"
+                                           (display-title item)
+                                           (if (eq item *active*) "  [active]" "")
+                                           (if (firefox-tab-pinned-p item) "  [pinned]" "")
+                                           (cond ((firefox-tab-muted-p item) "  [muted]")
+                                                 ((firefox-tab-audible-p item) "  [audio]")
+                                                 (t ""))
+                                           (if (firefox-tab-loading-p item) "  [loading]" ""))
                             :detail (firefox-url item)
                             :object item
                             :action-fn (lambda ()
@@ -1123,7 +1196,8 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
    (message :initform (make-instance 'ui-label :color-role :well :font :mono-small :weight 1)
             :reader desk-message)
    (focus :accessor desk-focus) (close-btn :accessor desk-close-btn)
-   (splice :accessor desk-splice) (open :accessor desk-open))
+   (splice :accessor desk-splice) (open :accessor desk-open)
+   (tab-bar-btn :accessor desk-tab-bar-btn))
   (:default-initargs :title "Firefox  /  Browser Desk")
   (:documentation "Native Generix Browser Desk for live Firefox tabs, bookmarks, history, and theme sync."))
 
@@ -1238,6 +1312,9 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
              (unless (assoc (ui-value table) rows)
                (setf (ui-value table) (if (assoc *active* rows) *active* (caar rows)))))
     (sync-connection-badge app)
+    (when (and (slot-boundp app 'tab-bar-btn) (fboundp 'firefox-tab-bar-mode))
+      (setf (ui-label-text (desk-tab-bar-btn app))
+            (format nil "Tab Bar: ~A" (string-capitalize (symbol-name (funcall 'firefox-tab-bar-mode))))))
     (setf (ui-label-text (desk-message app)) *message*)
     (update-selection app)
     (ui-invalidate (ui-app-root app))))
@@ -1279,13 +1356,20 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
            (open (button :open "Open URL" #'open-address :hint "Open URL or selected bookmark in Firefox"))
            (sync (button :sync "Sync Theme" (lambda () (firefox-sync-theme nil))
                          :hint "Push active Generix theme palette to Firefox"))
+           (tab-bar-btn (button :tab-bar-mode "Tab Bar: Modeline"
+                                (lambda ()
+                                  (when (fboundp 'firefox-cycle-tab-bar-mode)
+                                    (funcall 'firefox-cycle-tab-bar-mode nil))
+                                  (update-desk app))
+                                :hint "Cycle Firefox window tab bar (:modeline / :full / :hidden)"))
            (splice (button :splice "Splice to Workbench"
                            (lambda () (firefox-splice-tab-to-workbench (selected-item app)))
                            :hint "Splice selected tab excerpt into Workbench")))
       (setf (desk-filter app) filter (desk-tabs app) tabs (desk-tables app) tables
             (desk-preview app) preview (desk-badge app) badge
             (desk-focus app) focus (desk-close-btn app) close-btn
-            (desk-splice app) splice (desk-open app) open)
+            (desk-splice app) splice (desk-open app) open
+            (desk-tab-bar-btn app) tab-bar-btn)
       (ui-attach (ui-app-root app)
         (make-instance 'ui-vstack :padding 10 :gap 8 :children
           (list (make-instance 'ui-hstack :padding 0 :gap 8 :children
@@ -1294,7 +1378,7 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
                                        :hint "Refresh live Firefox tabs and bookmarks")))
                 (make-instance 'ui-split-pane :min-w 300 :min-h 80 :weight 1 :children (list tabs preview))
                 (make-instance 'ui-hstack :padding 0 :gap 6 :children
-                  (list focus close-btn open sync splice))
+                  (list focus close-btn open sync tab-bar-btn splice))
                 (make-instance 'ui-readout-strip :padding 3 :gap 4 :children (list (desk-message app))))))
       (push app *desks*)
       (refresh-firefox)

@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_SRC="$SCRIPT_DIR/host/generix-firefox-host.py"
 EXT_DIR="$SCRIPT_DIR/extension"
 CHROME_CSS_SRC="$SCRIPT_DIR/chrome/userChrome.css"
+CHROME_MODELINE_CSS_SRC="$SCRIPT_DIR/chrome/userChrome-modeline.css"
 CONTENT_CSS_SRC="$SCRIPT_DIR/chrome/userContent.css"
 DIST_DIR="$SCRIPT_DIR/dist"
 
@@ -13,7 +14,7 @@ HOST_NAME="generix_browser_bridge"
 EXT_ID="generix-bridge@lilac.local"
 
 INSTALL_USERCHROME=0
-KEEP_TABS=0
+TAB_MODE="hidden"
 PACKAGE_XPI=0
 SIGN_XPI=0
 EXPLICIT_PROFILE=""
@@ -29,7 +30,12 @@ Installs the Generix <-> Firefox Native Messaging host and manifests into both
 Options:
   --userchrome          Install minimal single-bar Chroma Lithograph userChrome.css
                         + userContent.css and enable legacy stylesheets
-  --keep-tabs           With --userchrome, keep Firefox's horizontal tab strip visible
+  --tab-mode <mode>     With --userchrome, set Firefox's built-in tab strip CSS:
+                        hidden (default; use Generix's native 20px modeline bar),
+                        modeline (20px Vim-modeline CSS inside Firefox), or
+                        full (keep Firefox's horizontal tab strip visible)
+  --modeline-tabs       Shorthand for --tab-mode modeline
+  --keep-tabs           Shorthand for --tab-mode full
   --profile <dir>       Explicit Firefox profile directory (used with --userchrome)
   --package-xpi         Build unsigned dist/generix-bridge.xpi
   --sign                Sign an unlisted self-distributed .xpi via web-ext
@@ -41,7 +47,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --userchrome) INSTALL_USERCHROME=1; shift ;;
-    --keep-tabs) KEEP_TABS=1; shift ;;
+    --tab-mode) TAB_MODE="${2:?missing tab mode (hidden|modeline|full)}"; shift 2 ;;
+    --modeline-tabs) TAB_MODE="modeline"; shift ;;
+    --keep-tabs) TAB_MODE="full"; shift ;;
     --profile) EXPLICIT_PROFILE="${2:?missing profile dir}"; shift 2 ;;
     --package-xpi) PACKAGE_XPI=1; shift ;;
     --sign) SIGN_XPI=1; shift ;;
@@ -49,6 +57,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$TAB_MODE" in
+  hidden|modeline|full) ;;
+  *) echo "Invalid --tab-mode: $TAB_MODE (expected hidden, modeline, or full)" >&2; exit 2 ;;
+esac
 
 install_host() {
   mkdir -p "$(dirname "$HOST_DEST")"
@@ -134,12 +147,16 @@ install_userchrome() {
     cp "$profile/chrome/userChrome.css" "$backup"
     echo "Backed up existing userChrome.css -> $backup"
   fi
-  cp "$CHROME_CSS_SRC" "$profile/chrome/userChrome.css"
-  if [[ "$KEEP_TABS" -eq 1 ]]; then
-    sed -i 's/^#TabsToolbar,$/\/* #TabsToolbar kept visible via --keep-tabs *\//' "$profile/chrome/userChrome.css"
-    sed -i 's/^#TabsToolbar-customization-target,$/\/* #TabsToolbar-customization-target *\//' "$profile/chrome/userChrome.css"
+  if [[ "$TAB_MODE" == "modeline" && -f "$CHROME_MODELINE_CSS_SRC" ]]; then
+    cp "$CHROME_MODELINE_CSS_SRC" "$profile/chrome/userChrome.css"
+  else
+    cp "$CHROME_CSS_SRC" "$profile/chrome/userChrome.css"
+    if [[ "$TAB_MODE" == "full" ]]; then
+      sed -i 's/^#TabsToolbar,$/\/* #TabsToolbar kept visible via --tab-mode full *\//' "$profile/chrome/userChrome.css"
+      sed -i 's/^#TabsToolbar-customization-target,$/\/* #TabsToolbar-customization-target *\//' "$profile/chrome/userChrome.css"
+    fi
   fi
-  echo "Installed userChrome.css -> $profile/chrome/userChrome.css"
+  echo "Installed userChrome.css (tab-mode=$TAB_MODE) -> $profile/chrome/userChrome.css"
   if [[ -f "$CONTENT_CSS_SRC" ]]; then
     if [[ -f "$profile/chrome/userContent.css" ]]; then
       local cbackup="$profile/chrome/userContent.css.bak-$(date +%Y%m%d-%H%M%S)"

@@ -171,13 +171,24 @@ def format_snapshot_sexp(payload: dict[str, Any]) -> str:
     tabs = []
     for row in payload.get("tabs") or []:
         if isinstance(row, dict):
+            flags = []
+            if row.get("active"):
+                flags.append("active")
+            if row.get("pinned"):
+                flags.append("pinned")
+            if row.get("audible"):
+                flags.append("audible")
+            if row.get("muted"):
+                flags.append("muted")
+            if row.get("loading"):
+                flags.append("loading")
             tabs.append(
                 [
                     sanitize_str(row.get("id", ""), 64),
                     sanitize_str(row.get("windowId", ""), 64),
                     sanitize_str(row.get("title", ""), 512),
                     sanitize_str(row.get("url", ""), 4096),
-                    "pinned" if row.get("pinned") else ("active" if row.get("active") else ""),
+                    " ".join(flags),
                     sanitize_str(row.get("excerpt", ""), 4096),
                 ]
             )
@@ -228,7 +239,7 @@ def event_json_to_sexp(msg: dict[str, Any]) -> str | None:
         if not isinstance(row, dict):
             return None
         return to_sexp([ev, format_tab_row_sexp(row)])
-    if ev in ("open-desk", "cycle-theme"):
+    if ev in ("open-desk", "cycle-theme", "cycle-tab-bar"):
         return to_sexp([ev])
     if ev == "open-meta-run":
         mode = sanitize_str(msg.get("mode", "open-new"), 32)
@@ -277,6 +288,10 @@ def command_sexp_to_request(parsed: Any) -> dict[str, Any]:
         if direction not in ("next", "prev"):
             raise SexpParseError("tab-step direction must be next or prev")
         return {"op": "tab-step", "direction": direction}
+    if op == "focus-tab-index":
+        if len(parsed) < 2 or not isinstance(parsed[1], int) or not (1 <= parsed[1] <= 999):
+            raise SexpParseError("focus-tab-index requires integer 1..999")
+        return {"op": "focus-tab-index", "index": parsed[1]}
     if op == "reopen-tab":
         return {"op": "reopen-tab"}
     if op == "history-step":
@@ -316,7 +331,7 @@ def response_json_to_sexp(op: str, resp: dict[str, Any]) -> str:
         return to_sexp(["error", sanitize_str(resp.get("error", "failed"), 256)])
     if op == "snapshot":
         return format_snapshot_sexp(resp)
-    if op in ("focus-tab", "tab-step", "detach-tab"):
+    if op in ("focus-tab", "tab-step", "focus-tab-index", "detach-tab"):
         return to_sexp(
             [
                 "ok",

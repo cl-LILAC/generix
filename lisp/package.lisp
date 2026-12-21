@@ -359,6 +359,7 @@
    #:surface-entry-chrome-w
    #:surface-entry-chrome-h
    #:surface-entry-chrome-dirty-p
+   #:surface-entry-extra-bottom-inset
    #:surface-entry-activity
    #:surface-entry-peer
    #:surface-entry-x
@@ -1420,6 +1421,8 @@
    #:unregister-session-poller #:*session-step-pollers* #:*panel-pollers* #:open-session-tool #:reveal-window
    #:register-session-high-rate-hook #:unregister-session-high-rate-hook
    #:*session-high-rate-hooks* #:session-high-rate-active-p
+   #:register-foreign-strip-provider #:unregister-foreign-strip-provider
+   #:ensure-overlay-surface #:upload-overlay-surface
    #:draw-panel-text
    #:*active-session*
    #:*global-keymap*
