@@ -611,21 +611,40 @@ translating title, feature bullets, and specs via Avalon."
     "/usr/share/fonts/OTF/ipag.ttf"))
 
 (defun akiba-ensure-cjk-font-fallback ()
-  "Lazily register an installed Japanese/CJK font face onto active Generix FreeType handles
-without modifying core lisp/canvas.lisp. Safe no-op when headless or no CJK font exists."
-  (when *%akiba-cjk-registered-p*
-    (return-from akiba-ensure-cjk-font-fallback t))
+  "Lazily register an installed Japanese/CJK font face onto Generix's *FONT-FALLBACKS* list,
+all 7 base font handles, and all cached HiDPI/scaled font handles without modifying core lisp/canvas.lisp.
+Safe no-op when headless or no CJK font exists."
   (let* ((add-fn (find-symbol "%FT-ADD-FALLBACK" :generix.canvas))
          (avail-fn (find-symbol "%UNICODE-FONT-AVAILABLE-P" :generix.canvas))
+         (fb-sym (find-symbol "*FONT-FALLBACKS*" :generix.canvas))
          (cjk-path (find-if #'probe-file *%akiba-cjk-font-candidates*)))
     (when (and cjk-path add-fn (fboundp add-fn)
                (or (not avail-fn) (not (fboundp avail-fn)) (ignore-errors (funcall avail-fn))))
-      (let ((native (uiop:native-namestring (truename cjk-path))))
+      (let* ((true-p (truename cjk-path))
+             (native (uiop:native-namestring true-p))
+             (already-in-list (and fb-sym (boundp fb-sym)
+                                   (member true-p (symbol-value fb-sym) :test #'equal))))
+        (when (and *%akiba-cjk-registered-p* already-in-list)
+          (return-from akiba-ensure-cjk-font-fallback t))
+        ;; 1. Ensure future scaled/resized fonts automatically receive this CJK fallback
+        (when (and fb-sym (boundp fb-sym) (not already-in-list))
+          (setf (symbol-value fb-sym) (append (symbol-value fb-sym) (list true-p))))
+        ;; 2. Patch the 7 base 1x handles
         (dolist (sym-name '("*FONT-REGULAR*" "*FONT-LARGE*" "*FONT-MONO-SMALL*"
                             "*FONT-MONO-BOLD*" "*FONT-UI-REGULAR*" "*FONT-UI-BOLD*"
                             "*FONT-UI-SMALL*"))
           (let ((sym (find-symbol sym-name :generix.canvas)))
             (when (and sym (boundp sym) (symbol-value sym))
               (ignore-errors (funcall add-fn (symbol-value sym) native)))))
+        ;; 3. Patch all already-opened HiDPI and per-size cached handles (*SCALED-FONTS*, etc.)
+        (dolist (ht-name '("*SCALED-FONTS*" "*UI-FONTS-BY-SIZE*" "*MONO-FONTS-BY-SIZE*"
+                           "*UI-BOLD-FONTS-BY-SIZE*" "*MONO-BOLD-FONTS-BY-SIZE*"))
+          (let ((sym (find-symbol ht-name :generix.canvas)))
+            (when (and sym (boundp sym) (hash-table-p (symbol-value sym)))
+              (maphash (lambda (_k handle)
+                         (declare (ignore _k))
+                         (when handle
+                           (ignore-errors (funcall add-fn handle native))))
+                       (symbol-value sym)))))
         (setf *%akiba-cjk-registered-p* t)
         t))))

@@ -694,6 +694,10 @@
                (when slot
                  (setf (item-detail-loaded-p slot) t
                        (item-en-title slot) (item-en-title det)
+                       (item-rating slot) (or (item-rating det) (item-rating slot))
+                       (item-ratings-total slot) (if (plusp (item-ratings-total det))
+                                                     (item-ratings-total det)
+                                                     (item-ratings-total slot))
                        (item-image-urls slot) (item-image-urls det)
                        (item-jp-bullets slot) (item-jp-bullets det)
                        (item-en-bullets slot) (item-en-bullets det)
@@ -817,12 +821,12 @@
                                       :column-weights '(5 1.4 1.8 1.5 1.1)
                                       :fit-viewport-p t
                                       :weight 1
-                                      :action (lambda (tbl obj)
-                                                (declare (ignore tbl))
-                                                (when (typep obj 'akiba-item)
-                                                  (akiba-app-select-asin app (item-asin obj) :fetch-detail nil)))
-                                      :on-row-activate (lambda (tbl obj)
-                                                         (declare (ignore tbl))
+                                      :action (lambda (tbl)
+                                                (let ((obj (ui:ui-value tbl)))
+                                                  (when (typep obj 'akiba-item)
+                                                    (akiba-app-select-asin app (item-asin obj) :fetch-detail nil))))
+                                      :on-row-activate (lambda (tbl obj &optional col)
+                                                         (declare (ignore tbl col))
                                                          (when (typep obj 'akiba-item)
                                                            (akiba-app-select-asin app (item-asin obj) :fetch-detail t)))))
          (watch-table (make-instance 'ui:ui-table
@@ -830,12 +834,12 @@
                                      :column-weights '(5 1.5 1.8 1.0)
                                      :fit-viewport-p t
                                      :weight 2
-                                     :action (lambda (tbl obj)
-                                               (declare (ignore tbl))
-                                               (when (typep obj 'akiba-item)
-                                                 (akiba-app-select-asin app (item-asin obj) :fetch-detail nil)))
-                                     :on-row-activate (lambda (tbl obj)
-                                                        (declare (ignore tbl))
+                                     :action (lambda (tbl)
+                                               (let ((obj (ui:ui-value tbl)))
+                                                 (when (typep obj 'akiba-item)
+                                                   (akiba-app-select-asin app (item-asin obj) :fetch-detail nil))))
+                                     :on-row-activate (lambda (tbl obj &optional col)
+                                                        (declare (ignore tbl col))
                                                         (when (typep obj 'akiba-item)
                                                           (akiba-app-select-asin app (item-asin obj) :fetch-detail t)))))
          (saved-table (make-instance 'ui:ui-table
@@ -843,8 +847,8 @@
                                      :column-weights '(2 3)
                                      :fit-viewport-p t
                                      :weight 1
-                                     :on-row-activate (lambda (tbl obj)
-                                                        (declare (ignore tbl))
+                                     :on-row-activate (lambda (tbl obj &optional col)
+                                                        (declare (ignore tbl col))
                                                         (when (typep obj 'akiba-saved-search)
                                                           (akiba-app-submit-search app
                                                                                    :query (saved-search-query-jp obj)
@@ -875,10 +879,10 @@
                                       :column-weights '(5 0.9 1.4 1.5)
                                       :fit-viewport-p t
                                       :weight 1
-                                      :action (lambda (tbl obj)
-                                                (declare (ignore tbl))
-                                                (when (typep obj 'akiba-basket-entry)
-                                                  (akiba-app-select-asin app (basket-entry-asin obj) :fetch-detail nil)))))
+                                      :action (lambda (tbl)
+                                                (let ((obj (ui:ui-value tbl)))
+                                                  (when (typep obj 'akiba-basket-entry)
+                                                    (akiba-app-select-asin app (basket-entry-asin obj) :fetch-detail nil))))))
          (qty-dec-btn (make-instance 'ui:ui-button :label "- Qty" :font :mono-small
                                      :on-click (lambda ()
                                                  (let* ((asin (%ak-selected-asin app))
@@ -1331,6 +1335,49 @@
                (lambda (wb args) (declare (ignore wb)) (akiba-mcp-basket args))))))
 
 (%register-akiba-mcp-tools)
+(akiba-ensure-cjk-font-fallback)
+
+(defun %ak-upgrade-live-apps ()
+  "Rebind table callbacks and refresh open Akiba windows on Tier 2 live hot-reload."
+  (dolist (app *active-akiba-apps*)
+    (let ((a app))
+      (when (%w-browse-table a)
+        (setf (ui:ui-action (%w-browse-table a))
+              (lambda (tbl)
+                (let ((obj (ui:ui-value tbl)))
+                  (when (typep obj 'akiba-item)
+                    (akiba-app-select-asin a (item-asin obj) :fetch-detail nil))))
+              (generix.ui::table-on-row-activate (%w-browse-table a))
+              (lambda (tbl obj &optional col)
+                (declare (ignore tbl col))
+                (when (typep obj 'akiba-item)
+                  (akiba-app-select-asin a (item-asin obj) :fetch-detail t)))))
+      (when (%w-watch-table a)
+        (setf (ui:ui-action (%w-watch-table a))
+              (lambda (tbl)
+                (let ((obj (ui:ui-value tbl)))
+                  (when (typep obj 'akiba-item)
+                    (akiba-app-select-asin a (item-asin obj) :fetch-detail nil))))
+              (generix.ui::table-on-row-activate (%w-watch-table a))
+              (lambda (tbl obj &optional col)
+                (declare (ignore tbl col))
+                (when (typep obj 'akiba-item)
+                  (akiba-app-select-asin a (item-asin obj) :fetch-detail t)))))
+      (when (%w-saved-table a)
+        (setf (generix.ui::table-on-row-activate (%w-saved-table a))
+              (lambda (tbl obj &optional col)
+                (declare (ignore tbl col))
+                (when (typep obj 'akiba-saved-search)
+                  (akiba-app-submit-search a :query (saved-search-query-jp obj) :raw-jp-p t)))))
+      (when (%w-basket-table a)
+        (setf (ui:ui-action (%w-basket-table a))
+              (lambda (tbl)
+                (let ((obj (ui:ui-value tbl)))
+                  (when (typep obj 'akiba-basket-entry)
+                    (akiba-app-select-asin a (basket-entry-asin obj) :fetch-detail nil))))))
+      (ignore-errors (%ak-sync-all a)))))
+
+(%ak-upgrade-live-apps)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 8. Desktop Registration, Commands & Tier 2 Package Self-Check

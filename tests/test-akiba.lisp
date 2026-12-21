@@ -28,7 +28,7 @@
     (check (format nil "All exported symbols in GENERIX.AKIBA carry docstrings (missing: ~S)" missing)
       (null missing)))
   (let ((sc (ak:akiba-package-self-check)))
-    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.0"
+    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.1"
       (and (getf sc :ok)
            (eq (getf sc :app) :akiba)
            (string= (getf sc :version) (ak:akiba-package-version)))))
@@ -170,6 +170,18 @@
              (let ((book (ak:akiba-ensure-product st "B07M9GBC04" :backend bk)))
                (ak:akiba-basket-add st book :qty 1))
              (ak:akiba-save-search st "Game Boy Color boxed blue" "ゲームボーイカラー ブルー 箱説あり")
+             ;; Verify ui-table 1-arg :action & 3-arg :on-row-activate callback arity (no live click faults)
+             (let* ((bt (ak::%w-browse-table app))
+                    (second-it (second (ak:akiba-app-visible-items app))))
+               (setf (ui-value bt) second-it)
+               (funcall (ui-action bt) bt)
+               (check "ui-table 1-arg :action callback selects clicked row cleanly"
+                 (string= (ak:item-asin (ak:akiba-app-selected-item app)) (ak:item-asin second-it)))
+               (funcall (generix.ui::table-on-row-activate bt) bt second-it 0)
+               (check "ui-table 3-arg :on-row-activate callback lazily fetches product detail cleanly"
+                 (ak:item-detail-loaded-p (ak:akiba-app-selected-item app)))
+               ;; Restore first item selection for visual captures
+               (ak:akiba-app-select-asin app "B000034DN7" :fetch-detail t))
              ;; Keyboard grammar check: 'o' opens Amazon JP via hook
              (app-handle-key app w eng 24 #x006f 0 1)
              (check "Keyboard 'o' opens canonical Amazon JP URL"

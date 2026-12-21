@@ -171,7 +171,7 @@
 
 (defun akiba-package-version ()
   "Return the SemVer string for the Akiba Tier 2 live package."
-  "0.1.0")
+  "0.1.1")
 
 (defvar *akiba-backend* nil
   "Active AKIBA-BACKEND instance (defaults lazily to LIVE-AKIBA-BACKEND).")
@@ -179,8 +179,8 @@
 (defvar *akiba-avalon-url* "http://192.168.1.104:18190/v1/chat/completions"
   "OpenAI-compatible chat completions endpoint used for EN<->JP translation and Vision OCR.")
 
-(defvar *akiba-avalon-model* "qwen4-35b-a3b-avalon"
-  "Default local LLM model tag on chungus2 Avalon.")
+(defvar *akiba-avalon-model* nil
+  "Optional override LLM model tag on Avalon. When NIL, auto-discovers the active model from /v1/models.")
 
 (defvar *akiba-api-key-paths*
   (list ".config/generix/canopy-api-key" ".canopy-api")

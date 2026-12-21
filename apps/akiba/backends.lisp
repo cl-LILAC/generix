@@ -134,12 +134,18 @@
     (t nil)))
 
 (defun %strip-fences (text)
-  "Strip optional ```json ... ``` markdown fences and <think>...</think> tags from LLM output."
+  "Strip optional reasoning tags, model channel headers, and markdown fences from LLM output."
   (let* ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (or text "")))
          (t-end (search "</think>" s)))
     (when t-end
       (setf s (string-trim '(#\Space #\Tab #\Newline #\Return)
                            (subseq s (+ t-end 8)))))
+    (let ((u-msg (search "to=user<|message|>" s)))
+      (when u-msg
+        (setf s (string-trim '(#\Space #\Tab #\Newline #\Return)
+                             (subseq s (+ u-msg 18))))))
+    (let ((eot (search "<|eot|>" s)))
+      (when eot (setf s (subseq s 0 eot))))
     (when (and (>= (length s) 3) (string= "```" s :end2 3))
       (let ((nl (position #\Newline s)))
         (when nl (setf s (subseq s (1+ nl))))))
@@ -147,6 +153,15 @@
       (when (and close (>= close (- (length s) 5)))
         (setf s (subseq s 0 close))))
     (string-trim '(#\Space #\Tab #\Newline #\Return) s)))
+
+(defun %parse-json-array-lenient (raw)
+  "Parse RAW as a JSON array, falling back to the outer [...] slice if prose surrounds it."
+  (let ((clean (%strip-fences raw)))
+    (or (ignore-errors (json:parse-json clean))
+        (let ((a (position #\[ clean))
+              (b (position #\] clean :from-end t)))
+          (when (and a b (< a b))
+            (ignore-errors (json:parse-json (subseq clean a (1+ b)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Canopy API Key Reader (Never Logs or Prints Key Material)
@@ -358,18 +373,47 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
            :initform "https://api.frankfurter.dev/v2/rate/usd/jpy"
            :accessor backend-fx-url)
    (avalon-url :initarg :avalon-url :initform nil :accessor backend-avalon-url)
-   (avalon-model :initarg :avalon-model :initform nil :accessor backend-avalon-model))
+   (avalon-model :initarg :avalon-model :initform nil :accessor backend-avalon-model)
+   (discovered-model :initform nil :accessor %backend-discovered-model)
+   (discovered-at :initform 0 :accessor %backend-discovered-at))
   (:documentation "Live production backend talking to Canopy REST (JP), Frankfurter FX, and chungus2 Avalon."))
 
 (defun %live-avalon-url (backend)
   (or (backend-avalon-url backend) *akiba-avalon-url*))
 
-(defun %live-avalon-model (backend)
-  (or (backend-avalon-model backend) *akiba-avalon-model*))
+(defun %avalon-models-url (chat-url)
+  (let ((pos (search "/chat/completions" chat-url)))
+    (if pos
+        (concatenate 'string (subseq chat-url 0 pos) "/models")
+        "http://192.168.1.104:18190/v1/models")))
 
-(defun %avalon-chat (backend messages &key (max-tokens 1024) (temperature 0.1d0) (timeout 20))
-  "Call chungus2 Avalon OpenAI-compatible chat completions with thinking disabled for fast JSON."
-  (let* ((payload (list (cons "model" (%live-avalon-model backend))
+(defun %live-avalon-model (backend)
+  (or (backend-avalon-model backend)
+      *akiba-avalon-model*
+      (let ((now (get-universal-time)))
+        (if (and (%backend-discovered-model backend)
+                 (<= (- now (%backend-discovered-at backend)) 60))
+            (%backend-discovered-model backend)
+            (let ((found
+                    (ignore-errors
+                      (let* ((resp (%akiba-http-get-json
+                                    (%avalon-models-url (%live-avalon-url backend))
+                                    :timeout 4 :https-only nil))
+                             (data (%jlist (%jget resp "data")))
+                             (models (%jlist (%jget resp "models")))
+                             (first-d (first data))
+                             (first-m (first models)))
+                        (or (and (hash-table-p first-d) (%jget first-d "id"))
+                            (and (hash-table-p first-m) (%jget first-m "name")))))))
+              (when (and (stringp found) (plusp (length found)))
+                (setf (%backend-discovered-model backend) found
+                      (%backend-discovered-at backend) now))
+              (or found (%backend-discovered-model backend) "qwen4-35b-a3b-avalon"))))))
+
+(defun %avalon-chat (backend messages &key (max-tokens 1536) (temperature 0.1d0) (timeout 28))
+  "Call Avalon OpenAI-compatible chat completions with generous headroom for thinking/non-thinking models."
+  (let* ((model (%live-avalon-model backend))
+         (payload (list (cons "model" model)
                         (cons "messages" messages)
                         (cons "temperature" temperature)
                         (cons "max_tokens" max-tokens)
@@ -381,7 +425,7 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
          (choices (%jlist (%jget resp "choices")))
          (first-c (first choices))
          (content (and first-c (%jget first-c "message" "content"))))
-    (unless (stringp content)
+    (unless (and (stringp content) (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) content))))
       (error "Avalon returned empty content"))
     (%strip-fences content)))
 
@@ -411,8 +455,8 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
                (raw (%avalon-chat backend
                                   (list (list (cons "role" "system") (cons "content" sys))
                                         (list (cons "role" "user") (cons "content" usr)))
-                                  :max-tokens 256 :timeout 12))
-               (parsed (json:parse-json raw))
+                                  :max-tokens 1536 :timeout 22))
+               (parsed (%parse-json-array-lenient raw))
                (strs (remove-if-not (lambda (s) (and (stringp s) (plusp (length s))))
                                     (%jlist parsed)))
                (with-mods (remove-duplicates
@@ -461,23 +505,35 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
                                        :headers (list (cons "API-KEY" key)))))
       (%parse-canopy-product resp asin))))
 
+(defun %translate-chunk (backend chunk)
+  (let* ((sys "Translate each Japanese e-commerce string in the input JSON array into clear, concise natural English (preserve model numbers, edition tags, and condition notes like boxed/used/junk). Return ONLY a JSON array of the exact same length.")
+         (raw (%avalon-chat backend
+                            (list (list (cons "role" "system") (cons "content" sys))
+                                  (list (cons "role" "user") (cons "content" (%akiba-json-encode chunk))))
+                            :max-tokens 4096
+                            :timeout 35))
+         (parsed (%jlist (%parse-json-array-lenient raw))))
+    (if (and (= (length parsed) (length chunk))
+             (every #'stringp parsed))
+        (values parsed t)
+        (values chunk nil))))
+
 (defmethod akiba-translate-texts ((backend live-akiba-backend) texts)
   (unless texts
     (return-from akiba-translate-texts (values nil t)))
-  (handler-case
-      (let* ((sys "Translate each Japanese e-commerce string in the input JSON array into clear, concise natural English (preserve model numbers, edition tags, and condition notes like boxed/used/junk). Return ONLY a JSON array of the exact same length.")
-             (raw (%avalon-chat backend
-                                (list (list (cons "role" "system") (cons "content" sys))
-                                      (list (cons "role" "user") (cons "content" (%akiba-json-encode texts))))
-                                :max-tokens (min 4096 (+ 256 (* 96 (length texts))))
-                                :timeout 24))
-             (parsed (%jlist (json:parse-json raw))))
-        (if (and (= (length parsed) (length texts))
-                 (every #'stringp parsed))
-            (values parsed t)
-            (values texts nil)))
-    (error ()
-      (values texts nil))))
+  (let ((out nil)
+        (all-ok t)
+        (chunk-size 10))
+    (loop for tail on texts by (lambda (l) (nthcdr chunk-size l))
+          for chunk = (subseq tail 0 (min chunk-size (length tail))) do
+            (handler-case
+                (multiple-value-bind (res ok) (%translate-chunk backend chunk)
+                  (unless ok (setf all-ok nil))
+                  (setf out (nconc out (copy-list res))))
+              (error ()
+                (setf all-ok nil
+                      out (nconc out (copy-list chunk))))))
+    (values out all-ok)))
 
 (defun %akiba-download-image-file (url cache-dir)
   "Download HTTPS image URL into CACHE-DIR and return local pathname, or NIL."
