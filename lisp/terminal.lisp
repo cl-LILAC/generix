@@ -250,9 +250,320 @@
 (defun %rgba->rgb (rgba)
   (logand (ash rgba -8) #xFFFFFF))
 
+;;; ---------------------------------------------------------------------------
+;;; Zero-Alloc Typing Particle & Caret Juice Engine
+;;; ---------------------------------------------------------------------------
+
+(defconstant +term-juice-max-particles+ 48)
+(defconstant +juice-role-accent+ 0)
+(defconstant +juice-role-kw+     1)
+(defconstant +juice-role-def+    2)
+(defconstant +juice-role-ok+     3)
+(defconstant +juice-role-err+    4)
+(defconstant +juice-role-warn+   5)
+
+(defstruct (term-juice-state (:conc-name %tj-))
+  (count           0        :type fixnum)
+  (rng             #x9E3779B9 :type (unsigned-byte 32))
+  (last-tick       0        :type fixnum)
+  (px              (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (48)))
+  (py              (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (48)))
+  (vx              (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (48)))
+  (vy              (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (48)))
+  (life            (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.0f0)
+                   :type (simple-array single-float (48)))
+  (max-life        (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 0.25f0)
+                   :type (simple-array single-float (48)))
+  (size            (make-array +term-juice-max-particles+ :element-type 'single-float :initial-element 2.0f0)
+                   :type (simple-array single-float (48)))
+  (role            (make-array +term-juice-max-particles+ :element-type 'fixnum :initial-element 0)
+                   :type (simple-array fixnum (48)))
+  (shape           (make-array +term-juice-max-particles+ :element-type '(unsigned-byte 8) :initial-element 0)
+                   :type (simple-array (unsigned-byte 8) (48)))
+  (comet-x         0.0f0    :type single-float)
+  (comet-y         0.0f0    :type single-float)
+  (comet-alpha     0.0f0    :type single-float)
+  (flash-alpha     0.0f0    :type single-float)
+  (flash-role      3        :type fixnum)
+  (awaiting-exit-p nil))
+
+(defun terminal-typing-juice-mode ()
+  "Return the active terminal typing juice level (:OFF, :SUBTLE, or :ARCADE)."
+  (let ((desc (find-setting :terminal-typing-juice)))
+    (if desc
+        (let ((val (setting-value :terminal-typing-juice)))
+          (if (member val '(:off :subtle :arcade)) val :subtle))
+        :subtle)))
+
+(defun %juice-now-tick ()
+  (the fixnum (ldb (byte 60 0) (get-internal-real-time))))
+
+(defun %juice-rand-u32 (j)
+  (let ((x (%tj-rng j)))
+    (declare (type (unsigned-byte 32) x))
+    (setf x (logand #xFFFFFFFF (logxor x (logand #xFFFFFFFF (ash x 13)))))
+    (setf x (logand #xFFFFFFFF (logxor x (ash x -17))))
+    (setf x (logand #xFFFFFFFF (logxor x (logand #xFFFFFFFF (ash x 5)))))
+    (when (zerop x) (setf x #xA341316C))
+    (setf (%tj-rng j) x)
+    x))
+
+(defun %juice-rand-unit (j)
+  "Return a pseudo-random single-float in [0.0, 1.0) with 0 B allocation."
+  (* (float (logand (%juice-rand-u32 j) #xFFFF) 1.0f0) #.(/ 1.0f0 65536.0f0)))
+
+(defun %juice-spawn-particle (j x y vx vy max-life size role shape)
+  (declare (type single-float x y vx vy max-life size)
+           (type fixnum role)
+           (type (unsigned-byte 8) shape))
+  (let* ((cnt (%tj-count j))
+         (idx (if (< cnt +term-juice-max-particles+)
+                  (progn (setf (%tj-count j) (1+ cnt)) cnt)
+                  (mod (%juice-rand-u32 j) +term-juice-max-particles+))))
+    (declare (type fixnum cnt idx))
+    (setf (aref (%tj-px j) idx) x
+          (aref (%tj-py j) idx) y
+          (aref (%tj-vx j) idx) vx
+          (aref (%tj-vy j) idx) vy
+          (aref (%tj-life j) idx) max-life
+          (aref (%tj-max-life j) idx) max-life
+          (aref (%tj-size j) idx) size
+          (aref (%tj-role j) idx) role
+          (aref (%tj-shape j) idx) shape)))
+
+(defun %juice-caret-local-xy (view)
+  "Return logical (CX, CY) of VIEW's current terminal caret cell center relative to VIEW's top-left."
+  (let* ((h (terminal-handle view))
+         (col (if h (%term-cursor-col h) 0))
+         (row (if h (%term-cursor-row h) 0))
+         (cw (%term-cell-w view))
+         (ch (%term-cell-h view)))
+    (values (float (+ 4 (* col cw) (ash cw -1)) 1.0f0)
+            (float (+ 4 (* row ch) (ash ch -1)) 1.0f0))))
+
+(defun terminal-juice-active-p (view)
+  "Return T when VIEW currently has active typing particles, caret comet, or status pulse."
+  (let ((j (%term-juice view)))
+    (and j
+         (or (plusp (%tj-count j))
+             (> (%tj-comet-alpha j) 0.01f0)
+             (> (%tj-flash-alpha j) 0.01f0)))))
+
+(defun terminal-juice-particle-count (view)
+  "Return the number of currently active typing particles on VIEW."
+  (let ((j (%term-juice view)))
+    (if j (%tj-count j) 0)))
+
+(defun terminal-juice-clear (view)
+  "Immediately clear all active typing particles and pulses on VIEW."
+  (let ((j (%term-juice view)))
+    (when j
+      (setf (%tj-count j) 0
+            (%tj-comet-alpha j) 0.0f0
+            (%tj-flash-alpha j) 0.0f0
+            (%tj-awaiting-exit-p j) nil)))
+  nil)
+
+(defun terminal-juice-burst (view &optional (kind :key) x y)
+  "Spawn a typing particle burst of KIND (:KEY, :ENTER, :TAB, :LAMBDA, :DELETE, :OK, :ERR) on VIEW.
+Optional X and Y override the caret anchor in VIEW-local logical coordinates.
+Respects :TERMINAL-TYPING-JUICE (:OFF disables spawning) and allocates 0 B."
+  (let ((mode (terminal-typing-juice-mode))
+        (j (%term-juice view)))
+    (when (or (null j) (eq mode :off))
+      (return-from terminal-juice-burst nil))
+    (let ((arcade-p (eq mode :arcade)))
+      (multiple-value-bind (cx cy)
+          (if (and x y)
+              (values (float x 1.0f0) (float y 1.0f0))
+              (%juice-caret-local-xy view))
+        (declare (type single-float cx cy))
+        (setf (%tj-last-tick j) (%juice-now-tick))
+        (case kind
+          (:ok
+           (setf (%tj-flash-alpha j) (if arcade-p 0.85f0 0.55f0)
+                 (%tj-flash-role j) +juice-role-ok+))
+          (:err
+           (setf (%tj-flash-alpha j) (if arcade-p 0.90f0 0.65f0)
+                 (%tj-flash-role j) +juice-role-err+))
+          (:enter
+           (setf (%tj-awaiting-exit-p j) t)
+           (let ((n (if arcade-p 10 5)))
+             (dotimes (i n)
+               (let* ((u (%juice-rand-unit j))
+                      (vx (* (- u 0.5f0) (if arcade-p 170.0f0 110.0f0)))
+                      (vy (- -25.0f0 (* (%juice-rand-unit j) (if arcade-p 85.0f0 55.0f0))))
+                      (ml (+ 0.20f0 (* (%juice-rand-unit j) 0.16f0)))
+                      (sz (if arcade-p (+ 2.0f0 (* (%juice-rand-unit j) 1.6f0)) 2.0f0))
+                      (role (if (evenp i) +juice-role-ok+ +juice-role-accent+))
+                      (shape (if (and arcade-p (zerop (mod i 3))) 2 0)))
+                 (%juice-spawn-particle j cx cy vx vy ml sz role shape)))))
+          ((:tab :lambda)
+           (let ((n (if arcade-p 8 4))
+                 (primary (if (eq kind :lambda) +juice-role-def+ +juice-role-accent+)))
+             (dotimes (i n)
+               (let* ((vx (+ 25.0f0 (* (%juice-rand-unit j) (if arcade-p 130.0f0 85.0f0))))
+                      (vy (* (- (%juice-rand-unit j) 0.5f0) 65.0f0))
+                      (ml (+ 0.18f0 (* (%juice-rand-unit j) 0.14f0)))
+                      (sz (if arcade-p 2.5f0 2.0f0))
+                      (role (if (evenp i) primary +juice-role-kw+))
+                      (shape (if (eq kind :lambda) 1 2)))
+                 (%juice-spawn-particle j cx cy vx vy ml sz role shape)))))
+          (:delete
+           (let ((n (if arcade-p 5 2)))
+             (dotimes (i n)
+               (let* ((vx (* (- (%juice-rand-unit j) 0.5f0) 55.0f0))
+                      (vy (+ 18.0f0 (* (%juice-rand-unit j) 45.0f0)))
+                      (ml (+ 0.16f0 (* (%juice-rand-unit j) 0.12f0)))
+                      (sz 2.0f0))
+                 (%juice-spawn-particle j cx cy vx vy ml sz +juice-role-warn+ 0)))))
+          (otherwise
+           ;; :key — crisp subtle sparks rising gently from the caret
+           (let ((n (if arcade-p 5 3)))
+             (dotimes (i n)
+               (let* ((vx (* (- (%juice-rand-unit j) 0.5f0) (if arcade-p 115.0f0 72.0f0)))
+                      (vy (- -22.0f0 (* (%juice-rand-unit j) (if arcade-p 75.0f0 48.0f0))))
+                      (ml (+ 0.16f0 (* (%juice-rand-unit j) 0.14f0)))
+                      (sz (if arcade-p (+ 1.6f0 (* (%juice-rand-unit j) 1.4f0)) 2.0f0))
+                      (role (if (evenp i) +juice-role-accent+ +juice-role-kw+))
+                      (shape (if (and arcade-p (oddp i)) 1 0)))
+                 (%juice-spawn-particle j cx cy vx vy ml sz role shape))))
+           (when arcade-p
+             (setf (%tj-comet-x j) cx
+                   (%tj-comet-y j) cy
+                   (%tj-comet-alpha j) 0.55f0))))
+        (ui-invalidate view)
+        t))))
+
+(defun terminal-juice-step (view &optional dt-seconds)
+  "Advance VIEW's typing particle physics by DT-SECONDS (or real elapsed time).
+Returns T when any particle/pulse remains active or just finished (needing a repaint). Allocates 0 B."
+  (let ((j (%term-juice view)))
+    (unless (and j (or (plusp (%tj-count j))
+                       (> (%tj-comet-alpha j) 0.01f0)
+                       (> (%tj-flash-alpha j) 0.01f0)))
+      (return-from terminal-juice-step nil))
+    (let* ((now (%juice-now-tick))
+           (prev (%tj-last-tick j))
+           (dt (if dt-seconds
+                   (float dt-seconds 1.0f0)
+                   (let ((delta (- now prev)))
+                     (if (plusp delta)
+                         (min 0.05f0 (/ (float delta 1.0f0)
+                                        #.(float internal-time-units-per-second 1.0f0)))
+                         0.0f0)))))
+      (declare (type single-float dt))
+      (setf (%tj-last-tick j) now)
+      (when (<= dt 0.0001f0)
+        (return-from terminal-juice-step t))
+      (let ((px (%tj-px j))
+            (py (%tj-py j))
+            (vx (%tj-vx j))
+            (vy (%tj-vy j))
+            (life (%tj-life j))
+            (ml (%tj-max-life j))
+            (sz (%tj-size j))
+            (role (%tj-role j))
+            (shape (%tj-shape j))
+            (cnt (%tj-count j))
+            (gravity (* 195.0f0 dt))
+            (drag (max 0.70f0 (- 1.0f0 (* 2.4f0 dt))))
+            (i 0))
+        (declare (type fixnum cnt i) (type single-float gravity drag))
+        (loop while (< i cnt) do
+          (let ((rem (- (aref life i) dt)))
+            (declare (type single-float rem))
+            (if (<= rem 0.0f0)
+                (let ((last (1- cnt)))
+                  (when (< i last)
+                    (setf (aref px i) (aref px last)
+                          (aref py i) (aref py last)
+                          (aref vx i) (aref vx last)
+                          (aref vy i) (aref vy last)
+                          (aref life i) (aref life last)
+                          (aref ml i) (aref ml last)
+                          (aref sz i) (aref sz last)
+                          (aref role i) (aref role last)
+                          (aref shape i) (aref shape last)))
+                  (decf cnt))
+                (let ((nvx (* (aref vx i) drag))
+                      (nvy (+ (* (aref vy i) drag) gravity)))
+                  (declare (type single-float nvx nvy))
+                  (setf (aref life i) rem
+                        (aref vx i) nvx
+                        (aref vy i) nvy
+                        (aref px i) (+ (aref px i) (* nvx dt))
+                        (aref py i) (+ (aref py i) (* nvy dt)))
+                  (incf i)))))
+        (setf (%tj-count j) cnt))
+      (when (> (%tj-comet-alpha j) 0.01f0)
+        (let ((na (- (%tj-comet-alpha j) (* 3.2f0 dt))))
+          (setf (%tj-comet-alpha j) (if (> na 0.01f0) na 0.0f0))))
+      (when (> (%tj-flash-alpha j) 0.01f0)
+        (let ((na (- (%tj-flash-alpha j) (* 2.6f0 dt))))
+          (setf (%tj-flash-alpha j) (if (> na 0.01f0) na 0.0f0))))
+      t)))
+
+(defun %juice-role-rgba (theme role-id alpha-ratio)
+  (declare (type fixnum role-id) (type single-float alpha-ratio))
+  (let ((base (case role-id
+                (0 (theme-semantic-fg theme :accent :surface :well))
+                (1 (theme-semantic-fg theme :kw :surface :well))
+                (2 (theme-semantic-fg theme :def :surface :well))
+                (3 (theme-semantic-fg theme :ok :surface :well))
+                (4 (theme-semantic-fg theme :err :surface :well))
+                (otherwise (theme-semantic-fg theme :warn :surface :well)))))
+    (logior (logand (mix-rgba (theme-well-base theme) base alpha-ratio) #xFFFFFF00)
+            #xFF)))
+
+(defun %juice-render (view canvas theme x y w h)
+  "Render active typing particles, comet echo, and OSC 133;D status pulse with 0 B allocation."
+  (let ((j (%term-juice view)))
+    (when (and j (> w 8) (> h 8) (terminal-juice-active-p view))
+      (with-widget-clip (canvas (+ x 4) (+ y 4) (- w 8) (- h 8))
+        ;; Subtle bottom border micro-pulse on command completion (OSC 133;D)
+        (let ((fa (%tj-flash-alpha j)))
+          (when (> fa 0.01f0)
+            (let ((col (%juice-role-rgba theme (%tj-flash-role j) (* 0.55f0 fa))))
+              (canvas-fill-rect canvas (+ x 4) (- (+ y h) 6) (- w 8) 2 col))))
+        ;; Optional caret comet echo (:arcade mode)
+        (let ((ca (%tj-comet-alpha j)))
+          (when (> ca 0.01f0)
+            (let* ((cw (%term-cell-w view))
+                   (ch (%term-cell-h view))
+                   (cx (+ x (truncate (%tj-comet-x j)) (- (ash cw -1))))
+                   (cy (+ y (truncate (%tj-comet-y j)) (- (ash ch -1))))
+                   (col (%juice-role-rgba theme +juice-role-accent+ (* 0.35f0 ca))))
+              (canvas-fill-rect canvas cx cy cw ch col))))
+        ;; Active spark / ink motes
+        (let ((cnt (%tj-count j))
+              (px (%tj-px j))
+              (py (%tj-py j))
+              (life (%tj-life j))
+              (ml (%tj-max-life j))
+              (sz (%tj-size j))
+              (role (%tj-role j))
+              (shape (%tj-shape j)))
+          (dotimes (i cnt)
+            (let* ((ratio (max 0.0f0 (min 1.0f0 (/ (aref life i) (max 0.001f0 (aref ml i))))))
+                   (col (%juice-role-rgba theme (aref role i) (* 0.90f0 ratio)))
+                   (sx (+ x (truncate (aref px i))))
+                   (sy (+ y (truncate (aref py i))))
+                   (s (max 1 (truncate (* (aref sz i) (+ 0.45f0 (* 0.55f0 ratio))))))
+                   (sh (aref shape i)))
+              (cond
+                ((= sh 1) (canvas-fill-disc canvas sx sy (max 1 (ash s -1)) col))
+                ((= sh 2) (canvas-fill-rect canvas sx sy (+ s 3) (max 1 (ash s -1)) col))
+                (t        (canvas-fill-rect canvas sx sy s s col))))))))))
+
 (defclass ui-terminal-view (ui-node)
   ((handle       :initform nil :accessor terminal-handle)
    (paint-cfg    :initform nil :accessor %term-paint-cfg)
+   (juice        :initform (make-term-juice-state) :accessor %term-juice)
    (font-size    :initarg :font-size :initform 13 :accessor terminal-font-size)
    (font-spec    :initform :mono :accessor %term-font-spec)
    (bold-spec    :initform :mono-bold :accessor %term-bold-spec)
@@ -370,19 +681,29 @@ Returns child PID (> 0) or NIL on failure."
         (%term-write h (sb-sys:vector-sap octets) (length octets))))))
 
 (defun terminal-poll (view)
-  "Drain PTY output and child status. Allocates 0 bytes when idle.
-Returns T when the terminal changed."
-  (let ((h (terminal-handle view)))
-    (unless h (return-from terminal-poll nil))
-    (let ((flags (%term-poll h)))
-      (unless (zerop flags)
-        (when (logtest flags +term-poll-dirty+)
-          (ui-invalidate view))
-        (when (and (logtest flags +term-poll-meta+) (terminal-on-meta view))
-          (funcall (terminal-on-meta view) view))
-        (when (and (logtest flags +term-poll-exited+) (terminal-on-exit view))
-          (funcall (terminal-on-exit view) view (%term-exit-code h)))
-        t))))
+  "Drain PTY output, child status, and any active typing particles.
+Allocates 0 bytes when idle. Returns T when the terminal changed."
+  (let ((h (terminal-handle view))
+        (changed nil))
+    (when h
+      (let ((flags (%term-poll h)))
+        (unless (zerop flags)
+          (setf changed t)
+          (when (logtest flags +term-poll-dirty+)
+            (ui-invalidate view))
+          (when (logtest flags +term-poll-meta+)
+            (let ((j (%term-juice view)))
+              (when (and j (%tj-awaiting-exit-p j))
+                (setf (%tj-awaiting-exit-p j) nil)
+                (terminal-juice-burst view (if (zerop (%term-osc133-exit h)) :ok :err))))
+            (when (terminal-on-meta view)
+              (funcall (terminal-on-meta view) view)))
+          (when (and (logtest flags +term-poll-exited+) (terminal-on-exit view))
+            (funcall (terminal-on-exit view) view (%term-exit-code h))))))
+    (when (terminal-juice-step view)
+      (ui-invalidate view)
+      (setf changed t))
+    changed))
 
 (defun terminal-resize (view cols rows)
   (let ((h (terminal-handle view)))
@@ -395,6 +716,7 @@ Returns T when the terminal changed."
     (when h
       (%term-clear h (if scrollback 1 0))
       (setf (%term-sel-active view) nil)
+      (terminal-juice-clear view)
       (ui-invalidate view))))
 
 (defun terminal-signal (view sig)
@@ -661,7 +983,8 @@ Returns T when the terminal changed."
            (dotimes (i 16)
              (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
            (%term-paint handle (canvas-sap canvas)
-                        (canvas-pixel-width canvas) (canvas-pixel-height canvas) cfg))))
+                        (canvas-pixel-width canvas) (canvas-pixel-height canvas) cfg)
+           (%juice-render view canvas theme x y w h))))
       (t
        (canvas-fill-rect canvas x y w h ground)
        (unless handle
@@ -817,5 +1140,16 @@ Returns T when the terminal changed."
                (when seq
                  (setf (%term-sel-active view) nil)
                  (terminal-write-string view seq)
+                 (cond
+                   ((or (= ks #xFF0D) (= ks #xFF8D))
+                    (terminal-juice-burst view :enter))
+                   ((or (= ks #xFF09) (= ks #xFE20))
+                    (terminal-juice-burst view :tab))
+                   ((and alt (not ctrl) (member ks '(#x6C #x4C #x6D #x4D)))
+                    (terminal-juice-burst view :lambda))
+                   ((or (= ks #xFF08) (= ks #xFFFF))
+                    (terminal-juice-burst view :delete))
+                   ((and (not ctrl) (not alt) (%keysym-unicode ks))
+                    (terminal-juice-burst view :key)))
                  (ui-invalidate view)
                  t)))))))))

@@ -1111,7 +1111,13 @@
    #:terminal-path-at-cell
    #:find-glish-executable
    #:default-system-shell
-   #:*glish-executable-override*))
+   #:*glish-executable-override*
+   #:terminal-typing-juice-mode
+   #:terminal-juice-active-p
+   #:terminal-juice-particle-count
+   #:terminal-juice-burst
+   #:terminal-juice-clear
+   #:terminal-juice-step))
 
 (defpackage #:generix.palette
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal

@@ -20,6 +20,8 @@
   "Render scale multiplier for procedural desktop backdrop shaders (0.25 to 1.0; lower values upscale cleanly on GPU for 4x-16x faster rendering on embedded/HiDPI GPUs).")
 (define-setting :shader-precision (member :auto :mediump :highp) :auto
   "GLSL float/int precision qualifier for compiled shaders (:auto chooses :mediump on GLES 2.0 / ARM64 GPUs and :highp on GLES 3.x desktop GPUs).")
+(define-setting :terminal-typing-juice (member :off :subtle :arcade) :subtle
+  "Terminal/glish typing particle & caret feedback level (:off, :subtle, or :arcade; 0 B idle when not typing).")
 
 ;; Normalize legacy values at the public SETF place before validation. The
 ;; registry, its observers and the Studio all see the canonical three choices.

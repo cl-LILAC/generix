@@ -141,6 +141,7 @@
         *logs-max-rows* 400
         term:*glish-executable-override* nil
         *logd-socket-path* nil)
+  (%safe-set-setting-value :terminal-typing-juice :subtle)
   (update-header app)
   (%invalidate-workbench-layout app)
   (%refresh-settings-ui app)
@@ -648,6 +649,19 @@
                                              (%refresh-settings-ui app)
                                              (status app "glish reset to auto-detect"))
                                            :id :set-glish-auto))
+                                 (%setting-row "Typing Juice"
+                                   (%choice-btn app :set-term-juice-off "Off"
+                                                (lambda () (eq :off (%safe-setting-value :terminal-typing-juice :subtle)))
+                                                (lambda () (%safe-set-setting-value :terminal-typing-juice :off))
+                                                "Disable keypress particles and status pulses in glish/terminal views")
+                                   (%choice-btn app :set-term-juice-subtle "Subtle"
+                                                (lambda () (eq :subtle (%safe-setting-value :terminal-typing-juice :subtle)))
+                                                (lambda () (%safe-set-setting-value :terminal-typing-juice :subtle))
+                                                "Crisp, subtle keypress sparks, Tab shimmer, and exit micro-pulse (0 B idle)")
+                                   (%choice-btn app :set-term-juice-arcade "Arcade"
+                                                (lambda () (eq :arcade (%safe-setting-value :terminal-typing-juice :subtle)))
+                                                (lambda () (%safe-set-setting-value :terminal-typing-juice :arcade))
+                                                "Richer particle bursts, caret comet echo, and command shockwaves (0 B idle)"))
                                  (%setting-row "lilac-logd Socket"
                                    logd-in
                                    (button "APPLY"
