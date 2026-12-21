@@ -2243,6 +2243,89 @@ theme sweep, and exported docstring audit."
                    (aref rgba (+ i 3)) 255))
     (write-rgba-png (format nil "build/side2-selection-~D.png" percent) rgba w h)))
 
+(defun terminal-fit-tests (term original-frame tr)
+  "Paint a marked final cell in the claimed grid across zoom, split and scale changes."
+  (let* ((root (make-instance 'ui-root))
+         (node (make-instance 'mc::ui-side2-terminal))
+         (grid (generix.side2::%cl-terminal-grid term))
+         (theme (generix.theme:active-theme))
+         (mc:*side2-terminal-font-size* :auto)
+         (generation 5)
+         (app (make-instance 'mc:mission-control-app))
+         (original-view (mc::widget app :terminal-view)))
+    (setf (gethash :terminal-view (mc::widgets app)) node)
+    (ui-attach root node)
+    (setf (mc::term-terminal node) term
+          (generix.ui::root-origin-x root) 9 (generix.ui::root-origin-y root) 23)
+    (ui-layout root 0 0 660 350)
+    (ui-layout node 27 31 600 210)
+    (unwind-protect
+         (dolist (percent '(100 125 150 175 200))
+           (let* ((scale (round (* percent +canvas-scale-fp-one+) 100))
+                  (canvas (make-rgba-canvas 680 375 :scale-fp scale))
+                  (layouts (mc::term-layouts node)))
+             (unwind-protect
+                  (progn
+                    ;; Moving between displays need not trigger logical layout.
+                    (setf mc:*side2-terminal-font-size* :auto)
+                    (ui-render root canvas theme root)
+                    (check (format nil "A fresh canvas schedules a terminal size check at ~D%" percent)
+                      (/= layouts (mc::term-layouts node)))
+                    ;; The grid has identical row and column counts at 1x and 2x.
+                    ;; The PTY still needs updated pixel dimensions exactly once.
+                    (when (member percent '(100 200))
+                      (cl-side2:mock-transport-clear-sent tr)
+                      (check (format nil "One resize with physical cell metrics at ~D%" percent)
+                        (and (mc::claim-terminal-size app)
+                             (not (mc::claim-terminal-size app))
+                             (let* ((msg (cl-side2:mock-transport-pop-sent tr))
+                                    (req (cl-side2:json-parse (cdr msg))))
+                               (cl-side2:mock-transport-inject-text
+                                tr (cl-side2:json-stringify
+                                    (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id")
+                                                    "ok" :true "payload" (cl-side2:jhash))))
+                               (side2-poll)
+                               (and (equal "terminal.resize" (cl-side2:jget req "type"))
+                                    (equal (multiple-value-list (mc::terminal-grid-size node))
+                                           (loop for field in '("cols" "rows" "cell_w_px" "cell_h_px")
+                                                 collect (cl-side2:jget req field)))
+                                    (mc::term-claimed-size app)
+                                    (not (mc::claim-terminal-size app)))))))
+                    (dolist (size '(:auto 15 17))
+                      (setf mc:*side2-terminal-font-size* size)
+                      (dolist (w '(600 543 720))
+                        ;; A wide child extends beyond its 660x350 parent.
+                        (ui-layout node 27 31 w (if (> w 660) 400 210))
+                        (multiple-value-bind (cols rows cw ch) (mc::terminal-grid-size node)
+                          (let* ((x0 (canvas-scale-px (+ 9 27 2) scale))
+                                 (y0 (canvas-scale-px (+ 23 31 2) scale))
+                                 (x1 (canvas-scale-px (+ 9 (min 660 (+ 27 w)) -2) scale))
+                                 (y1 (canvas-scale-px (+ 23 (if (> w 660) 350 241) -2) scale))
+                                 (x (+ x0 (* cols cw) -1))
+                                 (y (+ y0 (* rows ch) -1))
+                                 (frame (cl-side2:encode-s2f2-frame
+                                         :cols cols :rows rows :cursor-visible nil
+                                         :session-id (side2-object-id term) :generation (incf generation)
+                                         :dirty-rows
+                                         (list (cons (1- rows)
+                                                     (list (list :repeat (1- cols))
+                                                           (list :text "!" :bg-tag 2
+                                                                 :bg-r 39 :bg-g 82 :bg-b 96)))))))
+                            (assert (zerop (side2-grid-apply-s2f2 grid frame)))
+                            (ui-render root canvas theme root)
+                            (check (format nil "Final PTY cell fits at ~D%, ~A font, width ~D" percent size w)
+                              (and (<= 0 (- x1 x 1) (1- cw)) (<= 0 (- y1 y 1) (1- ch))
+                                   (= #xff275260 (sb-sys:sap-ref-32 (canvas-sap canvas)
+                                                                    (+ (* y (canvas-stride canvas)) (* x 4))))
+                                   (= (char-code #\!) (side2-terminal-cell term (1- rows) (1- cols)))))))))
+                    (ui-layout node 27 31 600 210))
+               (destroy-rgba-canvas canvas))))
+      (setf (gethash :terminal-view (mc::widgets app)) original-view)
+      (mc::close-terminal app)
+      (mc::close-reviewer app)
+      (mc::release-terminal-view node)
+      (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))))
+
 (defun selection-tests-at-scale (term percent)
   ;; Locate the colored word in the C painter's pixels, independently of
   ;; the Lisp view key. The tall grid is bottom-aligned and partly clipped.
@@ -2576,7 +2659,8 @@ theme sweep, and exported docstring audit."
                    (multiple-value-bind (gc gr gstate) (side2-terminal-geometry cterm)
                      (and (= gc 80) (= gr 24) (= gstate 2)
                           (= 1 (side2-terminal-frames cterm))
-                          (string= "cl-side2 live!" (side2-terminal-row-text cterm 0))))))
+                          (string= "cl-side2 live!" (side2-terminal-row-text cterm 0)))))
+                 (terminal-fit-tests cterm bin-frame tr))
                (selection-tests cterm)
                ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
                (setf mc-win (invoke-command 'open-side2-mission-control nil))
