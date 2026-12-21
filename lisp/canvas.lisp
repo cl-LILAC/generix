@@ -277,7 +277,10 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
       (let ((truename (namestring (truename path))))
         (unless *font-lib-loaded*
           (sb-alien:load-shared-object truename :dont-save t)
-          (setf *font-lib-loaded* t))
+          ;; An early text probe can run before the font library is mapped.
+          ;; Check the loaded library before choosing the ASCII fallback.
+          (setf *font-fallback-available* :unknown
+                *font-lib-loaded* t))
         t)
     (error () nil)))
 

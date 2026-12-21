@@ -539,6 +539,9 @@ ENDFONT" out)
       (uiop:delete-directory-tree tmp :validate t :if-does-not-exist :ignore))))
 
 (with-checks ("UI toolkit")
+  ;; Reproduce a text capability probe before the first desktop opens.
+  (unless generix.canvas::*font-lib-loaded*
+    (generix.canvas::%unicode-font-available-p))
   (let* ((capture (uiop:getenvp "GENERIX_UI_CAPTURE"))
          (s (make-workspace-session :library (if capture "build/libhal_wlroots.so" "build/libhal_mock.so")
                                     :headless-p t :nested-p nil :width 760 :height 540
