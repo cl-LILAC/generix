@@ -202,7 +202,16 @@ opened a prompt gets the prompt toast only."
    (host-chips :initform (make-hash-table :test #'eq) :reader host-chip-table)
    (layout-target :initform nil :accessor layout-target)
    (layout-note :initform "" :accessor layout-note)
-   (sync-shown :initform nil :accessor sync-shown))
+   (sync-shown :initform nil :accessor sync-shown)
+   ;; Scoped detached window state (see side2-detach.lisp)
+   (detach-scope :initarg :detach-scope :initform nil :accessor detach-scope)
+   (sidebar-only-p :initarg :sidebar-only-p :initform nil :accessor sidebar-only-p)
+   (detach-menu-open-p :initform nil :accessor detach-menu-open-p)
+   (detached-window :initform nil :accessor detached-window)
+   (owner-window :initform nil :accessor owner-window)
+   (last-window-focused-p :initform nil :accessor last-window-focused-p)
+   (cached-window-title :initform nil :accessor cached-window-title)
+   (cached-detach-banner :initform nil :accessor cached-detach-banner))
   (:default-initargs :title "Side2 Mission Control"))
 
 (defun widget (app id) (gethash id (widgets app)))
@@ -1057,8 +1066,10 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
                                            (display-text (%compact-pane-label pane) 42)
                                            (%pane-display-label pane))))))
 
-(defun tree-rows (&optional compact-p ignored-show-splits-p)
+(defun tree-rows (&optional compact-p ignored-show-splits-p detach-scope)
   (declare (ignore ignored-show-splits-p))
+  (when (and detach-scope (fboundp 'scoped-tree-rows))
+    (return-from tree-rows (funcall 'scoped-tree-rows detach-scope compact-p)))
   (append
    (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
    (loop for endpoint in (side2-endpoints)
@@ -1135,6 +1146,18 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
                                (object-in-scope-p scope agent)
                                (eq (side2-object-daemon object) (side2-object-daemon scope)))))
            (t (eq (side2-object-daemon object) (side2-object-daemon scope)))))
+        ((eq scope :detach-unavailable) nil)
+        ((typep scope 'side2-terminal)
+         (typecase object
+           (side2-terminal (eq object scope))
+           (side2-agent (eq (side2-agent-terminal object) scope))
+           (side2-prompt (let ((agent (side2-prompt-agent object)))
+                           (and agent (eq (side2-agent-terminal agent) scope))))
+           (side2-pane (eq (side2-pane-terminal object) scope))
+           (t nil)))
+        ((typep scope 'side2-agent)
+         (let ((term (side2-agent-terminal scope)))
+           (if term (object-in-scope-p term object) (eq object scope))))
         ((typep scope 'side2-tab)
          (typecase object
            (side2-terminal (and (member object (tab-terminals scope) :test #'eq) t))
@@ -1162,7 +1185,9 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
     (t "Scope: All")))
 
 (defun effective-scope (app)
-  "Active scope object in compact Master-Detail mode, or NIL when unfiltered or stale."
+  "Active scope object in compact Master-Detail or detached mode, or NIL when unfiltered or stale."
+  (when (and (detach-scope app) (fboundp 'detach-effective-scope))
+    (return-from effective-scope (funcall 'detach-effective-scope app)))
   (when (compact-chrome-p app)
     (let ((scope (scope-target app)))
       (when (typecase scope
@@ -1965,7 +1990,8 @@ measured with the font so wide and fallback glyphs stay aligned."
 ;;; ---------------------------------------------------------------------------
 
 (defun reviewer-shown-p (app)
-  (eql *reviewer-tab* (ui-selected-index (widget app :tabs))))
+  (and (not (sidebar-only-p app))
+       (eql *reviewer-tab* (ui-selected-index (widget app :tabs)))))
 
 (defun review-buffers ()
   (loop for daemon in (side2-daemons)
@@ -3312,14 +3338,17 @@ Returns (VALUES target line col suffix) or NIL."
 ;;; ---------------------------------------------------------------------------
 
 (defun terminal-shown-p (app)
-  (eql *terminal-tab* (ui-selected-index (widget app :tabs))))
+  (and (not (sidebar-only-p app))
+       (eql *terminal-tab* (ui-selected-index (widget app :tabs)))))
 
 (defun all-terminals ()
   (loop for daemon in (side2-daemons) append (side2-daemon-terminals daemon)))
 
 (defun choose-terminal (app)
   "The terminal the user picked while it exists, else the first live one."
-  (let ((terminals (all-terminals)))
+  (let ((terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
+                       (funcall 'scoped-terminals (detach-scope app))
+                       (all-terminals))))
     (setf (term-choice app)
           (or (find (term-choice app) terminals)
               (find-if #'side2-terminal-alive-p terminals)
@@ -3375,16 +3404,22 @@ Returns (VALUES target line col suffix) or NIL."
         (funcall 'refresh-moshi-chat-header app)))))
 
 (defun release-terminal-claim (app)
-  "Give a claimed terminal back the size it had."
+  "Give a claimed terminal back the size it had, unless another live viewer still claims it."
   (let ((terminal (shiftf (term-claim app) nil)) (size (shiftf (term-claim-restore app) nil)))
     (setf (term-claimed-size app) nil (term-pending-size app) nil)
-    (when (and terminal size (side2-terminal-attached-p terminal))
+    (when (and terminal size (side2-terminal-attached-p terminal)
+               (not (and (fboundp '%other-app-claiming-terminal-p)
+                         (funcall '%other-app-claiming-terminal-p app terminal))))
       (side2-claim-terminal-size terminal (car size) (cdr size)))))
 
 (defun claim-terminal-size (app)
-  "Resize the shown terminal to fill the view. Returns true when a request went out."
+  "Resize the shown terminal to fill the view. Returns true when a request went out.
+When multiple live views display the same terminal, only the focused window claims PTY size."
   (let* ((node (widget app :terminal-view)) (terminal (term-terminal node)))
     (when (and terminal (plusp (ui-w node)))
+      (when (and (fboundp 'side2-app-may-claim-terminal-p)
+                 (not (funcall 'side2-app-may-claim-terminal-p app terminal)))
+        (return-from claim-terminal-size nil))
       (multiple-value-bind (cols rows cell-w cell-h) (terminal-grid-size node)
         (unless cols (return-from claim-terminal-size nil))
         (multiple-value-bind (now-cols now-rows) (side2-terminal-geometry terminal)
@@ -3409,7 +3444,9 @@ Returns (VALUES target line col suffix) or NIL."
                     (unless (eq terminal (term-claim app))
                       (setf (term-claim app) terminal
                             (term-claim-restore app) (cons now-cols now-rows)))
-                    (setf (term-pending-size app) size))
+                    (setf (term-pending-size app) size)
+                    (when (fboundp '%demote-other-terminal-claims)
+                      (funcall '%demote-other-terminal-claims app terminal)))
                   sent)))))))))
 
 (defun focus-terminal (app)
@@ -3444,14 +3481,22 @@ Returns (VALUES target line col suffix) or NIL."
 (defun %live-mission-control-apps ()
   (let ((apps nil))
     (dolist (view *mounted-controls*)
-      (pushnew (embedded-control view) apps :test #'eq))
-    (let* ((session (and (boundp 'generix.session:*active-session*)
-                         (symbol-value 'generix.session:*active-session*)))
-           (win (and session (fboundp 'generix.session:session-side2-win)
-                     (ignore-errors (funcall 'generix.session:session-side2-win session))))
-           (app (and win (native-window-live-p win) (native-window-app win))))
-      (when (typep app 'mission-control-app)
-        (pushnew app apps :test #'eq)))
+      (let ((app (embedded-control view)))
+        (when (and (typep app 'mission-control-app) (not (closed-p app)))
+          (pushnew app apps :test #'eq))))
+    (let ((session (and (boundp 'generix.session:*active-session*)
+                        (symbol-value 'generix.session:*active-session*))))
+      (when session
+        (let* ((win (and (fboundp 'generix.session:session-side2-win)
+                         (ignore-errors (funcall 'generix.session:session-side2-win session))))
+               (app (and win (native-window-live-p win) (native-window-app win))))
+          (when (and (typep app 'mission-control-app) (not (closed-p app)))
+            (pushnew app apps :test #'eq)))
+        (when (fboundp 'generix.session:session-side2-detached-windows)
+          (dolist (dwin (ignore-errors (funcall 'generix.session:session-side2-detached-windows session)))
+            (let ((app (and dwin (native-window-live-p dwin) (native-window-app dwin))))
+              (when (and (typep app 'mission-control-app) (not (closed-p app)))
+                (pushnew app apps :test #'eq)))))))
     apps))
 
 (defun %zoom-reset-label ()
@@ -3930,7 +3975,10 @@ gets back any size claimed for it."
 
 (defun refresh-terminal (app)
   (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
-         (shown (terminal-shown-p app)) (terminals (all-terminals)))
+         (shown (terminal-shown-p app))
+         (terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
+                        (funcall 'scoped-terminals (detach-scope app))
+                        (all-terminals))))
     (show-terminal app terminal)
     ;; Only a terminal the user is looking at is attached.
     (when terminal
@@ -3972,7 +4020,9 @@ gets back any size claimed for it."
     (refresh-terminal-status app)))
 
 (defun cycle-terminal (app)
-  (let* ((terminals (all-terminals))
+  (let* ((terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
+                        (funcall 'scoped-terminals (detach-scope app))
+                        (all-terminals)))
          (rest (cdr (member (term-terminal (widget app :terminal-view)) terminals))))
     (when terminals
       (setf (term-choice app) (or (first rest) (first terminals)))
@@ -4249,6 +4299,8 @@ Visible only in compact chrome / Workbench mode."
         (t
          (setf (split-only-child outer) nil
                (split-reopen-strip-p outer) nil))))
+    (when (fboundp 'apply-detach-chrome-visibility)
+      (funcall 'apply-detach-chrome-visibility app))
     (refresh-view-selector app)
     (let* ((body (widget app :body))
            (root (or (and body (ui-root-of body)) (ui-app-root app))))
@@ -4479,9 +4531,9 @@ Visible only in compact chrome / Workbench mode."
   (let ((node (widget app :terminal-view)))
     (when node
       (let ((terminal (term-terminal node)))
-        (when terminal
-          (when (eq terminal (term-claim app)) (release-terminal-claim app))
-          (release-observed-terminal app)))
+        (when (and terminal (eq terminal (term-claim app)))
+          (release-terminal-claim app)))
+      (release-observed-terminal app)
       (setf (term-terminal node) nil)
       (release-terminal-view node))))
 
@@ -5686,7 +5738,7 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
   (let* ((compact (compact-chrome-p app))
          (scope (effective-scope app))
          (tree (widget app :tree))
-         (rows (tree-rows compact (layout-bar-open-p app))))
+         (rows (tree-rows compact (layout-bar-open-p app) (detach-scope app))))
     (expand-new-branches app tree rows)
     (unless (equal rows (ui-rows tree)) (setf (ui-rows tree) rows))
     (ui-invalidate tree)
@@ -5702,6 +5754,7 @@ Both REFRESH-CARD and docked prompt-sheet visibility use this single source of t
   (refresh-layout app)
   (refresh-view-selector app)
   (when (fboundp 'refresh-side2-dialogs) (funcall 'refresh-side2-dialogs app))
+  (when (fboundp 'refresh-side2-detach-controls) (funcall 'refresh-side2-detach-controls app))
   (let* ((compact (compact-chrome-p app))
          (endpoints (side2-endpoints))
          (endpoint (or (find "local" endpoints :key #'endpoint-name :test #'string=)
@@ -5752,10 +5805,14 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
       (setf (seen-generation app) generation)
       (refresh app)
       (setf changed t))
-    (when (and (eql (last-tab app) *terminal-tab*)
+    (when (and (terminal-shown-p app)
+               (eql (last-tab app) *terminal-tab*)
                (eq (term-view-mode app) :pty))
       (let ((node (widget app :terminal-view)))
         (when node (terminal-step app node))))
+    (when (fboundp 'sync-detach-focus-claim)
+      (when (funcall 'sync-detach-focus-claim app)
+        (setf changed t)))
     (when (fboundp 'side2-tick-status-spinner)
       (when (funcall 'side2-tick-status-spinner app)
         (setf changed t)))
@@ -5805,6 +5862,10 @@ In compact Master-Detail mode:
 - Picking an Agent, Terminal or Pane displays that terminal/chat directly."
   (when (and (fboundp 'side2-handle-unread-tree-pick)
              (funcall 'side2-handle-unread-tree-pick app object))
+    (return-from pick-tree-row nil))
+  (when (and (sidebar-only-p app)
+             (fboundp 'handle-sidebar-only-tree-pick)
+             (funcall 'handle-sidebar-only-tree-pick app object))
     (return-from pick-tree-row nil))
   (setf (layout-target app) object (layout-note app) "")
   (let ((endpoint (typecase object
@@ -5957,14 +6018,17 @@ In compact Master-Detail mode:
                          (list toolbar (build-hosts-bar app) (control app 'ui-hstack :chips) outer))))
       (unless embedded (ui-attach (ui-app-root app) body)))
     (unless (compact-chrome-p app)
-      (setf (compact-chrome-p app) (not (null embedded))))
+      (setf (compact-chrome-p app) (not (null (or embedded (detach-scope app))))))
     (unless auto-claim-supplied-p
       (setf (auto-claim-p app) (not (null (compact-chrome-p app)))))
-    (when embedded
+    (when (or embedded (detach-scope app))
       (setf (active-view app) :terminal
             (ui-selected-index tabs) *terminal-tab*
             (last-tab app) *terminal-tab*))
+    (when (eq :agent (getf (detach-scope app) :kind))
+      (setf (nav-open-p app) nil))
     (when (fboundp 'ensure-side2-dialogs) (funcall 'ensure-side2-dialogs app))
+    (when (fboundp 'ensure-side2-detach-controls) (funcall 'ensure-side2-detach-controls app))
     (apply-chrome-visibility app)
     (mission-control-sync app)
     (unless embedded (ui-focus (ui-app-root app) tabs))))

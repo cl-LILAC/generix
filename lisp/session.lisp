@@ -101,6 +101,7 @@
    (inspector-win      :initarg :inspector-win      :initform nil :accessor session-inspector-win)
    (workbench-win :initform nil :accessor session-workbench-win)
    (side2-win :initform nil :accessor session-side2-win)
+   (side2-detached-windows :initform nil :accessor session-side2-detached-windows)
    (incidents :initform nil :accessor session-incidents)
    (editor-win         :initarg :editor-win         :initform nil :accessor session-editor-win)
    (shell-win          :initarg :shell-win          :initform nil :accessor session-shell-win)
@@ -215,7 +216,9 @@
       (documentation #'session-keymap-overlay 'function)
       "Return the live KEYMAP-OVERLAY-STATE for the Super+/ Contextual Keymap Cheat-Sheet."
       (documentation #'session-overview 'function)
-      "Return SESSION's Mission Control / Exposé overview state.")
+      "Return SESSION's Mission Control / Exposé overview state."
+      (documentation #'session-side2-detached-windows 'function)
+      "Return the list of live detached Side2 Mission Control NATIVE-LISP-WINDOWs on SESSION.")
 
 (defun %make-desktop-session (&rest initargs)
   (apply #'make-instance 'desktop-session initargs))
@@ -629,6 +632,9 @@ leaving unrelated windows across all Activities untouched."
   (when (eq (session-editor-win session) nw)    (setf (session-editor-win session) nil))
   (when (eq (session-workbench-win session) nw) (setf (session-workbench-win session) nil))
   (when (eq (session-side2-win session) nw)     (setf (session-side2-win session) nil))
+  (when (member nw (session-side2-detached-windows session) :test #'eq)
+    (setf (session-side2-detached-windows session)
+          (remove nw (session-side2-detached-windows session) :test #'eq)))
   (when (eq (session-shell-win session) nw)     (setf (session-shell-win session) nil))
   (when (eq (session-palette-win session) nw)   (setf (session-palette-win session) nil))
   (when (eq (session-launcher-win session) nw)  (setf (session-launcher-win session) nil))
@@ -1320,13 +1326,52 @@ Return the native window. Omitting EXISTING always creates a new instance."
           (setf win (launch-application 'generix.side2-ui:side2-mission-control eng)
                 (session-side2-win session) win)
           (push win (session-native-windows session))
-          (setf (generix.side2-ui::on-close (native-window-app win))
+          (setf (generix.side2-ui::owner-window (native-window-app win)) win
+                (generix.side2-ui::on-close (native-window-app win))
                 (lambda (closing)
                   (%clear-session-native-win-ref session closing)
                   (setf (session-native-windows session)
                         (remove closing (session-native-windows session))))))
         (unless was-live (%mark-all-native-dirty session))
         (reveal-window win)))))
+
+(defun %open-session-detached-side2-window (scope &key (sidebar-only-p nil sidebar-only-supplied-p)
+                                                       activity)
+  "Spawn or focus a scoped detached Side2 NATIVE-LISP-WINDOW in *ACTIVE-SESSION*."
+  (let ((session *active-session*))
+    (when (and session scope (eq :workspace (session-workspace-mode session)))
+      (let ((existing (generix.side2-ui:find-detached-side2-window scope session)))
+        (when existing
+          (when (and sidebar-only-supplied-p (eq :host (getf scope :kind)))
+            (generix.side2-ui:set-side2-sidebar-only (native-window-app existing) sidebar-only-p))
+          (return-from %open-session-detached-side2-window (reveal-window existing))))
+      (generix.side2-ui:ensure-side2-connection)
+      (let* ((eng (session-engine session))
+             (sb-only (and (eq :host (getf scope :kind)) (not (null sidebar-only-p))))
+             (app (make-instance 'generix.side2-ui:mission-control-app
+                                 :detach-scope scope
+                                 :sidebar-only-p sb-only
+                                 :compact-chrome-p t
+                                 :auto-claim-p t))
+             (title (app-title app))
+             (win (make-native-lisp-window eng app
+                                           :title title
+                                           :app-id "side2-detached"
+                                           :activity (or activity (engine-active-activity eng)))))
+        (setf (generix.side2-ui::detached-window app) win
+              (generix.side2-ui::owner-window app) win
+              (generix.side2-ui::on-close app)
+              (lambda (closing)
+                (%clear-session-native-win-ref session closing)
+                (setf (session-native-windows session)
+                      (remove closing (session-native-windows session)))))
+        (push win (session-side2-detached-windows session))
+        (push win (session-native-windows session))
+        (%mark-all-native-dirty session)
+        (reveal-window win)
+        win))))
+
+(setf generix.side2-ui::*open-detached-window-fn* #'%open-session-detached-side2-window)
 
 (define-command open-editor ((obj presentation-object))
     ()

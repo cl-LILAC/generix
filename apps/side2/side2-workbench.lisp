@@ -42,16 +42,44 @@ or laid out, preserving single-tab-view Workbench startup invariants and zero id
   (declare (ignore x y w h))
   (%ensure-side2-host-mounted host))
 
+(defun %workbench-side2-mc (wb-app)
+  "Return the mounted embedded MISSION-CONTROL-APP inside WB-APP, or NIL."
+  (let* ((root (and wb-app (ui-app-root wb-app)))
+         (host (and root (ui-find-node root :side2-workbench-host)))
+         (view (and host (side2-host-view host))))
+    (and view (embedded-control view))))
+
 (defun %build-side2-workbench-header (app)
   "Build the Super-Workbench action header for the built-in :SIDE2 mode."
-  (declare (ignore app))
-  (make-instance 'ui-hstack :padding 4 :gap 8
-                 :children (list (make-instance 'ui-label :text "Side2 Mission Control" :weight 1)
-                                 (make-instance 'ui-button
-                                                :id :side2-pop-out
-                                                :label "DETACH"
-                                                :hint "Open Side2 Mission Control in its own standalone window"
-                                                :on-click #'%pop-out-side2-mission-control))))
+  (make-instance
+   'ui-hstack :padding 4 :gap 6
+   :children
+   (list (make-instance 'ui-label :text "Side2 Mission Control" :weight 1)
+         (make-instance 'ui-button
+                        :id :side2-detach-host
+                        :label "DETACH HOST"
+                        :hint "Open active Side2 host in a scoped detached window"
+                        :on-click (lambda () (detach-side2-host (%workbench-side2-mc app))))
+         (make-instance 'ui-button
+                        :id :side2-detach-space
+                        :label "DETACH SPACE"
+                        :hint "Open active Side2 Space in a scoped detached window"
+                        :on-click (lambda () (detach-side2-space (%workbench-side2-mc app))))
+         (make-instance 'ui-button
+                        :id :side2-detach-tab
+                        :label "DETACH TAB"
+                        :hint "Open active Side2 Tab in a scoped detached window"
+                        :on-click (lambda () (detach-side2-tab (%workbench-side2-mc app))))
+         (make-instance 'ui-button
+                        :id :side2-detach-agent
+                        :label "DETACH AGENT"
+                        :hint "Open active Side2 Agent/Terminal in a minimal detached window"
+                        :on-click (lambda () (detach-side2-agent (%workbench-side2-mc app))))
+         (make-instance 'ui-button
+                        :id :side2-pop-out
+                        :label "DETACH"
+                        :hint "Open Side2 Mission Control in its own standalone window"
+                        :on-click #'%pop-out-side2-mission-control))))
 
 (defun %build-side2-workbench-body (app)
   "Build the lazy host container for the built-in :SIDE2 mode.
