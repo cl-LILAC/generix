@@ -1007,3 +1007,14 @@
 
 (setf fp:*hardware-rack-open-fn* #'quick-open)
 (session:register-session-poller :hardware-rack 'poll-hardware-racks)
+
+(defun hardware-rack-package-version ()
+  "Return the Hardware Rack package version."
+  "0.1.0")
+
+(defun hardware-rack-package-self-check ()
+  "Check Hardware Rack invariants without contacting the system."
+  (let ((sample (first (%supplies-from-hostd
+                        '(:ac-online-p :unknown :batteries ((:name "BAT0" :capacity 42)))))))
+    (assert (eql 42 (supply-charge sample))))
+  (list :ok t :app :hardware-rack :version (hardware-rack-package-version)))

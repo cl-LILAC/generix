@@ -14,7 +14,9 @@ Manager on its current tab and never confirms a trial or creates a snapshot.
 ## Who authorizes an action?
 
 - **Service Manager** sends lifecycle and restart requests to the selected
-  supervisor. Lock uses the desktop session. Other power actions require a
+  supervisor. Lock uses the desktop session. On LILAC, Suspend and Hibernate
+  require the desktop sleep bridge to reach hostd. The shared service backend
+  never forwards sleep to the supervisor. Power actions require a
   second click and still depend on the backend's permissions. Hover over a
   clipped error in the status bar to read the full message. A denial ends the
   request. No action retries through sudo.

@@ -94,7 +94,7 @@
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
      (:file "side2-cl-backend"   :pathname "apps/side2/side2-cl-backend" :depends-on ("side2-client"))
      (:file "side2-actions"      :pathname "apps/side2/side2-actions" :depends-on ("side2-cl-backend"))
-     (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-actions"))
+     (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("hostd-client" "json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-actions"))
      (:file "temperature"        :pathname "lisp/temperature"        :depends-on ("front-panel"))
      (:file "bar-widgets"        :pathname "lisp/bar-widgets"        :depends-on ("front-panel"))
      (:file "notifications"      :pathname "lisp/notifications"      :depends-on ("theme"))

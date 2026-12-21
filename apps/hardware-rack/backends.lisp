@@ -587,6 +587,8 @@ backends using a temporary :SYSFS directory remain hermetic on Lilac hosts."
 
 ;;; Power supply class units are microvolts, microamps and microwatts.
 (defun read-supply (dir)
+  (when (or (equal "Device" (sys-line dir "scope")) (eql 0 (sys-int dir "present")))
+    (return-from read-supply nil))
   (let ((type (sys-line dir "type")))
     (cond
       ((equal type "Battery")
@@ -615,14 +617,15 @@ backends using a temporary :SYSFS directory remain hermetic on Lilac hosts."
 
 (defun %supplies-from-hostd (status)
   (let ((out '()))
-    (when (getf status :ac-online-p)
+    (when (eq t (getf status :ac-online-p))
       (push (make-instance 'power-supply-state :name "AC" :status "Online") out))
     (dolist (bat (getf status :batteries))
       (when (listp bat)
-        (let ((power-uw (getf bat :power-uw)))
+        (let ((power-uw (getf bat :power-uw)) (voltage (getf bat :voltage-uv)))
           (push (make-instance 'power-supply-state
                   :name (or (getf bat :name) "BAT")
                   :charge (getf bat :capacity)
+                  :volts (and (integerp voltage) (/ voltage 1d6))
                   :status (let ((st (getf bat :status)))
                             (if (symbolp st) (string-capitalize (symbol-name st)) (or st "Unknown")))
                   :watts (and (integerp power-uw) (/ (abs power-uw) 1d6)))
@@ -645,9 +648,9 @@ backends using a temporary :SYSFS directory remain hermetic on Lilac hosts."
                        (car (find-if (lambda (p) (member (or ppd acpi) (cdr p) :test #'equal))
                                      *profiles*))))
            (profile (or hostd-profile fallback))
-           (sysfs-supplies (remove nil (mapcar #'read-supply (class-devices b "class/power_supply/*/"))))
-           (supplies (or sysfs-supplies
-                         (when hostd-status (%supplies-from-hostd hostd-status)))))
+           (supplies (if hostd-status
+                         (%supplies-from-hostd hostd-status)
+                         (remove nil (mapcar #'read-supply (class-devices b "class/power_supply/*/"))))))
       (setf (profile-driver b)
             (cond (hostd-profile :hostd)
                   (ppd :ppd)

@@ -357,16 +357,23 @@
                   (= 7 (sm:fault-id (first faults-before)))
                   (= 2 (length gens-before))
                   (plusp (length logs))))
+           (let ((*session-power-backend-fn* nil) (seen nil))
+             (check "lilac-init sleep fails closed without a bridge"
+               (and (not (sm:svc-system-power b :suspend)) (not (sm:svc-system-power b :hibernate))))
+             (setf *session-power-backend-fn* (lambda (action) (push action seen) t))
+             (check "Service Manager sends both sleep actions only to the session bridge"
+               (and (sm:svc-system-power b :suspend) (sm:svc-system-power b :hibernate)
+                    (equal seen '(:hibernate :suspend)) (null (funcall (getf srv :power-log))))))
            ;; Start/Stop/Restart + Invoke-Restart + Rollback/Confirm + System-Power
            (let ((ok-start (sm:svc-start b "syncthing"))
                  (ok-rst (sm:svc-invoke-restart b 7 :retry-service))
                  (ok-rb (sm:svc-rollback-generation b :lisp-de))
                  (ok-cf (sm:svc-confirm-generation b :lisp-de))
-                 (ok-pw (sm:svc-system-power b :suspend)))
+                 (ok-pw (sm:svc-system-power b :reboot)))
              (check "lilac-init-backend mutating v0 RPCs (:start-service, :invoke-restart, :rollback, :confirm, :system-power) succeed over AF_UNIX"
                (and ok-start ok-rst ok-rb ok-cf ok-pw
                     (null (sm:svc-list-faults b))
-                    (equal '(:suspend) (funcall (getf srv :power-log))))))
+                    (equal '(:reboot) (funcall (getf srv :power-log))))))
            ;; Reader hardening: #.(...) payload must be rejected cleanly without executing!
            (funcall (getf srv :poison-next))
            (multiple-value-bind (ok-poison _res err-poison) (sm:lilac-init-rpc b :ping nil)

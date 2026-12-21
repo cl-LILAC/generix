@@ -1314,3 +1314,16 @@ Pass the visible service or fault to Local only. Epoch owns review and OS approv
   "Open or focus the native Service & System Manager."
   (declare (ignore object))
   (open-service-manager))
+
+;; The shared generix/service-protocol backend ships with the core.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(service-manager-package-version service-manager-package-self-check)))
+
+(defun service-manager-package-version ()
+  "Return the Service Manager package version."
+  "0.1.0")
+
+(defun service-manager-package-self-check ()
+  "Check Service Manager invariants without contacting the system."
+  (assert (eq :suspend (validate-power-action :suspend)))
+  (list :ok t :app :service-manager :version (service-manager-package-version)))

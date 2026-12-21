@@ -2256,8 +2256,11 @@ ACTION is one of :LOCK, :SUSPEND, :HIBERNATE, :REBOOT, :POWEROFF, :LOGOUT.")
         "/run/cl-init/control.sock")))
 
 (defun %lilac-init-system-power (action &optional (path (%lilac-init-socket-path)))
-  "Attempt to dispatch ACTION (:SUSPEND/:HIBERNATE/:REBOOT/:POWEROFF) via lilac-init's Unix socket.
+  "Attempt to dispatch ACTION (:REBOOT/:POWEROFF) via lilac-init's Unix socket.
 Returns (VALUES T MESSAGE) if lilac-init accepted the request, or (VALUES NIL REASON) if unavailable."
+  ;; Older PID 1 versions may interpret :suspend as power-off.
+  (when (member action '(:suspend :hibernate))
+    (return-from %lilac-init-system-power (values nil "Sleep requires a sleep backend")))
   (handler-case
       (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
         (unwind-protect
@@ -2289,11 +2292,17 @@ Returns (VALUES T MESSAGE) if lilac-init accepted the request, or (VALUES NIL RE
 (defun trigger-session-power (action)
   "Execute an allowlisted session/system power ACTION (:LOCK, :SUSPEND, :HIBERNATE, :REBOOT, :POWEROFF, :LOGOUT).
 When *SESSION-POWER-BACKEND-FN* is bound, delegates directly to it. Otherwise :LOCK engages LOCK-SESSION,
-:LOGOUT quits Generix cleanly, and power states try the lilac-init control socket before falling back to loginctl."
+:LOGOUT quits Generix cleanly. A LILAC session requires its sleep bridge.
+Other desktops use loginctl for sleep. Only shutdown actions go to PID 1."
   (unless (member action '(:lock :suspend :hibernate :reboot :poweroff :logout) :test #'eq)
     (error "Unsupported session power action: ~S" action))
   (when *session-power-backend-fn*
     (return-from trigger-session-power (funcall *session-power-backend-fn* action)))
+  (when (and (member action '(:suspend :hibernate))
+             (or (uiop:getenvp "LILAC_INIT_SOCKET")
+                 (ignore-errors (probe-file (%lilac-init-socket-path)))
+                 (generix.hostd:hostd-available-p)))
+    (return-from trigger-session-power (values nil "LILAC sleep bridge unavailable")))
   (case action
     (:lock
      (invoke-command 'lock-session nil)

@@ -126,12 +126,17 @@
                (unwind-protect
                     (progn
                       (setf (uiop:getenv "LILAC_INIT_SOCKET") sock-path)
-                      (multiple-value-bind (ok msg) (trigger-session-power :suspend)
+                      (run-check "Sleep without the bridge never contacts lilac-init"
+                        (and (not (trigger-session-power :suspend))
+                             (not (trigger-session-power :hibernate))
+                             (not (generix.session::%lilac-init-system-power :suspend))
+                             (not (generix.session::%lilac-init-system-power :hibernate))))
+                      (multiple-value-bind (ok msg) (trigger-session-power :reboot)
                         (sb-thread:join-thread srv-thread)
                         (run-check "trigger-session-power dispatches :system-power over lilac-init socket"
                           (and ok
                                (search "lilac-init" msg)
-                               (string= received "(:id 1 :op :system-power :args (:action :suspend))")))))
+                               (string= received "(:id 1 :op :system-power :args (:action :reboot))")))))
                  (if old-env
                      (setf (uiop:getenv "LILAC_INIT_SOCKET") old-env)
                      (sb-posix:unsetenv "LILAC_INIT_SOCKET"))))))
