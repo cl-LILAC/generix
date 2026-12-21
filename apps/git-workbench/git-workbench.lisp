@@ -100,7 +100,7 @@ Defers constructing UI-GIT-WORKBENCH until :GIT is entered or laid out."))
   (when host
     (or (%git-host-view host)
         (let* ((app (%git-host-wb-app host))
-               (initial (first (discover-known-repos app nil)))
+               (initial (resolve-active-context-repo app))
                (v (make-git-workbench-view :repo-path initial
                                            :wb-app app
                                            :on-detach (lambda () (%git-host-detach host))
@@ -133,13 +133,18 @@ Defers constructing UI-GIT-WORKBENCH until :GIT is entered or laid out."))
   (let* ((host (gethash app *wb-git-hosts*))
          (view (and host (%ensure-git-host-mounted host :auto-refresh-p nil))))
     (when view
-      (let* ((ws (ignore-errors (wb:workbench-workspace-root)))
-             (ws-root (and ws (git-repo-root-for-path ws))))
+      (let* ((cur (git-view-repo-root view))
+             (active (unless (git-view-pinned-p view)
+                       (resolve-active-context-repo app))))
         (cond
-          ((and ws-root (null (git-view-repo-root view)))
-           (git-view-set-repo view ws-root))
+          ((and (not (git-view-pinned-p view))
+                active
+                (not (and cur (string= cur active))))
+           (git-view-set-repo view active))
           ((git-view-repo-root view)
-           (git-view-refresh view))))
+           (git-view-refresh view))
+          (t
+           (%gv-apply-empty-state view))))
       (let ((r (ui-root-of view)))
         (when r (ui-focus r view)))))
   nil)

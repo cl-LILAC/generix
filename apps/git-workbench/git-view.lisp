@@ -38,6 +38,29 @@
         (return-from ui-handle-pointer t))))
   (call-next-method))
 
+(defvar *git-table-key-nav-p* nil
+  "Bound to T while keyboard navigation moves selection in repo switcher / browser tables.")
+
+(defclass git-switcher-table (git-presentation-table)
+  ()
+  (:documentation "Repo switcher table that distinguishes mouse click / Enter activation from keyboard selection movement."))
+
+(defmethod ui-handle-key :around ((tbl git-switcher-table) kc ks mods state)
+  (let ((*git-table-key-nav-p* t))
+    (call-next-method)))
+
+(defclass git-browse-table (ui-table)
+  ((on-parent :initarg :on-parent :initform nil :accessor %browse-table-on-parent))
+  (:documentation "Directory browser table supporting arrow/j/k selection, Enter/click descend, and Backspace parent navigation."))
+
+(defmethod ui-handle-key :around ((tbl git-browse-table) kc ks mods state)
+  (when (and (= state 1) (= ks #xff08) (zerop (logand mods #x4c))
+             (%browse-table-on-parent tbl))
+    (funcall (%browse-table-on-parent tbl))
+    (return-from ui-handle-key t))
+  (let ((*git-table-key-nav-p* t))
+    (call-next-method)))
+
 (defclass git-diff-presentation-view (ui-diff-view)
   ()
   (:documentation "UI-DIFF-VIEW subclass whose middle-click splices the hovered git-hunk or git-file-diff into the REPL."))
@@ -57,6 +80,18 @@
 
 (defparameter +panel-order+ '(:worktrees :files :branches :log :stashes)
   "Ordered Navigator panel keywords matching hotkeys 1..5.")
+
+(defparameter +git-empty-state-message+
+  "No Git repository selected. Press R or click REPO to open or browse a repo."
+  "Status and empty-view prompt shown when no Git repository is active.")
+
+(defun %parent-dir-string (dir)
+  (let* ((norm (%normalize-dir-string dir))
+         (slash (and norm (position #\/ norm :from-end t))))
+    (cond
+      ((or (null norm) (string= norm "/")) "/")
+      ((or (null slash) (zerop slash)) "/")
+      (t (subseq norm 0 slash)))))
 
 (defun %basename (path)
   (let* ((s (string-right-trim "/" (or path "")))
@@ -152,6 +187,8 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
 (defclass ui-git-workbench (ui-vstack)
   ((repo-root :initarg :repo-root :initform nil :reader git-view-repo-root
               :documentation "Canonical path of the active Git worktree/repository root.")
+   (pinned-p :initarg :pinned-p :initform nil :accessor git-view-pinned-p
+             :documentation "True when the user explicitly pinned a repository; NIL auto-follows active context.")
    (wb-app :initarg :wb-app :initform nil :accessor %gv-wb-app)
    (on-detach :initarg :on-detach :initform nil :accessor %gv-on-detach)
    (active-panel :initform :files :reader git-view-active-panel
@@ -189,8 +226,11 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
                          :documentation "True when the inline multi-line Evil commit editor pane is open.")
    (commit-amend-p :initform nil :accessor %gv-commit-amend-p)
    (reword-sha :initform nil :accessor %gv-reword-sha)
+   ;; Inline folder browser state
+   (browse-dir :initform nil :accessor %gv-browse-dir)
    ;; Widget references
    (repo-btn :accessor %gv-repo-btn)
+   (pin-btn :accessor %gv-pin-btn)
    (branch-badge :accessor %gv-branch-badge)
    (ab-badge :accessor %gv-ab-badge)
    (op-badge :accessor %gv-op-badge)
@@ -199,6 +239,14 @@ previews cleanly with syntax highlighting inside UI-DIFF-VIEW."
    (confirm-banner :accessor %gv-confirm-banner)
    (repo-switcher-box :accessor %gv-repo-switcher-box)
    (repo-switcher-tbl :accessor %gv-repo-switcher-tbl)
+   (switcher-unpin-btn :accessor %gv-switcher-unpin-btn)
+   (repo-path-input :accessor %gv-repo-path-input)
+   (repo-feedback-lbl :accessor %gv-repo-feedback-lbl)
+   (browse-toggle-btn :accessor %gv-browse-toggle-btn)
+   (browse-box :accessor %gv-browse-box)
+   (browse-path-lbl :accessor %gv-browse-path-lbl)
+   (browse-select-btn :accessor %gv-browse-select-btn)
+   (browse-tbl :accessor %gv-browse-tbl)
    (auth-strip :accessor %gv-auth-strip)
    (auth-label :accessor %gv-auth-label)
    (nav-seg :accessor %gv-nav-seg)
@@ -250,6 +298,34 @@ and the user has not explicitly unlocked mutations."
         (led-state (%gv-status-led view)) led)
   (ui-invalidate (%gv-status-label view))
   (ui-invalidate (%gv-status-led view)))
+
+(defun %gv-update-pin-chrome (view)
+  (let ((pinned (not (null (git-view-pinned-p view)))))
+    (setf (ui-label-text (%gv-pin-btn view)) (if pinned "PINNED" "AUTO")
+          (ui-button-latched-p (%gv-pin-btn view)) pinned
+          (ui-visible-p (%gv-switcher-unpin-btn view)) pinned)
+    (ui-invalidate (%gv-pin-btn view))
+    (ui-invalidate (%gv-switcher-unpin-btn view))))
+
+(defun %gv-apply-empty-state (view)
+  "Render a clear empty state in VIEW when no Git repository is active."
+  (setf (ui-label-text (%gv-repo-btn view)) "REPO: (none)"
+        (ui-badge-caption (%gv-branch-badge view)) "-"
+        (ui-badge-caption (%gv-ab-badge view)) "0/0"
+        (ui-visible-p (%gv-op-badge view)) nil
+        (ui-visible-p (%gv-agent-badge view)) nil
+        (ui-visible-p (%gv-unlock-btn view)) nil
+        (ui-label-text (%gv-stage-title view)) "No Git Repository"
+        (ui-visible-p (%gv-stage-toggle-btn view)) nil
+        (ui-visible-p (%gv-conflict-bar view)) nil
+        (ui-visible-p (%gv-overlap-btn view)) nil
+        (diff-view-empty-text (git-view-diff-widget view)) +git-empty-state-message+
+        (diff-view-files (git-view-diff-widget view)) nil
+        (slot-value view 'rail-badge) nil)
+  (%gv-update-pin-chrome view)
+  (%gv-set-status view +git-empty-state-message+ :warn)
+  (ui-invalidate view :layout t)
+  view)
 
 (defun %gv-update-agent-chrome (view)
   (let ((owner (git-view-agent-owner view))
@@ -588,7 +664,7 @@ stashes, and passive agent ownership in one bounded pass."
 Runs asynchronously on a worker thread unless SYNC-P is true."
   (let ((root (git-view-repo-root view)))
     (unless root
-      (%gv-set-status view "No Git repository selected. Press R to choose one." :warn)
+      (%gv-apply-empty-state view)
       (return-from git-view-refresh nil))
     (let ((seq (incf (%gv-refresh-seq view)))
           (remotes (%gv-include-remotes-p view)))
@@ -604,10 +680,11 @@ Runs asynchronously on a worker thread unless SYNC-P is true."
              :name "git-wb refresh")))))
   view)
 
-(defun git-view-set-repo (view repo-path &key sync-p)
+(defun git-view-set-repo (view repo-path &key sync-p (pin-p nil pin-supplied-p))
   "Switch VIEW to REPO-PATH (resolving its Git root), clear read-only override,
-record it in the persisted MRU list, and refresh."
-  (multiple-value-bind (root) (git-repo-root-for-path repo-path)
+record it in the persisted MRU list, and refresh. When PIN-P is supplied, updates
+VIEW's pinned auto-follow state accordingly."
+  (multiple-value-bind (root) (git-repo-root-for-path (or (expand-user-path repo-path) repo-path))
     (unless root
       (%gv-set-status view (format nil "Not a Git repository: ~A" repo-path) :err)
       (return-from git-view-set-repo nil))
@@ -617,10 +694,38 @@ record it in the persisted MRU list, and refresh."
           (%gv-selected-commit view) nil
           (%gv-selected-stash view) nil
           (ui-visible-p (%gv-repo-switcher-box view)) nil
+          (ui-visible-p (%gv-browse-box view)) nil
+          (ui-button-latched-p (%gv-browse-toggle-btn view)) nil
+          (ui-visible-p (%gv-repo-feedback-lbl view)) nil
           (ui-visible-p (%gv-auth-strip view)) nil)
+    (when pin-supplied-p
+      (setf (git-view-pinned-p view) (not (null pin-p))))
+    (%gv-update-pin-chrome view)
     (record-recent-repo root)
     (git-view-refresh view :sync-p sync-p)
     root))
+
+(defun git-view-unpin (view &key sync-p)
+  "Unpin VIEW back to auto-follow mode and immediately resolve the active context's Git repo."
+  (setf (git-view-pinned-p view) nil)
+  (%gv-update-pin-chrome view)
+  (when (git-view-repo-switcher-open-p view)
+    (git-view-close-repo-switcher view))
+  (multiple-value-bind (active src) (resolve-active-context-repo (%gv-wb-app view))
+    (declare (ignore src))
+    (let ((cur (git-view-repo-root view)))
+      (cond
+        ((and active (not (and cur (string= cur active))))
+         (git-view-set-repo view active :pin-p nil :sync-p sync-p))
+        (active
+         (%gv-set-status view (format nil "Auto-follow enabled (~A)." (%basename active)) :ok)
+         active)
+        ((null cur)
+         (%gv-apply-empty-state view)
+         nil)
+        (t
+         (%gv-set-status view "Auto-follow enabled." :ok)
+         cur)))))
 
 (defun git-view-select-panel (view panel)
   "Switch VIEW's left navigator to PANEL (:WORKTREES :FILES :BRANCHES :LOG :STASHES)."
@@ -1074,21 +1179,150 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
               (list :key "s" :label "Switch selected"
                     :fn (lambda (fl) (declare (ignore fl))
                           (let ((wt (ui-value (%gv-wt-table view))))
-                            (when wt (git-view-set-repo view (git-wt-path wt))))))
+                            (when wt (git-view-set-repo view (git-wt-path wt) :pin-p t)))))
               (list :key "o" :label "Diff overlapping file"
                     :fn (lambda (fl) (declare (ignore fl)) (%gv-diff-selected-overlap view))))
         :on-close focus-back)))))
 
-(defun %gv-toggle-repo-switcher (view)
-  (let* ((box (%gv-repo-switcher-box view))
-         (show (not (ui-visible-p box))))
-    (when show
-      (let ((repos (discover-known-repos (%gv-wb-app view) (git-view-repo-root view))))
-        (setf (ui-rows (%gv-repo-switcher-tbl view))
-              (loop for r in repos
-                    collect (list r (%basename r) r)))))
-    (setf (ui-visible-p box) show)
+(defun %gv-set-switcher-feedback (view text &optional (role :err))
+  (let ((lbl (%gv-repo-feedback-lbl view)))
+    (setf (ui-label-text lbl) (or text "")
+          (label-color-role lbl) role
+          (ui-visible-p lbl) (and (stringp text) (plusp (length text))))
+    (%gv-set-status view (or text "") (if (eq role :err) :err :warn))
     (ui-invalidate view :layout t)))
+
+(defun %gv-clear-switcher-feedback (view)
+  (let ((lbl (%gv-repo-feedback-lbl view)))
+    (setf (ui-label-text lbl) ""
+          (ui-visible-p lbl) nil)))
+
+(defun git-view-repo-switcher-open-p (view)
+  "Return T when VIEW's inline Repo Switcher panel is currently visible."
+  (not (null (ui-visible-p (%gv-repo-switcher-box view)))))
+
+(defun git-view-open-repo-switcher (view)
+  "Open VIEW's inline Repo Switcher panel, rescan known repositories, and focus the path input."
+  (invalidate-repos-scan-cache)
+  (let* ((cur (git-view-repo-root view))
+         (entries (discover-known-repo-entries (%gv-wb-app view) cur))
+         (inp (%gv-repo-path-input view))
+         (seed (or cur "")))
+    (setf (ui-rows (%gv-repo-switcher-tbl view))
+          (loop for (r . tag) in entries
+                for label = (if (and cur (string= r cur))
+                                (format nil "* ~A" (%basename r))
+                                (%basename r))
+                collect (list r tag label r)))
+    (%gv-clear-switcher-feedback view)
+    (%gv-update-pin-chrome view)
+    (setf (ui-value inp) seed
+          (ui-visible-p (%gv-repo-switcher-box view)) t)
+    (let ((r (ui-root-of view)))
+      (when r
+        (ui-text-set-caret inp 0 nil)
+        (ui-text-set-caret inp (length seed) t)
+        (ui-focus r inp)))
+    (ui-invalidate view :layout t)
+    t))
+
+(defun git-view-close-repo-switcher (view)
+  "Close VIEW's inline Repo Switcher (and folder browser) and return focus to VIEW."
+  (setf (ui-visible-p (%gv-repo-switcher-box view)) nil
+        (ui-visible-p (%gv-browse-box view)) nil
+        (ui-button-latched-p (%gv-browse-toggle-btn view)) nil)
+  (%gv-clear-switcher-feedback view)
+  (let ((r (ui-root-of view)))
+    (when r (ui-focus r view)))
+  (ui-invalidate view :layout t)
+  view)
+
+(defun %gv-toggle-repo-switcher (view)
+  (if (git-view-repo-switcher-open-p view)
+      (git-view-close-repo-switcher view)
+      (git-view-open-repo-switcher view)))
+
+(defun git-view-open-path (view raw-path &key sync-p)
+  "Expand RAW-PATH (supporting leading ~/), validate it exists and lies inside a Git
+repository, and pin/switch VIEW to it. On failure, displays clear inline feedback
+inside the Repo Switcher and returns NIL."
+  (let ((expanded (expand-user-path raw-path)))
+    (unless expanded
+      (%gv-set-switcher-feedback view "Enter a directory path (e.g. ~/Repos/my-repo) or use BROWSE." :warn)
+      (return-from git-view-open-path nil))
+    (unless (%existing-path-p expanded)
+      (%gv-set-switcher-feedback view (format nil "Path does not exist: ~A" expanded) :err)
+      (return-from git-view-open-path nil))
+    (multiple-value-bind (root) (git-repo-root-for-path expanded)
+      (unless root
+        (%gv-set-switcher-feedback view (format nil "Not inside a Git repository: ~A" expanded) :err)
+        (return-from git-view-open-path nil))
+      (let ((switched (git-view-set-repo view root :pin-p t :sync-p sync-p)))
+        (when switched
+          (let ((r (ui-root-of view)))
+            (when r (ui-focus r view))))
+        switched))))
+
+(defun %gv-default-browse-dir (view)
+  (let ((typed (expand-user-path (ui-value (%gv-repo-path-input view)))))
+    (or (and typed (%existing-dir-p typed) typed)
+        (and (%gv-browse-dir view) (%existing-dir-p (%gv-browse-dir view)) (%gv-browse-dir view))
+        (and (git-view-repo-root view) (%existing-dir-p (git-view-repo-root view)) (git-view-repo-root view))
+        (find-if #'%existing-dir-p (%effective-scan-roots))
+        (%normalize-dir-string (user-homedir-pathname))
+        "/")))
+
+(defun git-view-browse-dir (view &optional dir-path)
+  "Open or navigate VIEW's inline BROWSE folder navigator to DIR-PATH.
+Lists immediate non-hidden subdirectories with a [git] badge on folders containing .git.
+Returns (VALUES NORMALIZED-DIR ROWS) or NIL if DIR-PATH is not an existing directory."
+  (let ((target (if dir-path (expand-user-path dir-path) (%gv-default-browse-dir view))))
+    (unless (and target (%existing-dir-p target))
+      (%gv-set-switcher-feedback view (format nil "Directory does not exist: ~A" (or dir-path "")) :err)
+      (return-from git-view-browse-dir nil))
+    (let* ((children (%list-child-dirs target :follow-symlinks-p t))
+           (rows (append (unless (string= target "/")
+                           (list (list (list :parent (%parent-dir-string target)) "UP" "..")))
+                         (loop for (name full git-p) in children
+                               collect (list (list :dir full git-p)
+                                             (if git-p "[git]" "dir")
+                                             (format nil "~A/" name)))))
+           (here-git-p (or (%dir-has-git-p target)
+                           (not (null (git-repo-root-for-path target))))))
+      (%gv-clear-switcher-feedback view)
+      (setf (%gv-browse-dir view) target
+            (ui-label-text (%gv-browse-path-lbl view)) (if here-git-p
+                                                           (format nil "~A  [git]" target)
+                                                           target)
+            (ui-rows (%gv-browse-tbl view)) rows
+            (ui-value (%gv-repo-path-input view)) target
+            (ui-visible-p (%gv-browse-box view)) t
+            (ui-button-latched-p (%gv-browse-toggle-btn view)) t)
+      (ui-invalidate view :layout t)
+      (values target rows))))
+
+(defun %gv-browse-parent (view)
+  (let ((cur (or (%gv-browse-dir view) (%gv-default-browse-dir view))))
+    (git-view-browse-dir view (%parent-dir-string cur))))
+
+(defun %gv-browse-select-here (view &key sync-p)
+  (let ((cur (or (%gv-browse-dir view) (%gv-default-browse-dir view))))
+    (git-view-open-path view cur :sync-p sync-p)))
+
+(defun %gv-browse-activate-entry (view entry)
+  (when (and (consp entry) (second entry))
+    (case (first entry)
+      (:parent (git-view-browse-dir view (second entry)))
+      (:dir (git-view-browse-dir view (second entry))))))
+
+(defun %gv-toggle-browse (view)
+  (let ((show (not (ui-visible-p (%gv-browse-box view)))))
+    (if show
+        (git-view-browse-dir view nil)
+        (progn
+          (setf (ui-visible-p (%gv-browse-box view)) nil
+                (ui-button-latched-p (%gv-browse-toggle-btn view)) nil)
+          (ui-invalidate view :layout t)))))
 
 (defun %gv-prompt-new-branch (view)
   (let ((root (git-view-repo-root view)))
@@ -1174,9 +1408,23 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
   "Construct a shared UI-GIT-WORKBENCH widget optionally bound to REPO-PATH and WB-APP."
   (let ((view (make-instance 'ui-git-workbench :wb-app wb-app :on-detach on-detach)))
     (let* (;; Header controls
-           (repo-btn (ui-btn "REPO: -" (lambda () (%gv-toggle-repo-switcher view))
-                             :id :git-repo-btn :hint "Switch Git repository (R)"))
-           (br-badge (make-instance 'ui-badge :id :git-branch-badge :caption "—"
+           (repo-btn (ui-btn "REPO: (none)" (lambda () (%gv-toggle-repo-switcher view))
+                             :id :git-repo-btn :hint "Switch or browse Git repository (R)"))
+           (pin-btn (ui-btn "AUTO"
+                            (lambda ()
+                              (if (git-view-pinned-p view)
+                                  (git-view-unpin view)
+                                  (if (git-view-repo-root view)
+                                      (progn
+                                        (setf (git-view-pinned-p view) t)
+                                        (%gv-update-pin-chrome view)
+                                        (%gv-set-status view
+                                                        (format nil "Pinned to ~A." (%basename (git-view-repo-root view)))
+                                                        :ok))
+                                      (git-view-open-repo-switcher view))))
+                            :id :git-pin-btn
+                            :hint "AUTO follows active Side2/glish/Editor repo; click to pin or unpin"))
+           (br-badge (make-instance 'ui-badge :id :git-branch-badge :caption "-"
                                     :surface :sunken-well :color-role :kw :hint "Active branch"))
            (ab-badge (make-instance 'ui-badge :id :git-ab-badge :caption "0/0"
                                     :surface :sunken-well :color-role :muted :hint "Ahead / Behind upstream"))
@@ -1198,7 +1446,7 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
                                :hint "Toggle read-only protection on agent-owned worktree"))
            (header-bar
              (ui-toolbar :id :git-header-bar :raised-p t :gap 4
-               repo-btn br-badge ab-badge op-badge ag-badge unlock-btn
+               repo-btn pin-btn br-badge ab-badge op-badge ag-badge unlock-btn
                (ui-lbl "" :weight 1)
                (ui-btn "Fetch" (lambda () (git-view-open-transient view :fetch))
                        :id :git-btn-fetch :hint "Open Fetch & Pull transient (F)")
@@ -1225,18 +1473,79 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
            ;; Inline Confirm Banner
            (confirm (make-instance 'ui-confirm-banner :id :git-confirm-banner))
 
-           ;; Collapsible Inline Repo Switcher
-           (repo-tbl (make-instance 'git-presentation-table :id :git-repo-switcher-tbl
-                                    :headers '("Repo" "Path") :column-weights '(2 5) :fit-viewport-p t
+           ;; Collapsible Inline Repo Switcher + Direct Path Input + Inline Folder Browser
+           (switcher-unpin-btn (ui-btn "AUTO / UNPIN"
+                                       (lambda () (git-view-unpin view))
+                                       :id :git-switcher-unpin-btn :visible-p nil
+                                       :hint "Unpin and auto-follow the active context repository"))
+           (browse-toggle-btn (ui-btn "BROWSE"
+                                      (lambda () (%gv-toggle-browse view))
+                                      :id :git-switcher-browse-btn
+                                      :hint "Browse directories to locate a Git repository"))
+           (repo-path-input (make-instance 'ui-text-input :id :git-repo-path-input :weight 1
+                                           :action (lambda (n)
+                                                     (git-view-open-path view (ui-value n)))))
+           (repo-feedback-lbl (ui-lbl "" :id :git-repo-feedback-lbl :font :mono-small
+                                      :color-role :err :visible-p nil))
+           (repo-tbl (make-instance 'git-switcher-table :id :git-repo-switcher-tbl
+                                    :headers '("Source" "Repo" "Path")
+                                    :column-weights '(2 3 6) :fit-viewport-p t
                                     :action (lambda (n)
                                               (let ((p (ui-value n)))
-                                                (when (stringp p) (git-view-set-repo view p))))))
+                                                (when (stringp p)
+                                                  (if *git-table-key-nav-p*
+                                                      (setf (ui-value (%gv-repo-path-input view)) p)
+                                                      (progn
+                                                        (git-view-set-repo view p :pin-p t)
+                                                        (let ((r (ui-root-of view)))
+                                                          (when r (ui-focus r view))))))))
+                                    :on-row-activate (lambda (tbl obj col)
+                                                       (declare (ignore tbl col))
+                                                       (when (stringp obj)
+                                                         (git-view-set-repo view obj :pin-p t)
+                                                         (let ((r (ui-root-of view)))
+                                                           (when r (ui-focus r view)))))))
+           (browse-path-lbl (ui-lbl "" :id :git-browse-path-lbl :font :mono-small
+                                    :color-role :kw :weight 1))
+           (browse-select-btn (ui-btn "SELECT HERE"
+                                      (lambda () (%gv-browse-select-here view))
+                                      :id :git-browse-select-btn :primary t
+                                      :hint "Open the currently browsed directory as a Git repository"))
+           (browse-tbl (make-instance 'git-browse-table :id :git-browse-tbl
+                                      :headers '("Type" "Folder")
+                                      :column-weights '(1 6) :fit-viewport-p t
+                                      :on-parent (lambda () (%gv-browse-parent view))
+                                      :action (lambda (n)
+                                                (let ((entry (ui-value n)))
+                                                  (when (and (consp entry) (stringp (second entry)))
+                                                    (if *git-table-key-nav-p*
+                                                        (setf (ui-value (%gv-repo-path-input view)) (second entry))
+                                                        (%gv-browse-activate-entry view entry)))))
+                                      :on-row-activate (lambda (tbl entry col)
+                                                         (declare (ignore tbl col))
+                                                         (%gv-browse-activate-entry view entry))))
+           (browse-box (ui-col :id :git-repo-browse-box :padding 2 :gap 4 :visible-p nil
+                         (ui-toolbar :raised-p t :gap 4
+                           (ui-btn ".." (lambda () (%gv-browse-parent view))
+                                   :id :git-browse-up-btn :hint "Go to parent directory (Backspace)")
+                           browse-path-lbl
+                           browse-select-btn)
+                         (ui-scroll browse-tbl :min-h 110 :weight 0)))
            (repo-box (ui-col :id :git-repo-switcher-box :padding 4 :gap 4 :visible-p nil
                        (ui-row :padding 0 :gap 6
                          (ui-lbl "Switch Repository" :font :ui-bold :weight 1)
-                         (ui-btn "Close" (lambda () (setf (ui-visible-p (%gv-repo-switcher-box view)) nil)
-                                           (ui-invalidate view :layout t))))
-                       (ui-scroll repo-tbl :min-h 96 :weight 0)))
+                         switcher-unpin-btn
+                         browse-toggle-btn
+                         (ui-btn "Close" (lambda () (git-view-close-repo-switcher view))))
+                       (ui-row :padding 0 :gap 6
+                         (ui-lbl "Path:" :font :mono-small :color-role :muted)
+                         repo-path-input
+                         (ui-btn "OPEN" (lambda () (git-view-open-path view (ui-value repo-path-input)))
+                                 :id :git-repo-open-btn :primary t
+                                 :hint "Open the typed/pasted directory path (Enter)"))
+                       repo-feedback-lbl
+                       (ui-scroll repo-tbl :min-h 96 :weight 0)
+                       browse-box))
 
            ;; Auth Error Fallback Strip
            (auth-lbl (ui-lbl "" :id :git-auth-label :font :mono-small :color-role :err :weight 1))
@@ -1269,12 +1578,12 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
                                   :action (lambda (n)
                                             (let ((wt (ui-value n)))
                                               (when (typep wt 'git-worktree)
-                                                (git-view-set-repo view (git-wt-path wt)))))))
+                                                (git-view-set-repo view (git-wt-path wt) :pin-p t))))))
            (wt-page (ui-col :id :git-page-wt :gap 4 :padding 2 :weight 1
                       (ui-toolbar :raised-p t :gap 4
                         (ui-btn "Switch" (lambda ()
                                            (let ((wt (ui-value wt-tbl)))
-                                             (when wt (git-view-set-repo view (git-wt-path wt)))))
+                                             (when wt (git-view-set-repo view (git-wt-path wt) :pin-p t))))
                                 :primary t :hint "Switch Git Workbench to selected worktree")
                         (ui-btn "+ Worktree" (lambda () (%gv-prompt-new-worktree view))
                                 :hint "Create linked worktree (feat/<slug>)")
@@ -1531,6 +1840,7 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
            (status-bar (ui-status-bar :id :git-status-bar :gap 6 st-led st-lbl st-hint)))
 
       (setf (%gv-repo-btn view) repo-btn
+            (%gv-pin-btn view) pin-btn
             (%gv-branch-badge view) br-badge
             (%gv-ab-badge view) ab-badge
             (%gv-op-badge view) op-badge
@@ -1539,6 +1849,14 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
             (%gv-confirm-banner view) confirm
             (%gv-repo-switcher-box view) repo-box
             (%gv-repo-switcher-tbl view) repo-tbl
+            (%gv-switcher-unpin-btn view) switcher-unpin-btn
+            (%gv-repo-path-input view) repo-path-input
+            (%gv-repo-feedback-lbl view) repo-feedback-lbl
+            (%gv-browse-toggle-btn view) browse-toggle-btn
+            (%gv-browse-box view) browse-box
+            (%gv-browse-path-lbl view) browse-path-lbl
+            (%gv-browse-select-btn view) browse-select-btn
+            (%gv-browse-tbl view) browse-tbl
             (%gv-auth-strip view) auth-strip
             (%gv-auth-label view) auth-lbl
             (%gv-nav-seg view) nav-seg
@@ -1567,13 +1885,19 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
       (ui-rebuild-children view
                            (list header-bar confirm repo-box auth-strip main-split transient-bar status-bar))
 
-      ;; Initial repo discovery & load
-      (let ((initial (or repo-path (first (discover-known-repos wb-app nil)))))
-        (when initial
-          (if auto-refresh-p
-              (git-view-set-repo view initial :sync-p sync-p)
-              (multiple-value-bind (root) (git-repo-root-for-path initial)
-                (when root (setf (slot-value view 'repo-root) root)))))))
+      ;; Initial repo discovery & load (or explicit empty state)
+      (let ((initial (or repo-path (resolve-active-context-repo wb-app))))
+        (if initial
+            (if auto-refresh-p
+                (unless (git-view-set-repo view initial :sync-p sync-p)
+                  (%gv-apply-empty-state view))
+                (multiple-value-bind (root) (git-repo-root-for-path initial)
+                  (if root
+                      (progn
+                        (setf (slot-value view 'repo-root) root)
+                        (%gv-update-pin-chrome view))
+                      (%gv-apply-empty-state view))))
+            (%gv-apply-empty-state view))))
     view))
 
 ;;; ---------------------------------------------------------------------------
@@ -1606,9 +1930,8 @@ When REWORD-SHA is provided, submitting rewords that commit via interactive reba
         ((git-view-commit-editor-open-p view)
          (git-view-close-commit-editor view)
          (return-from %gv-handle-key-command t))
-        ((ui-visible-p (%gv-repo-switcher-box view))
-         (setf (ui-visible-p (%gv-repo-switcher-box view)) nil)
-         (ui-invalidate view :layout t)
+        ((git-view-repo-switcher-open-p view)
+         (git-view-close-repo-switcher view)
          (return-from %gv-handle-key-command t))))
     (when in-text (return-from %gv-handle-key-command nil))
     ;; When diff widget itself is focused, let diff-specific keys (v, s, u, x, n, p, Tab) pass to it first

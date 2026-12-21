@@ -15,10 +15,16 @@
                     (#:session #:generix.session)
                     (#:agent #:generix.agentic))
   (:export
-   ;; Multi-repo MRU & passive Agent-Bus queries
+   ;; Multi-repo MRU, context discovery & passive Agent-Bus queries
    #:*git-repos-store-path*
+   #:*git-repos-scan-roots*
+   #:expand-user-path
    #:load-recent-repos
    #:record-recent-repo
+   #:scan-repos-directories
+   #:invalidate-repos-scan-cache
+   #:resolve-active-context-repo
+   #:discover-known-repo-entries
    #:discover-known-repos
    #:worktree-active-agent
    #:worktree-train-status
@@ -64,6 +70,13 @@
    #:ui-git-workbench
    #:make-git-workbench-view
    #:git-view-repo-root
+   #:git-view-pinned-p
+   #:git-view-unpin
+   #:git-view-repo-switcher-open-p
+   #:git-view-open-repo-switcher
+   #:git-view-close-repo-switcher
+   #:git-view-open-path
+   #:git-view-browse-dir
    #:git-view-active-panel
    #:git-view-select-panel
    #:git-view-set-repo
@@ -86,14 +99,26 @@
 (in-package #:generix.git-workbench)
 
 ;;; ---------------------------------------------------------------------------
-;;; 1. Multi-Repo MRU Persistence
+;;; 1. Multi-Repo MRU Persistence, ~/Repos Bounded Scan & Context Discovery
 ;;; ---------------------------------------------------------------------------
 
 (defvar *git-repos-store-path* nil
   "Optional override pathname for persisted recent Git repository roots.
 When NIL, defaults to ~/.local/share/generix/git-repos.sexp.")
 
+(defvar *git-repos-scan-roots* nil
+  "Optional override list of directory pathnames/strings scanned for Git repos.
+When NIL, defaults to (list ~/Repos).")
+
 (defvar *git-repos-lock* (sb-thread:make-mutex :name "Generix git repos MRU"))
+(defvar *repos-scan-cache* nil)
+(defvar *repos-scan-cache-key* nil)
+
+;; Internal hooks allowing deterministic context-priority unit tests without live daemons.
+(defvar *context-side2-cwd-fn* nil)
+(defvar *context-glish-cwd-fn* nil)
+(defvar *context-editor-path-fn* nil)
+(defvar *context-workspace-root-fn* nil)
 
 (defun %repos-store-file ()
   (or *git-repos-store-path*
@@ -107,6 +132,122 @@ When NIL, defaults to ~/.local/share/generix/git-repos.sexp.")
       (when (and s (plusp (length s)))
         (let ((trimmed (string-right-trim "/" s)))
           (if (zerop (length trimmed)) "/" trimmed))))))
+
+(defun expand-user-path (path)
+  "Expand a leading ~ or ~/ in PATH against USER-HOMEDIR-PATHNAME and trim whitespace.
+Returns a normalized path string, or NIL when PATH is empty or not a string/pathname."
+  (let* ((raw (cond ((pathnamep path) (sb-ext:native-namestring path))
+                    ((stringp path) path)
+                    (t nil)))
+         (trimmed (and raw (string-trim '(#\Space #\Tab #\Newline #\Return) raw))))
+    (when (and trimmed (plusp (length trimmed)))
+      (let ((home (%normalize-dir-string (user-homedir-pathname))))
+        (cond
+          ((and home (string= trimmed "~")) home)
+          ((and home (uiop:string-prefix-p "~/" trimmed))
+           (%normalize-dir-string (concatenate 'string home (subseq trimmed 1))))
+          (t (%normalize-dir-string trimmed)))))))
+
+(defun %path-join (dir name)
+  (if (string= dir "/")
+      (concatenate 'string "/" name)
+      (concatenate 'string dir "/" name)))
+
+(defun %existing-path-p (path-str)
+  (and (stringp path-str) (plusp (length path-str))
+       (not (null (ignore-errors (sb-posix:stat path-str))))))
+
+(defun %existing-dir-p (path-str)
+  (and (stringp path-str) (plusp (length path-str))
+       (let ((st (ignore-errors (sb-posix:stat path-str))))
+         (and st (sb-posix:s-isdir (sb-posix:stat-mode st))))))
+
+(defun %dir-has-git-p (dir-str)
+  (and (stringp dir-str) (plusp (length dir-str))
+       (not (null (ignore-errors (sb-posix:lstat (%path-join dir-str ".git")))))))
+
+(defun %list-child-dirs (dir-str &key follow-symlinks-p)
+  "Return sorted list of (NAME FULL-PATH GIT-P) for non-hidden subdirectories of DIR-STR."
+  (let ((entries nil)
+        (dp (ignore-errors (sb-posix:opendir dir-str))))
+    (when (and dp (not (sb-alien:null-alien dp)))
+      (unwind-protect
+           (loop for dirent = (ignore-errors (sb-posix:readdir dp))
+                 until (or (null dirent) (sb-alien:null-alien dirent))
+                 do (let ((name (sb-posix:dirent-name dirent)))
+                      (when (and (stringp name)
+                                 (plusp (length name))
+                                 (char/= #\. (char name 0)))
+                        (let* ((full (%path-join dir-str name))
+                               (st (ignore-errors
+                                     (if follow-symlinks-p
+                                         (sb-posix:stat full)
+                                         (sb-posix:lstat full)))))
+                          (when (and st (sb-posix:s-isdir (sb-posix:stat-mode st)))
+                            (push (list name full (%dir-has-git-p full)) entries))))))
+        (ignore-errors (sb-posix:closedir dp))))
+    (sort entries #'string-lessp :key #'first)))
+
+(defun %effective-scan-roots ()
+  (let ((raw (or *git-repos-scan-roots*
+                 (list (merge-pathnames "Repos/" (user-homedir-pathname))))))
+    (remove nil (mapcar #'expand-user-path raw))))
+
+(defun invalidate-repos-scan-cache ()
+  "Invalidate the cached bounded ~/Repos scan so the next discovery rescans disk."
+  (sb-thread:with-mutex (*git-repos-lock*)
+    (setf *repos-scan-cache* nil
+          *repos-scan-cache-key* nil))
+  nil)
+
+(defun scan-repos-directories (&key force-refresh-p (max-depth 2) (max-results 64))
+  "Perform a bounded, cached scan of ~/Repos (or *GIT-REPOS-SCAN-ROOTS*) up to MAX-DEPTH.
+Skips .git and hidden directories (starting with '.'). Returns normalized repo root strings."
+  (let* ((roots (%effective-scan-roots))
+         (cache-key (list roots max-depth max-results)))
+    (sb-thread:with-mutex (*git-repos-lock*)
+      (when (and (not force-refresh-p)
+                 *repos-scan-cache-key*
+                 (equal *repos-scan-cache-key* cache-key))
+        (return-from scan-repos-directories (copy-list *repos-scan-cache*))))
+    (let ((found nil)
+          (seen (make-hash-table :test #'equal))
+          (visited-dirs 0)
+          (max-dirs 512))
+      (labels ((record (dir)
+                 (unless (or (gethash dir seen) (>= (length found) max-results))
+                   (setf (gethash dir seen) t)
+                   (push dir found)))
+               (walk (dir depth)
+                 (when (or (>= (length found) max-results)
+                           (>= visited-dirs max-dirs)
+                           (> depth max-depth))
+                   (return-from walk nil))
+                 (incf visited-dirs)
+                 (when (and (plusp depth) (%dir-has-git-p dir))
+                   (record dir)
+                   ;; Do not descend inside an already-discovered Git repository.
+                   (return-from walk nil))
+                 (when (< depth max-depth)
+                   (dolist (child (%list-child-dirs dir :follow-symlinks-p nil))
+                     (when (or (>= (length found) max-results)
+                               (>= visited-dirs max-dirs))
+                       (return))
+                     (destructuring-bind (name full git-p) child
+                       (declare (ignore name))
+                       (if git-p
+                           (record full)
+                           (walk full (1+ depth))))))))
+        (dolist (root roots)
+          (when (%existing-dir-p root)
+            (if (%dir-has-git-p root)
+                (record root)
+                (walk root 0)))))
+      (let ((result (nreverse found)))
+        (sb-thread:with-mutex (*git-repos-lock*)
+          (setf *repos-scan-cache* result
+                *repos-scan-cache-key* cache-key))
+        (copy-list result)))))
 
 (defun load-recent-repos ()
   "Load the persisted list of recent Git repository root paths safely without eval."
@@ -131,13 +272,17 @@ When NIL, defaults to ~/.local/share/generix/git-repos.sexp.")
 
 (defun %save-recent-repos (repos)
   (let* ((path (namestring (%repos-store-file)))
-         (clean (loop for r in repos repeat 24 collect r)))
+         (clean (loop for r in repos
+                      repeat 24
+                      collect (coerce r '(simple-array character (*))))))
     (ensure-directories-exist path)
     (multiple-value-bind (fd tmp)
         (sb-posix:mkstemp (concatenate 'string path ".XXXXXX"))
       (unwind-protect
            (with-open-stream (out (sb-sys:make-fd-stream fd :output t :auto-close t :external-format :utf-8))
-             (with-standard-io-syntax (write clean :stream out))
+             (with-standard-io-syntax
+               (let ((*print-readably* nil))
+                 (write clean :stream out)))
              (terpri out)
              (finish-output out)
              (sb-posix:fsync fd)
@@ -170,42 +315,152 @@ When NIL, defaults to ~/.local/share/generix/git-repos.sexp.")
     (when (and sym (boundp sym) (listp (symbol-value sym)))
       (remove nil (mapcar #'%normalize-dir-string (symbol-value sym))))))
 
-(defun discover-known-repos (&optional wb-app current-repo)
-  "Aggregate deduplicated Git repository roots from CURRENT-REPO, Workbench
-workspace root, active Editor buffer, Agent Bus watched repos, and persisted MRU."
-  (let ((candidates nil)
-        (seen (make-hash-table :test #'equal))
+(defun %safe-pkg-call (pkg-designator sym-name &rest args)
+  (let* ((pkg (find-package pkg-designator))
+         (sym (and pkg (find-symbol sym-name pkg))))
+    (when (and sym (fboundp sym))
+      (ignore-errors (apply sym args)))))
+
+(defun %safe-pkg-val (pkg-designator sym-name)
+  (let* ((pkg (find-package pkg-designator))
+         (sym (and pkg (find-symbol sym-name pkg))))
+    (when (and sym (boundp sym))
+      (symbol-value sym))))
+
+(defun %active-side2-cwd (wb-app)
+  "Safely query the active Side2 viewed terminal/pane CWD via GENERIX.SIDE2-UI / GENERIX.SIDE2."
+  (when *context-side2-cwd-fn*
+    (return-from %active-side2-cwd (funcall *context-side2-cwd-fn* wb-app)))
+  (let* ((mounted (%safe-pkg-val :generix.side2-ui "*MOUNTED-CONTROLS*"))
+         (app-root (and wb-app (ignore-errors (ui-app-root wb-app))))
+         (mc (or (when (listp mounted)
+                   (or (when app-root
+                         (dolist (v mounted)
+                           (when (eq (ignore-errors (ui-root-of v)) app-root)
+                             (return (%safe-pkg-call :generix.side2-ui "EMBEDDED-CONTROL" v)))))
+                       (when (first mounted)
+                         (%safe-pkg-call :generix.side2-ui "EMBEDDED-CONTROL" (first mounted)))))
+                 (let* ((sess (and (boundp 'session:*active-session*) session:*active-session*))
+                        (swin (and sess (%safe-pkg-call :generix.session "SESSION-SIDE2-WIN" sess))))
+                   (when (and swin (ignore-errors (win:native-window-live-p swin)))
+                     (ignore-errors (win:native-window-app swin)))))))
+    (let ((cwd (and mc
+                    (let ((ctx (%safe-pkg-call :generix.side2-ui "SIDE2-CURRENT-MARGINALIA-CONTEXT" mc)))
+                      (and (listp ctx) (getf ctx :cwd))))))
+      (when (and (stringp cwd) (plusp (length cwd)))
+        (return-from %active-side2-cwd cwd)))
+    ;; Fallback: inspect first live Side2 daemon's active space -> tab -> pane CWD.
+    (let* ((daemons (%safe-pkg-call :generix.side2 "SIDE2-DAEMONS"))
+           (d (and (listp daemons) (first daemons)))
+           (sp (and d (or (%safe-pkg-call :generix.side2 "SIDE2-DAEMON-ACTIVE-SPACE" d)
+                          (first (%safe-pkg-call :generix.side2 "SIDE2-DAEMON-SPACES" d)))))
+           (tab (and sp (or (%safe-pkg-call :generix.side2 "SIDE2-SPACE-ACTIVE-TAB" sp)
+                            (first (%safe-pkg-call :generix.side2 "SIDE2-SPACE-TABS" sp)))))
+           (pane (and tab (or (%safe-pkg-call :generix.side2 "SIDE2-TAB-ACTIVE-PANE" tab)
+                              (first (%safe-pkg-call :generix.side2 "SIDE2-TAB-PANES" tab)))))
+           (pcwd (and pane (%safe-pkg-call :generix.side2 "SIDE2-PANE-CWD" pane)))
+           (scwd (and sp (%safe-pkg-call :generix.side2 "SIDE2-SPACE-CWD" sp))))
+      (cond
+        ((and (stringp pcwd) (plusp (length pcwd))) pcwd)
+        ((and (stringp scwd) (plusp (length scwd))) scwd)
+        (t nil)))))
+
+(defun %active-glish-cwd (wb-app)
+  "Safely query the active glish terminal tab CWD from WB-APP."
+  (when *context-glish-cwd-fn*
+    (return-from %active-glish-cwd (funcall *context-glish-cwd-fn* wb-app)))
+  (when wb-app
+    (let* ((tv (%safe-pkg-call :generix.workbench "ACTIVE-TERMINAL-VIEW" wb-app :lisp-shell))
+           (cwd (and tv (%safe-pkg-call :generix.terminal "TERMINAL-CWD" tv))))
+      (when (and (stringp cwd) (plusp (length cwd)))
+        cwd))))
+
+(defun %active-editor-path (wb-app)
+  "Safely query the active Editor buffer pathname from WB-APP."
+  (when *context-editor-path-fn*
+    (return-from %active-editor-path (funcall *context-editor-path-fn* wb-app)))
+  (when wb-app
+    (let* ((view (%safe-pkg-call :generix.workbench "WORKBENCH-CODE" wb-app))
+           (buf (and view (or (ignore-errors (ed:editor-current-buffer view))
+                              (%safe-pkg-call :generix.workbench "CODE-BUFFER" view))))
+           (bp (and buf (ignore-errors (ed:buffer-pathname buf)))))
+      bp)))
+
+(defun %active-workspace-root ()
+  "Safely query the active Workbench workspace root."
+  (when *context-workspace-root-fn*
+    (return-from %active-workspace-root (funcall *context-workspace-root-fn*)))
+  (%safe-pkg-call :generix.workbench "WORKBENCH-WORKSPACE-ROOT"))
+
+(defun %resolve-git-root (path)
+  (let ((expanded (expand-user-path path)))
+    (when (and expanded (%existing-path-p expanded))
+      (multiple-value-bind (root) (git-repo-root-for-path expanded)
+        (when (and root (plusp (length root)))
+          (%normalize-dir-string root))))))
+
+(defun resolve-active-context-repo (&optional wb-app)
+  "Resolve the active context's Git repository root in strict priority order:
+  1. Active Side2 viewed terminal/pane CWD (:side2)
+  2. Active glish terminal tab CWD (:glish)
+  3. Active Editor buffer pathname (:editor)
+  4. Workbench workspace root (:workspace)
+  5. Most recent valid repo from ~/.local/share/generix/git-repos.sexp (:recent)
+  6. First valid repo from cached ~/Repos scan at depth <= 2 (:repos)
+Returns (VALUES REPO-ROOT SOURCE-KEYWORD) or (VALUES NIL NIL)."
+  (let ((s2 (%resolve-git-root (%active-side2-cwd wb-app))))
+    (when s2 (return-from resolve-active-context-repo (values s2 :side2))))
+  (let ((gl (%resolve-git-root (%active-glish-cwd wb-app))))
+    (when gl (return-from resolve-active-context-repo (values gl :glish))))
+  (let ((edp (%resolve-git-root (%active-editor-path wb-app))))
+    (when edp (return-from resolve-active-context-repo (values edp :editor))))
+  (let ((ws (%resolve-git-root (%active-workspace-root))))
+    (when ws (return-from resolve-active-context-repo (values ws :workspace))))
+  (dolist (r (load-recent-repos))
+    (let ((root (%resolve-git-root r)))
+      (when root (return-from resolve-active-context-repo (values root :recent)))))
+  (dolist (r (scan-repos-directories))
+    (let ((root (%resolve-git-root r)))
+      (when root (return-from resolve-active-context-repo (values root :repos)))))
+  (values nil nil))
+
+(defun discover-known-repo-entries (&optional wb-app current-repo)
+  "Aggregate deduplicated (REPO-ROOT . SOURCE-TAG) pairs from active Side2,
+glish, Editor, Workbench workspace root, Agent Bus, persisted MRU, and cached
+~/Repos scan (depth <= 2). SOURCE-TAG is a crisp ASCII tag such as \"[side2]\",
+\"[glish]\", \"[editor]\", \"[workspace]\", \"[recent]\", or \"[repos]\"."
+  (let ((seen (make-hash-table :test #'equal))
         (out nil))
-    (flet ((add-raw (p)
-             (let ((s (%normalize-dir-string p)))
-               (when (and s (plusp (length s)))
-                 (push s candidates)))))
-      (when current-repo (add-raw current-repo))
-      (when wb-app
-        (ignore-errors
-          (let* ((view (wb::workbench-code wb-app))
-                 (buf (and view (ed:editor-current-buffer view)))
-                 (bp (and buf (ed:buffer-pathname buf))))
-            (when bp
-              (multiple-value-bind (root) (git-repo-root-for-path bp)
-                (when root (add-raw root))))))
-        (ignore-errors
-          (let ((ws (wb:workbench-workspace-root)))
-            (when ws
-              (multiple-value-bind (root) (git-repo-root-for-path ws)
-                (when root (add-raw root)))))))
-      (dolist (r (%bus-watched-repos)) (add-raw r))
-      (dolist (r (load-recent-repos)) (add-raw r))
-      ;; Fallback to Generix checkout itself when nothing else is recorded
-      (let ((asd-dir (ignore-errors (asdf:system-source-directory :generix))))
-        (when asd-dir
-          (multiple-value-bind (root) (git-repo-root-for-path asd-dir)
-            (when root (add-raw root))))))
-    (dolist (r (nreverse candidates) (nreverse out))
-      (when (and (not (gethash r seen))
-                 (uiop:directory-exists-p (uiop:ensure-directory-pathname r)))
-        (setf (gethash r seen) t)
-        (push r out)))))
+    (flet ((add-entry (root tag)
+             (let ((norm (%normalize-dir-string root)))
+               (when (and norm (plusp (length norm))
+                          (not (gethash norm seen))
+                          (%existing-dir-p norm))
+                 (setf (gethash norm seen) t)
+                 (push (cons norm tag) out)))))
+      (let ((s2 (%resolve-git-root (%active-side2-cwd wb-app))))
+        (when s2 (add-entry s2 "[side2]")))
+      (let ((gl (%resolve-git-root (%active-glish-cwd wb-app))))
+        (when gl (add-entry gl "[glish]")))
+      (let ((edp (%resolve-git-root (%active-editor-path wb-app))))
+        (when edp (add-entry edp "[editor]")))
+      (let ((ws (%resolve-git-root (%active-workspace-root))))
+        (when ws (add-entry ws "[workspace]")))
+      (dolist (r (%bus-watched-repos))
+        (add-entry r "[bus]"))
+      (dolist (r (load-recent-repos))
+        (add-entry r "[recent]"))
+      (dolist (r (scan-repos-directories))
+        (add-entry r "[repos]"))
+      (when current-repo
+        (add-entry current-repo "[current]")))
+    (nreverse out)))
+
+(defun discover-known-repos (&optional wb-app current-repo)
+  "Aggregate deduplicated Git repository roots from active Side2, glish, Editor,
+Workbench workspace root, Agent Bus watched repos, persisted MRU, and cached
+~/Repos scan (depth <= 2)."
+  (mapcar #'car (discover-known-repo-entries wb-app current-repo)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Passive Agent-Bus Worktree Ownership & Merge Train Lookup

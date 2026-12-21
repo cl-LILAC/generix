@@ -259,7 +259,267 @@
           (ignore-errors (git-must repo-dir "worktree" "remove" "--force" (sb-ext:native-namestring wt-dir)))
           (destroy-rgba-canvas canvas)))))
 
-  ;;; 4. Exported docstring audit for generix.git-workbench
+  ;;; 4. Git Picker, Bounded ~/Repos Scan, Context Priority, Auto-Follow vs Pinned,
+  ;;;    Direct Path Open, Inline Browse Navigator & Empty-State UX
+  (with-temp-dir (dir "git-picker-test-")
+    (labels ((init-repo (path &optional (file "README.md"))
+               (ensure-directories-exist path)
+               (git-must path "init" "-b" "main")
+               (git-must path "config" "user.name" "Generix Hacker")
+               (git-must path "config" "user.email" "hacker@generix.local")
+               (git-must path "config" "commit.gpgsign" "false")
+               (write-text-file (merge-pathnames file path) "hello\n")
+               (git-must path "add" file)
+               (git-must path "commit" "-m" "init")
+               (string-right-trim "/" (sb-ext:native-namestring (truename path)))))
+      (let* ((scan-root (merge-pathnames "Repos/" dir))
+             (non-git-dir (merge-pathnames "plain-folder/" dir))
+             (r-d1 (init-repo (merge-pathnames "repo-d1/" scan-root)))
+             (r-d2 (init-repo (merge-pathnames "org/repo-d2/" scan-root)))
+             (r-d3 (init-repo (merge-pathnames "org/sub/repo-d3/" scan-root)))
+             (r-hid (init-repo (merge-pathnames ".hidden/repo-hid/" scan-root)))
+             (r-nested (init-repo (merge-pathnames "repo-d1/nested-repo/" scan-root)))
+             (r-wt-path (merge-pathnames "org/repo-wt/" scan-root))
+             (r-side2 (init-repo (merge-pathnames "ctx/side2-repo/" dir)))
+             (r-glish (init-repo (merge-pathnames "ctx/glish-repo/" dir)))
+             (r-editor (init-repo (merge-pathnames "ctx/editor-repo/" dir) "src/app.lisp"))
+             (r-ws (init-repo (merge-pathnames "ctx/ws-repo/" dir)))
+             (r-recent (init-repo (merge-pathnames "ctx/recent-repo/" dir)))
+             (r-wt nil)
+             (*git-repos-store-path* (merge-pathnames "git-repos.sexp" dir))
+             (*git-repos-scan-roots* (list scan-root))
+             (canvas (make-rgba-canvas 1280 800)))
+        (ensure-directories-exist non-git-dir)
+        (git-must (merge-pathnames "repo-d1/" scan-root)
+                  "worktree" "add" "-b" "feat/wt-scan" (sb-ext:native-namestring r-wt-path))
+        (setf r-wt (string-right-trim "/" (sb-ext:native-namestring (truename r-wt-path))))
+        (unwind-protect
+             (progn
+               ;; 4a. expand-user-path
+               (let ((home (string-right-trim "/" (sb-ext:native-namestring (user-homedir-pathname)))))
+                 (check "expand-user-path expands ~ and ~/ and trims whitespace"
+                        (and (string= home (expand-user-path " ~ "))
+                             (string= (concatenate 'string home "/Repos/foo")
+                                      (expand-user-path "  ~/Repos/foo/  "))
+                             (null (expand-user-path "   "))
+                             (null (expand-user-path nil)))))
+
+               ;; 4b. Bounded cached ~/Repos scan (depth <= 2, skips hidden & nested, invalidatable)
+               (invalidate-repos-scan-cache)
+               (let ((scanned (scan-repos-directories)))
+                 (check "Bounded ~/Repos scan finds depth 1, depth 2, and worktree repos; skips depth 3, hidden, and nested"
+                        (and (member r-d1 scanned :test #'string=)
+                             (member r-d2 scanned :test #'string=)
+                             (member r-wt scanned :test #'string=)
+                             (not (member r-d3 scanned :test #'string=))
+                             (not (member r-hid scanned :test #'string=))
+                             (not (member r-nested scanned :test #'string=)))))
+               (let ((r-late (init-repo (merge-pathnames "repo-late/" scan-root))))
+                 (let ((cached (scan-repos-directories)))
+                   (invalidate-repos-scan-cache)
+                   (let ((fresh (scan-repos-directories)))
+                     (check "scan-repos-directories caches results until invalidate-repos-scan-cache"
+                            (and (not (member r-late cached :test #'string=))
+                                 (member r-late fresh :test #'string=))))))
+
+               ;; 4c. Active context discovery priority (Side2 > glish > editor > workspace > recent > ~/Repos > NIL)
+               (record-recent-repo r-recent)
+               (let ((cur-side2 r-side2)
+                     (cur-glish r-glish)
+                     (cur-editor (sb-ext:native-namestring (merge-pathnames "ctx/editor-repo/src/app.lisp" dir)))
+                     (cur-ws r-ws)
+                     (non-git-str (string-right-trim "/" (sb-ext:native-namestring (truename non-git-dir)))))
+                 (let ((generix.git-workbench::*context-side2-cwd-fn* (lambda (wb) (declare (ignore wb)) cur-side2))
+                       (generix.git-workbench::*context-glish-cwd-fn* (lambda (wb) (declare (ignore wb)) cur-glish))
+                       (generix.git-workbench::*context-editor-path-fn* (lambda (wb) (declare (ignore wb)) cur-editor))
+                       (generix.git-workbench::*context-workspace-root-fn* (lambda () cur-ws)))
+                   (multiple-value-bind (p1 s1) (resolve-active-context-repo nil)
+                     (setf cur-side2 non-git-str)
+                     (multiple-value-bind (p2 s2) (resolve-active-context-repo nil)
+                       (setf cur-glish nil)
+                       (multiple-value-bind (p3 s3) (resolve-active-context-repo nil)
+                         (setf cur-editor nil)
+                         (multiple-value-bind (p4 s4) (resolve-active-context-repo nil)
+                           (setf cur-ws non-git-str)
+                           (multiple-value-bind (p5 s5) (resolve-active-context-repo nil)
+                             (let ((*git-repos-store-path* (merge-pathnames "empty-recent.sexp" dir)))
+                               (multiple-value-bind (p6 s6) (resolve-active-context-repo nil)
+                                 (let ((*git-repos-scan-roots* (list non-git-dir)))
+                                   (invalidate-repos-scan-cache)
+                                   (multiple-value-bind (p7 s7) (resolve-active-context-repo nil)
+                                     (check "Context discovery follows strict priority: side2 > glish > editor > workspace > recent > repos > nil"
+                                            (and (string= p1 r-side2) (eq s1 :side2)
+                                                 (string= p2 r-glish) (eq s2 :glish)
+                                                 (string= p3 r-editor) (eq s3 :editor)
+                                                 (string= p4 r-ws) (eq s4 :workspace)
+                                                 (string= p5 r-recent) (eq s5 :recent)
+                                                 (stringp p6) (eq s6 :repos)
+                                                 (null p7) (null s7))))))))))))
+                   ;; Tagged candidate discovery
+                   (setf cur-side2 r-side2
+                         cur-glish r-glish
+                         cur-editor (sb-ext:native-namestring (merge-pathnames "ctx/editor-repo/src/app.lisp" dir))
+                         cur-ws r-ws)
+                   (invalidate-repos-scan-cache)
+                   (let ((entries (discover-known-repo-entries nil nil)))
+                     (check "discover-known-repo-entries tags side2, glish, editor, workspace, recent, and repos candidates"
+                            (and (string= "[side2]" (cdr (assoc r-side2 entries :test #'string=)))
+                                 (string= "[glish]" (cdr (assoc r-glish entries :test #'string=)))
+                                 (string= "[editor]" (cdr (assoc r-editor entries :test #'string=)))
+                                 (string= "[workspace]" (cdr (assoc r-ws entries :test #'string=)))
+                                 (string= "[recent]" (cdr (assoc r-recent entries :test #'string=)))
+                                 (string= "[repos]" (cdr (assoc r-d1 entries :test #'string=))))))))
+
+               ;; 4d. Empty-state messaging, R/REPO focus, direct path open (valid + invalid),
+               ;;     inline BROWSE folder navigator, and 0 B render gate with switcher open
+               (let* ((non-git-str (string-right-trim "/" (sb-ext:native-namestring (truename non-git-dir))))
+                      (*git-repos-store-path* (merge-pathnames "picker-empty-recent.sexp" dir))
+                      (*git-repos-scan-roots* (list non-git-dir))
+                      (generix.git-workbench::*context-side2-cwd-fn* (lambda (wb) (declare (ignore wb)) nil))
+                      (generix.git-workbench::*context-glish-cwd-fn* (lambda (wb) (declare (ignore wb)) nil))
+                      (generix.git-workbench::*context-editor-path-fn* (lambda (wb) (declare (ignore wb)) nil))
+                      (generix.git-workbench::*context-workspace-root-fn* (lambda () non-git-str)))
+                 (invalidate-repos-scan-cache)
+                 (let* ((view (make-git-workbench-view :repo-path nil :sync-p t))
+                        (root (make-instance 'ui-root :children (list view))))
+                   (ensure-fonts-loaded)
+                   (ui-measure root 1280 800)
+                   (ui-layout root 0 0 1280 800)
+                   (ui-focus root view)
+
+                   (check "Empty state shows REPO: (none) and clear status + diff empty message"
+                          (and (null (git-view-repo-root view))
+                               (not (git-view-pinned-p view))
+                               (string= "REPO: (none)" (ui-label-text (generix.git-workbench::%gv-repo-btn view)))
+                               (string= "AUTO" (ui-label-text (generix.git-workbench::%gv-pin-btn view)))
+                               (string= "No Git repository selected. Press R or click REPO to open or browse a repo."
+                                        (ui-label-text (generix.git-workbench::%gv-status-label view)))
+                               (string= "No Git repository selected. Press R or click REPO to open or browse a repo."
+                                        (diff-view-empty-text (git-view-diff-widget view)))))
+
+                   ;; Press R -> opens switcher and focuses path input; Esc closes and refocuses view
+                   (ui-handle-key view 0 #x52 0 1)
+                   (let ((opened-and-focused
+                           (and (git-view-repo-switcher-open-p view)
+                                (eq (ui-focused-node root) (generix.git-workbench::%gv-repo-path-input view)))))
+                     (ui-handle-key view 0 #xff1b 0 1)
+                     (check "Pressing R opens Repo Switcher and focuses path input; Esc closes and restores focus"
+                            (and opened-and-focused
+                                 (not (git-view-repo-switcher-open-p view))
+                                 (eq (ui-focused-node root) view))))
+
+                   ;; Direct path open: invalid (missing + non-git) shows inline feedback; valid pins & opens
+                   (git-view-open-repo-switcher view)
+                   (let ((res-missing (git-view-open-path view "/tmp/generix-nonexistent-repo-999999" :sync-p t))
+                         (fb-missing (ui-label-text (generix.git-workbench::%gv-repo-feedback-lbl view)))
+                         (vis-missing (ui-visible-p (generix.git-workbench::%gv-repo-feedback-lbl view))))
+                     (let ((res-nongit (git-view-open-path view non-git-str :sync-p t))
+                           (fb-nongit (ui-label-text (generix.git-workbench::%gv-repo-feedback-lbl view))))
+                       (check "Invalid paths (missing or non-Git) show clear inline feedback without closing switcher"
+                              (and (null res-missing) vis-missing (search "does not exist" fb-missing)
+                                   (null res-nongit) (search "Not inside a Git repository" fb-nongit)
+                                   (git-view-repo-switcher-open-p view)))))
+
+                   ;; Valid path typed into input and submitted via Enter key
+                   (let ((inp (generix.git-workbench::%gv-repo-path-input view)))
+                     (setf (ui-value inp) (sb-ext:native-namestring (merge-pathnames "ctx/editor-repo/src/" dir)))
+                     (ui-handle-key inp 0 #xff0d 0 1) ; Enter
+                     (drain-view-until-idle view)
+                     (check "Submitting a valid nested path via Enter resolves repo root, pins view, and closes switcher"
+                            (and (string= r-editor (git-view-repo-root view))
+                                 (git-view-pinned-p view)
+                                 (string= "PINNED" (ui-label-text (generix.git-workbench::%gv-pin-btn view)))
+                                 (not (git-view-repo-switcher-open-p view)))))
+
+                   ;; Inline BROWSE folder navigator: badges [git], parent .., and SELECT HERE
+                   (git-view-open-repo-switcher view)
+                   (check "AUTO / UNPIN button is visible in switcher when pinned"
+                          (ui-visible-p (generix.git-workbench::%gv-switcher-unpin-btn view)))
+                   (multiple-value-bind (bdir brows) (git-view-browse-dir view scan-root)
+                     (let ((d1-row (find "repo-d1/" brows :key #'third :test #'string=))
+                           (org-row (find "org/" brows :key #'third :test #'string=))
+                           (hid-row (find ".hidden/" brows :key #'third :test #'string=)))
+                       ;; Descend into org/, then Backspace up to scan-root, then into repo-d1/
+                       (git-view-browse-dir view (second (first org-row)))
+                       (let ((in-org (generix.git-workbench::%gv-browse-dir view)))
+                         (ui-handle-key (generix.git-workbench::%gv-browse-tbl view) 0 #xff08 0 1) ; Backspace -> ..
+                         (let ((back-up (generix.git-workbench::%gv-browse-dir view)))
+                           ;; 0 B steady-state render gate with switcher + browse open!
+                           (let ((th (find-theme :motif-crimson)))
+                             (ui-measure root 1280 800)
+                             (ui-layout root 0 0 1280 800)
+                             (dotimes (i 8) (ui-render root canvas th root))
+                             (sb-ext:gc :full t)
+                             (sb-impl::run-pending-finalizers)
+                             (sb-ext:gc :full t)
+                             (let ((b0 (sb-ext:get-bytes-consed)))
+                               (dotimes (i 4096) (ui-render root canvas th root))
+                               (let ((sw-delta (- (sb-ext:get-bytes-consed) b0)))
+                                 (check (format nil "4,096 steady-state renders with Repo Switcher + Browse open allocate 0 B (got ~D B)" sw-delta)
+                                        (zerop sw-delta)))))
+                           ;; Navigate into repo-d1 and SELECT HERE
+                           (git-view-browse-dir view r-d1)
+                           (let ((lbl-has-git (search "[git]" (ui-label-text (generix.git-workbench::%gv-browse-path-lbl view)))))
+                             (generix.git-workbench::%gv-browse-select-here view :sync-p t)
+                             (check "BROWSE lists [git] badges, excludes hidden dirs, navigates into/up, and SELECT HERE opens & pins repo"
+                                    (and (string= bdir (string-right-trim "/" (sb-ext:native-namestring (truename scan-root))))
+                                         d1-row (string= "[git]" (second d1-row))
+                                         org-row (string= "dir" (second org-row))
+                                         (null hid-row)
+                                         (search "/org" in-org)
+                                         (string= back-up bdir)
+                                         lbl-has-git
+                                         (string= r-d1 (git-view-repo-root view))
+                                         (git-view-pinned-p view)
+                                         (not (git-view-repo-switcher-open-p view)))))))))))
+
+               ;; 4e. Auto-follow vs Pinned behavior in %enter-git-workbench-mode + git-view-unpin
+               (let* ((fake-app (gensym "WB-APP-"))
+                      (active-ctx r-side2)
+                      (*git-repos-store-path* (merge-pathnames "autofollow-recent.sexp" dir))
+                      (*git-repos-scan-roots* (list non-git-dir))
+                      (generix.git-workbench::*context-side2-cwd-fn* (lambda (wb) (declare (ignore wb)) active-ctx))
+                      (generix.git-workbench::*context-glish-cwd-fn* (lambda (wb) (declare (ignore wb)) nil))
+                      (generix.git-workbench::*context-editor-path-fn* (lambda (wb) (declare (ignore wb)) nil))
+                      (generix.git-workbench::*context-workspace-root-fn* (lambda () nil)))
+                 (unwind-protect
+                      (let* ((host (generix.git-workbench::%build-git-workbench-body fake-app))
+                             (root (make-instance 'ui-root :children (list host))))
+                        (declare (ignore root))
+                        ;; First enter: auto-follows r-side2 without pinning
+                        (generix.git-workbench::%enter-git-workbench-mode fake-app)
+                        (let ((view (generix.git-workbench::%git-host-view host)))
+                          (drain-view-until-idle view)
+                          (let ((step1-ok (and (string= r-side2 (git-view-repo-root view))
+                                               (not (git-view-pinned-p view)))))
+                            ;; Active context changes to r-glish -> re-entering auto-follows r-glish!
+                            (setf active-ctx r-glish)
+                            (generix.git-workbench::%enter-git-workbench-mode fake-app)
+                            (drain-view-until-idle view)
+                            (let ((step2-ok (and (string= r-glish (git-view-repo-root view))
+                                                 (not (git-view-pinned-p view)))))
+                              ;; Explicitly pick r-editor -> pins view
+                              (git-view-open-path view r-editor :sync-p t)
+                              ;; Context changes back to r-side2 -> stays pinned on r-editor!
+                              (setf active-ctx r-side2)
+                              (generix.git-workbench::%enter-git-workbench-mode fake-app)
+                              (drain-view-until-idle view)
+                              (let ((step3-ok (and (string= r-editor (git-view-repo-root view))
+                                                   (git-view-pinned-p view))))
+                                ;; Unpin -> immediately resolves & switches to active context (r-side2)
+                                (git-view-unpin view :sync-p t)
+                                (let ((step4-ok (and (string= r-side2 (git-view-repo-root view))
+                                                     (not (git-view-pinned-p view))
+                                                     (string= "AUTO" (ui-label-text (generix.git-workbench::%gv-pin-btn view))))))
+                                  (check "Auto-follow switches on mode enter when unpinned, holds when pinned, and unpin resolves active repo"
+                                         (and step1-ok step2-ok step3-ok step4-ok))))))))
+                   (remhash fake-app generix.git-workbench::*wb-git-hosts*))))
+          (ignore-errors (git-must (merge-pathnames "repo-d1/" scan-root)
+                                   "worktree" "remove" "--force" (sb-ext:native-namestring r-wt-path)))
+          (invalidate-repos-scan-cache)
+          (destroy-rgba-canvas canvas)))))
+
+  ;;; 5. Exported docstring audit for generix.git-workbench
   (let ((missing nil)
         (pkg (find-package :generix.git-workbench)))
     (do-external-symbols (sym pkg)

@@ -142,8 +142,12 @@ When TRANSFORM-FN is provided and Git exits 0, RESULT is (FUNCALL TRANSFORM-FN S
                         (when (and cd (plusp (length cd)))
                           (if (char= #\/ (char cd 0))
                               cd
-                              (sb-ext:native-namestring
-                               (truename (merge-pathnames cd (uiop:ensure-directory-pathname (first lines))))))))))))))))
+                              (let ((resolved (or (ignore-errors
+                                                    (truename (merge-pathnames cd (uiop:ensure-directory-pathname dir))))
+                                                  (ignore-errors
+                                                    (truename (merge-pathnames cd (uiop:ensure-directory-pathname (first lines))))))))
+                                (when resolved
+                                  (sb-ext:native-namestring resolved))))))))))))))
 
 (defun git-operation-in-progress (dir)
   "Return a keyword (:rebase, :merge, :cherry-pick, :revert, :bisect) if a Git
