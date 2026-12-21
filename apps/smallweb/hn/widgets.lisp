@@ -12,11 +12,11 @@
     (svref pal (mod (max 0 depth) (length pal)))))
 
 (defun %splice-object-to-repl (obj)
-  "Insert the numeric item ID in Workbench without assuming a global backend."
+  "Insert the item ID in Workbench without assuming a global backend."
   (let* ((id (typecase obj (hn-story (story-id obj)) (hn-comment (comment-id obj))))
          (pkg (find-package :generix.workbench))
          (open-sym (and pkg (find-symbol "OPEN-WORKBENCH-SHELL" pkg))))
-    (when (and (typep id '(integer 1 *)) open-sym (find-command open-sym))
+    (when (and (or (typep id '(integer 1 *)) (lobster-item-p id)) open-sym (find-command open-sym))
       (let ((w (ignore-errors (invoke-command open-sym nil))))
         (when w
           (let* ((wapp (win:native-window-app w))
@@ -24,7 +24,7 @@
                  (model (and shell-fn (fboundp shell-fn) (funcall shell-fn wapp)))
                  (field (and model (generix.shell::shell-field model))))
             (when field
-              (ui-text-insert field (format nil "~D" id))
+              (ui-text-insert field (prin1-to-string id))
               (setf (generix.shell:shell-app-input-buffer model) (ui-value field))
               (ui-focus (ui-app-root wapp) field)
               w)))))))
@@ -62,7 +62,7 @@
   (let* ((n (length stories)) (vec (make-array n)) (new-sel 0))
     (loop for s in stories for i from 0 for reply = (pop replies)
           for tag = (story-boost-tag s) for delta = (story-new-comments-delta s) do
-      (when (eql (item-id (or reply s)) keep-story-id) (setf new-sel i))
+      (when (equal (item-id (or reply s)) keep-story-id) (setf new-sel i))
       (setf (svref vec i)
             (make-hn-story-row :story s :reply reply :rank-str (format nil "~2,'0D" (1+ i))
                                :boost-str (when tag (format nil "[~A]" tag))
@@ -225,11 +225,14 @@
           for room = (- width 24)
           for lines = (%wrap-line-to-width title room :ui-bold)
           for header = (format nil "~A   ~@[~A   ~]~A" (srow-rank-str row) (srow-boost-str row)
-                               (if c (comment-by c) (story-domain s)))
+                               (cond (c (comment-by c))
+                                     ((typep s 'lobster-story)
+                                      (format nil "~A   ~{#~A~^ ~}" (story-domain s) (story-tags s)))
+                                     (t (story-domain s))))
           for footer = (if c (story-title s)
-                           (format nil "~:[~;* ~]~@[~A ~]~D pts · ~D replies · ~A · ~A"
+                           (format nil "~:[~;* ~]~@[~A ~]~D pts · ~D repl~:@P~@[ · ~A~] · ~A"
                                    (srow-saved-p row) (srow-delta-str row) (story-score s)
-                                   (story-descendants s) (hn-format-age (story-time s)) (story-by s)))
+                                   (story-descendants s) (f::nonempty (hn-format-age (story-time s))) (story-by s)))
           do
       (when (or (cddr lines) (> (length label) (length title)))
         (let ((end (or (cdr lines) lines)))
@@ -314,7 +317,7 @@
                (hidden-str (when (and collapsed (plusp hidden))
                              (format nil "[+~D]" hidden)))
                (hidden-w (if hidden-str (+ 8 (measure-text hidden-str :font :mono-small)) 0)))
-          (when (and keep-comment-id (eql (comment-id c) keep-comment-id))
+          (when (and keep-comment-id (equal (comment-id c) keep-comment-id))
             (setf new-sel i))
           (multiple-value-bind (lines flags)
               (if collapsed

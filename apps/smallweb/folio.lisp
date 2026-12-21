@@ -162,6 +162,7 @@
   (stop-request app)
   (prompt app "Shortcuts"
     (list (text-block "Reading in Folio" :title)
+          (text-block "Lobsters    / Tag    1 Hottest    2 Newest    3 Active    h List    l Discussion    z Fold")
           (text-block "Hacker News    / Search    h List    l Discussion    z Fold    Z Fold all    n/p Top-level    f Boosted in list    a Agent    o Article    O Thread")
           (text-block "Ctrl+L   Address      /   Filter library      j / k   Highlight next or previous")
           (text-block "Enter   Open selection      Alt+Left / Right   Back or forward")
@@ -466,7 +467,7 @@
   (unless *readers* (session:unregister-session-poller :folio)))
 
 (define-application folio (:title "Folio" :default-activity :dev)
-  "Browse feeds, small-web pages and Hacker News discussions."
+  "Browse feeds, small-web pages, Hacker News and Lobsters discussions."
   (make-instance 'folio-app))
 
 (define-command open-smallweb ((target presentation-object)) ()

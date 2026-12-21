@@ -1,0 +1,15 @@
+{
+  "short_id": "abc012",
+  "created_at": "2026-12-21T08:46:32.400-05:00",
+  "title": "A Wayland compositor written in Common Lisp",
+  "url": "https://example.org/other",
+  "score": 14,
+  "comment_count": 0,
+  "description_plain": "",
+  "submitter_user": "reed",
+  "tags": [
+    "lisp",
+    "programming"
+  ],
+  "comments": []
+}

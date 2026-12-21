@@ -575,6 +575,8 @@
          (not (find-symbol "SAVE-HN-STATE" :generix.folio-hn))
          (not (assoc "hacker-news" generix.packages:*builtin-package-systems* :test #'equal)))))
 
+(load (merge-pathnames "folio-lobsters.lisp" *load-truename*))
+
 (defun exercise-reader ()
   (run-check "Folio owns the launcher, window and storage" (folio-only-p))
   (model-tests)
@@ -583,6 +585,7 @@
   (run-check "Folio documents all reader and HN exports"
     (null (wb:audit-exported-docstrings '(:generix.smallweb :generix.folio-hn))))
   (provider-checks)
+  (exercise-lobsters)
   (with-temp-dir (dir "import-" :in "build/") (migration dir))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 1380 :litho-stone "hn"))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 410 :litho-charcoal "hn-narrow")))

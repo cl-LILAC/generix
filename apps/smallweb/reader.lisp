@@ -42,7 +42,9 @@
 
 ;; A provider owns its native values. History retains data, never a live widget.
 (defstruct location doc source (offset 0) (list-y 0) filter tab selection demo)
-(defstruct post-key provider instance item parent)
+(defgeneric related-actions (app object)
+  (:documentation "Build local article and discussion choices for the visible item."))
+(defmethod related-actions (app object) (declare (ignore app object)) nil)
 (defvar *sources* nil)
 (defun register-source (id label open &key saved)
   (setf *sources* (acons id (list label open saved) (remove id *sources* :key #'first))))
@@ -350,6 +352,10 @@
   (let* ((d (shown app)) (input (widget app :address)))
     (setf (ui-value input) (if (and d (not (private-p d))) (document-url d) ""))
     (ui-text-set-caret input 0)
+    (let ((choices (related-actions app (or (source app) d)))
+          (bar (widget app :related)))
+      (ui-rebuild-children bar choices)
+      (setf (ui-visible-p bar) (not (null choices))))
     (ui-rebuild-children (widget app :scroll)
       (list
        (cond ((source app) (source-body (source app) app hinting))
@@ -407,6 +413,7 @@
                     (ui-btn "Clip" (lambda () (show-clip app)) :id :clip :hint "c")
                     (ui-btn "Inspect" (lambda () (inspect-current app)) :id :inspect :hint "i"))
                   (ui-col :id :prompt :padding 0 :visible-p nil)
+                  (ui-row :id :related :padding 0 :visible-p nil)
                   (make-instance 'reading-scroll :id :scroll :well-p t :weight 1 :auto-hide-p t
                       :shrink-p t :focusable-p t))))
     (make-instance 'reader-panel :id :panel :padding 6 :gap 6

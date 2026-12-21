@@ -4,21 +4,26 @@
                 fold-comments clip-preview browser handoff action-post))
 
 (defun node (app id) (f::widget app id))
-(defun data (app)
-  (or (gethash :hn-store (f::source-data app))
-      (setf (gethash :hn-store (f::source-data app)) (load-store))))
+(defun data (app &optional (lobsters (lobsters-p (f::source app))))
+  (let ((key (if lobsters :lobsters-store :hn-store)))
+    (or (gethash key (f::source-data app))
+        (setf (gethash key (f::source-data app)) (load-store lobsters)))))
 
 (defun update-data (app fn)
   ;; Serialize on the desktop thread. Base each edit on the committed state
   ;; so a second Folio window cannot overwrite a save from the first.
-  (let* ((fresh (load-store)) (answer (funcall fn fresh)))
-    (setf (gethash :hn-store (f::source-data app)) (commit-store fresh))
+  (let* ((lobsters (lobsters-p (f::source app)))
+         (fresh (load-store lobsters)) (answer (funcall fn fresh)))
+    (setf (gethash (if lobsters :lobsters-store :hn-store) (f::source-data app))
+          (commit-store fresh lobsters))
     answer))
 
 (defun article-url (story)
   ;; Only validated web links may enter Folio's general-purpose link handler.
   (let ((url (story-url story)))
-    (when (and url (f::web-p url) (ignore-errors (f::endpoint url))) url)))
+    (let ((scheme (and url (ignore-errors (f::endpoint url)))))
+      (when (member scheme '("http" "https") :test #'equal)
+        (f::cat scheme (subseq url (length scheme)))))))
 
 (defun stories (v app)
   (let* ((state (store-state (data app)))
@@ -29,17 +34,14 @@
     (if (eq :replies (view-feed v)) posts
         (progn
           (dolist (s posts)
-            (hn-decorate-story-with-state state s)
-            (when (and (not (view-list-restricted v)) (article-url s))
-              (when (>= (hash-table-count (f::article-index app)) 2048)
-                (clrhash (f::article-index app)))
-              (pushnew (key (story-id s)) (gethash (story-url s) (f::article-index app)) :test #'equalp)))
-          (if (eq :saved (view-feed v)) posts
+            (hn-decorate-story-with-state state s))
+          (if (or (lobsters-p v) (eq :saved (view-feed v))) posts
               (hn-apply-filters posts :boosted-only-p (view-boosted v)))))))
 
 (defun rebuild-list (app)
-  (let* ((v (f::source app)) (list (node app :hn-list)))
-    (hn-story-list-rebuild-cache list (stories v app) :keep-story-id (view-highlighted v)
+  (let* ((v (f::source app)) (list (node app :hn-list)) (posts (stories v app)))
+    (index-view app v posts)
+    (hn-story-list-rebuild-cache list posts :keep-story-id (view-highlighted v)
       :replies (when (eq (view-feed v) :replies)
                  (mapcar (lambda (r) (car (last (reply-chain r)))) (store-replies (data app)))))
     (let ((selected (hn-story-list-selected list)))
@@ -64,7 +66,7 @@
 
 (defun selected (v)
   (when (eq (view-mode v) :discussion)
-    (find (view-selected v) (view-comments v) :key #'comment-id)))
+    (find (view-selected v) (view-comments v) :key #'comment-id :test #'equal)))
 
 (defun toolbar (app v)
   (flet ((action (label id fn)
@@ -82,57 +84,79 @@
         (action "Inspect" :inspect-post (lambda (a) (handoff a :inspect)))
         (action "Agent" :agent (lambda (a) (handoff a :agent)))))))
 
+(defun page-buttons (app v)
+  (let ((page (lobsters-view-page v)))
+    (flet ((go-to (n)
+             (f::safely app (open-feed app (view-feed v) :query (view-query v) :page n))))
+      (ui-row :padding 0
+        (ui-btn "Prev" (lambda () (go-to (1- page))) :id :prev-page :weight 1)
+        (ui-lbl (format nil "Page ~D" page) :align :center :weight 1)
+        (ui-btn "Next" (lambda () (go-to (1+ page))) :id :next-page :weight 1)))))
+
 (defmethod f::source-install ((v view) app)
-  (setf (gethash :last-hn (f::source-data app)) (f::current app)
-        (gethash :selected (f::source-data app)) :hacker-news)
+  (setf (gethash (if (lobsters-p v) :last-lobsters :last-hn) (f::source-data app)) (f::current app)
+        (gethash :selected (f::source-data app)) (if (lobsters-p v) :lobsters :hacker-news))
   (flet ((choose (feed) (f::safely app (open-feed app feed)))
-         (search-hn (n)
+         (submit (n)
            (let ((q (f::trim (ui-value n))))
-             (f::safely app (open-feed app (if (plusp (length q)) :search :top) :query q)))))
+             (f::safely app
+               (if (lobsters-p v)
+                   (open-feed app (if (plusp (length q)) :tag :hottest) :query (string-downcase q))
+                   (open-feed app (if (plusp (length q)) :search :top) :query q))))))
     (ui-rebuild-children (node app :source-list)
-      (list
+      (remove nil (list
         (make-instance 'ui-segmented-bar :id :feeds :value (view-feed v)
-          :options '((:top "Top") (:new "New") (:best "Best") (:ask "Ask") (:show "Show") (:jobs "Jobs"))
+          :options (if (lobsters-p v) '((:hottest "Hottest") (:newest "Newest") (:active "Active"))
+                       '((:top "Top") (:new "New") (:best "Best") (:ask "Ask") (:show "Show") (:jobs "Jobs")))
           :on-change (lambda (n feed) (declare (ignore n)) (choose feed)))
         (ui-row :padding 0
           (make-instance 'ui-text-input :id :search :weight 1 :min-w 32 :value (view-query v)
-                         :action #'search-hn :tooltip "Search Hacker News with Enter")
-          (ui-btn "Search" (lambda () (search-hn (node app :search))) :id :search-hn))
+                         :action #'submit :tooltip (if (lobsters-p v) "Enter one Lobsters tag, such as lisp"
+                                                       "Search Hacker News with Enter"))
+          (ui-btn (if (lobsters-p v) "Tag" "Search") (lambda () (submit (node app :search))) :id :search-hn))
+        (when (and (lobsters-p v) (not (member (view-feed v) '(:saved :replies))))
+          (page-buttons app v))
         (make-instance 'f::reading-scroll :id :source-scroll :auto-hide-p t :weight 1 :shrink-p t
           :well-p t :children
           (list (make-instance 'hn-story-list :id :hn-list :min-w 100
                   :on-select (lambda (story) (f::safely app (open-post app story))))))
         (ui-row :padding 0
-          (ui-btn "Boosted" (lambda () (toggle-boost app)) :id :boost :weight 1
-                  :active-fn (lambda () (view-boosted v)))
+          (unless (lobsters-p v)
+            (ui-btn "Boosted" (lambda () (toggle-boost app)) :id :boost :weight 1
+                  :active-fn (lambda () (view-boosted v))))
           (ui-btn "Saved" (lambda () (choose :saved)) :id :saved-stories :weight 1
                   :active-fn (lambda () (eq (view-feed v) :saved)))
           (ui-btn "Replies" (lambda () (choose :replies)) :id :saved-replies :weight 1
-                  :active-fn (lambda () (eq (view-feed v) :replies)))))))
+                  :active-fn (lambda () (eq (view-feed v) :replies))))))))
   (ui-rebuild-children (node app :source-actions) (toolbar app v))
   (setf (f::jump (node app :source-scroll)) (f::location-list-y (f::current app)))
   (rebuild-list app)
-  (f::status app (if (view-excerpt v) "Saved reply · parent context" "Hacker News")))
+  (f::status app (if (view-excerpt v) "Saved reply · parent context" (network-name v))))
 
 (defmethod f::source-sync ((v view) app)
   (let* ((s (view-story v)) (c (selected v)) (ok (and s (not (f::modal-p app))))
          (store (data app)) (state (store-state store)) (online (not (f::offline-p app))))
     (setf (ui-value (node app :address))
-          (if s (hn-story-hn-url s) (format nil "Hacker News  /  ~A" (string-capitalize (view-feed v))))
+          (if s (permalink s) (format nil "~A  /  ~A" (network-name v) (string-capitalize (view-feed v))))
           (ui-enabled-p (node app :mode)) (not (null ok))
           (ui-enabled-p (node app :feeds)) online
           (ui-enabled-p (node app :search-hn)) online
-          (ui-enabled-p (node app :boost)) (not (member (view-feed v) '(:saved :replies)))
           (ui-label-text (node app :save-post))
           (if (and s (hn-story-saved-in-state-p state (story-id s))) "Unsave" "Save"))
+    (when (node app :boost)
+      (setf (ui-enabled-p (node app :boost)) (not (member (view-feed v) '(:saved :replies)))))
+    (when (node app :prev-page)
+      (setf (ui-enabled-p (node app :prev-page)) (and online (> (lobsters-view-page v) 1))
+            (ui-enabled-p (node app :next-page)) (and online (view-posts v)
+                                                      (< (lobsters-view-page v) +last-page+))))
     (dolist (id '(:save-post :clip-post :agent :inspect-post))
       (setf (ui-enabled-p (node app id)) (and ok (or (eq id :inspect-post) (not (view-restricted v))))))
     (dolist (id '(:submitter :profile :default-browser :thread-browser :bridge))
       (when (node app id) (setf (ui-enabled-p (node app id)) online)))
     (when (node app :save-comment)
-      (setf (ui-enabled-p (node app :save-comment)) (and c (not (view-restricted v)))
+      (setf (ui-enabled-p (node app :save-comment)) (and c (not (typep c 'unavailable-parent)) (not (view-restricted v)))
             (ui-label-text (node app :save-comment))
-            (if (and c (find (comment-id c) (store-replies store) :key #'saved-reply-id))
+            (if (and c (find (comment-id c) (store-replies store) :key #'saved-reply-id :test #'equal))
                 "Unsave reply" "Save reply")))))
 
 (defun tree (app v)
@@ -147,15 +171,15 @@
     tree))
 
 (defun article (app s hints)
-  (let ((doc (make-instance 'f::document :id (namespaced (story-id s)) :url (hn-story-hn-url s)
-               :source "Hacker News" :title (story-title s)
-               :date (format nil "~A · ~A · ~D pts" (story-by s) (hn-format-age (story-time s)) (story-score s))
+  (let ((doc (make-instance 'f::document :id (namespaced (story-id s)) :url (permalink s)
+               :source (network-name (f::source app)) :title (story-title s)
+               :date (format nil "~A~@[ · ~A~] · ~D pts" (story-by s) (f::nonempty (hn-format-age (story-time s))) (story-score s))
                :blocks (append
                          (if (f::nonempty (story-text s))
                              (loop for p in (f::split (story-text s) #\Newline)
                                    when (f::nonempty p) collect (list :body p))
                              '((:caption "No article text was included with this submission.")))
-                         (when (article-url s) (list (list :body (story-url s) (story-url s))))))))
+                         (let ((url (article-url s))) (when url (list (list :body url url))))))))
     (f::article-nodes app doc hints)))
 
 (defvar *hn-open-url-fn* nil
@@ -210,9 +234,9 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
 
 (defun browser (app &optional thread bridge)
   (let* ((s (action-post app))
-         (url (if thread (hn-story-hn-url s) (or (story-url s) (hn-story-hn-url s)))))
+         (url (if (and (not thread) (story-url s)) (article-url s) (permalink s))))
     (f::required (not (f::offline-p app)) "Offline · browser disabled")
-    (f::required (and (f::web-p url) (f::endpoint url)) "Invalid web URL.")
+    (f::required (and url (f::web-p url) (f::endpoint url)) "Invalid web URL.")
     (if bridge (f::open-browser app url)
         (multiple-value-bind (ok message)
             (%open-url-in-browser url :target (if thread :thread :article))
@@ -225,48 +249,53 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
              (ui-btn label (lambda ()
                              (f::safely app
                                (setf (view-focus v) :reader)
-                               (funcall fn))) :id id :weight 1)))
+                               (funcall fn))) :id id :weight (if (eq :discussion (view-mode v)) 1 0))))
       (cond
         ((not s)
          (f::article-column
-          (list (f::text-block "Hacker News" :title)
+          (list (f::text-block (network-name v) :title)
                 (f::text-block (case (view-feed v)
                                  (:saved "Saved submissions are available offline. Save individual replies separately.")
                                  (:replies "Each saved reply includes the chain of comments leading to it.")
                                  (t "Select a story to open its discussion. Use j and k to browse the list and Enter to read."))))))
         ((eq (view-mode v) :story)
          (f::article-column
-          (append (article app s hinting)
+          (append (let ((feed (matched-entry app v)))
+                    (if feed (f::article-nodes app feed hinting) (article app s hinting)))
                   (list (button "Open in default browser" (lambda () (browser app)) :default-browser)))))
         ((eq (view-mode v) :source)
          (f::article-column
-          (list (f::text-block "SUBMISSION" :section)
+          (remove nil (list (match-control app v)
+                (f::text-block "SUBMISSION" :section)
                 (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
-                (f::text-block (hn-story-hn-url s))
-                (button "Open HN discussion" (lambda () (browser app t)) :thread-browser)
+                (f::text-block (permalink s))
+                (button (if (lobsters-p v) "Open Lobsters discussion" "Open HN discussion") (lambda () (browser app t)) :thread-browser)
                 (f::text-block "ARTICLE" :section)
-                (f::text-block (or (story-url s) "Self-post on Hacker News"))
+                (f::text-block (or (story-url s) (f::cat "Self-post on " (network-name v))))
                 (button "Default browser" (lambda () (browser app)) :default-browser)
-                (button "Firefox / Nyxt / copy" (lambda () (browser app nil t)) :bridge))))
+                (button "Firefox / Nyxt / copy" (lambda () (browser app nil t)) :bridge)))))
         (t
          ;; The tree already draws its own inset and indentation guides.
          (ui-col :id :article :padding 0 :gap 0
           (ui-col :padding 10 :gap 10
-           (f::text-block (format nil "HACKER NEWS    /    ~A" (or (f::nonempty (story-domain s)) "Self-post")) :section)
+           (f::text-block (format nil "~A    /    ~A~@[    ~{#~A~^ ~}~]"
+                                 (string-upcase (network-name v)) (or (f::nonempty (story-domain s)) "Self-post")
+                                 (when (lobsters-p v) (story-tags s))) :section)
            (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
-           (f::text-block (format nil "~A   ·   ~A   ·   ~D points   ·   ~D comments"
-                                  (story-by s) (hn-format-age (story-time s)) (story-score s)
+           (f::text-block (format nil "~A~@[   ·   ~A~]   ·   ~D point~:P   ·   ~D comment~:P"
+                                  (story-by s) (f::nonempty (hn-format-age (story-time s))) (story-score s)
                                   (story-descendants s)) :caption)
            (ui-toolbar :padding 0
-             (button "Submitter" (lambda () (request app :user (story-by s))) :submitter)
-             (when comments (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
+             (unless (lobsters-p v)
+               (button "Submitter" (lambda () (request app :user (story-by s))) :submitter))
+             (when (and comments (not (lobsters-p v))) (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
              (when comments (button "Fold all" (lambda () (fold-comments app t))))
              (button "Save reply" (lambda () (save-comment app)) :save-comment))
            (f::text-block
              (cond ((view-excerpt v) "Saved reply and parent context")
                    ((not (view-loaded v)) "No replies loaded")
-                   ((< (length comments) (story-descendants s))
-                    (format nil "~D of ~D comments loaded" (length comments) (story-descendants s)))
+                   ((< (reply-count comments) (story-descendants s))
+                    (format nil "~D of ~D comments loaded" (reply-count comments) (story-descendants s)))
                    ((null comments) "No replies yet")
                    (t "Discussion")) :caption)
            (unless comments (f::text-block (story-text s))))
@@ -278,54 +307,66 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
           (view-mode v) mode (ui-value (node app :mode)) mode)
     (f::draw-page app nil (getf (view-positions v) mode 0))
     (focus-reader app)
-    (when (and (eq mode :discussion) (not (view-loaded v)) (not (f::active app)) (not (f::offline-p app)))
+    (when (and (view-story v) (eq mode :discussion) (not (view-loaded v)) (not (f::active app)) (not (f::offline-p app)))
       (request app :thread (view-story v)))))
 
-(defun open-feed (app feed &key backend (query ""))
+(defun open-feed (app feed &key backend (query "") (page 1))
   (let* ((old (f::source app))
          (backend (or backend (and (view-p old) (view-backend old)) *hn-backend*
                       (make-instance 'firebase-hn-backend)))
+         (lobsters (typep backend 'lobsters-backend))
          (local (member feed '(:saved :replies))))
-    (f::required (member feed '(:top :best :new :ask :show :jobs :search :saved :replies)) "Unknown HN list.")
+    (unless local
+      (if lobsters (lobsters-list-url feed query page)
+          (f::required (member feed '(:top :best :new :ask :show :jobs :search)) "Unknown HN list.")))
     (f::required (<= (length query) 512) "Search is too long.")
-    (data app)
-    (f::visit app nil :source (make-view :backend backend :feed feed :query query
-                                        :boosted (and (view-p old) (not local) (view-boosted old))))
+    (data app lobsters)
+    (f::visit app nil :source
+      (if lobsters
+          (make-lobsters-view :backend backend :feed feed :query query :page page)
+          (make-view :backend backend :feed feed :query query
+                     :boosted (and (view-p old) (not local) (view-boosted old)))))
     (focus-list app)
     (unless local
       (if (f::offline-p app)
           (f::status app "Offline · open Saved or Replies")
           (if (eq feed :search) (request app :search query) (request app :feed feed))))))
 
-(defun resume-hn (app)
-  (let ((loc (gethash :last-hn (f::source-data app))))
+(defun resume-network (app lobsters)
+  (let ((loc (gethash (if lobsters :last-lobsters :last-hn) (f::source-data app))))
     (cond ((and loc (eq loc (f::current app)))
            (setf (f::rail (node app :panel)) :auto)
            (focus-list app))
           (loc (f::visit app nil :source (f::location-source loc) :restore loc :position (f::location-offset loc)))
-          (t (open-feed app (if (f::offline-p app) :saved :top))))))
+          (t (open-feed app (cond ((f::offline-p app) :saved) (lobsters :hottest) (t :top))
+                        :backend (if lobsters (make-instance 'lobsters-backend)
+                                     (or *hn-backend* (make-instance 'firebase-hn-backend))))))))
 
-(defun open-post (app story)
-  (let* ((v (f::source app)) (id (item-id story))
+(defun resume-hn (app) (resume-network app nil))
+(defun resume-lobsters (app) (resume-network app t))
+
+(defun open-post (app story &key from)
+  (let* ((v (if from (f::location-source from) (f::source app))) (id (item-id story))
          (reply (when (eq (view-feed v) :replies)
-                  (f::required (find id (store-replies (data app)) :key #'saved-reply-id)
+                  (f::required (find id (store-replies (data app)) :key #'saved-reply-id :test #'equal)
                                "Saved reply is no longer available.")))
          (s (if reply (reply-story reply) story))
          (local (or reply (eq (view-feed v) :saved) (f::offline-p app))))
-    (setf (view-highlighted v) id)
-    (when (and (view-story v) (eql (story-id (view-story v)) (story-id s))
+    (unless from (setf (view-highlighted v) id))
+    (when (and (not from) (view-story v) (equal (story-id (view-story v)) (story-id s))
                (or (not reply) (eq reply (view-excerpt v)))
                (or (view-loaded v) (and (view-detail-token v) (f::active app))))
       (show-mode app :discussion)
       (return-from open-post))
-    (let ((next (make-view :backend (view-backend v) :feed (view-feed v) :query (view-query v)
+    (let ((next (apply (if (lobsters-p v) #'make-lobsters-view #'make-view)
+                           :backend (view-backend v) :feed (view-feed v) :query (view-query v)
                            :boosted (view-boosted v) :posts (view-posts v) :highlighted id
                            :list-restricted (view-list-restricted v) :restricted (view-list-restricted v)
                            :story s :mode (if (and local (not reply)) :story :discussion)
                            :excerpt reply :selected (when reply id) :loaded (not (null reply))
                            :comments (when reply (mapcar #'%copy-comment (reply-chain reply)))
-                           :focus :reader))
-          (y (ui-scroll-y (node app :source-scroll))))
+                           :focus :reader (when (lobsters-p v) (list :page (lobsters-view-page v)))))
+          (y (if from (f::location-list-y from) (ui-scroll-y (node app :source-scroll)))))
       (f::visit app nil :source next)
       (setf (f::jump (node app :source-scroll)) y)
       (focus-reader app)
@@ -350,19 +391,21 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
         (listing
          (setf (view-posts v) (listing-stories body) (view-list-restricted v) (f::result-no-store result))
          (rebuild-list app)
-         (f::status app (format nil "Hacker News · ~D stories" (length (s-list-rows (node app :hn-list))))))
+         (f::sync-controls app)
+         (f::status app (format nil "~A · ~D stor~:@P" (network-name v) (length (s-list-rows (node app :hn-list))))))
         (discussion
          (let* ((s (discussion-story body)) (comments (discussion-comments body))
                 (old (view-comments v)) (y (f::offset app)))
-           (f::required (eql (story-id s) (story-id (view-story v))) "Mismatched discussion.")
+           (f::required (equal (story-id s) (story-id (view-story v))) "Mismatched discussion.")
            (dolist (c comments)
-             (let ((previous (find (comment-id c) old :key #'comment-id)))
+             (let ((previous (find (comment-id c) old :key #'comment-id :test #'equal)))
                (when previous (setf (comment-collapsed-p c) (comment-collapsed-p previous)))))
            (setf (view-story v) s (view-comments v) comments (view-loaded v) t (view-excerpt v) nil
                  (view-restricted v) (or (view-list-restricted v) (f::result-no-store result)))
+           (index-view app v nil)
            (f::draw-page app nil y)
            (if (eq (view-focus v) :reader) (focus-reader app) (focus-list app))
-           (f::status app (format nil "Hacker News · ~D replies loaded" (length comments)))
+           (f::status app (format nil "~A · ~D repl~:@P loaded" (network-name v) (reply-count comments)))
            (unless (view-restricted v)
              (update-data app (lambda (store) (hn-mark-story-read (store-state store) s)))
              (rebuild-list app))))
@@ -384,7 +427,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (if (eq (view-focus v) :list)
           (let ((item (hn-story-list-selected (node app :hn-list))))
             (if (typep item 'hn-comment)
-                (reply-story (find (comment-id item) (store-replies (data app)) :key #'saved-reply-id))
+                (reply-story (find (comment-id item) (store-replies (data app)) :key #'saved-reply-id :test #'equal))
                 item))
           (view-story v))
       "Select a story first.")))
@@ -422,13 +465,15 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
 
 (defun clip-markdown (story comment)
   ;; Render all remote text through Folio's inert Markdown escaping. Only
-  ;; local labels, numeric IDs and HN permalinks become Markdown syntax.
-  (when comment (f::required (eql (comment-story-id comment) (story-id story)) "Mismatched reply."))
+  ;; local labels, validated IDs and network permalinks become Markdown syntax.
+  (when comment (f::required (equal (comment-story-id comment) (story-id story)) "Mismatched reply."))
   (with-output-to-string (out)
-    (format out "---~%tags: [clipping, hacker-news]~%hn_id: ~D~%date: ~A~%---~%# "
+    (format out (if (typep story 'lobster-story)
+                    "---~%tags: [clipping, lobsters]~%lobsters_id: ~A~%date: ~A~%---~%# "
+                    "---~%tags: [clipping, hacker-news]~%hn_id: ~D~%date: ~A~%---~%# ")
             (story-id story) (hn-format-iso-date))
     (f::escape-markdown (f::safe-label (story-title story)) out)
-    (format out "~%~%<~A>~%~%" (hn-story-hn-url story))
+    (format out "~%~%<~A>~%~%" (permalink story))
     (when (story-url story)
       (f::escape-markdown (f::safe-label (story-url story)) out)
       (terpri out))
@@ -442,22 +487,26 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                (terpri out))))
       (quote-text (story-by story) (story-text story))
       (when comment
-        (format out "~%## Selected reply~%~%<~A>~%" (hn-story-hn-url (comment-id comment)))
+        (format out "~%## Selected reply~%~%<~A>~%" (permalink comment))
         (quote-text (comment-by comment) (comment-text comment))))))
 
 (defun clip-preview (app)
   (shareable app)
   (let* ((s (action-post app)) (obj (target app)) (c (when (typep obj 'hn-comment) obj))
          (text (clip-markdown s c))
-         (path (merge-pathnames (format nil "hn-~D-~8,'0X.md" (story-id s) (random #x100000000))
-                                (resolve-hn-notes-directory))))
+         (lobsters (typep s 'lobster-story))
+         (path (merge-pathnames (format nil "~A-~A-~8,'0X.md" (if lobsters "lobsters" "hn")
+                                            (if lobsters (subseq (story-id s) 2) (story-id s))
+                                            (random #x100000000))
+                                (if lobsters (f::clipping-directory "Clippings/Lobsters/")
+                                    (resolve-hn-notes-directory)))))
     (f::stop-request app)
-    (f::prompt app "Clippings/HN" (list (f::text-block text :code)) "Write to Notes"
+    (f::prompt app (if lobsters "Clippings/Lobsters" "Clippings/HN") (list (f::text-block text :code)) "Write to Notes"
       (lambda ()
         (f::safely app
           (f::atomic-write path text :exclusive t)
           (f::draw-page app nil (f::before-prompt app))
-          (when *hn-open-note-fn* (funcall *hn-open-note-fn* path s))
+          (when (and (not lobsters) *hn-open-note-fn*) (funcall *hn-open-note-fn* path s))
           (f::status app "Clipped to Notes." :ok))))))
 
 (defun fold-comments (app &optional all)
@@ -502,7 +551,10 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   (let ((list-p (eq :list (view-focus v))))
     (case ks
       (47 (focus-list app) (f::focus app :search))
-      ((49 50 51 52 53 54) (open-feed app (nth (- ks 49) '(:top :best :new :ask :show :saved))))
+      ((49 50 51 52 53 54)
+       (let ((feed (nth (- ks 49) (if (lobsters-p v) '(:hottest :newest :active :saved :replies)
+                                      '(:top :best :new :ask :show :saved)))))
+         (when feed (open-feed app feed))))
       ((104 #xff51) (focus-list app))
       ((108 #xff53) (focus-reader app))
       (#xff09 (if list-p (focus-reader app) (focus-list app)))
@@ -518,7 +570,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (122 (unless list-p (fold-comments app)))
       (90 (unless list-p (fold-comments app t)))
       (115 (f::toggle-list app))
-      (102 (cond (list-p (toggle-boost app))
+      (102 (cond (list-p (unless (lobsters-p v) (toggle-boost app)))
                  ((eq :story (view-mode v))
                   (f::draw-page app t (f::offset app))
                   (f::status app (if (f::hints app) "Type a link number and press Enter." "No links on this page.")))))
@@ -529,20 +581,27 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
       (97 (handoff app :agent))
       (105 (handoff app :inspect))
       (114 (if (and list-p (view-story v))
-               (open-feed app (view-feed v) :query (view-query v))
+               (open-feed app (view-feed v) :query (view-query v)
+                          :page (if (lobsters-p v) (lobsters-view-page v) 1))
                (f::source-refresh v app)))
       (otherwise (return-from f::source-key nil)))
     t))
 
-(defun saved-buttons (app)
+(defun saved-buttons (app &optional lobsters)
   (flet ((open-saved (feed)
-           (let ((last (gethash :last-hn (f::source-data app))))
+           (let ((last (gethash (if lobsters :last-lobsters :last-hn) (f::source-data app))))
              (f::safely app
-               (open-feed app feed :backend (when last (view-backend (f::location-source last))))))))
+               (open-feed app feed :backend
+                 (cond (last (view-backend (f::location-source last)))
+                       (lobsters (make-instance 'lobsters-backend))
+                       (t (or *hn-backend* (make-instance 'firebase-hn-backend)))))))))
     (ui-row :padding 0
-      (ui-btn "Stories" (lambda () (open-saved :saved)) :weight 1 :id :hn-saved)
-      (ui-btn "Replies" (lambda () (open-saved :replies)) :weight 1 :id :hn-replies))))
+      (ui-btn "Stories" (lambda () (open-saved :saved)) :weight 1
+              :id (if lobsters :lobsters-saved :hn-saved))
+      (ui-btn "Replies" (lambda () (open-saved :replies)) :weight 1
+              :id (if lobsters :lobsters-replies :hn-replies)))))
 
+(f::register-source :lobsters "Lobsters" #'resume-lobsters :saved (lambda (app) (saved-buttons app t)))
 (f::register-source :hacker-news "Hacker News" #'resume-hn :saved #'saved-buttons)
 
 (defun open-hacker-news (&key backend (feed :top))
@@ -550,9 +609,11 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   (let ((w (invoke-command 'f:open-smallweb nil)))
     (when w
       (let* ((app (win:native-window-app w)) (v (f::source app)) (requested (or backend *hn-backend*)))
-        (unless (and (view-p v) (eq feed (view-feed v))
+        (unless (and (view-p v) (not (lobsters-p v)) (eq feed (view-feed v))
                      (or (null requested) (eq requested (view-backend v))))
-          (f::safely app (open-feed app feed :backend requested)))))
+          (f::safely app
+            (open-feed app feed :backend
+              (or requested (when (lobsters-p v) (make-instance 'firebase-hn-backend))))))))
     w))
 
 (define-command generix.front-panel::open-hacker-news ((object presentation-object)) ()
@@ -569,6 +630,12 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
          (comments (discussion-comments thread))
          (store (make-store)))
     (assert (assoc :hacker-news f::*sources*))
+    (assert (assoc :lobsters f::*sources*))
+    (assert (equal (article-key "HTTPS://Example.org:443/a#b") "https://example.org/a#b"))
+    (let ((post (lobsters-story (json:parse-json
+                  "{\"short_id\":\"abc123\",\"score\":2,\"title\":\"Test\",\"comment_count\":0,\"tags\":[\"c++\"]}")
+                  :hottest)))
+      (assert (equal (permalink (unpack-story (pack-story post))) "https://lobste.rs/s/abc123")))
     (toggle-reply store story comments (first comments))
     (assert (eql (comment-id (first comments))
                  (saved-reply-id (first (store-replies (restore-records (records store)))))))))

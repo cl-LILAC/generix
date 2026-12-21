@@ -1,6 +1,6 @@
 # Folio Networks
 
-**Hacker News now opens in Folio.** The [native Phase 1 guide](../apps/smallweb/README.md#hacker-news) covers browsing, offline saves and importing an older library. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Later networks remain proposals.
+**Hacker News and Lobsters now open in Folio.** The [native reader guide](../apps/smallweb/README.md#lobsters-and-matching-articles) covers matching, offline saves and switching discussions. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Later networks remain proposals.
 
 ## Try the reading loop
 
@@ -32,15 +32,15 @@ The [provider](../apps/smallweb/hn/provider.lisp) uses separate list and detail 
 
 [Import](../apps/smallweb/hn/store.lisp) validates v1 snapshots and atomically publishes scoped IDs, read flags and counts. The original file stays untouched. A completed Folio store takes precedence. The desktop command and the compatible Lisp entry point preserve feed and backend selection. Rolling back the whole desktop to a pre-Folio generation leaves the JSON data on disk.
 
+## Second milestone — Lobsters and matching articles
+
+The [read-only provider](../apps/smallweb/hn/lobsters.lisp) supports Hottest, Newest, Active, tags, pagination and nested replies. It uses the [listing routes](https://github.com/lobsters/lobsters/blob/main/config/routes.rb) and [story replies](https://github.com/lobsters/lobsters/blob/main/app/controllers/stories_controller.rb) with Folio's checked HTTPS transport. [Fixtures](../tests/fixtures/folio-lobsters/) cover deleted and missing parents, cycles, empty threads, pagination and rate limits.
+
+The [article matcher](../apps/smallweb/hn/matches.lisp) compares public HTTP(S) article links already encountered locally. Scheme and host case and default ports are normalized. Paths, query order and fragments stay intact. **Source → Separate this submission** dismisses an incorrect match and **Restore article matches** reverses the decision.
+
+The [reading loop test](../tests/folio-lobsters.lisp) links one RSS entry, one HN submission and one Lobsters submission, switches between the folded discussions and reopens a saved reply offline. Selection, scroll, scores, read flags and replies stay independent. Two identical titles with different URLs remain separate.
+
 ## Subsequent milestones
-
-### 2 · Lobsters and matching articles
-
-Start with Hottest, Newest, Active, tags and a single nested thread. The project exposes [JSON listing routes](https://github.com/lobsters/lobsters/blob/main/config/routes.rb) and [story replies](https://github.com/lobsters/lobsters/blob/main/app/controllers/stories_controller.rb). Capture fixtures for deleted parents, empty threads, pagination and rate limits before enabling live requests.
-
-Match only public HTTP(S) article targets already seen locally. Normalize scheme and host case and default ports. Keep paths, query order and fragments intact initially. Never match by title alone. Distinct posts retain scores, read flags, saved replies and comment trees. Provide a way to dismiss an incorrect match.
-
-**Ready when** one feed entry, one HN submission and one Lobsters submission can share a story while each discussion preserves independent selection and folds. Two similar titles with different URLs must remain separate.
 
 ### 3 · Lemmy communities
 

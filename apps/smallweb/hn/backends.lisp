@@ -246,24 +246,24 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
     (and (equal scheme "https") (= port 443)
          (member host '("hn.algolia.com" "hacker-news.firebaseio.com") :test #'equal))))
 
-(defun make-json-reader (req result)
+(defun make-json-reader (req result &key (allowed #'permitted-api-p) (http (make-instance 'f::feed)))
   ;; Every request in one operation shares its cancellation flag and budgets.
-  (let ((left 36) (bytes (* 8 1024 1024)) (http (make-instance 'f::feed)))
+  (let ((left 36) (bytes (* 8 1024 1024)))
     (lambda (url)
       (loop repeat 4 do
-        (when (or (minusp (decf left)) (car (f::request-cancelled req)) (not (permitted-api-p url)))
-          (throw 'stop-fetch "Cancelled or blocked HN request."))
+        (when (or (minusp (decf left)) (car (f::request-cancelled req)) (not (funcall allowed url)))
+          (throw 'stop-fetch "Cancelled or blocked network request."))
         (let* ((part (f::make-request :url url :cancelled (f::request-cancelled req)))
                (answer (handler-case (f:sw-fetch http part)
                          (f::rate-limited () (throw 'stop-fetch "Rate limited. Try again later.")))))
           (case (f::result-status answer)
             (:redirect (setf url (f::link-target http url (f::result-meta answer))))
             (:ok (let ((body (f::result-data answer)))
-                   (when (minusp (decf bytes (length body))) (throw 'stop-fetch "Oversized HN response."))
+                   (when (minusp (decf bytes (length body))) (throw 'stop-fetch "Oversized JSON response."))
                    (when (f::result-no-store answer) (setf (f::result-no-store result) t))
                    (return (generix.json:parse-json (f::decode body) :reject-duplicates t))))
-            (t (error "Unexpected HN response."))))
-        finally (error "Too many HN redirects.")))))
+            (t (error "Unexpected JSON response."))))
+        finally (error "Too many redirects.")))))
 
 (defun %hn-http-get-json (backend url)
   ;; Direct protocol calls use the same checked transport as the reader.
@@ -721,14 +721,15 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
             (mock-users b) umap))))
 
 (defun %copy-story (s)
-  (make-hn-story
+  (apply #'make-instance (type-of s)
    :id (story-id s) :title (story-title s) :url (story-url s) :domain (story-domain s)
    :by (story-by s) :score (story-score s) :time (story-time s)
    :descendants (story-descendants s) :text (story-text s)
-   :kids (copy-list (story-kids s)) :kind (story-kind s) :feed (story-feed s)))
+   :kids (copy-list (story-kids s)) :kind (story-kind s) :feed (story-feed s)
+   (when (typep s 'lobster-story) (list :tags (story-tags s)))))
 
 (defun %copy-comment (c)
-  (make-hn-comment
+  (make-instance (type-of c)
    :id (comment-id c) :parent-id (comment-parent-id c) :story-id (comment-story-id c)
    :by (comment-by c) :time (comment-time c) :text (comment-text c)
    :kids (copy-list (comment-kids c)) :depth (comment-depth c)

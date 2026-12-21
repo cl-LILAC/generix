@@ -1,0 +1,71 @@
+{
+  "short_id": "aa0bx1",
+  "created_at": "2026-12-21T08:46:32.400-05:00",
+  "title": "A Wayland compositor written in Common Lisp",
+  "url": "HTTPS://SBCL.ORG:443/blog/generix-wayland-compositor",
+  "score": 23,
+  "comment_count": 6,
+  "description_plain": "",
+  "submitter_user": "reed",
+  "tags": [
+    "lisp",
+    "linux",
+    "graphics"
+  ],
+  "comments": [
+    {
+      "short_id": "p00001",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": null,
+      "commenting_user": "hazel",
+      "comment_plain": "Do you keep an allocation budget per frame? I would like to see how the line cache behaves after changing fonts.",
+      "is_deleted": false,
+      "is_moderated": false
+    },
+    {
+      "short_id": "c00001",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": "p00001",
+      "commenting_user": "reed",
+      "comment_plain": "I measure after warming the cache. The initial layout and the steady state are separate measurements.",
+      "is_deleted": false,
+      "is_moderated": false
+    },
+    {
+      "short_id": "c00002",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": "c00001",
+      "commenting_user": "elm",
+      "comment_plain": "It helped to count uploads too.",
+      "is_deleted": false,
+      "is_moderated": false
+    },
+    {
+      "short_id": "p00003",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": null,
+      "commenting_user": "maple",
+      "comment_plain": "A small compositor is also a great way to learn the protocol.",
+      "is_deleted": false,
+      "is_moderated": false
+    },
+    {
+      "short_id": "orphan",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": "absent",
+      "commenting_user": "willow",
+      "comment_plain": "What happens when a parent disappears?",
+      "is_deleted": false,
+      "is_moderated": false
+    },
+    {
+      "short_id": "erase0",
+      "created_at": "2026-12-21T08:46:32.400-05:00",
+      "parent_comment": null,
+      "commenting_user": "old",
+      "comment_plain": "must never display",
+      "is_deleted": true,
+      "is_moderated": false
+    }
+  ]
+}

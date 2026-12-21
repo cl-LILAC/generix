@@ -187,6 +187,23 @@
                 (comment-children-loaded-p . "Whether the reader has loaded this comment's replies.")))
   (setf (documentation (car pair) 'function) (cdr pair)))
 
+;; Each network keeps its own presentation type. Lobsters short IDs live
+;; in two separate namespaces, even if a story and a reply share an ID.
+(defclass lobster-story (hn-story)
+  ((tags :initarg :tags :initform nil :reader story-tags)))
+(defclass lobster-comment (hn-comment) ())
+
+(defun lobster-id-p (id prefix)
+  (and (stringp id) (<= 3 (length id) 18) (f::prefix prefix id)
+       (every #'f::ascii-word-p (subseq id 2))))
+
+(defun lobster-item-p (id)
+  (or (lobster-id-p id "s/") (lobster-id-p id "c/")))
+
+(defun permalink (item)
+  (let ((id (etypecase item (hn-story (story-id item)) (hn-comment (comment-id item)))))
+    (if (lobster-item-p id) (f::cat "https://lobste.rs/" id) (hn-story-hn-url id))))
+
 (defclass hn-user ()
   ((id :initarg :id :initform "" :accessor user-id)
    (karma :initarg :karma :initform 0 :accessor user-karma)
@@ -214,18 +231,24 @@
 (define-presentation-type hn-comment (presentation-object)
   "A Hacker News comment in a nested thread.")
 
+(define-presentation-type lobster-story (presentation-object)
+  "A Lobsters submission with its original tags, score and discussion.")
+
+(define-presentation-type lobster-comment (presentation-object)
+  "A reply in a Lobsters discussion.")
+
 (define-presentation-type hn-user (presentation-object)
   "A Hacker News user profile.")
 
 (defmethod present-object ((s hn-story))
-  (values 'hn-story
+  (values (type-of s)
           (format nil "[~D] ~A (~A)" (story-score s) (story-title s) (story-domain s))))
 
 (defmethod present-object ((c hn-comment))
   (let* ((txt (comment-text c))
          (nl (position #\Newline txt))
          (head (subseq txt 0 (min (or nl (length txt)) 72))))
-    (values 'hn-comment
+    (values (if (typep c 'lobster-comment) 'lobster-comment 'hn-comment)
             (format nil "~A~:[~; [OP]~]: ~A" (comment-by c) (comment-op-p c) head))))
 
 (defmethod present-object ((u hn-user))
@@ -237,8 +260,8 @@
     (remove nil
       (list (format nil "ID          ~A" (story-id s))
             (format nil "Title       ~A" (story-title s))
-            (format nil "URL         ~A" (or (story-url s) (hn-story-hn-url s)))
-            (format nil "HN Thread   ~A" (hn-story-hn-url s))
+            (format nil "URL         ~A" (or (story-url s) (permalink s)))
+            (format nil "Thread      ~A" (permalink s))
             (format nil "Domain      ~A" (story-domain s))
             (format nil "Author      ~A" (story-by s))
             (format nil "Score       ~D pts" (story-score s))
@@ -274,11 +297,11 @@
   (let* ((brief (eq detail-level :brief))
          (body (when (and (not brief) (plusp (length (story-text s))))
                  (story-text s))))
-    (agent:make-context-packet :hn-story (story-title s)
+    (agent:make-context-packet (if (typep s 'lobster-story) :lobster-story :hn-story) (story-title s)
       :fields (agent:context-fields
                "ID" (story-id s)
-               "URL" (or (story-url s) (hn-story-hn-url s))
-               "HN Thread" (hn-story-hn-url s)
+               "URL" (or (story-url s) (permalink s))
+               "Thread" (permalink s)
                "Domain" (story-domain s)
                "Author" (story-by s)
                "Score" (story-score s)
@@ -294,15 +317,15 @@
   (let* ((limit (ecase detail-level (:brief 320) (:standard 1800) (:full 6000)))
          (txt (comment-text c))
          (clipped (if (> (length txt) limit) (subseq txt 0 limit) txt)))
-    (agent:make-context-packet :hn-comment
-      (format nil "HN comment by ~A~:[~; [OP]~]" (comment-by c) (comment-op-p c))
+    (agent:make-context-packet (if (typep c 'lobster-comment) :lobster-comment :hn-comment)
+      (format nil "~A comment by ~A~:[~; [OP]~]" (if (typep c 'lobster-comment) "Lobsters" "HN") (comment-by c) (comment-op-p c))
       :fields (agent:context-fields
                "Comment ID" (comment-id c)
                "Story ID" (comment-story-id c)
                "Parent ID" (comment-parent-id c)
                "Author" (comment-by c)
                "Depth" (comment-depth c)
-               "HN Link" (hn-story-hn-url (comment-id c)))
+               "Link" (permalink c))
       :body clipped
       :language "markdown"
       :truncated-p (> (length txt) limit))))
@@ -402,3 +425,13 @@ When BOOSTED-ONLY-P is true, retain only boosted stories."
                      (story-boosted-p s) (not (null tag))))
           and when (or (not boosted-only-p) (story-boosted-p s))
                 collect s))
+
+;; Operations have no references to the window. In particular, filling in
+;; self-text on an Algolia response must not mutate a retained story.
+(defstruct operation backend kind subject)
+(defstruct listing stories)
+(defstruct discussion story comments)
+(defclass adapter (f::backend) ())
+(defstruct view backend (feed :top) (query "") boosted posts highlighted
+           story comments selected loaded excerpt (mode :discussion) (focus :list)
+           list-restricted restricted (positions nil) list-token detail-token)

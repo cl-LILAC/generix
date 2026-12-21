@@ -424,8 +424,8 @@
                  (:file "signal")))))
 
 (asdf:defsystem "generix/smallweb"
-  :description "Folio feed, small-web and Hacker News reader"
-  :version "0.2.1"
+  :description "Folio feed, small-web, Hacker News and Lobsters reader"
+  :version "0.3.0"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :components
   ((:module "apps/smallweb"
@@ -442,7 +442,9 @@
                    :components ((:file "protocol")
                                 (:file "backends")
                                 (:file "store")
+                                (:file "lobsters")
                                 (:file "provider")
+                                (:file "matches")
                                 (:file "widgets")
                                 (:file "reader")))
                  (:file "package")))))

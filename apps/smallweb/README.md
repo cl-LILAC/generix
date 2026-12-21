@@ -41,7 +41,7 @@ request. The list honors `*hn-mute-domains*` and `*hn-boost-predicates*`.
 Public lists never subscribe you to a feed or add to Unread. Highlighting
 another story leaves the open discussion in place until you click or press Enter.
 
-- **Story** shows the submitted text or an explicit link to the publisher.
+- **Story** shows matching feed text, submitted text or a link to the publisher.
 - **Discussion** uses the full reader width for up to 120 loaded replies, through depth eight. Hide **List** or **Sources** to give replies more room. **Submitter** looks up the poster. **Profile** looks up the selected commenter.
 - **Source** offers the HN permalink, the default browser, and Folio’s Firefox / Nyxt handoff.
 - **Save** keeps the submission, including available self-text. **Save reply** keeps the chosen comment with its ancestor chain. Open either through **Saved → Stories** or **Saved → Replies**, even offline. A save does not archive a linked website or the whole thread.
@@ -75,8 +75,43 @@ store becomes unreadable, restore it from a backup to recover newer saves.
 Reimporting the original cannot recover replies saved in Folio. The old
 window, its launcher switch and its Lisp window controls have been retired.
 
+## Lobsters and matching articles
+
+Choose **Sources → Lobsters**. Use **Hottest**, **Newest** or **Active**, or
+press `/`, enter one tag such as `lisp` or `c++` and press Enter. **Prev**
+and **Next** keep the same feed or tag. Folio limits browsing to 100 pages
+per list. Press `r` to retry a failed request after any rate limit clears.
+The reader never polls or signs in. Highlighting a row does no network I/O.
+
+Open a submission to read its full-width discussion. The list and discussion
+share the HN navigation keys above. In Lobsters, `1`, `2` and `3` select
+the public lists and `4` and `5` open saved submissions and replies.
+Folio displays up to 120 rows through depth eight. Deleted replies and
+missing parents keep their place. Reopening a saved reply offline includes
+its parent chain. Lobsters snapshots, read IDs and last-seen counts live
+in `lobsters.json` beside the HN store. **Clip** previews a file under
+`Clippings/Lobsters/`.
+
+When a feed entry and a submission, or multiple submissions, link to the
+same public article, choose **Feed**, **HN** or **Lobsters** above the
+reader. A number gives the reply count. A parenthesized number opens a
+choice of several submissions on that network. Each thread keeps its own
+selection, folds, scroll position, score, read flag and saves. Opening
+**Feed** marks the entry read. **Story** can show the same locally available
+article text without leaving the submission or changing the feed's read flag.
+
+Matching uses the window's recent public lists and discussions plus local
+RSS or Atom entries with an article link. It makes no search or DNS requests.
+Only the scheme and hostname case and default port are normalized. Paths,
+query order and fragments stay intact. Titles are never used as keys.
+To dismiss a false match, use **Source → Separate this submission**.
+Folio records the submission ID in `separate.json`. Choose **Restore article
+matches** on the same submission to undo it.
+
+## Network reader checks
+
 Run `make test-folio-hn` for offline integration, migration, cancellation,
-navigation and paint checks. The fixture captures are under `build/folio-hn*.png`.
+navigation and paint checks. The fixture captures are under `build/folio-hn*.png`, `build/folio-lobsters*.png` and `build/folio-matched-*.png`.
 Set `GENERIX_FOLIO_THEMES=1` for wide and narrow captures of every bundled theme.
 Run `make test-folio-packages` to precompile, hot-load and roll back a private
 copy of the complete `smallweb` package. Install a desktop generation built

@@ -1,0 +1,44 @@
+[
+  {
+    "short_id": "aa0bx1",
+    "created_at": "2026-12-21T08:46:32.400-05:00",
+    "title": "A Wayland compositor written in Common Lisp",
+    "url": "HTTPS://SBCL.ORG:443/blog/generix-wayland-compositor",
+    "score": 23,
+    "comment_count": 6,
+    "description_plain": "",
+    "submitter_user": "reed",
+    "tags": [
+      "lisp",
+      "linux",
+      "graphics"
+    ]
+  },
+  {
+    "short_id": "abc012",
+    "created_at": "2026-12-21T08:46:32.400-05:00",
+    "title": "A Wayland compositor written in Common Lisp",
+    "url": "https://example.org/other",
+    "score": 14,
+    "comment_count": 0,
+    "description_plain": "",
+    "submitter_user": "reed",
+    "tags": [
+      "lisp",
+      "c++"
+    ]
+  },
+  {
+    "short_id": "tiny0a",
+    "created_at": "2026-12-21T08:46:32.400-05:00",
+    "title": "Show us your workstation",
+    "url": "",
+    "score": 8,
+    "comment_count": 0,
+    "description_plain": "What did you change this year?",
+    "submitter_user": "reed",
+    "tags": [
+      "ask"
+    ]
+  }
+]
