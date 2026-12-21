@@ -130,6 +130,39 @@
 ;;; 2. Workbench: doc-splices Cap, Documents LRU, Non-Interning Log Filter, Notes Cache
 ;;; ---------------------------------------------------------------------------
 
+(defun test-workbench-log-tail (app)
+  (let* ((state (wb::%get-logs-state app))
+         (root (ui-app-root app))
+         (table (wb::logs-state-table state))
+         (badge (wb::logs-state-status-badge state))
+         (records (loop for seq from 1 to 3
+                        collect (wb::plist->logd-record
+                                 (list :seq seq :level :info :message "Ready"))))
+         (tail '(:ok nil (:total-entries 3) t)))
+    (wb::%apply-logs-result state (list :ok records '(:total-entries 3) nil))
+    (setf (generix.ui::root-layout-dirty-p root) nil)
+    (wb::%apply-logs-result state tail)
+    (check "An unchanged Logs tail retains the records and skips layout"
+      (and (eq records (wb::logs-state-records state))
+           (not (generix.ui::root-layout-dirty-p root))))
+    (wb::%apply-logs-result state '(:err "disconnected"))
+    (wb::%apply-logs-result state tail)
+    (check "An empty tail reconnects after a logd error"
+      (and (wb::logs-state-connected-p state)
+           (null (wb::logs-state-error-message state))
+           (eq :ok (ui-badge-color-role badge))))
+    (let ((wb::*logs-max-rows* 2))
+      (wb::%apply-logs-result state tail)
+      (check "An empty tail applies a reduced retention limit to records and visible rows"
+        (and (equal (rest records) (wb::logs-state-records state))
+             (equal (reverse (rest records)) (mapcar #'car (ui-rows table))))))
+    (wb::%apply-logs-result state '(:ok nil (:total-entries 4) t))
+    (check "A filtered tail still updates the badge when the total changes"
+      (search "4 total" (ui-label-text badge)))
+    (wb::%apply-logs-result state '(:ok nil (:total-entries 4) nil))
+    (check "An empty full query clears previous records and rows"
+      (and (null (wb::logs-state-records state)) (null (ui-rows table))))))
+
 (defun test-workbench (dir)
   (let ((wb:*workbench-pins-path* (merge-pathnames "wb-pins.sexp" dir))
         (wb:*workbench-state-path* (merge-pathnames "wb-state.sexp" dir))
@@ -185,6 +218,8 @@
                       (string= res-unknown unique-name)
                       (null (find-symbol unique-name :keyword))
                       (eq res-known :generix))))
+
+             (test-workbench-log-tail app)
 
              ;; 2d. Notes content cache trims clean unopened remote entries beyond *notes-content-cache-limit*
              (let* ((wb::*notes-content-cache-limit* 4)

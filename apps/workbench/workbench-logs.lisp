@@ -437,6 +437,13 @@ for client-side matching (or NIL when blank)."
       (:ok
        (destructuring-bind (_ok new-records stats tail-p) res
          (declare (ignore _ok))
+         ;; Full queries can clear the table. An empty tail can still
+         ;; restore the connection, update the badge or apply a lower cap.
+         (when (and tail-p (null new-records)
+                    (logs-state-connected-p state)
+                    (eql (getf stats :total-entries) (logs-state-total-entries state))
+                    (<= (length (logs-state-records state)) *logs-max-rows*))
+           (return-from %apply-logs-result nil))
          (let* ((combined (if tail-p
                               (append (logs-state-records state) new-records)
                               new-records))
@@ -453,7 +460,7 @@ for client-side matching (or NIL when blank)."
                  (logs-state-records state) trimmed
                  (logs-state-last-seq state) max-seq
                  (logs-state-total-entries state) (and stats (getf stats :total-entries)))
-           (when (and (logs-state-table state) (or new-records (not tail-p)))
+           (when (and (logs-state-table state) (or new-records (not tail-p) (> n *logs-max-rows*)))
              (let ((table (logs-state-table state)))
                (setf (ui-value table) (%matching-log-record state (ui-value table))))
              (%rebuild-log-rows state))
