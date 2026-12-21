@@ -152,6 +152,10 @@
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control
+   #:detach-side2-host
+   #:detach-side2-space
+   #:detach-side2-tab
+   #:detach-side2-agent
    #:open-shell
    #:open-palette
    #:open-launcher
@@ -1389,7 +1393,12 @@
         #:generix.notifications #:generix.side2)
   (:documentation "Side2 Mission Control window and the desktop toasts for waiting agents.")
   (:export #:side2-mission-control #:mission-control-app #:mission-control-sync
-           #:side2-flush-attention #:ensure-side2-connection #:*side2-auto-connect*))
+           #:side2-flush-attention #:ensure-side2-connection #:*side2-auto-connect*
+           #:detach-side2-host #:detach-side2-space #:detach-side2-tab #:detach-side2-agent
+           #:side2-toggle-sidebar-only #:side2-detach-scope #:side2-sidebar-only-p
+           #:set-side2-sidebar-only #:make-side2-detach-scope
+           #:open-detached-side2-window #:find-detached-side2-window
+           #:side2-app-may-claim-terminal-p))
 
 (defpackage #:generix.world
   (:use #:cl #:generix.ui #:generix.protocol)
@@ -1447,6 +1456,7 @@
    #:session-editor-win
    #:session-workbench-win
    #:session-side2-win
+   #:session-side2-detached-windows
    #:session-incidents
    #:session-shell-win
    #:session-palette-win
@@ -1508,6 +1518,10 @@
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control
+   #:detach-side2-host
+   #:detach-side2-space
+   #:detach-side2-tab
+   #:detach-side2-agent
    #:open-shell
    #:open-palette
    #:open-launcher

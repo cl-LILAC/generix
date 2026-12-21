@@ -2256,7 +2256,10 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
   (when (generix.side2:side2-poll)
     (generix.side2-ui:side2-flush-attention))
   (let ((win (session-side2-win session)))
-    (when win (generix.side2-ui:mission-control-sync (native-window-app win)))))
+    (when win (generix.side2-ui:mission-control-sync (native-window-app win))))
+  (dolist (dwin (session-side2-detached-windows session))
+    (when (native-window-live-p dwin)
+      (generix.side2-ui:mission-control-sync (native-window-app dwin)))))
 
 (defun session-sync-workspace (session &key force)
   "Re-render only dirty Motif surfaces: cached backdrop, optional top strip, bottom Front Panel,
