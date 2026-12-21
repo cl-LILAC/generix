@@ -24,6 +24,14 @@ automatic parking. Generix matches whole IDs without regard to case. A matching 
 has no effect. The rule applies to new external application windows and to Generix Close. Dialogs
 marked transient are exempt. Manually parking any other app leaves its ordinary Close behavior intact.
 
+## Send a window to a display
+
+Press **Super+Ctrl+2** to send the focused window to display 2. Digits 1 through 9 follow the
+connected output list. For all destinations type `>send window to display` in Meta-Run. Check
+the size and position beside each number. The same window stays focused in its Activity.
+Choose the original number to move back. To bind a different chord, give
+`generix.session:send-window-to-display` the one-based number as its command argument.
+
 ## Use different layouts on two monitors
 
 1. Open **Display Arranger** from Meta-Run and select the main monitor. Use **Set Primary** if needed.
@@ -46,3 +54,8 @@ the primary display unless you explicitly choose **Front Panel Here** in Display
 
 Choose `:panel` for `:top-bar-outputs` to limit the strip to the Front Panel display. Choose
 `:front-panel` for `:chrome-mode` to hide all top strips and reclaim their space.
+
+The stock Top Strip includes `:temp-display`. Open **Bar Customizer** from Meta-Run and use **Show**
+to add it to the Front Panel or hide it on either bar. It displays CPU and GPU temperatures when
+available. Narrow bars prioritize the CPU. A dash pair indicates no reading. The warning color starts
+at 75°C and the hot color at 90°C. The meter samples at most once every four seconds.

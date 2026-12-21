@@ -33,6 +33,7 @@
 
 (defclass panel-instrument (bar-item)
   ((render-fn     :initarg :render-fn     :reader %instrument-render-fn)
+   (poll-fn       :initarg :poll-fn       :initform nil :reader %instrument-poll-fn)
    (click-fn      :initarg :click-fn      :initform nil :reader %instrument-click-fn))
   (:documentation "Live Front Panel hardware instrument registered via DEFINE-PANEL-INSTRUMENT."))
 
@@ -77,15 +78,19 @@
         for inst = (gethash name *panel-instruments*)
         when inst collect inst))
 
-(defun define-panel-instrument (name &key (width 116) (documentation "") render-fn click-fn after)
-  "Register instrument NAME. On first registration it takes the bay after the
-instrument named AFTER, or the last bay; redefinition keeps its bay."
+(defun define-panel-instrument (name &key (width 116) (documentation "") render-fn click-fn after
+                                          (bar :front-panel) poll-fn)
+  "Register instrument NAME. BAR sets the initial zone. Optional POLL-FN takes
+monotonic milliseconds and returns true when the display changed. The first
+registration takes the bay after the instrument named AFTER, or the last bay.
+Redefinition keeps its bay."
   (when (and (fboundp 'bar-item) (typep (bar-item name) 'bar-widget))
     (error "A retained widget already owns ~S." name))
   (let ((inst (make-instance 'panel-instrument
                              :name name
                              :width width
                              :documentation documentation
+                             :bar bar :poll-fn poll-fn
                              :render-fn render-fn
                              :click-fn click-fn)))
     (setf (gethash name *panel-instruments*) inst)

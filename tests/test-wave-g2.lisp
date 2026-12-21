@@ -146,7 +146,7 @@
                   :separator :reload :quit)
                 (mapcar #'desktop-menu-item-id *desktop-menu*)))
   (check "Applications lists the native desks (retired Agent Desk absent)"
-         (equal '("File Browser" "Calendar & Agenda" "Handbook" "Hacker News" "IRC"
+         (equal '("File Browser" "Calendar & Agenda" "Weather" "Generix Relay" "Handbook" "Folio" "IRC"
                   "LLM Studio" "Diffusion Studio" "Side2 Mission Control" "Browser Desk"
                   "Display Arranger" "LispCalc" "LispAmp" "Hardware Rack" "MicroBench"
                   "Generix Epoch" "Service Manager" "Passwords" "Process Inspector" "Settings Studio")

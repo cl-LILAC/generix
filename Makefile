@@ -392,6 +392,11 @@ test-workbench-settings: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-settings.lisp
 	$(TEST_PREP) && GENERIX_SETTINGS_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-settings.lisp
 
+.PHONY: test-workbench-meta-run
+test-all: test-workbench-meta-run
+test-workbench-meta-run: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-workbench-meta-run.lisp
+
 test-workbench-palette: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-palette.lisp
 
@@ -530,6 +535,11 @@ test-local-listeners: mock font
 
 test-all: test-studio-reveal test-local-listeners
 
+.PHONY: test-temperature
+test-all: test-temperature
+test-temperature: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-temperature.lisp
+
 test-extensible-bar: mock wlroots font
 	$(TEST_SBCL) --load tests/test-extensible-bar.lisp
 
@@ -550,6 +560,11 @@ test-nyxt-bridge: mock wlroots font
 
 test-displays: mock wlroots font
 	$(TEST_SBCL) --load tests/test-displays.lisp
+
+.PHONY: test-send-display
+test-all: test-send-display
+test-send-display: mock font pty term
+	$(TEST_SBCL) --load tests/test-send-display.lisp
 
 test-multimon: mock wlroots font
 	$(TEST_SBCL) --load tests/test-multimon.lisp

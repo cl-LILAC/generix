@@ -11,6 +11,11 @@ In a running desktop choose **Applications → Handbook** or **Workbench → Doc
 - [Move one shortcut and put it back](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/DESKTOP.md#chapter-bindings-move). Use **Keys** to compare the running map with the published defaults.
 - [Change a definition live](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/DESKTOP.md#chapter-live-lisp). Compare the running function, its registration and what a new image will load.
 - [Trace two writers to the same tab](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/SESSIONS.md#chapter-two-writers). Find the client checks and the operation the server can actually reject.
+- Search Workbench Editor buffers with **Super+Ctrl+B** or workspace files with **Super+Ctrl+P**.
+  In Meta-Run, use `>switch-workbench-buffer` or `>find-workbench-file`. Type a few letters of a
+  path, use Tab or the arrows to select, then press Enter. An asterisk marks unsaved edits.
+  Escape cancels. File search skips links, build products and common local `.gitignore` patterns.
+  It lists up to 1,500 files and opens UTF-8 text up to 2 MiB.
 - [Park a window and arrange your displays](docs/window-management.md). Keep SilverBullet running in the Shadow Realm, recall it with Meta-Run and give each monitor its own layout and top strip.
 
 ## Design
