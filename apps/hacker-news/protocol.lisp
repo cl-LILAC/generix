@@ -10,6 +10,7 @@
                     (#:session #:generix.session)
                     (#:fp #:generix.front-panel))
   (:export
+   #:hacker-news-package-version #:hacker-news-package-self-check
    ;; Domain presentation models
    #:hn-story #:make-hn-story
    #:story-id #:story-title #:story-url #:story-domain #:story-by

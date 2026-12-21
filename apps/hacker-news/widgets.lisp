@@ -9,8 +9,6 @@
 (defconstant +hn-orange-fg+       #xFFF8F0FF)
 (defconstant +hn-gold-fg+         #xF5C542FF)
 (defconstant +hn-gold-light-fg+   #x9E6B00FF)
-(defconstant +hn-op-bg+           #xB84A12FF)
-(defconstant +hn-op-fg+           #xFFF8F0FF)
 
 (defparameter +depth-bar-dark+
   #(#xE06C28FF #x6EC8E8FF #x95D68DFF #xE6B86AFF #xD492E8FF #x8AA8F2FF))
@@ -389,6 +387,19 @@
              do (setf start (if (and (< cut len) (char= (char line cut) #\Space))
                                 (1+ cut) cut)))))))
 
+;; Fit labels in the layout pass. A saved reply's footer is a full headline.
+(defun fit-row-label (text width &key (font :mono-small) continued)
+  (if (and (not continued) (<= (measure-text text :font font) width))
+      text
+      (let ((low 0) (high (length text))
+            (room (- width (measure-text "..." :font font))))
+        (loop while (< low high)
+              for mid = (ceiling (+ low high) 2)
+              do (if (<= (measure-text text :font font :end mid) room)
+                     (setf low mid)
+                     (setf high (1- mid))))
+        (concatenate 'string (string-right-trim " " (subseq text 0 low)) "..."))))
+
 ;; Folio's narrower list needs a full-width title between source and score.
 ;; Reflow on resize or font change, never in the steady-state paint path.
 (defmethod ui-measure ((w reading-list) width height)
@@ -398,16 +409,22 @@
     (loop for row across (s-list-rows w) for s = (srow-story row) for c = (srow-reply row)
           for label = (if c (comment-text c) (story-title s))
           for title = (substitute #\Space #\Newline (subseq label 0 (min 256 (length label))))
-          for lines = (%wrap-line-to-width title (- width 27) :ui-bold) do
-      (setf (srow-lines row) (subseq lines 0 (min 2 (length lines)))
-            (srow-header row) (format nil "~A   ~@[~A   ~]~A"
-                                      (srow-rank-str row) (srow-boost-str row)
-                                      (if c (comment-by c) (story-domain s)))
-            (srow-footer row)
-            (if c (story-title s)
-                (format nil "~:[~;★  ~]~@[~A  ~]~D pts   ·   ~D replies   ·   ~A   ·   ~A"
-                        (srow-saved-p row) (srow-delta-str row) (story-score s)
-                        (story-descendants s) (story-by s) (hn-format-age (story-time s)))))))
+          for room = (- width 24)
+          for lines = (%wrap-line-to-width title room :ui-bold)
+          for header = (format nil "~A   ~@[~A   ~]~A" (srow-rank-str row) (srow-boost-str row)
+                               (if c (comment-by c) (story-domain s)))
+          for footer = (if c (story-title s)
+                           (format nil "~:[~;* ~]~@[~A ~]~D pts · ~D replies · ~A · ~A"
+                                   (srow-saved-p row) (srow-delta-str row) (story-score s)
+                                   (story-descendants s) (hn-format-age (story-time s)) (story-by s)))
+          do
+      (when (or (cddr lines) (> (length label) (length title)))
+        (let ((end (or (cdr lines) lines)))
+          (setf (car end) (fit-row-label (car end) room :font :ui-bold :continued t)
+                (cdr end) nil)))
+      (setf (srow-lines row) lines
+            (srow-header row) (fit-row-label header room)
+            (srow-footer row) (fit-row-label footer room))))
   (values (max (ui-min-w w) width) (max (ui-min-h w) (* (row-height w) (length (s-list-rows w))))))
 
 (defmethod ui-render ((w reading-list) canvas theme root)
@@ -420,7 +437,7 @@
       (with-widget-clip (canvas x top width rh)
         (when (or selected (= i (s-list-hovered-index w)))
           (canvas-fill-rect canvas x top width rh (theme-well-dim-bg theme)))
-        (when selected (canvas-fill-rect canvas x top 4 rh +hn-orange-bg+))
+        (when selected (canvas-fill-rect canvas x top 4 rh accent))
         (canvas-draw-text canvas (srow-header row) (+ x 12) (+ top 6) (if selected accent muted) :font :mono-small)
         (loop for line in (srow-lines row) for ly from (+ top 9 *ui-font-size*) by (+ 3 *ui-font-size*) do
           (canvas-draw-text canvas line (+ x 12) ly (theme-well-fg theme)
@@ -567,11 +584,12 @@
          (cur-bg (theme-cur-line-bg theme))
          (gutter-bg (theme-gutter-bg theme))
          (fg (theme-well-fg theme))
-         (muted (theme-muted-fg theme))
-         (kw-fg (theme-syn-kw theme))
-         (str-fg (theme-syn-str theme))
+         (muted (theme-semantic-fg theme :muted))
+         (kw-fg (theme-semantic-fg theme :kw))
+         (accent (theme-semantic-fg theme :accent))
+         (str-fg (theme-semantic-fg theme :str))
          (warn-bg (theme-warn-bg theme))
-         (warn-fg (theme-warn-fg theme))
+         (warn-fg (auto-contrast-fg warn-bg))
          (hair (theme-hairline theme))
          (lh (ctree-line-h w))
          (focused (eq w (ui-focused-node root)))
@@ -606,18 +624,18 @@
             (when selected-p
               (canvas-fill-rect c (+ x indent) by (max 4 (- ww indent 6)) 22 cur-bg))
             (canvas-fill-rect c (+ x indent) by (if (and selected-p focused) 3 2) bh
-                              (if (and selected-p focused) +hn-orange-bg+ (%depth-bar-color theme depth)))
+                              (if (and selected-p focused) accent (%depth-bar-color theme depth)))
             ;; Comment header line: [v]/[>] fold, author, [OP], age, [+N] hidden
             (let ((hx (+ x indent 7))
                   (hy (+ by 4)))
               (canvas-draw-text c (cblk-fold-str blk) hx hy muted :font :mono-small)
               (incf hx (cblk-fold-w blk))
               (canvas-draw-text c (cblk-author-str blk) hx (- hy 1)
-                                (if (cblk-op-p blk) +hn-orange-bg+ kw-fg) :font :mono-bold)
+                                (if (cblk-op-p blk) accent kw-fg) :font :mono-bold)
               (incf hx (cblk-author-w blk))
               (when (cblk-op-p blk)
-                (canvas-fill-rect c hx (- hy 2) 28 16 +hn-op-bg+)
-                (canvas-draw-text c "OP" (+ hx 6) hy +hn-op-fg+ :font :mono-small)
+                (canvas-fill-rect c hx (- hy 2) 28 16 accent)
+                (canvas-draw-text c "OP" (+ hx 6) hy (auto-contrast-fg accent) :font :mono-small)
                 (incf hx 34))
               (when (plusp (cblk-age-w blk))
                 (canvas-draw-text c (cblk-age-str blk) hx hy muted :font :mono-small)

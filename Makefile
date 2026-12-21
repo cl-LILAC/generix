@@ -455,6 +455,10 @@ test-smallweb: mock wlroots font folio-tls
 	$(TEST_SBCL) --load tests/test-smallweb.lisp
 	python3 -B tests/test-folio-transports.py
 
+.PHONY: test-folio-packages
+test-folio-packages: export GENERIX_FOLIO_PACKAGES = 1
+test-folio-packages: test-folio-hn
+
 test-folio-hn: mock wlroots font
 	$(TEST_SBCL) --load tests/test-folio-hn.lisp
 

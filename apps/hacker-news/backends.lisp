@@ -169,7 +169,8 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                          ((string= name "p")
                                           (unless in-pre
                                             (unless closing
-                                              (write-string #.(format nil "~%~%") out))))
+                                              (terpri out)
+                                              (terpri out))))
                                          ((string= name "br")
                                           (emit-ch #\Newline))
                                          ((string= name "a")
@@ -342,7 +343,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
       (:new (format nil "~A/search_by_date?tags=story&hitsPerPage=~D" base limit))
       (:ask (format nil "~A/search?tags=ask_hn&hitsPerPage=~D" base limit))
       (:show (format nil "~A/search?tags=show_hn&hitsPerPage=~D" base limit))
-      (:best (format nil "~A/search?tags=story&numericFilters=points>150&hitsPerPage=~D" base limit))
+      (:best (format nil "~A/search?tags=story&numericFilters=points%3E150&hitsPerPage=~D" base limit))
       (otherwise nil))))
 
 (defun %firebase-feed-name (feed)
@@ -411,6 +412,12 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                 :op-p (and story-author (string-equal by story-author))
                                 :deleted-p deleted
                                 :children-loaded-p t)))
+                 ;; Algolia nests replies and may also include explicit IDs.
+                 ;; Never silently attach a conflicting reply to this thread.
+                 (dolist (field (list (cons "parent_id" parent-id) (cons "story_id" story-id)))
+                   (let ((value (json:json-field child (car field))))
+                     (when (and value (not (eql (%parse-int-id value) (cdr field))))
+                       (error "Mismatched reply ancestry."))))
                  (unless (and deleted (null kid-ids))
                    (vector-push-extend comment acc)
                    (%flatten-algolia-children sub story-id story-author cid

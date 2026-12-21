@@ -2,6 +2,7 @@
 ;;;; are rewritten by the import, and rollback can still use hn-state.sexp.
 (defpackage #:generix.folio-hn
   (:use #:cl #:generix.ui #:generix.protocol #:generix.hacker-news)
+  (:export #:folio-hn-package-version #:folio-hn-package-self-check)
   (:local-nicknames (#:f #:generix.smallweb) (#:hn #:generix.hacker-news)
                     (#:win #:generix.windows) (#:agent #:generix.agentic)))
 (in-package #:generix.folio-hn)
@@ -9,8 +10,8 @@
 (defstruct store (state (make-hn-local-state)) replies (origin "missing"))
 (defstruct reply story chain)
 
-(defun item-p (n) (typep n '(integer 1 #.most-positive-fixnum)))
-(defun count-p (n) (typep n '(integer 0 #.most-positive-fixnum)))
+(defun item-p (n) (and (typep n 'fixnum) (plusp n)))
+(defun count-p (n) (and (typep n 'fixnum) (not (minusp n))))
 (defun key (id &optional parent)
   (f::make-post-key :provider "hn" :instance "news.ycombinator.com"
                     :item (write-to-string id) :parent (when parent (write-to-string parent))))

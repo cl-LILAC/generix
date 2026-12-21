@@ -871,3 +871,21 @@ Returns T if any state changed (window should be marked dirty), NIL if idle (0 B
   "Open or focus the native Hacker News Desktop Reader."
   (declare (ignore object))
   (open-hacker-news))
+
+;; Epoch must restore the built-in reader on :BASE rollback.
+(pushnew '("hacker-news" . "generix/hacker-news") generix.packages:*builtin-package-systems*
+         :key #'car :test #'string=)
+
+(defun hacker-news-package-version ()
+  "Return the version of the Hacker News reader package."
+  "0.1.0")
+
+(defun hacker-news-package-self-check ()
+  "Exercise the mock provider and local story snapshots without disk access."
+  (let* ((backend (make-instance 'mock-hn-backend))
+         (story (first (hn-fetch-feed backend :top :limit 1)))
+         (state (make-hn-local-state)))
+    (assert (and (hn-fetch-comments backend story)
+                 (hn-toggle-story-saved state story)
+                 (eql (story-id story) (story-id (first (hn-saved-stories-list state))))))
+    (list :ok t :app :hacker-news :version (hacker-news-package-version))))

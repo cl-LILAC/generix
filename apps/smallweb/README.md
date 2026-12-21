@@ -82,6 +82,12 @@ Folio. New Folio saves remain in its JSON store during rollback.
 
 Run `make test-folio-hn` for offline integration, migration, cancellation,
 navigation and paint checks. The fixture captures are under `build/folio-hn*.png`.
+Set `GENERIX_FOLIO_THEMES=1` for wide and narrow captures of every bundled theme.
+Run `make test-folio-packages` to precompile and hot-load private copies of the
+`smallweb`, `hacker-news` and `folio-hn` packages and check rollback. Their first
+desktop generation needs to include the shared widgets, Folio source interface,
+launcher route and menu change together. The integration package alone cannot
+upgrade an older pair of readers.
 
 ## Runtime
 

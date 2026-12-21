@@ -15,6 +15,11 @@
     (setf (gethash :hn-store (f::source-data app)) (commit-store fresh))
     answer))
 
+(defun article-url (story)
+  ;; Only validated web links may enter Folio's general-purpose link handler.
+  (let ((url (story-url story)))
+    (when (and url (f::web-p url) (ignore-errors (f::endpoint url))) url)))
+
 (defun stories (v app)
   (let* ((state (store-state (data app)))
          (posts (case (view-feed v)
@@ -25,7 +30,7 @@
         (progn
           (dolist (s posts)
             (hn-decorate-story-with-state state s)
-            (when (and (not (view-list-restricted v)) (story-url s) (f::web-p (story-url s)))
+            (when (and (not (view-list-restricted v)) (article-url s))
               (when (>= (hash-table-count (f::article-index app)) 2048)
                 (clrhash (f::article-index app)))
               (pushnew (key (story-id s)) (gethash (story-url s) (f::article-index app)) :test #'equalp)))
@@ -150,7 +155,7 @@
                              (loop for p in (f::split (story-text s) #\Newline)
                                    when (f::nonempty p) collect (list :body p))
                              '((:caption "No article text was included with this submission.")))
-                         (when (story-url s) (list (list :body (story-url s) (story-url s))))))))
+                         (when (article-url s) (list (list :body (story-url s) (story-url s))))))))
     (f::article-nodes app doc hints)))
 
 (defun browser (app &optional thread bridge)
@@ -167,7 +172,10 @@
   (let ((s (view-story v)) (comments (view-comments v)))
     (setf (f::hints app) nil)
     (flet ((button (label fn &optional id)
-             (ui-btn label (lambda () (f::safely app (funcall fn))) :id id :weight 1)))
+             (ui-btn label (lambda ()
+                             (f::safely app
+                               (setf (view-focus v) :reader)
+                               (funcall fn))) :id id :weight 1)))
       (cond
         ((not s)
          (list (f::text-block "Hacker News" :title)
@@ -196,9 +204,9 @@
                                   (story-descendants s)) :caption)
            (ui-toolbar :padding 0
              (button "Submitter" (lambda () (request app :user (story-by s))) :submitter)
-             (when comments (button "Profile" (lambda () (request app :user (comment-by (selected v)))) :profile))
+             (when comments (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
              (button "Fold all" (lambda () (fold-comments app t)))
-             (ui-btn "Save reply" (lambda () (f::safely app (save-comment app))) :id :save-comment :weight 1))
+             (button "Save reply" (lambda () (save-comment app)) :save-comment))
            (f::text-block
              (cond ((view-excerpt v) "Saved reply and parent context")
                    ((not (view-loaded v)) "Discussion not loaded · Reload to retry")
@@ -451,12 +459,13 @@
        (if list-p (let ((post (hn::hn-story-list-selected (node app :hn-list))))
                     (when post (open-post app post)))
            (fold-comments app)))
-      (122 (fold-comments app))
-      (90 (fold-comments app t))
+      (122 (unless list-p (fold-comments app)))
+      (90 (unless list-p (fold-comments app t)))
       (115 (f::toggle-list app))
       (102 (cond (list-p (toggle-boost app))
-                 ((eq :story (view-mode v)) (f::draw-page app t (f::offset app)))
-                 (t (focus-list app) (toggle-boost app))))
+                 ((eq :story (view-mode v))
+                  (f::draw-page app t (f::offset app))
+                  (f::status app (if (f::hints app) "Type a link number and press Enter." "No links on this page.")))))
       (111 (browser app))
       (79 (browser app t))
       (98 (save-post app))
@@ -490,3 +499,25 @@
     w))
 
 (setf hn::*folio-opener* #'launch)
+
+;; Epoch must restore the built-in reader on :BASE rollback.
+(pushnew '("folio-hn" . "generix/folio-hn") generix.packages:*builtin-package-systems*
+         :key #'car :test #'string=)
+
+(defun folio-hn-package-version ()
+  "Return the version of the Hacker News integration for Folio."
+  "0.1.0")
+
+(defun folio-hn-package-self-check ()
+  "Round-trip a mock reply through the Folio adapter and in-memory store."
+  (let* ((backend (make-instance 'mock-hn-backend))
+         (story (first (hn-fetch-feed backend :top :limit 1)))
+         (op (make-operation :kind :thread :backend backend :subject story))
+         (thread (f::result-data (f::transaction (make-instance 'adapter) (f::make-request :kind op))))
+         (comments (discussion-comments thread))
+         (store (make-store)))
+    (assert (and (assoc :hacker-news f::*sources*) (eq hn::*folio-opener* #'launch)))
+    (toggle-reply store story comments (first comments))
+    (assert (eql (comment-id (first comments))
+                 (saved-reply-id (first (store-replies (restore-records (records store)))))))
+    (list :ok t :app :folio-hn :version (folio-hn-package-version))))
