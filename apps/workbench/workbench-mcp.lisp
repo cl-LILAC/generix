@@ -535,7 +535,7 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
               "action" (%wb-jobj "type" "string" "enum" (%wb-jarr "info" "search" "read" "reference") "default" "search"
                                  "description" "info (volumes/chapters summary), search (full-text + catalog), read (chapter text), or reference (exact/fuzzy catalog lookup).")
               "query" (%wb-jobj "type" "string" "description" "Search terms or reference address (e.g. 'cmd:open-handbook' or 'shadow realm').")
-              "chapter_id" (%wb-jobj "type" "string" "description" "Chapter id to read (for action=read).")
+              "chapter_id" (%wb-jobj "type" "string" "description" "Chapter id or exact manual name to read (for action=read).")
               "depth" (%wb-jobj "type" "string" "enum" (%wb-jarr "user" "hacker" "designer") "default" "hacker"
                                 "description" "Maximum reading depth for action=read.")
               "limit" (%wb-jobj "type" "integer" "minimum" 1 "maximum" 50 "default" 15
@@ -846,7 +846,11 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
          (book (%wb-load-handbook-edition))
          (pkg (find-package :generix.handbook))
          (jf #'generix.json:json-field))
-    (flet ((hb (name &rest fn-args)
+    (unless (typep limit '(integer 1 50))
+      (%wb-invalid-params "Handbook limit must be an integer in 1..50"))
+    (flet ((fboundp-in-package (name package)
+             (let ((symbol (find-symbol name package))) (and symbol (fboundp symbol))))
+           (hb (name &rest fn-args)
              (apply (symbol-function (find-symbol name pkg)) fn-args))
            (ref-json (r)
              (%wb-jobj "kind" (funcall jf r "kind")
@@ -856,6 +860,8 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
                        "doc" (funcall jf r "doc")
                        "source" (funcall jf r "source")
                        "source_line" (funcall jf r "source-line")
+                       "chapters" (funcall jf r "chapters")
+                       "guide" (funcall jf r "guide")
                        "chords" (or (funcall jf r "chords") #()))))
       (cond
         ((string= action "info")
@@ -882,7 +888,9 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
         ((string= action "read")
          (unless (and (stringp chapter-id) (plusp (length chapter-id)))
            (%wb-invalid-params "wb_handbook(action=\"read\") requires 'chapter_id'"))
-         (let ((page (hb "FIND-PAGE" book chapter-id)))
+         (let ((page (if (fboundp-in-package "MANUAL-PAGE" pkg)
+                         (hb "MANUAL-PAGE" book chapter-id)
+                         (hb "FIND-PAGE" book chapter-id))))
            (unless page (%wb-invalid-params "Unknown Handbook chapter ~S" chapter-id))
            (let* ((keys (hb "GLOBAL-CHORDS"))
                   (text (with-output-to-string (out)
@@ -910,7 +918,9 @@ HANDLER takes (APP ARGS-HASH) and returns a JSON-encodable hash-table/value."
            (%wb-invalid-params "wb_handbook(action=\"search\") requires 'query'"))
          (let* ((keys (hb "GLOBAL-CHORDS"))
                 (chap-hits
-                  (loop for p across (hb "EDITION-PAGES" book)
+                  (loop for p across (if (fboundp-in-package "RANKED-PAGES" pkg)
+                                         (hb "RANKED-PAGES" book query)
+                                         (hb "EDITION-PAGES" book))
                         for hit = (hb "CHAPTER-MATCH" p query keys)
                         when hit
                           collect (%wb-jobj "id" (funcall jf p "id")
@@ -1075,3 +1085,15 @@ opening a second duplicate socket."
   (setf *mcp-workbench-app* nil)
   (%wb-close-sandbox-evaluator)
   t)
+
+(defun workbench-package-version ()
+  "Return the active Workbench feature package version."
+  "0.1.0")
+
+(defun workbench-package-self-check ()
+  "Check that a worker can enumerate Workbench tools without a desktop."
+  (assert (find "wb_handbook" (list-workbench-mcp-tools)
+                :key (lambda (row) (gethash "name" row)) :test #'equal))
+  (list :ok t :app :workbench :version (workbench-package-version)))
+
+(export '(workbench-package-version workbench-package-self-check))

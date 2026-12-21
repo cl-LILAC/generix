@@ -495,7 +495,7 @@
   (let* ((book (book reader))
          (terms (uiop:split-string query :separator '(#\Space #\Tab)))
          (chapters (when (and book (not keys-only))
-                     (loop for page across (edition-pages book)
+                     (loop for page across (ranked-pages book query)
                            for match = (chapter-match page query (live-keys reader)) when match
                              append (if (eq match :title)
                                         (list (page-link reader page)
@@ -513,7 +513,8 @@
             (when (plusp (length query)) (list (paragraph (format nil "Results for “~A”" query))))
             (unless (or keys chapters matches)
               (list (paragraph "No matches. Try a command, a key like Super+Space or part of a sentence.")))
-            (unless (find #\+ query) (append matches chapters))
+            (unless (find #\+ query)
+              (if (manual-page book query) (append chapters matches) (append matches chapters)))
             (when keys
               (list (paragraph (format nil "~D global command~:P" (length keys)) :style :heading)
                     (paragraph "Keys come from this session. A different published default appears beside the live key. Select a command for details." :style :caption)))
@@ -780,7 +781,8 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
            (cond (ref (visit reader :reference ref))
                  (problem (message reader "Ambiguous reference. Include the server or package." :warn))
                  (t (message reader (format nil "Unknown reference – ~A" target) :warn))))
-         (visit-page reader target)))
+         (let ((page (manual-page (book reader) target)))
+           (visit-page reader (if page (item-id page) target)))))
     (command-descriptor (show-declaration reader "cmd" (command-name target) :qualified t))
     (setting-descriptor (show-declaration reader "setting" (setting-name target)))
     (application-descriptor (show-declaration reader "app" (application-name target)))
@@ -812,3 +814,13 @@ HOST can be a Handbook app or its reader panel. Return the new book or NIL."
     (when (or target current) (show-target reader target))))
 
 (setf generix.workbench::*handbook-reader* 'mount-reader)
+
+(defun handbook-package-version ()
+  "Return the active Handbook reader package version."
+  "0.1.0")
+
+(defun handbook-package-self-check ()
+  "Exercise the reader panel and offline query path in a package worker."
+  (assert (typep (make-instance 'reader-panel) 'reader-panel))
+  (assert (matches-all-p '("log") "lilac-logd"))
+  (list :ok t :app :handbook :version (handbook-package-version)))
