@@ -24,6 +24,8 @@
    #:*akiba-backend*
    #:*akiba-avalon-url*
    #:*akiba-avalon-model*
+   #:*akiba-translate-url*
+   #:*akiba-translate-model*
    #:*akiba-api-key-paths*
    #:*akiba-open-url-fn*
    #:*akiba-monthly-free-limit*
@@ -171,16 +173,22 @@
 
 (defun akiba-package-version ()
   "Return the SemVer string for the Akiba Tier 2 live package."
-  "0.1.1")
+  "0.1.2")
 
 (defvar *akiba-backend* nil
   "Active AKIBA-BACKEND instance (defaults lazily to LIVE-AKIBA-BACKEND).")
 
 (defvar *akiba-avalon-url* "http://192.168.1.104:18190/v1/chat/completions"
-  "OpenAI-compatible chat completions endpoint used for EN<->JP translation and Vision OCR.")
+  "OpenAI-compatible chat completions endpoint used for Vision OCR and default EN<->JP translation.")
 
 (defvar *akiba-avalon-model* nil
   "Optional override LLM model tag on Avalon. When NIL, auto-discovers the active model from /v1/models.")
+
+(defvar *akiba-translate-url* nil
+  "Optional dedicated fast translation OpenAI-compatible endpoint (e.g. TranslateGemma-4B / Qwen3-4B on chungus1/bc250-1). Falls back to *AKIBA-AVALON-URL* when NIL.")
+
+(defvar *akiba-translate-model* nil
+  "Optional override model tag for *AKIBA-TRANSLATE-URL*. Auto-discovers from /v1/models when NIL.")
 
 (defvar *akiba-api-key-paths*
   (list ".config/generix/canopy-api-key" ".canopy-api")

@@ -378,6 +378,9 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
    (discovered-at :initform 0 :accessor %backend-discovered-at))
   (:documentation "Live production backend talking to Canopy REST (JP), Frankfurter FX, and chungus2 Avalon."))
 
+(defun %live-translate-url (backend)
+  (or *akiba-translate-url* (backend-avalon-url backend) *akiba-avalon-url*))
+
 (defun %live-avalon-url (backend)
   (or (backend-avalon-url backend) *akiba-avalon-url*))
 
@@ -387,17 +390,18 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
         (concatenate 'string (subseq chat-url 0 pos) "/models")
         "http://192.168.1.104:18190/v1/models")))
 
-(defun %live-avalon-model (backend)
-  (or (backend-avalon-model backend)
-      *akiba-avalon-model*
-      (let ((now (get-universal-time)))
-        (if (and (%backend-discovered-model backend)
+(defun %discover-model-for-url (backend url override-model)
+  (or override-model
+      (let* ((now (get-universal-time))
+             (cached (%backend-discovered-model backend)))
+        (if (and (consp cached)
+                 (string= (car cached) url)
                  (<= (- now (%backend-discovered-at backend)) 60))
-            (%backend-discovered-model backend)
+            (cdr cached)
             (let ((found
                     (ignore-errors
                       (let* ((resp (%akiba-http-get-json
-                                    (%avalon-models-url (%live-avalon-url backend))
+                                    (%avalon-models-url url)
                                     :timeout 4 :https-only nil))
                              (data (%jlist (%jget resp "data")))
                              (models (%jlist (%jget resp "models")))
@@ -406,20 +410,25 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
                         (or (and (hash-table-p first-d) (%jget first-d "id"))
                             (and (hash-table-p first-m) (%jget first-m "name")))))))
               (when (and (stringp found) (plusp (length found)))
-                (setf (%backend-discovered-model backend) found
+                (setf (%backend-discovered-model backend) (cons url found)
                       (%backend-discovered-at backend) now))
-              (or found (%backend-discovered-model backend) "qwen4-35b-a3b-avalon"))))))
+              (or found (and (consp cached) (cdr cached)) "qwen4-35b-a3b-avalon"))))))
 
-(defun %avalon-chat (backend messages &key (max-tokens 1536) (temperature 0.1d0) (timeout 28))
-  "Call Avalon OpenAI-compatible chat completions with generous headroom for thinking/non-thinking models."
-  (let* ((model (%live-avalon-model backend))
+(defun %avalon-chat (backend messages &key (max-tokens 1536) (temperature 0.1d0) (timeout 28) (role :translate))
+  "Call OpenAI-compatible chat completions (using *AKIBA-TRANSLATE-URL* for :TRANSLATE when configured,
+or *AKIBA-AVALON-URL* for :VISION)."
+  (let* ((url (if (eq role :vision) (%live-avalon-url backend) (%live-translate-url backend)))
+         (override (if (eq role :vision)
+                       (or (backend-avalon-model backend) *akiba-avalon-model*)
+                       (or *akiba-translate-model* (backend-avalon-model backend) *akiba-avalon-model*)))
+         (model (%discover-model-for-url backend url override))
          (payload (list (cons "model" model)
                         (cons "messages" messages)
                         (cons "temperature" temperature)
                         (cons "max_tokens" max-tokens)
                         (cons "stream" :false)
                         (cons "chat_template_kwargs" (list (cons "enable_thinking" :false)))))
-         (resp (%akiba-http-post-json (%live-avalon-url backend)
+         (resp (%akiba-http-post-json url
                                       (%akiba-json-encode payload)
                                       :timeout timeout))
          (choices (%jlist (%jget resp "choices")))
@@ -588,7 +597,7 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
                              (cons "image_url" (list (cons "url" data-uri))))))
                (reply (%avalon-chat backend
                                     (list (list (cons "role" "user") (cons "content" content-parts)))
-                                    :max-tokens 512 :timeout 30)))
+                                    :max-tokens 512 :timeout 30 :role :vision)))
           (values reply t)))
     (error (e)
       (values (format nil "Vision OCR unavailable (~A)" e) nil))))

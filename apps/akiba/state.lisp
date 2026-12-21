@@ -374,13 +374,18 @@
     (when b
       (setf (basket-entry-item b) item))))
 
-(defun akiba-run-search (store query &key backend modifiers (page 1) force raw-jp-p)
+(defun akiba-run-search (store query &key backend modifiers (page 1) force raw-jp-p
+                                       on-progress on-raw-results on-chunk)
   "Expand QUERY via Avalon (unless RAW-JP-P), check 24h disk cache, fetch Canopy JP if needed,
-batch-translate visible titles, and return AKIBA-SEARCH-RESULT."
+batch-translate visible titles (emitting progressive callbacks when supplied), and return AKIBA-SEARCH-RESULT."
   (let* ((bk (%akiba-active-backend backend))
          (now (get-universal-time))
          (trimmed (string-trim '(#\Space #\Tab #\Newline) (or query ""))))
     (%ensure-fresh-fx store bk :force nil)
+    (when on-progress
+      (funcall on-progress (if raw-jp-p
+                               (format nil "Searching JP query ~A..." trimmed)
+                               (format nil "Expanding ~S -> JP via Avalon..." trimmed))))
     (multiple-value-bind (primary-jp variants exp-ok)
         (if raw-jp-p
             (let ((q (%append-modifiers trimmed modifiers)))
@@ -395,42 +400,78 @@ batch-translate visible titles, and return AKIBA-SEARCH-RESULT."
                         (setf (%store-last-cache-hit-p store) t
                               (search-from-cache-p cached) t)
                         cached)
-                      (let ((live (akiba-search-items bk primary-jp :page page)))
-                        (%inc-monthly-calls store 1)
-                        (setf (search-query-en live) trimmed
-                              (search-query-jp live) primary-jp
-                              (search-jp-variants live) (or variants (list primary-jp))
-                              (search-fetched-at live) now
-                              (search-from-cache-p live) nil
-                              (%store-last-cache-hit-p store) nil)
-                        (setf (gethash ckey (%store-search-cache store)) live)
-                        live))))
-        ;; Merge any already-cached product detail & batch-translate titles
-        (let ((titles (mapcar #'item-jp-title (search-items res))))
-          (multiple-value-bind (en-titles tr-ok) (%translate-with-cache store bk titles)
-            (setf (search-translated-p res) tr-ok)
-            (loop for it in (search-items res)
-                  for en in en-titles do
-                    (when (and (stringp en) (plusp (length en)))
-                      (setf (item-en-title it) en))
-                    (let ((pdet (gethash (item-asin it) (%store-product-cache store))))
-                      (when (and pdet (item-detail-loaded-p pdet))
-                        (setf (item-detail-loaded-p it) t
-                              (item-image-urls it) (or (item-image-urls pdet) (item-image-urls it))
-                              (item-jp-bullets it) (item-jp-bullets pdet)
-                              (item-en-bullets it) (item-en-bullets pdet)
-                              (item-jp-specs it) (item-jp-specs pdet)
-                              (item-en-specs it) (item-en-specs pdet)
-                              (item-ocr-notes it) (item-ocr-notes pdet)
-                              (item-seller it) (if (plusp (length (item-seller pdet)))
-                                                   (item-seller pdet)
-                                                   (item-seller it)))))
-                    (%record-watchlist-price store it)
-                    (%refresh-basket-snapshot store it))))
+                      (progn
+                        (when on-progress
+                          (funcall on-progress (format nil "Fetching Canopy JP for ~A..." primary-jp)))
+                        (let ((live (akiba-search-items bk primary-jp :page page)))
+                          (%inc-monthly-calls store 1)
+                          (setf (search-query-en live) trimmed
+                                (search-query-jp live) primary-jp
+                                (search-jp-variants live) (or variants (list primary-jp))
+                                (search-fetched-at live) now
+                                (search-from-cache-p live) nil
+                                (%store-last-cache-hit-p store) nil)
+                          (setf (gethash ckey (%store-search-cache store)) live)
+                          live)))))
+        ;; Merge already-cached product details & cached translations immediately so UI can render rows right away
+        (let ((tcache (%store-translation-cache store))
+              (items (search-items res)))
+          (dolist (it items)
+            (let ((cached-en (gethash (item-jp-title it) tcache)))
+              (when (and (stringp cached-en) (plusp (length cached-en)))
+                (setf (item-en-title it) cached-en)))
+            (let ((pdet (gethash (item-asin it) (%store-product-cache store))))
+              (when (and pdet (item-detail-loaded-p pdet))
+                (setf (item-detail-loaded-p it) t
+                      (item-rating it) (or (item-rating pdet) (item-rating it))
+                      (item-ratings-total it) (if (plusp (item-ratings-total pdet))
+                                                  (item-ratings-total pdet)
+                                                  (item-ratings-total it))
+                      (item-image-urls it) (or (item-image-urls pdet) (item-image-urls it))
+                      (item-jp-bullets it) (item-jp-bullets pdet)
+                      (item-en-bullets it) (item-en-bullets pdet)
+                      (item-jp-specs it) (item-jp-specs pdet)
+                      (item-en-specs it) (item-en-specs pdet)
+                      (item-ocr-notes it) (item-ocr-notes pdet)
+                      (item-seller it) (if (plusp (length (item-seller pdet)))
+                                           (item-seller pdet)
+                                           (item-seller it)))))
+            (%record-watchlist-price store it)
+            (%refresh-basket-snapshot store it))
+          ;; Notify UI immediately with raw/cached rows before translating misses!
+          (when on-raw-results
+            (funcall on-raw-results res))
+          ;; Incrementally translate uncached titles in small chunks of 8
+          (let* ((misses (loop for item in items
+                               for jp = (item-jp-title item)
+                               when (and (contains-japanese-p jp)
+                                         (not (gethash jp tcache)))
+                                 collect item))
+                 (total-misses (length misses))
+                 (done 0)
+                 (all-ok t))
+            (if (zerop total-misses)
+                (setf (search-translated-p res) t)
+                (loop for tail on misses by (lambda (l) (nthcdr 8 l))
+                      for chunk = (subseq tail 0 (min 8 (length tail))) do
+                        (when on-progress
+                          (funcall on-progress
+                                   (format nil "Translating titles (~D/~D) via Avalon..."
+                                           done total-misses)))
+                        (multiple-value-bind (en-list ok)
+                            (%translate-with-cache store bk (mapcar #'item-jp-title chunk))
+                          (unless ok (setf all-ok nil))
+                          (loop for it in chunk for en in en-list do
+                            (when (and (stringp en) (plusp (length en)))
+                              (setf (item-en-title it) en)))
+                          (incf done (length chunk))
+                          (setf (search-translated-p res) all-ok)
+                          (when on-chunk
+                            (funcall on-chunk res done total-misses)))))))
         (akiba-save-store store)
         res))))
 
-(defun akiba-ensure-product (store asin &key backend force)
+(defun akiba-ensure-product (store asin &key backend force on-progress)
   "Return detailed AKIBA-ITEM for ASIN from 7d disk cache or lazily via Canopy /product,
 translating title, feature bullets, and specs via Avalon."
   (let* ((bk (%akiba-active-backend backend))
@@ -444,15 +485,18 @@ translating title, feature bullets, and specs via Avalon."
                       (setf (%store-last-cache-hit-p store) t
                             (item-from-cache-p cached) t)
                       cached)
-                    (let ((live (akiba-fetch-product bk asin)))
-                      (%inc-monthly-calls store 1)
-                      (setf (item-fetched-at live) now
-                            (item-from-cache-p live) nil
-                            (%store-last-cache-hit-p store) nil)
-                      (when (and cached (item-ocr-notes cached))
-                        (setf (item-ocr-notes live) (item-ocr-notes cached)))
-                      (setf (gethash asin (%store-product-cache store)) live)
-                      live))))
+                    (progn
+                      (when on-progress
+                        (funcall on-progress (format nil "Fetching Canopy /product for ~A..." asin)))
+                      (let ((live (akiba-fetch-product bk asin)))
+                        (%inc-monthly-calls store 1)
+                        (setf (item-fetched-at live) now
+                              (item-from-cache-p live) nil
+                              (%store-last-cache-hit-p store) nil)
+                        (when (and cached (item-ocr-notes cached))
+                          (setf (item-ocr-notes live) (item-ocr-notes cached)))
+                        (setf (gethash asin (%store-product-cache store)) live)
+                        live)))))
       ;; Batch-translate title + bullets + spec keys/values in one shot
       (let* ((spec-keys (mapcar #'car (item-jp-specs item)))
              (spec-vals (mapcar #'cdr (item-jp-specs item)))
@@ -460,6 +504,11 @@ translating title, feature bullets, and specs via Avalon."
                                 (item-jp-bullets item)
                                 spec-keys
                                 spec-vals)))
+        (when (and on-progress
+                   (some (lambda (s) (and (contains-japanese-p s)
+                                          (not (gethash s (%store-translation-cache store)))))
+                         all-texts))
+          (funcall on-progress (format nil "Translating ~A highlights & specs via Avalon..." asin)))
         (multiple-value-bind (translated ok) (%translate-with-cache store bk all-texts)
           (declare (ignore ok))
           (let* ((en-title (first translated))
