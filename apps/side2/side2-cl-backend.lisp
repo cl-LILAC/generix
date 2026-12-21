@@ -637,7 +637,12 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                         (pane (%intern daemon 'side2-pane
                                        (list tid idx kind sid (cl-side2:pane-buffer-id cp))))
                         (term (when (and (eq kind :terminal) (integerp sid) (plusp sid))
-                                (%ensure-terminal daemon sid)))
+                                (or (%lookup daemon 'side2-terminal sid)
+                                    (let ((stub (%ensure-terminal daemon sid)))
+                                      ;; Workspace pane references a session with no live/retained PTY on side2d.
+                                      (setf (side2-terminal-alive-p stub) nil
+                                            (side2-terminal-lifecycle stub) :detached)
+                                      stub))))
                         (new-name (or (cl-side2:pane-name cp) "")))
                    (setf (side2-pane-tab pane) tab
                          (side2-pane-index pane) idx

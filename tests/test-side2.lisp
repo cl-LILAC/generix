@@ -964,6 +964,22 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (check "Confirmed pane removal reports full success"
                  (and (equal '(t nil) (first answers)) (= 2 (length answers))
                       (null (side2-find-tab daemon 3)) (quiet)))
+               (project "9")
+               (let ((orphan (side2-find-terminal daemon 9)))
+                 (check "Unbacked workspace pane synthesizes a detached non-alive terminal"
+                   (and orphan
+                        (not (side2-terminal-alive-p orphan))
+                        (eq :detached (side2-terminal-lifecycle orphan))))
+                 (side2-delete-terminal orphan :continuation #'record-answer)
+                 (deliver (cl-side2:jhash "type" "response" "id" (request "terminal.close")
+                                          "ok" :false
+                                          "error" (cl-side2:jhash "code" "not_found"
+                                                                  "message" "unknown terminal")))
+                 (reply (request "tab.close"))
+                 (reply (request "workspace.get") (workspace nil))
+                 (check "TerminalClose not_found removes the orphan pane and reports success"
+                   (and (equal '(t nil) (first answers)) (= 3 (length answers))
+                        (null (side2-find-tab daemon 3)) (quiet))))
                (project "6")
                (side2-delete-terminal (side2-find-terminal daemon 6) :continuation #'record-answer)
                (reply (request "terminal.close"))
@@ -971,7 +987,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (reply (request "workspace.get") nil)
                (check "Lost readback reports the accepted close and pending refresh"
                  (and (eq :committed (caar answers)) (search "Refresh pending" (second (first answers)))
-                      (= 3 (length answers)) (quiet)))))
+                      (= 4 (length answers)) (quiet)))))
         (when app (mc::close-terminal app) (mc::close-reviewer app))
         (side2-disconnect ep)))))
 

@@ -759,13 +759,18 @@
                         ((and (eq kind :shell) term)
                          (let* ((pane (side2-terminal-pane term))
                                 (ptab (and pane (side2-pane-tab pane)))
-                                (psp (and ptab (side2-tab-space ptab))))
-                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~:[exited~;alive~])~@[ in ~A~] on ~A via TerminalClose? Request SIGHUP~:[.~;, then remove its pane (last pane closes tab).~]"
+                                (psp (and ptab (side2-tab-space ptab)))
+                                (state-label (cond ((side2-terminal-alive-p term) "alive")
+                                                   ((eq (side2-terminal-lifecycle term) :detached) "no PTY")
+                                                   (t "exited"))))
+                           (format nil "Confirm permanent deletion: close Shell '~A' (session #~D, ~A)~@[ in ~A~] on ~A via TerminalClose? ~:[Remove its detached pane (last pane closes tab).~;Request SIGHUP~:[.~;, then remove its pane (last pane closes tab).~]~]"
                                    (terminal-name term)
                                    (side2-object-id term)
-                                   (side2-terminal-alive-p term)
+                                   state-label
                                    (when psp (format nil "'~A / ~A'" (side2-space-name psp) (side2-tab-title ptab)))
                                    host
+                                   (or (side2-terminal-alive-p term)
+                                       (not (eq (side2-terminal-lifecycle term) :detached)))
                                    (not (null pane)))))
                         ((and (eq kind :tab) tab)
                          (let ((psp (side2-tab-space tab))
