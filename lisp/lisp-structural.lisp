@@ -231,6 +231,12 @@ Pairing and lexical context account for the entire buffer, even outside the rang
 
 (defun find-matching-paren (lines line col)
   "Return the partner's line and column for a real delimiter under point, or NIL."
+  ;; Redraws ask at ordinary characters and end of line, too. Only
+  ;; the parser can decide whether a parenthesis is inside a literal.
+  (unless (and (< -1 line (length lines))
+               (< -1 col (length (aref lines line)))
+               (find (char (aref lines line) col) "()"))
+    (return-from find-matching-paren nil))
   (let* ((src (parse-lines lines)) (pos (offset-at src line col))
          (n (and pos (node-at src pos))))
     (when (complete-list-p n)
