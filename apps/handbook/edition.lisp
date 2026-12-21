@@ -5,7 +5,8 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:import-from #:generix.ui #:passage-style #:passage-parts #:span-ref #:span-x #:span-y #:spans)
   (:import-from #:generix.json #:json-field #:json-records)
-  (:export #:handbook-app #:open-handbook #:handbook-path #:reload-handbook))
+  (:export #:handbook-package-version #:handbook-package-self-check
+           #:handbook-app #:open-handbook #:handbook-path #:reload-handbook))
 (in-package #:generix.handbook)
 
 (defstruct edition path pages volumes shortcuts files revision)
@@ -92,6 +93,7 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
   (dolist (key '("group" "verified" "verification"))
     (when (json-field page key) (string-field page key)))
   (strings-field page "examples")
+  (strings-field page "aliases")
   (strings-field page "covers")
   (loop for block across (json-records page "figures") do
     (string-field block "anchor")
@@ -278,12 +280,26 @@ GENERIX_HANDBOOK_DIR can select a particular checkout or edition directory."
                                    (matches-all-p terms (item-label r))) 1)
                               (t 2))))))
 
+(defun manual-match-p (page query)
+  (let ((name (string-trim '(#\Space #\Tab) query)))
+    (or (string-equal name (item-id page))
+        (find name (strings-field page "aliases") :test #'string-equal))))
+
+(defun manual-page (book query)
+  (when book
+    (find-if (lambda (page) (manual-match-p page query)) (edition-pages book))))
+
+(defun ranked-pages (book query)
+  "Promote the manual without reordering the shared edition or other hits."
+  (let ((pages (edition-pages book)) (first (manual-page book query)))
+    (if first (concatenate 'vector (list first) (remove first pages)) pages)))
+
 (defun chapter-match (page query keys)
   "Return a title or the first matching passage, including hidden depths."
   (let* ((terms (uiop:split-string query :separator '(#\Space #\Tab)))
          (title (format nil "~A ~A ~A ~A" (item-id page) (item-label page)
                         (json-field page "title") (json-field page "precis"))))
-    (or (when (matches-all-p terms title) :title)
+    (or (when (or (manual-match-p page query) (matches-all-p terms title)) :title)
         (loop for line across (chapter-lines page)
               when (matches-all-p
                     terms (with-output-to-string (out)
