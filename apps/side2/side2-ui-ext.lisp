@@ -2141,13 +2141,22 @@ with its current custom or display name."
 
 (defun side2-handle-unread-tree-pick (app object)
   "Handle clicking a SIDE2-UNREAD-SECTION or SIDE2-UNREAD-ENTRY row in the left tree.
-Returns T when handled so PICK-TREE-ROW does not corrupt LAYOUT-TARGET or SCOPE-TARGET."
+Updates TERM-CHOICE, LAYOUT-TARGET (to the terminal/pane, never the unread wrapper),
+and SELECTED-HOST, and returns T so PICK-TREE-ROW does not corrupt SCOPE-TARGET."
   (typecase object
     (side2-unread-section t)
     (side2-unread-entry
      (let ((term (unread-entry-terminal object)))
        (when term
-         (setf (term-choice app) term)
+         (let* ((pane (let ((p (side2-terminal-pane term)))
+                        (and p (side2-object-current-p p) p)))
+                (daemon (side2-object-daemon term))
+                (ep (and daemon (side2-daemon-endpoint daemon))))
+           (setf (term-choice app) term
+                 (layout-target app) (or pane term)
+                 (layout-note app) "")
+           (when (and ep (member ep (known-hosts)))
+             (setf (selected-host app) ep (host-note app) "")))
          (let ((tabs (widget app :tabs))
                (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
            (setf (active-view app) want-view)
@@ -2879,22 +2888,83 @@ Returns true if a rename was applied/queued, else NIL and a reason."
        t)
       (t (values nil "Select a Space, Tab, or Terminal to rename")))))
 
+(defun %live-terminal-p (term)
+  "True when TERM is a SIDE2-TERMINAL still tracked by its live daemon."
+  (and (typep term 'side2-terminal)
+       (let ((d (side2-object-daemon term)))
+         (and d (side2-daemon-live-p d)
+              (not (null (member term (side2-daemon-terminals d) :test #'eq)))))))
+
+(defun %viewed-terminal-context-for-app (app)
+  "Resolve (VALUES endpoint daemon space tab pane terminal) for the terminal
+currently displayed on screen in APP (`term-terminal` / `term-choice`),
+even when selected via Unread (N) or when `layout-target` points elsewhere."
+  (when app
+    (let* ((tv (widget app :terminal-view))
+           (tv-term (and tv (term-terminal tv)))
+           (choice (term-choice app))
+           (term (cond ((%live-terminal-p tv-term) tv-term)
+                       ((%live-terminal-p choice) choice)
+                       (t nil))))
+      (when term
+        (let* ((daemon (side2-object-daemon term))
+               (ep (and daemon (side2-daemon-endpoint daemon)))
+               (pane (let ((p (side2-terminal-pane term)))
+                       (and p (side2-object-current-p p) p)))
+               (tab (let ((tb (and pane (side2-pane-tab pane))))
+                      (and tb (side2-object-current-p tb) tb)))
+               (space (let ((sp (and tab (side2-tab-space tab))))
+                        (and sp (side2-object-current-p sp) sp))))
+          (values ep daemon space tab pane term))))))
+
 (defun %resolve-rename-target (app &optional explicit)
+  "Resolve the rename target for F2 quick-rename:
+EXPLICIT if provided, else the currently viewed shell/agent (`term-terminal` / `term-choice`),
+falling back to `layout-target` only when no live terminal is currently viewed."
   (or (and (typep explicit '(or side2-space side2-tab side2-pane side2-terminal)) explicit)
+      (nth-value 5 (%viewed-terminal-context-for-app app))
       (let ((lt (layout-target app)))
-        (when (typep lt '(or side2-space side2-tab side2-pane side2-terminal))
-          lt))
-      (let ((tv (widget app :terminal-view)))
-        (and tv (term-terminal tv)))
-      (choose-terminal app)))
+        (when (and (typep lt '(or side2-space side2-tab side2-pane side2-terminal))
+                   (side2-object-current-p lt))
+          lt))))
 
 (defun %rename-target-kind-label (object)
   (typecase object
     (side2-space "RENAME SPACE:")
     (side2-tab "RENAME TAB:")
-    (side2-pane (if (side2-pane-terminal object) "RENAME TERMINAL:" "RENAME TAB:"))
-    (side2-terminal "RENAME TERMINAL:")
+    (side2-pane (if (side2-pane-terminal object) "RENAME SHELL:" "RENAME TAB:"))
+    (side2-terminal "RENAME SHELL:")
     (t "RENAME:")))
+
+(defun %rename-target-breadcrumb (object)
+  "Return a concise ASCII `<host> / <space> / <tab>` breadcrumb for OBJECT."
+  (let* ((daemon (and (typep object 'side2-object) (side2-object-daemon object)))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (host (if ep
+                   (or (and (stringp (endpoint-name ep)) (plusp (length (endpoint-name ep)))
+                            (endpoint-name ep))
+                       (endpoint-label ep)
+                       "local")
+                   "local")))
+    (typecase object
+      (side2-space host)
+      (side2-tab
+       (let ((sp (side2-tab-space object)))
+         (if sp (format nil "~A / ~A" host (side2-space-name sp)) host)))
+      (side2-pane
+       (let* ((tb (side2-pane-tab object))
+              (sp (and tb (side2-tab-space tb))))
+         (cond ((and sp tb) (format nil "~A / ~A / ~A" host (side2-space-name sp) (side2-tab-title tb)))
+               (tb (format nil "~A / ~A" host (side2-tab-title tb)))
+               (t host))))
+      (side2-terminal
+       (let* ((p (side2-terminal-pane object))
+              (tb (and p (side2-pane-tab p)))
+              (sp (and tb (side2-tab-space tb))))
+         (cond ((and sp tb) (format nil "~A / ~A / ~A" host (side2-space-name sp) (side2-tab-title tb)))
+               (tb (format nil "~A / ~A" host (side2-tab-title tb)))
+               (t host))))
+      (t host))))
 
 (defun %rename-target-current-name (object)
   (typecase object
@@ -2960,8 +3030,9 @@ Returns true if a rename was applied/queued, else NIL and a reason."
             obj))))))
 
 (defun build-target-rename-bar (app)
-  "Build the hidden unified Space/Tab/Terminal inline rename bar mounted in :MAIN-COL."
-  (let* ((lbl (control app 'ui-label :target-rename-label :text "RENAME:" :font :ui-bold))
+  "Build the hidden inline F2 quick-rename bar mounted in :MAIN-COL with breadcrumb context."
+  (let* ((lbl (control app 'ui-label :target-rename-label :text "RENAME SHELL:" :font :ui-bold))
+         (crumb (control app 'ui-badge :target-rename-breadcrumb :text ""))
          (input (control app 'side2-rename-input :target-rename-input :weight 1
                          :action (lambda (node) (declare (ignore node))
                                    (side2-commit-rename-target app))
@@ -2973,7 +3044,7 @@ Returns true if a rename was applied/queued, else NIL and a reason."
                               :action (lambda (node) (declare (ignore node))
                                         (side2-cancel-rename-target app :focus t)))))
     (control app 'side2-rename-bar :target-rename-bar :visible-p nil :padding 3 :gap 4
-             :children (list lbl input save-btn cancel-btn))))
+             :children (list lbl crumb input save-btn cancel-btn))))
 
 (defun %ensure-target-rename-bar (app)
   (or (widget app :target-rename-bar)
@@ -2990,18 +3061,23 @@ Returns true if a rename was applied/queued, else NIL and a reason."
             bar)))))
 
 (defun side2-begin-rename-target (target &optional object)
-  "Open the inline rename bar for OBJECT (a SIDE2-SPACE, SIDE2-TAB, SIDE2-PANE,
-or SIDE2-TERMINAL), or TARGET's currently selected Space/Tab/Terminal."
+  "Open the lightweight F2 inline rename bar for OBJECT, or TARGET's currently viewed
+shell/agent (resolved from screen display, not stale layout-target), falling back
+to layout-target when no terminal is viewed. Displays a `<host> / <space> / <tab>` breadcrumb."
   (let ((app (%resolve-mc-app target)))
     (when app
       (let ((obj (%resolve-rename-target app object)))
         (when obj
+          (when (fboundp '%close-other-side2-overlays)
+            (funcall '%close-other-side2-overlays app :except :rename))
           (let* ((bar (%ensure-target-rename-bar app))
                  (lbl (widget app :target-rename-label))
+                 (crumb (widget app :target-rename-breadcrumb))
                  (input (widget app :target-rename-input))
                  (initial (%rename-target-current-name obj)))
             (when (and bar input)
               (when lbl (set-text lbl (%rename-target-kind-label obj)))
+              (when crumb (set-text crumb (display-text (%rename-target-breadcrumb obj) 48)))
               (setf (rename-bar-target bar) obj
                     (rename-bar-revision bar) (side2-daemon-workspace-rev (side2-object-daemon obj))
                     (ui-value input) initial
