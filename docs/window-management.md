@@ -54,3 +54,8 @@ the primary display unless you explicitly choose **Front Panel Here** in Display
 
 Choose `:panel` for `:top-bar-outputs` to limit the strip to the Front Panel display. Choose
 `:front-panel` for `:chrome-mode` to hide all top strips and reclaim their space.
+
+The stock Top Strip includes `:temp-display`. Open **Bar Customizer** from Meta-Run and use **Show**
+to add it to the Front Panel or hide it on either bar. It displays CPU and GPU temperatures when
+available. Narrow bars prioritize the CPU. A dash pair indicates no reading. The warning color starts
+at 75°C and the hot color at 90°C. The meter samples at most once every four seconds.

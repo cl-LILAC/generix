@@ -532,6 +532,11 @@ test-local-listeners: mock font
 
 test-all: test-studio-reveal test-local-listeners
 
+.PHONY: test-temperature
+test-all: test-temperature
+test-temperature: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-temperature.lisp
+
 test-extensible-bar: mock wlroots font
 	$(TEST_SBCL) --load tests/test-extensible-bar.lisp
 

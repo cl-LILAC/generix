@@ -1,0 +1,93 @@
+(require :asdf)
+(asdf:load-asd (truename "generix.asd"))
+(asdf:load-system :generix)
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+(defpackage #:generix.temperature-test
+  (:use #:cl #:generix.protocol #:generix.session #:generix.theme #:generix.test-helpers)
+  (:local-nicknames (#:fp #:generix.front-panel) (#:bar #:generix.bar-widgets)))
+(in-package #:generix.temperature-test)
+
+(defun write-attribute (relative text)
+  (let ((file (merge-pathnames relative fp::*sensor-root*)))
+    (ensure-directories-exist file)
+    (with-open-file (out file :direction :output :if-exists :supersede)
+      (write-line text out))
+    file))
+
+(defun zero-cons (label fn)
+  (dotimes (i 32) (funcall fn))
+  (sb-ext:gc :full t)
+  (let ((before (settled-heap-bytes)))
+    (dotimes (i 4096) (funcall fn))
+    (let ((bytes (- (settled-heap-bytes) before)))
+      (run-check (format nil "~A: ~D B in 4,096 calls" label bytes) (zerop bytes)))))
+
+(defun run-thermal-test (s)
+  (let ((state fp::*thermometer*) (inst (fp:find-panel-instrument :temp-display)))
+    (run-check "Temperature is a panel instrument available on both bars"
+      (and (eq inst (bar:find-bar-widget :temp-display))
+           (typep inst 'fp:panel-instrument) (eq :both (bar:bar-widget-zones inst))))
+    (run-check "An absent sysfs tree yields no sensors"
+      (and (equal '(nil nil nil) (multiple-value-list (fp::discover-temperatures fp::*sensor-root*)))
+           (equal "--" (fp::thermometer-text state))))
+    (let ((fp::*thermometer* (fp::make-thermometer)) (now 0))
+      (bar:bar-widget-poll inst now nil)
+      (loop repeat 300 while (fp::thermometer-pending fp::*thermometer*)
+            do (sleep 0.01) (bar:bar-widget-poll inst (incf now 4000) nil))
+      (assert (null (fp::thermometer-pending fp::*thermometer*)))
+      (zero-cons "No sensors after discovery" (lambda () (bar:bar-widget-poll inst (incf now 4000) nil))))
+    (run-check "The stock top strip mounts the temperature instrument"
+      (member inst (bar::ordered-items :top-strip)))
+    (write-attribute "thermal/thermal_zone3/type" "x86_pkg_temp")
+    (write-attribute "thermal/thermal_zone3/temp" "61000")
+    (setf (fp::thermometer-cpu state) (fp::discover-temperatures fp::*sensor-root*))
+    (run-check "Thermal zone fallback supplies the package reading"
+      (and (fp::sample-temperatures state) (= 61 (fp::thermometer-primary state))))
+    (write-attribute "hwmon/hwmon0/name" "coretemp")
+    (write-attribute "hwmon/hwmon0/temp1_label" "Core 0")
+    (write-attribute "hwmon/hwmon0/temp1_input" "40000")
+    (write-attribute "hwmon/hwmon0/temp2_label" "Package id 0")
+    (write-attribute "hwmon/hwmon0/temp2_input" "76000")
+    (write-attribute "hwmon/hwmon1/name" "amdgpu")
+    (write-attribute "hwmon/hwmon1/temp1_input" "91000")
+    (setf (fp::thermometer-cpu state) nil (fp::thermometer-primary state) nil)
+    (bar:bar-widget-poll inst 0 nil)
+    (loop repeat 300 while (fp::thermometer-pending state)
+          for now from 4000 by 4000 do (sleep 0.01) (bar:bar-widget-poll inst now nil))
+    (run-check "Worker discovers CPU package over individual cores and GPU"
+      (and (equal "CPU" (fp::thermometer-label state))
+           (equal "76°C" (fp::thermometer-text state)) (equal "91°C" (fp::thermometer-gpu-text state))))
+    (run-check "Warnings use distinct semantic roles at both boundaries"
+      (equal '(:muted :ok :warn :warn :err) (mapcar #'fp::temperature-role '(nil 74 75 89 90))))
+    (let ((canvas (generix.canvas:make-rgba-canvas 166 60)))
+      (unwind-protect
+           (dolist (theme (list-themes))
+             (zero-cons (format nil "Render ~A" (theme-name theme))
+                        (lambda () (fp:instrument-render inst canvas 0 0 166 60 nil nil theme))))
+        (generix.canvas:destroy-rgba-canvas canvas)))
+    (let ((now (fp::thermometer-next state)))
+      (zero-cons "Repeated due polls of unchanged inputs"
+                 (lambda () (bar:bar-widget-poll inst (incf now 4000) nil))))
+    (setf (setting-value :chrome-mode) :front-panel+top-strip
+          (setting-value :top-bar-widgets) #(:status-brand :status-layout :temp-display)
+          (setting-value :front-panel-widgets) #(:menu-button :activities :temp-display :clock))
+    (dotimes (i 8) (session-step s :timeout-ms 12))
+    (capture-session-png s "build/temperature-bars.png")
+    (generix.notifications:dismiss-notification :all)
+    (zero-cons "Idle desktop with both temperature bars" (lambda () (session-step s :timeout-ms 0)))
+    (write-attribute "hwmon/hwmon0/temp2_input" "junk")
+    (let ((due (fp::thermometer-next state)))
+      (run-check "No early sample even with fast polling enabled"
+        (and (null (bar:bar-widget-poll inst (1- due) nil)) (= 76 (fp::thermometer-primary state))))
+      (run-check "Malformed package data falls back to GPU on the next poll"
+        (and (bar:bar-widget-poll inst due nil) (equal "GPU" (fp::thermometer-label state)))))
+    (delete-file (merge-pathnames "hwmon/hwmon1/temp1_input" fp::*sensor-root*))
+    (run-check "Vanished device clears the stale reading"
+      (and (fp::sample-temperatures state) (equal "--" (fp::thermometer-text state))
+           (null (fp::sample-temperatures state))))))
+
+(with-checks ("Temperature bars")
+  (with-temp-dir (root "hwmon-" :in "build/")
+    (let ((fp::*sensor-root* root) (fp::*thermometer* (fp::make-thermometer))
+          (s (make-workspace-session :headless-p t :nested-p nil :width 1280 :height 720)))
+      (unwind-protect (run-thermal-test s) (destroy-desktop-session s)))))
