@@ -27,11 +27,12 @@ Choose **My library** to leave the samples. Opening Folio never starts a fetch.
 ## Hacker News
 
 In the full desktop choose **Sources → Hacker News**, run `OPEN-HACKER-NEWS` or call
-`(generix.hacker-news:open-hacker-news :feed :best)`. The optional `generix/folio-hn`
-system depends on `generix/smallweb` and `generix/hacker-news`. Each reader still
-loads on its own. The Lisp entry point accepts the existing `:backend` argument
-and `*hn-backend*` override. For an offline demo, pass a fresh
-`(make-instance 'generix.hacker-news:mock-hn-backend)` while Folio is Online.
+`(generix.folio-hn:open-hacker-news :feed :best)`. All three open the same Folio
+window. The HN source ships inside `generix/smallweb` under [hn/](hn/).
+Existing Listener calls through `generix.hacker-news:open-hacker-news` still
+work via a package nickname, including `:feed`, `:backend`, `*hn-backend*`
+and custom filter predicates. For an offline demo, pass a fresh
+`(make-instance 'generix.folio-hn:mock-hn-backend)` while Folio is Online.
 The fixture makes no requests to HN. Selecting Offline blocks even fixture requests.
 
 Browsing is read-only. Choose **Top**, **New**, **Best**, **Ask**, **Show** or
@@ -59,7 +60,7 @@ another story leaves the open discussion in place until you click or press Enter
 | `o` / `O` | Open the article / discussion in the default browser |
 | `b` / `c` / `i` / `a` | Save submission / preview clip / inspect / send to Agent Desk |
 
-### Import and rollback
+### Import and recovery
 
 First use reads `~/.local/share/generix/hn-state.sexp` and validates its version,
 read IDs, seen counts and saved submissions. Folio atomically commits its own
@@ -69,25 +70,18 @@ requires no import. A malformed file stops the operation and remains available
 for recovery. A completed import wins on later launches. Back up the files
 before attempting any manual recovery.
 
-To use the original standalone reader, evaluate the following in the running image.
-
-```lisp
-(setf generix.hacker-news:*standalone-hacker-news-p* t)
-(generix.hacker-news:open-hacker-news)
-```
-
-Set the switch to `nil` to restore Folio routing. The standalone reader alone
-writes the legacy file. Edits made there after migration do not sync into
-Folio. New Folio saves remain in its JSON store during rollback.
+Folio is the only writer. It leaves the original file unchanged. If the new
+store becomes unreadable, restore it from a backup to recover newer saves.
+Reimporting the original cannot recover replies saved in Folio. The old
+window, its launcher switch and its Lisp window controls have been retired.
 
 Run `make test-folio-hn` for offline integration, migration, cancellation,
 navigation and paint checks. The fixture captures are under `build/folio-hn*.png`.
 Set `GENERIX_FOLIO_THEMES=1` for wide and narrow captures of every bundled theme.
-Run `make test-folio-packages` to precompile and hot-load private copies of the
-`smallweb`, `hacker-news` and `folio-hn` packages and check rollback. Their first
-desktop generation needs to include the shared widgets, Folio source interface,
-launcher route and menu change together. The integration package alone cannot
-upgrade an older pair of readers.
+Run `make test-folio-packages` to precompile, hot-load and roll back a private
+copy of the complete `smallweb` package. Install a desktop generation built
+with the standalone app removed before using live updates. A package reload
+cannot remove an application already registered in an older desktop image.
 
 ## Runtime
 

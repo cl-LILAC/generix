@@ -7,7 +7,8 @@
 (defpackage #:generix.folio-hn-tests
   (:use #:cl #:generix.ui #:generix.protocol #:generix.test-helpers)
   (:local-nicknames (#:f #:generix.smallweb) (#:s #:generix.session)
-                    (#:h #:generix.folio-hn) (#:hn #:generix.hacker-news)
+                    (#:hn #:generix.folio-hn) (#:dm #:generix.desktop-menu)
+                    (#:ag #:generix.agentic)
                     (#:w #:generix.windows) (#:wb #:generix.workbench)))
 (in-package #:generix.folio-hn-tests)
 
@@ -56,45 +57,45 @@
 (defun migration (dir)
   (let* ((f::*storage-root* dir) (hn:*hn-state-path* (merge-pathnames "hn-state.sexp" dir))
          (new (f::storage "hacker-news")) (legacy hn:*hn-state-path*)
-         (s (hn:make-hn-local-state))
          (post (hn:make-hn-story :id 54 :title "Test" :by "test" :text "A note λ" :descendants 17))
          (shelf (f::make-shelf :read '("54") :saved (list (first (f::samples))))))
     (f::persist shelf)
     (run-check "Missing input does not publish a migration"
-      (and (equal "missing" (h::store-origin (h::load-store))) (not (probe-file new))))
+      (and (equal "missing" (hn::store-origin (hn::load-store))) (not (probe-file new))))
     (run-check "Corrupt, truncated, unsafe and future inputs fail without a completion marker"
       (every (lambda (text)
                (f::atomic-write legacy text)
-               (and (fails #'h::load-store) (not (probe-file new))))
+               (and (fails #'hn::load-store) (not (probe-file new))))
              '("" "(" "(:version 1)" "#.(error)" "(:version 2 :read-ids () :seen-comment-counts () :saved-stories ())"
                "(:version 1 :read-ids () :seen-comment-counts ((3 . -1)) :saved-stories ())")))
-    (hn:save-hn-state s)
+    (f::atomic-write legacy "(:version 1 :read-ids () :seen-comment-counts () :saved-stories ())")
     (run-check "A valid empty store is distinct from missing or unreadable input"
-      (equal "empty" (h::store-origin (h::load-store))))
+      (equal "empty" (hn::store-origin (hn::load-store))))
     (delete-file new)
-    (hn:hn-mark-story-read s post)
-    (hn:hn-toggle-story-saved s post)
-    (hn:save-hn-state s)
+    ;; Freeze the v1 wire format here. Folio never writes the original file.
+    (f::atomic-write legacy
+      "(:version 1 :read-ids (54) :seen-comment-counts ((54 . 17))
+        :saved-stories ((:id 54 :title \"Test\" :by \"test\" :descendants 17 :text \"A note λ\" :kind :story)))")
     (let ((original (uiop:read-file-string legacy)) (library (uiop:read-file-string (f::storage "library"))))
       (f::atomic-write (merge-pathnames ".folio-interrupted" new) "[1,")
       (run-check "Restart imports scoped keys, read flags, saved text and comment deltas"
-        (let* ((store (h::load-store)) (state (h::store-state store)))
+        (let* ((store (hn::load-store)) (state (hn::store-state store)))
           (setf (hn:story-descendants post) 25)
           (hn:hn-decorate-story-with-state state post)
           (and (search "hn/news.ycombinator.com/54" (uiop:read-file-string new))
-               (equal (h::store-origin store) "imported") (hn:story-read-p post) (hn:story-saved-p post)
+               (equal (hn::store-origin store) "imported") (hn:story-read-p post) (hn:story-saved-p post)
                (= 8 (hn:story-new-comments-delta post))
                (equal "A note λ" (hn:story-text (first (hn:hn-saved-stories-list state)))))))
       (run-check "Reruns preserve newer edits and both originals"
-        (let ((store (h::load-store)))
-          (hn:hn-toggle-story-saved (h::store-state store) post)
-          (h::commit-store store)
-          (and (not (hn:hn-saved-stories-list (h::store-state (h::load-store))))
+        (let ((store (hn::load-store)))
+          (hn:hn-toggle-story-saved (hn::store-state store) post)
+          (hn::commit-store store)
+          (and (not (hn:hn-saved-stories-list (hn::store-state (hn::load-store))))
                (equal original (uiop:read-file-string legacy))
                (equal library (uiop:read-file-string (f::storage "library"))))))
       (run-check "A corrupt new store never triggers reimport over newer edits"
         (f::atomic-write new "[1]")
-        (fails #'h::load-store)))))
+        (fails #'hn::load-store)))))
 
 (defclass fixture (hn:mock-hn-backend) ((calls :initform 0 :accessor calls)))
 (defmethod hn:hn-fetch-comments :before ((b fixture) story &key max-count max-depth)
@@ -110,13 +111,13 @@
 
 (defun provider-checks ()
   (run-check "API destinations reject downgrades, arbitrary ports, credentials and foreign origins"
-    (and (h::permitted-api-p "https://hn.algolia.com/api/v1/items/1")
-         (notany (lambda (url) (ignore-errors (h::permitted-api-p url)))
+    (and (hn::permitted-api-p "https://hn.algolia.com/api/v1/items/1")
+         (notany (lambda (url) (ignore-errors (hn::permitted-api-p url)))
                  '("http://hn.algolia.com/" "https://other.test/" "https://hn.algolia.com:8080/"
                    "https://x@hn.algolia.com/" "https://hn.algolia.com.evil.test/"))))
   (run-check "Every Algolia listing URL passes Folio's checked transport"
     (let ((backend (make-instance 'hn:firebase-hn-backend)))
-      (every (lambda (feed) (h::permitted-api-p (hn::%algolia-feed-url backend feed 30)))
+      (every (lambda (feed) (hn::permitted-api-p (hn::%algolia-feed-url backend feed 30)))
              '(:top :best :new :ask :show))))
   (run-check "A duplicate submission cannot replace a listing"
     (let* ((backend (make-instance 'hn:firebase-hn-backend :json-reader
@@ -124,8 +125,8 @@
                         (declare (ignore url))
                         (generix.json:parse-json
                           "{\"hits\":[{\"objectID\":\"7\",\"title\":\"A\"},{\"objectID\":\"7\",\"title\":\"B\"}]}"))))
-           (op (h::make-operation :kind :feed :backend backend :subject :top)))
-      (fails (lambda () (f::transaction (make-instance 'h::adapter) (f::make-request :kind op))))))
+           (op (hn::make-operation :kind :feed :backend backend :subject :top)))
+      (fails (lambda () (f::transaction (make-instance 'hn::adapter) (f::make-request :kind op))))))
   (run-check "Rate limits are distinct and no-store survives transport"
     (flet ((response (header)
              (f::http-result (f::utf8 (f::crlf (f::crlf header))) "https://hn.algolia.com/" nil)))
@@ -135,10 +136,10 @@
     (let* ((raw (f::cat "$" "{do_something()} [[Page]]"))
            (s (hn:make-hn-story :id 41 :title raw :by "reader" :text raw))
            (c (hn:make-hn-comment :id 42 :story-id 41 :text raw :by "another"))
-           (md (h::clip-markdown s c)))
+           (md (hn::clip-markdown s c)))
       (and (search (hn:hn-story-hn-url 42) md) (not (search (f::cat "$" "{") md))
            (not (search "[[Page]]" md))
-           (progn (setf (hn:comment-story-id c) 4) (fails (lambda () (h::clip-markdown s c)))))))
+           (progn (setf (hn:comment-story-id c) 4) (fails (lambda () (hn::clip-markdown s c)))))))
   (run-check "Firebase jobstories is a real feed and preserves job type"
     (let* ((urls nil)
            (b (make-instance 'hn:firebase-hn-backend :json-reader
@@ -149,8 +150,8 @@
            (stories (hn:hn-fetch-feed b :jobs)))
       (and (= 2 (length urls)) (eq :job (hn:story-kind (first stories))))))
   (run-check "Only validated HTTP(S) submissions can become Story links"
-    (and (h::article-url (hn:make-hn-story :url "https://example.org/story"))
-         (notany (lambda (url) (h::article-url (hn:make-hn-story :url url)))
+    (and (hn::article-url (hn:make-hn-story :url "https://example.org/story"))
+         (notany (lambda (url) (hn::article-url (hn:make-hn-story :url url)))
                  '("sample:ridge" "gopher://example.org/" "https://user@example.org/"))))
   (run-check "A conflicting Algolia parent or story cannot be rewritten as a valid reply"
     (every (lambda (field)
@@ -163,72 +164,72 @@
            '("parent_id" "story_id")))
   (run-check "Malformed, cross-thread and duplicate replies cannot be committed"
     (let* ((s (hn:make-hn-story :id 1)) (c (hn:make-hn-comment :id 2 :story-id 1 :parent-id 1)))
-      (and (fails (lambda () (h::validate-tree s (list c c))))
-           (progn (setf (hn:comment-story-id c) 3) (fails (lambda () (h::validate-tree s (list c)))))
+      (and (fails (lambda () (hn::validate-tree s (list c c))))
+           (progn (setf (hn:comment-story-id c) 3) (fails (lambda () (hn::validate-tree s (list c)))))
            (progn (setf (hn:comment-story-id c) 1 (hn:comment-parent-id c) 5)
-                  (fails (lambda () (h::validate-tree s (list c)))))))))
+                  (fails (lambda () (hn::validate-tree s (list c)))))))))
 
 (defun reliability (s app)
   (let ((v (f::source app)))
     (run-check "Agent and Inspect keep the typed selection and comment source"
-      (let ((c (h::target app)))
+      (let ((c (hn::target app)))
         (and (typep c 'hn:hn-comment) (= 42002006 (hn:comment-id c))
              (search "42002006" (generix.agentic:packet-markdown (generix.agentic:serialize-for-agent c))))))
     (run-check "A late commenter profile cannot cover the newly selected reply"
-      (let ((c (h::selected v)))
-        (h::request app :commenter c)
-        (h::move app -1)
+      (let ((c (hn::selected v)))
+        (hn::request app :commenter c)
+        (hn::move app -1)
         (settle s app)
         (and (not (f::modal-p app))
-             (not (eql (hn:comment-id c) (h::view-selected v)))
-             (progn (h::move app 1) (eq c (h::selected v))))))
+             (not (eql (hn:comment-id c) (hn::view-selected v)))
+             (progn (hn::move app 1) (eq c (hn::selected v))))))
     (run-check "Story links and Boosted Only have independent f bindings"
-      (h::show-mode app :story)
+      (hn::show-mode app :story)
       (f::source-key v app 102)
-      (and (f::hints app) (not (h::view-boosted v))
-           (progn (f::cancel-load app) (h::show-mode app :discussion) t)))
+      (and (f::hints app) (not (hn::view-boosted v))
+           (progn (f::cancel-load app) (hn::show-mode app :discussion) t)))
     (run-check "A superseded list and detail error cannot reach the current pane"
-      (let* ((post (h::view-story v))
-             (op (h::make-operation :backend (h::view-backend v) :kind :thread :subject post))
+      (let* ((post (hn::view-story v))
+             (op (hn::make-operation :backend (hn::view-backend v) :kind :thread :subject post))
              (bad (f::make-result :status :error :meta "late error")))
-        (setf (h::view-detail-token v) (h::copy-operation op))
+        (setf (hn::view-detail-token v) (hn::copy-operation op))
         (f::source-deliver v app op bad)
-        (f::source-deliver v app (h::make-operation :backend (h::view-backend v) :kind :feed :subject :top) bad)
+        (f::source-deliver v app (hn::make-operation :backend (hn::view-backend v) :kind :feed :subject :top) bad)
         (not (equal "late error" (ui-label-text (f::widget app :status))))))
     (run-check "Profile fetch is explicit and preserves the thread"
-      (h::request app :user (hn:story-by (h::view-story v)))
+      (hn::request app :user (hn:story-by (hn::view-story v)))
       (settle s app)
-      (and (f::modal-p app) (progn (f::cancel-load app) (= 42002006 (h::view-selected v)))))
+      (and (f::modal-p app) (progn (f::cancel-load app) (= 42002006 (hn::view-selected v)))))
     (run-check "A rapid feed switch to search cannot deliver the old list"
-      (h::open-feed app :new)
-      (h::open-feed app :search :query "sbcl")
+      (hn::open-feed app :new)
+      (hn::open-feed app :search :query "sbcl")
       (settle s app)
-      (and (eq :search (h::view-feed (f::source app)))
-           (equal '(42001001) (mapcar #'hn:story-id (h::view-posts (f::source app))))))
+      (and (eq :search (hn::view-feed (f::source app)))
+           (equal '(42001001) (mapcar #'hn:story-id (hn::view-posts (f::source app))))))
     (run-check "Changing mute and boost rules rebuilds the list without I/O"
-      (h::open-feed app :top) (settle s app)
+      (hn::open-feed app :top) (settle s app)
       (let ((hn:*hn-mute-domains* '("lwn.net"))
             (hn:*hn-boost-predicates* (list (cons "Lisp" (lambda (post) (equal "lisper" (hn:story-by post)))))))
-        (h::rebuild-list app)
-        (and (not (find 42001002 (h::stories (f::source app) app) :key #'hn:story-id))
+        (hn::rebuild-list app)
+        (and (not (find 42001002 (hn::stories (f::source app) app) :key #'hn:story-id))
              (progn (f::source-key (f::source app) app 102)
-                    (equal '(42001001) (mapcar #'hn:story-id (h::stories (f::source app) app))))
+                    (equal '(42001001) (mapcar #'hn:story-id (hn::stories (f::source app) app))))
              (not (f::active app)))))
     (run-check "One worker coalesces requests per lane and prioritizes a visible detail"
-      (let* ((v (f::source app)) (p (first (h::view-posts v))))
-        (setf (h::view-story v) p)
-        (h::request app :feed :top) (h::request app :feed :top)
-        (h::request app :thread p) (h::request app :feed :top)
+      (let* ((v (f::source app)) (p (first (hn::view-posts v))))
+        (setf (hn::view-story v) p)
+        (hn::request app :feed :top) (hn::request app :feed :top)
+        (hn::request app :thread p) (hn::request app :feed :top)
         (and (equal '(:detail :list) (mapcar (lambda (p) (f::request-lane (cdr p))) (f::pending app)))
-             (progn (settle s app) (h::view-loaded v)) (h::view-posts v))))
+             (progn (settle s app) (hn::view-loaded v)) (hn::view-posts v))))
     (run-check "No-store discussions block saving, clipping and agent handoff"
       (let ((v (f::source app)))
-        (setf (h::view-restricted v) t)
-        (and (fails (lambda () (h::save-post app))) (fails (lambda () (h::clip-preview app)))
-             (fails (lambda () (h::handoff app :agent))))))
+        (setf (hn::view-restricted v) t)
+        (and (fails (lambda () (hn::save-post app))) (fails (lambda () (hn::clip-preview app)))
+             (fails (lambda () (hn::handoff app :agent))))))
     (run-check "Going offline before delivery suppresses both successful and failed jobs"
-      (h::open-feed app :best) (f::toggle-offline app) (settle s app)
-      (and (not (h::view-posts (f::source app))) (f::offline-p app)
+      (hn::open-feed app :best) (f::toggle-offline app) (settle s app)
+      (and (not (hn::view-posts (f::source app))) (f::offline-p app)
            (progn (f::toggle-offline app) t)))))
 
 (defun big-tree (app)
@@ -238,14 +239,14 @@
                          collect (hn:make-hn-comment :id (+ 100 i) :story-id 99 :depth depth
                                    :parent-id (if (zerop depth) 99 (+ 99 i))
                                    :by "reader" :text "A long comment to exercise retained text layout and folding."))))
-    (setf (h::view-story v) s (h::view-comments v) (h::validate-tree s comments) (h::view-loaded v) t)
+    (setf (hn::view-story v) s (hn::view-comments v) (hn::validate-tree s comments) (hn::view-loaded v) t)
     (f::draw-page app)
     (unwind-protect
          (run-check "120 replies retain folds and selection through a width and font change"
            (let ((tree (f::widget app :tree)))
              (ui-measure tree 710 550)
              (hn::hn-comment-tree-select-index tree 32 :notify t)
-             (h::fold-comments app t)
+             (hn::fold-comments app t)
              (generix.theme::ui-font-size-changed nil (+ old 2))
              (ui-measure tree 286 420)
              (and (= 15 (length (hn::ctree-blocks tree)))
@@ -269,15 +270,15 @@
                (pump s)
                (run-check "The Lisp launcher and command share Folio, backend and feed"
                  (let ((hn:*hn-backend* backend))
-                   (and (eq win (hn:open-hacker-news :backend backend :feed :top))
+                   (and (eq win (generix.hacker-news:open-hacker-news :backend backend :feed :top))
                         (eq win (invoke-command 'generix.front-panel::open-hacker-news nil))
-                        (eq backend (h::view-backend (v))) (eq :top (h::view-feed (v))))))
+                        (eq backend (hn::view-backend (v))) (eq :top (hn::view-feed (v))))))
                (settle s app)
                (run-check "Highlighting is local, Enter requests one discussion even on duplicate opens"
                  (key 106) (key 107)
                  (let ((n (calls backend)) (story (hn::hn-story-list-selected (node :hn-list))))
-                   (key #xff0d) (h::open-post app story) (settle s app)
-                   (and (= 1 n) (= 2 (calls backend)) (= 7 (length (h::view-comments (v))))
+                   (key #xff0d) (hn::open-post app story) (settle s app)
+                   (and (= 1 n) (= 2 (calls backend)) (= 7 (length (hn::view-comments (v))))
                         (null (f::shelf-sources (f::library-of app))))))
                (capture s name)
                (when (uiop:getenvp "GENERIX_FOLIO_THEMES")
@@ -297,27 +298,27 @@
                (when (> width 1000)
                  (idle-check s win)
                  (run-check "Reader controls target the displayed story while browsing another row"
-                   (let ((opened nil) (post (h::view-story (v))))
+                   (let ((opened nil) (post (hn::view-story (v))))
                      (let ((f::*open-browser* (lambda (url) (setf opened url))))
-                       (h::show-mode app :source)
+                       (hn::show-mode app :source)
                        (key 104) (key 106)
                        (generix.ui::activate (node :bridge))
                        (key 104) (key 107) (key 122)
-                       (h::show-mode app :discussion)
+                       (hn::show-mode app :discussion)
                        (and (equal opened (hn:story-url post))
-                            (not (hn:comment-collapsed-p (first (h::view-comments (v)))))))))
+                            (not (hn:comment-collapsed-p (first (hn::view-comments (v)))))))))
                  (run-check "A folded branch and selected reply survive a feed round trip"
                    (key 122) (key 106) (key 106)
-                   (let ((id (h::view-selected (v))))
+                   (let ((id (hn::view-selected (v))))
                      (f::open-row app (second (f::examples app))) (pump s)
                      (f::move-history app t) (pump s)
-                     (and (= id 42002006) (= id (h::view-selected (v)))
-                          (hn:comment-collapsed-p (first (h::view-comments (v))))
+                     (and (= id 42002006) (= id (hn::view-selected (v)))
+                          (hn:comment-collapsed-p (first (hn::view-comments (v))))
                           (= 4 (length (hn::ctree-blocks (node :tree)))))))
                  (run-check "Reply and submission saves are independent"
-                   (h::save-comment app)
-                   (and (null (hn:hn-saved-stories-list (h::store-state (h::load-store))))
-                        (progn (key 98) (= 1 (length (hn:hn-saved-stories-list (h::store-state (h::load-store))))))))
+                   (hn::save-comment app)
+                   (and (null (hn:hn-saved-stories-list (hn::store-state (hn::load-store))))
+                        (progn (key 98) (= 1 (length (hn:hn-saved-stories-list (hn::store-state (hn::load-store))))))))
                  (run-check "Reopen a saved reply with its parent from disk, offline, without a fetch"
                    (f::toggle-offline app)
                    (remhash :hn-store (f::source-data app))
@@ -326,8 +327,8 @@
                    (f::refresh-list app)
                    (generix.ui::activate (node :hn-replies))
                    (key #xff0d) (pump s)
-                   (and (= 2 (calls backend)) (not (f::active app)) (= 42002006 (h::view-selected (v)))
-                        (equal '(42002005 42002006) (mapcar #'hn:comment-id (h::view-comments (v))))))
+                   (and (= 2 (calls backend)) (not (f::active app)) (= 42002006 (hn::view-selected (v)))
+                        (equal '(42002005 42002006) (mapcar #'hn:comment-id (hn::view-comments (v))))))
                  (capture s "hn-reply")
                  (run-check "Saved reply title fits in the list with its right padding"
                    (let* ((list (node :hn-list)) (row (aref (hn::s-list-rows list) 0)))
@@ -337,7 +338,7 @@
                    (let* ((opened nil) (f::*open-browser* (lambda (url) (setf opened url)))
                           (hn:*hn-open-url-fn* (lambda (url &key target) (declare (ignore target)) (setf opened url))))
                      (key 111)
-                     (and (fails (lambda () (h::browser app nil t))) (not opened)
+                     (and (fails (lambda () (hn::browser app nil t))) (not opened)
                           (progn (f::toggle-offline app) (key 111) opened))))
                  (run-check "Clipping requires confirmation and retains reply attribution"
                    (key 99)
@@ -349,7 +350,7 @@
                  (run-check "Narrow Back restores list and selected story"
                    (f::move-history app t) (pump s)
                    (and (ui-visible-p (node :library)) (not (ui-visible-p (node :right)))
-                        (= 42001001 (h::view-highlighted (v)))))
+                        (= 42001001 (hn::view-highlighted (v)))))
                  (capture s "hn-list")
                  (run-check "Sources drawer switches to the inbox and returns to the same narrow list"
                    (generix.ui::activate (node :source-toggle)) (pump s)
@@ -359,7 +360,7 @@
                           (progn (generix.ui::activate (node :source-toggle)) (pump s)
                                  (generix.ui::activate (node :hacker-news)) (pump s)
                                  (ui-visible-p (node :library)))
-                          (eq :list (h::view-focus (v))) (= 2 (calls backend))))))
+                          (eq :list (hn::view-focus (v))) (= 2 (calls backend))))))
                (run-check "Relaunch handles a backend and feed change, closing rejects a late callback"
                  (let ((b (make-instance 'fixture)))
                    (hn:open-hacker-news :backend b :feed :show)
@@ -367,42 +368,186 @@
                      (w:app-window-closing app win)
                      (settle s app)
                      (f::drain app)
-                     (and (eq b (h::view-backend v)) (eq :show (h::view-feed v))
-                          (f::closed-p app) (null (h::view-posts v)))))))))
+                     (and (eq b (hn::view-backend v)) (eq :show (hn::view-feed v))
+                          (f::closed-p app) (null (hn::view-posts v)))))))))
       (s:destroy-desktop-session s))))
 
-(defun check-package (dir id)
-  ;; Model a source directory delivered by Epoch. The worker must find
-  ;; everything it needs in the copy or the preloaded desktop systems.
-  (let* ((src (merge-pathnames (format nil "apps/~A/" id) (uiop:getcwd)))
-         (dst (merge-pathnames (format nil "~A/" id) dir))
-         (system (format nil "generix-pkg-~A" id))
-         (asd (format nil "~A.asd" system))
-         (name (string-upcase id))
-         (pkg (format nil "GENERIX.~A" name))
-         (check (format nil "~A-PACKAGE-SELF-CHECK" name))
-         (version (uiop:symbol-call pkg (format nil "~A-PACKAGE-VERSION" name))))
-    (ensure-directories-exist dst)
-    (dolist (file (cons (merge-pathnames asd src) (directory (merge-pathnames "*.lisp" src))))
-      (uiop:copy-file file (merge-pathnames (file-namestring file) dst)))
+(defun check-package (dir)
+  ;; Copy the complete Folio source into an isolated Epoch package.
+  (let* ((src (merge-pathnames "apps/smallweb/" (uiop:getcwd)))
+         (dst (merge-pathnames "smallweb/" dir))
+         (system "generix-pkg-smallweb")
+         (asd "generix-pkg-smallweb.asd")
+         (version (f:smallweb-package-version)))
+    (dolist (file (cons (merge-pathnames asd src)
+                        (directory (merge-pathnames "**/*.lisp" src))))
+      (uiop:copy-file file (ensure-directories-exist
+                            (merge-pathnames (enough-namestring file src) dst))))
     (with-open-file (out (merge-pathnames "package.sexp" dst) :direction :output)
-      (write (list :format 1 :slot :pkg :id id :version version :arch :any :generix-api 1
+      (write (list :format 1 :slot :pkg :id "smallweb" :version version :arch :any :generix-api 1
                    :systems (list system) :entry-asd asd :reload-mode :hot
-                   :check-fn (format nil "~A:~A" pkg check) :files nil)
+                   :check-fn "generix.smallweb:smallweb-package-self-check" :files nil)
              :stream out))
     (multiple-value-bind (ok detail)
-        (generix.packages:hot-load-live-package dst :notify-p nil :preload-system "generix/folio-hn")
-      (record-check (format nil "~A precompiles, self-checks and hot-loads" id) ok detail)
+        (generix.packages:hot-load-live-package dst :notify-p nil :preload-system "generix/smallweb")
+      (record-check "Folio precompiles and hot-loads with its own HN source" ok detail)
       (when ok
-        (run-check (format nil "~A version matches ASDF and the live self-check" id)
-          (let ((result (uiop:symbol-call pkg check)))
-            (and (getf result :ok) (string-equal id (getf result :app))
+        (run-check "The Folio package self-check exercises RSS and saved HN replies"
+          (let ((result (f:smallweb-package-self-check)))
+            (and (getf result :ok) (eq :smallweb (getf result :app))
                  (equal version (getf result :version))
                  (equal version (asdf:component-version (asdf:find-system system))))))))))
 
+(defun browser-tests (dir)
+  ;; Use a private PATH so no real browser can be started.
+  (let ((path (sb-posix:getenv "PATH"))
+        (url "https://example.org/article?q=one&tag=two#part"))
+    (dolist (name '("xdg-open" "gio"))
+      (let ((file (merge-pathnames name dir)))
+        (with-open-file (out file :direction :output)
+          (write-line "#!/bin/sh" out)
+          (write-line "printf '%s\\n' \"$@\" > \"$0.args\"" out))
+        (sb-posix:chmod file #o700)))
+    (flet ((launch ()
+             (let ((process (hn::%launch-default-browser nil url)))
+               (when process (sb-ext:process-wait process)))))
+      (unwind-protect
+           (progn
+             (sb-posix:setenv "PATH" (namestring dir) 1)
+             (launch)
+             (run-check "xdg-open gets the entire web link as one argument"
+               (equal (list url) (uiop:read-file-lines (merge-pathnames "xdg-open.args" dir))))
+             (delete-file (merge-pathnames "xdg-open" dir))
+             (launch)
+             (run-check "gio open handles the link when xdg-open is unavailable"
+               (equal (list "open" url) (uiop:read-file-lines (merge-pathnames "gio.args" dir)))))
+        (sb-posix:setenv "PATH" path 1))))
+  (let ((hn:*hn-open-url-fn* (lambda (&rest args) (error "Unexpected link: ~S" args))))
+    (run-check "Desktop file URLs and command options are rejected"
+      (and (not (hn::%open-url-in-browser "file:///tmp/example"))
+           (not (hn::%open-url-in-browser "--help"))))))
+
+(defun model-tests ()
+  ;; HTML entity & tag decoding
+  (let* ((raw (format nil "Hello &amp; welcome! It&#x27;s &quot;fast&quot; &lt;1ms&gt; &mdash; <i>really</i>.<p>Inline <code>(car x)</code> and link: <a href=\"https://sbcl.org/manual/#Memory&amp;GC\" rel=\"nofollow\">https://sbcl.org/manual/...</a><p><pre><code>(defun hi ()~%  (+ 1 2))</code></pre>"))
+         (decoded (hn:hn-decode-html raw)))
+    (run-check "hn-decode-html decodes named/hex entities, tags, inline code, links, and <pre><code> blocks"
+      (and (search "Hello & welcome!" decoded)
+           (search "It's \"fast\" <1ms> — *really*." decoded)
+           (search "`(car x)`" decoded)
+           (search "https://sbcl.org/manual/#Memory&GC" decoded)
+           (not (search "&#x27;" decoded))
+           (not (search "<p>" decoded))
+           (not (search "<pre>" decoded))
+           (search "    (defun hi ()" decoded)
+           (search "      (+ 1 2))" decoded))))
+
+  (run-check "hn-extract-domain strips scheme, www., and path cleanly"
+    (and (string= "sbcl.org" (hn:hn-extract-domain "https://www.sbcl.org/manual/index.html"))
+         (string= "lwn.net" (hn:hn-extract-domain "https://lwn.net/Articles/991420/"))
+         (string= "" (hn:hn-extract-domain nil))))
+
+  (run-check "hn-format-age formats minutes, hours, and days cleanly"
+    (let ((now 1765760000))
+      (and (string= "just now" (hn:hn-format-age (- now 12) now))
+           (string= "45m" (hn:hn-format-age (- now (* 45 60)) now))
+           (string= "3h" (hn:hn-format-age (- now (* 3 3600)) now))
+           (string= "2d" (hn:hn-format-age (- now (* 2 86400)) now)))))
+
+  ;; Live Lisp filter & boost predicates
+  (let* ((backend (make-instance 'hn:mock-hn-backend))
+         (all (hn:hn-fetch-feed backend :top :limit 30)))
+    (let ((hn:*hn-mute-domains* '("spam.example")))
+      (let* ((filtered (hn:hn-apply-filters all))
+             (boosted-only (hn:hn-apply-filters all :boosted-only-p t)))
+        (run-check "*hn-mute-domains* hides muted domains and *hn-boost-predicates* tags matching stories"
+          (and (not (find "growth.spam.example" filtered :key #'hn:story-domain :test #'string=))
+               (= (1- (length all)) (length filtered))
+               (string= "LISP" (hn:story-boost-tag (first filtered)))
+               (hn:story-boosted-p (first filtered))
+               (string= "SYS" (hn:story-boost-tag (second filtered)))
+               (every #'hn:story-boosted-p boosted-only)
+               (plusp (length boosted-only))))))
+    ;; Custom live predicate added dynamically (as from Workbench REPL)
+    (let ((hn:*hn-boost-predicates*
+            (cons (cons "BEVEL" (lambda (s) (search "Bevel" (hn:story-title s))))
+                  hn:*hn-boost-predicates*)))
+      (let* ((filtered (hn:hn-apply-filters all))
+             (bevel (find 42001006 filtered :key #'hn:story-id)))
+        (run-check "Custom live Lisp boost predicate in *hn-boost-predicates* tags stories immediately"
+          (and bevel (string= "BEVEL" (hn:story-boost-tag bevel)) (hn:story-boosted-p bevel))))))
+
+  ;; Presentations & Agentic serialization (hn-story, hn-comment, hn-user)
+  (let* ((backend (make-instance 'hn:mock-hn-backend))
+         (story (first (hn:hn-fetch-feed backend :top :limit 5)))
+         (comment (first (hn:hn-fetch-comments backend story)))
+         (user (hn:hn-fetch-user backend "lisper"))
+         (p-story (ag:serialize-for-agent story :detail-level :standard))
+         (p-comment (ag:serialize-for-agent comment :detail-level :standard))
+         (p-user (ag:serialize-for-agent user :detail-level :standard)))
+    (run-check "HN domain presentations register types and serialize to agentic context packets"
+      (and (find-presentation-type 'hn:hn-story)
+           (find-presentation-type 'hn:hn-comment)
+           (find-presentation-type 'hn:hn-user)
+           (eq 'hn:hn-story (present-object story))
+           (eq 'hn:hn-comment (present-object comment))
+           (eq 'hn:hn-user (present-object user))
+           (typep p-story 'ag:agent-context-packet)
+           (typep p-comment 'ag:agent-context-packet)
+           (typep p-user 'ag:agent-context-packet)
+           (search "Zero-Allocation Wayland Compositor" (ag:packet-markdown p-story))
+           (search "cl_veteran" (ag:packet-markdown p-comment))
+           (search "14820" (ag:packet-markdown p-user))))))
+
+(defun fixture-backend (reader)
+  "Supply a per-instance JSON reader for both services. Never start curl."
+  (make-instance 'hn:firebase-hn-backend :json-reader reader
+                 :algolia-base "fixture:tree" :firebase-base "fixture:item"))
+
+(defun comment-delivery-tests ()
+  (flet ((fetch (responses &optional kids)
+           (hn:hn-fetch-comments
+            (fixture-backend
+             (lambda (url)
+               (let ((line (cdr (assoc url responses :test #'equal))))
+                 (unless line (error "Fixture unavailable"))
+                 (generix.json:parse-json line))))
+            (hn:make-hn-story :id 7 :kids kids))))
+    (run-check "An empty Algolia discussion is complete even without Firebase"
+      (null (fetch '(("fixture:tree/items/7" . "{\"id\":7,\"children\":[]}")))))
+    (run-check "Firebase can establish an empty thread if Algolia is unavailable"
+      (null (fetch '(("fixture:item/item/7.json" . "{\"type\":\"story\",\"id\":7}")))))
+    (run-check "Deleted or absent Firebase child records leave no visible rows"
+      (null (fetch '(("fixture:item/item/8.json" . "{\"type\":\"comment\",\"id\":8,\"deleted\":true}")
+                     ("fixture:item/item/9.json" . "null")) '(8 9))))
+    (run-check "A failed child fetch cannot establish an empty discussion"
+      (handler-case (progn (fetch nil '(8)) nil)
+        (error (e) (search "Fixture unavailable" (princ-to-string e)))))
+    (run-check "A failed child fetch preserves usable siblings from the fallback"
+      (equal '(9)
+             (mapcar #'hn:comment-id
+                     (fetch '(("fixture:item/item/9.json" . "{\"type\":\"comment\",\"id\":9,\"text\":\"OK\"}"))
+                            '(8 9)))))))
+
+(defun folio-only-p ()
+  (let ((item (dm:find-desktop-menu-item :folio)))
+    (and item (string-equal "OPEN-SMALLWEB" (dm:desktop-menu-item-command item))
+         (find-command 'generix.front-panel::open-hacker-news)
+         (find-application 'f::folio)
+         (not (dm:find-desktop-menu-item :hacker-news))
+         (not (find "HACKER-NEWS" (list-applications) :key #'application-name :test #'string-equal))
+         (not (asdf:find-system "generix/hacker-news" nil))
+         (not (find-symbol "HACKER-NEWS-APP" :generix.folio-hn))
+         (not (find-symbol "SAVE-HN-STATE" :generix.folio-hn))
+         (not (assoc "hacker-news" generix.packages:*builtin-package-systems* :test #'equal)))))
+
 (defun exercise-reader ()
-  (run-check "Folio, HN and the integration document every export"
-    (null (wb:audit-exported-docstrings '(:generix.smallweb :generix.hacker-news :generix.folio-hn))))
+  (run-check "Folio owns the launcher, window and storage" (folio-only-p))
+  (model-tests)
+  (comment-delivery-tests)
+  (with-temp-dir (dir "browsers-" :in "build/") (browser-tests dir))
+  (run-check "Folio documents all reader and HN exports"
+    (null (wb:audit-exported-docstrings '(:generix.smallweb :generix.folio-hn))))
   (provider-checks)
   (with-temp-dir (dir "import-" :in "build/") (migration dir))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 1380 :litho-stone "hn"))
@@ -412,12 +557,12 @@
   (if (uiop:getenvp "GENERIX_FOLIO_PACKAGES")
       (with-temp-dir (dir "folio-packages-" :in "build/")
         (let ((generix.packages:*package-fasl-cache-root* (merge-pathnames "cache/" dir)))
-          (dolist (id '("smallweb" "hacker-news" "folio-hn")) (check-package dir id))
-          ;; Measure the live overlays before restoring the built-in systems.
+          (check-package dir)
           (exercise-reader)
-          (dolist (id '("folio-hn" "hacker-news" "smallweb"))
-            (multiple-value-bind (ok state)
-                (generix.packages:rollback-live-package id :target-dir :base :notify-p nil)
-              (record-check (format nil "~A returns to its built-in system" id)
-                            (and ok (eq :base (generix.packages:live-package-status state))) state)))))
+          (multiple-value-bind (ok state)
+              (generix.packages:rollback-live-package "smallweb" :target-dir :base :notify-p nil)
+            (record-check "Folio rolls back with its HN source and no standalone app"
+                          (and ok (eq :base (generix.packages:live-package-status state))
+                               (getf (f:smallweb-package-self-check) :ok)
+                               (folio-only-p)) state))))
       (exercise-reader)))

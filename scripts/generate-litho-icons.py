@@ -830,23 +830,6 @@ def icon_app_lispamp() -> Image.Image:
     return finalize(im, 32)
 
 
-def icon_app_hacker_news() -> Image.Image:
-    im, d = new_canvas(32)
-    plate(d, (8, 8, 116, 116), radius=10, fill=PAPER, outline=INK, width=8)
-    # Iconic vermilion-orange Y badge (top-left editorial plate)
-    d.rectangle((16, 16, 74, 74), fill=VERMILION, outline=INK, width=6)
-    # Bold ivory 'Y' letterform
-    d.line([(28, 26), (45, 48), (62, 26)], fill=PAPER_HI, width=10, joint="curve")
-    d.line([(45, 46), (45, 66)], fill=PAPER_HI, width=10)
-    # Newspaper headline rules to right & bottom
-    d.rectangle((82, 22, 106, 30), fill=INK)
-    d.rectangle((82, 38, 106, 46), fill=INK_SOFT)
-    d.rectangle((82, 54, 102, 62), fill=AMBER)
-    d.rectangle((20, 84, 104, 92), fill=INK)
-    d.rectangle((20, 98, 84, 106), fill=INK_SOFT)
-    return finalize(im, 32)
-
-
 def icon_app_diffusion_studio() -> Image.Image:
     im, d = new_canvas(32)
     # Outer Chroma Lithograph architectural plate
@@ -1044,7 +1027,7 @@ def icon_app_quit() -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Complete Icon Manifest (40 icons)
+# Complete Icon Manifest
 # ---------------------------------------------------------------------------
 MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     # Core 10 (assets/icons/*.png)
@@ -1083,7 +1066,6 @@ MANIFEST: list[tuple[str, str, int, Callable[[], Image.Image]]] = [
     ("apps", "assets/icons/apps/hardware-rack.png", 32, icon_app_hardware_rack),
     ("apps", "assets/icons/apps/lispcalc.png", 32, icon_app_lispcalc),
     ("apps", "assets/icons/apps/lispamp.png", 32, icon_app_lispamp),
-    ("apps", "assets/icons/apps/hacker-news.png", 32, icon_app_hacker_news),
     ("apps", "assets/icons/apps/diffusion-studio.png", 32, icon_app_diffusion_studio),
     ("apps", "assets/icons/apps/agent-bus.png", 32, icon_app_agent_bus),
     ("apps", "assets/icons/apps/llm-chat.png", 32, icon_app_llm_chat),
@@ -1139,7 +1121,7 @@ def generix_scale_icon(im: Image.Image, size: int) -> Image.Image:
 
 
 def build_contact_sheet(rendered: list[tuple[str, str, Image.Image]], out_path: Path) -> None:
-    """Render all 40 icons at 32x32 & 16x16 (exact Generix sampling) on Light & Dark."""
+    """Render all icons at 32x32 & 16x16 (exact Generix sampling) on Light & Dark."""
     cols = 5
     rows = math.ceil(len(rendered) / cols)
     cell_w = 248
@@ -1152,7 +1134,7 @@ def build_contact_sheet(rendered: list[tuple[str, str, Image.Image]], out_path: 
     sheet = Image.new("RGBA", (W, H), (235, 230, 217, 255))
     d = ImageDraw.Draw(sheet)
     d.rectangle((0, 0, W, header_h), fill=INK)
-    d.text((16, 14), "CHROMA LITHOGRAPH PASS 4 -- 40 ICONS (NATIVE & 16px GENERIX-SCALED ON LIGHT #F5F2E8 + DARK #1F201D)", fill=PAPER)
+    d.text((16, 14), f"CHROMA LITHOGRAPH PASS 4 -- {len(rendered)} ICONS (NATIVE & 16px GENERIX-SCALED ON LIGHT #F5F2E8 + DARK #1F201D)", fill=PAPER)
 
     light_bg = (245, 242, 232, 255)   # #F5F2E8
     dark_bg = (31, 32, 29, 255)       # #1F201D

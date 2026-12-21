@@ -10,35 +10,12 @@
            story comments selected loaded excerpt (mode :discussion) (focus :list)
            list-restricted restricted (positions nil) list-token detail-token)
 
-(defun permitted-api-p (url)
-  (multiple-value-bind (scheme host port) (f::endpoint url)
-    (and (equal scheme "https") (= port 443)
-         (member host '("hn.algolia.com" "hacker-news.firebaseio.com") :test #'equal))))
-
 (defun bounded-backend (backend req result)
-  ;; Injected fixture readers and CLOS backends stay injectable. Live JSON
-  ;; uses Folio's DNS pinning and never follows curl redirects implicitly.
-  (if (or (not (typep backend 'firebase-hn-backend)) (hn::backend-json-reader backend))
+  (if (or (not (typep backend 'firebase-hn-backend)) (backend-json-reader backend))
       backend
-      (let ((left 36) (bytes (* 8 1024 1024)) (http (make-instance 'f::feed)))
-        (make-instance 'firebase-hn-backend
-          :algolia-base (hn::backend-algolia-base backend) :firebase-base (hn::backend-firebase-base backend)
-          :json-reader
-          (lambda (url)
-            (loop repeat 4 do
-              (when (or (minusp (decf left)) (car (f::request-cancelled req)) (not (permitted-api-p url)))
-                (throw 'stop-fetch "Cancelled or blocked HN request."))
-              (let* ((part (f::make-request :url url :cancelled (f::request-cancelled req)))
-                     (answer (handler-case (f:sw-fetch http part)
-                               (f::rate-limited () (throw 'stop-fetch "Rate limited. Try again later.")))))
-                (case (f::result-status answer)
-                  (:redirect (setf url (f::link-target http url (f::result-meta answer))))
-                  (:ok (let ((body (f::result-data answer)))
-                         (when (minusp (decf bytes (length body))) (throw 'stop-fetch "Oversized HN response."))
-                         (when (f::result-no-store answer) (setf (f::result-no-store result) t))
-                         (return (generix.json:parse-json (f::decode body) :reject-duplicates t))))
-                  (t (error "Unexpected HN response."))))
-              finally (error "Too many HN redirects.")))))))
+      (make-instance 'firebase-hn-backend
+        :algolia-base (backend-algolia-base backend) :firebase-base (backend-firebase-base backend)
+        :json-reader (make-json-reader req result))))
 
 (defmethod f:sw-fetch ((b adapter) req)
   (let* ((op (f::request-kind req)) (subject (operation-subject op))
@@ -56,7 +33,7 @@
                                 "Duplicate HN submission.")
                    (make-listing :stories posts)))
                 (:thread
-                 (let* ((copy (hn::%copy-story subject))
+                 (let* ((copy (%copy-story subject))
                         (comments (hn-fetch-comments backend copy :max-depth 8 :max-count 120)))
                    (make-discussion :story (validate-story copy) :comments (validate-tree copy comments))))
                 ((:user :commenter)

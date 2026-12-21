@@ -1,8 +1,6 @@
 # Folio Networks
 
-**Bring Hacker News into Folio first.** Keep the standalone reader available until its users can switch without losing saved stories, keyboard habits or comment history. Prove the same discussion view works with Lobsters before adding the two federated services.
-
-The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. This plan was prepared on 20 December 2026 against Generix `a59358c`. The [native Phase 1 guide](../apps/smallweb/README.md#hacker-news) covers browsing, offline saves, migration and rollback. Later milestones remain proposals.
+**Hacker News now opens in Folio.** The [native Phase 1 guide](../apps/smallweb/README.md#hacker-news) covers browsing, offline saves and importing an older library. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Later networks remain proposals.
 
 ## Try the reading loop
 
@@ -20,33 +18,19 @@ The [interactive prototype](../concepts/folio-networks.html) uses fictional, ses
 
 ## First milestone — Hacker News inside Folio
 
-### Change 1 · One offline thread
+The migration is complete in source. Folio owns the models, transport, widgets and local state in [apps/smallweb/hn](../apps/smallweb/hn). There is one reader, one session poller and one installable package.
 
-Add an optional integration system in [generix.asd](../generix.asd) that depends on both existing systems. Let Folio register sources through a small interface. Keep `generix/smallweb` loadable alone. Start with the existing [mock HN backend](../apps/hacker-news/backends.lisp), one Top list and one discussion. This first change can be reviewed with networking disabled.
+### One offline thread
 
-- In [reader.lisp](../apps/smallweb/reader.lisp), add a collapsible source list and preserve the current reader as the Story pane. Extend `location` so Back can restore list state as well as a document offset.
-- Extract the retained rows and tree from [hacker-news.lisp](../apps/hacker-news/hacker-news.lisp) behind a small presentation interface. Preserve typed HN objects for Inspect and agent context. Reuse [rich text](../lisp/ui-rich-text.lisp) for paragraphs and links. Keep the original HN window working against the same code.
-- Keep a source post, an external article and a comment distinct. Store provider, instance, item ID and parent ID. Use a separate article URL index to find related posts. Raw network IDs stay opaque strings at the shared boundary.
+The [fixture](../tests/test-folio-hn.lisp) opens a discussion, folds a branch, changes sources and reopens a saved reply offline with its parents. Highlighting a row does no I/O. Story and reply saves are independent. Typed HN objects remain available to Inspect and Agent Desk.
 
-**Ready when** a headless test opens a fixture story, folds a branch, visits a feed, returns to the same reply and saves it. Opening the saved reply offline must restore its parent context with zero network calls. Ship no launcher change in this step.
+### Live browsing
 
-### Change 2 · Live browsing and parity
+The [provider](../apps/smallweb/hn/provider.lisp) uses separate list and detail request identities. The Folio worker prioritizes the visible thread and ignores superseded work. Top, Best, New, Ask, Show, Jobs, search and profiles use the [checked backend](../apps/smallweb/hn/backends.lisp). Story link hints and list filtering share `f` according to focus. Offline mode blocks both browser routes.
 
-Wrap [HN’s existing operations](../apps/hacker-news/protocol.lisp) for listings, comments, users and search. Keep source-specific capabilities. Folio’s address fetch/decode path continues to serve feeds and small-web pages. Add typed list and thread results instead of passing them to `remember` as feed batches.
+### Data and launcher transition
 
-- Extend the [Folio controller](../apps/smallweb/folio.lisp) with independent request identities for list and detail. Check window lifetime, source, instance, item and generation for successes and failures. Keep one bounded queue initially and prioritize a visible thread. Cancel or discard superseded work on navigation, close and offline mode.
-- Retain Algolia and Firebase behavior, search, Top, Best, New, Ask, Show, saved stories, comment deltas, mute and boost rules. Jobs is a proposed addition using the [HN job listing](https://github.com/HackerNews/API#ask-show-and-job-stories). Hide it until the backend implements it.
-- Keep `j/k`, `b`, `c` and `i`. Route tree navigation and folding to the focused discussion. Resolve the existing `f` conflict by keeping link hints in Story and Boosted Only in the HN list. Preserve the default-browser option used by HN alongside Folio’s browser bridges. Offline blocks both.
-
-**Ready when** rapid source changes, delayed errors, duplicate opens, partial trees, closed windows and malformed replies cannot change the wrong pane. Compare saved, search, clip, agent and browser actions against the standalone app.
-
-### Change 3 · Data and launcher transition
-
-The [HN store](../apps/hacker-news/state.lisp) contains numeric read IDs, saved story snapshots and last-seen comment counts. The [Folio library](../apps/smallweb/library.lisp) uses versioned JSON and a separate disposable cache. Keep a single writer for HN data while both windows are available.
-
-1. Rehearse import on copies of `~/.local/share/generix/hn-state.sexp` and Folio’s `library.json`. Distinguish missing, invalid and empty input. The current HN loader can return empty state after an error. Never mark that as a successful migration.
-2. Namespace HN IDs. Validate counts, saved text and deltas, then atomically publish a versioned import with a completion marker. Re-running it must avoid duplicates and preserve newer edits. Leave both original stores recoverable. Test a restart after interruption.
-3. Keep `OPEN-HACKER-NEWS` and the Lisp entry point, including feed and backend selection. Route them to Folio only after parity and import tests pass. Then remove the duplicate menu entry. Keep a reversible launcher switch through the transition. Rollback reopens the original store and retains new Folio saves for recovery.
+[Import](../apps/smallweb/hn/store.lisp) validates v1 snapshots and atomically publishes scoped IDs, read flags and counts. The original file stays untouched. A completed Folio store takes precedence. The desktop command and the compatible Lisp entry point preserve feed and backend selection. Rolling back the whole desktop to a pre-Folio generation leaves the JSON data on disk.
 
 ## Subsequent milestones
 
@@ -78,7 +62,5 @@ Some instances restrict [public timelines](https://docs.joinmastodon.org/methods
 
 - Use the checked destination and bounded transport in [transport.lisp](../apps/smallweb/transport.lisp) as the baseline. Apply the same checks to paging URLs and redirects. Bound bytes, page counts, nesting and total time. Honor rate limits and cache restrictions. Render remote markup as inert text and validated links.
 - Keep private data out of automatic persistence, Notes and agent packets. Preview the exact source and selected reply before clipping. Explicitly distinguish a saved excerpt, a saved reply and a snapshot of loaded comments.
-- Retain Gopher, Gemini, NomadNet and RSS/Atom behavior. Run `make test-smallweb`, `make test-hacker-news`, `make test-handbook` and `make test-ui-toolkit`, plus a new offline integration suite. Exercise both light and dark themes at narrow and wide sizes.
+- Retain Gopher, Gemini, NomadNet and RSS/Atom behavior. Run `make test-smallweb`, `make test-folio-hn`, `make test-handbook` and `make test-ui-toolkit`, plus `make test-folio-packages`. Exercise both light and dark themes at narrow and wide sizes.
 - Measure 4,096 idle session steps with zero allocation, repaint or upload and 60 warmed paints with zero allocation. Verify a large collapsed thread after resizing and changing fonts. Keep screenshots and fixture results with each change.
-
-**After Change 1, compare the same fixture in both windows.** If reading, folding and returning to a reply feel at least as good in Folio, proceed to live HN. Keep the standalone launcher until Change 3 passes.

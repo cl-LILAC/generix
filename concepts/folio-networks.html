@@ -1085,7 +1085,7 @@ function linkedView(){if(location.hash==='#plan')actions.plan()}
 window.addEventListener('hashchange',linkedView);linkedView()
 </script>
 <template id="roadmap">
-<div class="note"><b>Bring Hacker News into Folio first.</b> Keep the standalone reader available until its users can switch without losing saved stories, keyboard habits or comment history. Prove the same discussion view works with Lobsters before adding the two federated services.</div>
+<div class="note"><b>Hacker News now opens in Folio.</b> The native reader imports existing HN saves and keeps the original file intact. The other networks remain proposals.</div>
 <details open><summary>Try the reading loop</summary><div class="detailbody">
 <ol>
 <li>Start on <b>A packet from Pine Ridge</b>. Fold the first reply, switch from Hacker News to Lobsters and Lemmy, then return. The branch stays folded. Open <b>Story</b> to read the local article and <b>Source</b> to see the link behind the match.</li>
@@ -1103,29 +1103,8 @@ window.addEventListener('hashchange',linkedView);linkedView()
 </ul>
 </div></details>
 <details><summary>First milestone — Hacker News inside Folio</summary><div class="detailbody">
-<h3>Change 1 · One offline thread</h3>
-<p>Add an optional integration system in generix.asd that depends on both existing systems. Let Folio register sources through a small interface. Keep <code>generix/smallweb</code> loadable alone. Start with the existing mock HN backend, one Top list and one discussion. This first change can be reviewed with networking disabled.</p>
-<ul>
-<li>In reader.lisp, add a collapsible source list and preserve the current reader as the Story pane. Extend <code>location</code> so Back can restore list state as well as a document offset.</li>
-<li>Extract the retained rows and tree from hacker-news.lisp behind a small presentation interface. Preserve typed HN objects for Inspect and agent context. Reuse rich text for paragraphs and links. Keep the original HN window working against the same code.</li>
-<li>Keep a source post, an external article and a comment distinct. Store provider, instance, item ID and parent ID. Use a separate article URL index to find related posts. Raw network IDs stay opaque strings at the shared boundary.</li>
-</ul>
-<p><b>Ready when</b> a headless test opens a fixture story, folds a branch, visits a feed, returns to the same reply and saves it. Opening the saved reply offline must restore its parent context with zero network calls. Ship no launcher change in this step.</p>
-<h3>Change 2 · Live browsing and parity</h3>
-<p>Wrap HN’s existing operations for listings, comments, users and search. Keep source-specific capabilities. Folio’s address fetch/decode path continues to serve feeds and small-web pages. Add typed list and thread results instead of passing them to <code>remember</code> as feed batches.</p>
-<ul>
-<li>Extend the Folio controller with independent request identities for list and detail. Check window lifetime, source, instance, item and generation for successes and failures. Keep one bounded queue initially and prioritize a visible thread. Cancel or discard superseded work on navigation, close and offline mode.</li>
-<li>Retain Algolia and Firebase behavior, search, Top, Best, New, Ask, Show, saved stories, comment deltas, mute and boost rules. Jobs is a proposed addition using the <a href="https://github.com/HackerNews/API#ask-show-and-job-stories" target="_blank" rel="noopener noreferrer">HN job listing</a>. Hide it until the backend implements it.</li>
-<li>Keep <code>j/k</code>, <code>b</code>, <code>c</code> and <code>i</code>. Route tree navigation and folding to the focused discussion. Resolve the existing <code>f</code> conflict by keeping link hints in Story and Boosted Only in the HN list. Preserve the default-browser option used by HN alongside Folio’s browser bridges. Offline blocks both.</li>
-</ul>
-<p><b>Ready when</b> rapid source changes, delayed errors, duplicate opens, partial trees, closed windows and malformed replies cannot change the wrong pane. Compare saved, search, clip, agent and browser actions against the standalone app.</p>
-<h3>Change 3 · Data and launcher transition</h3>
-<p>The HN store contains numeric read IDs, saved story snapshots and last-seen comment counts. The Folio library uses versioned JSON and a separate disposable cache. Keep a single writer for HN data while both windows are available.</p>
-<ol>
-<li>Rehearse import on copies of <code>~/.local/share/generix/hn-state.sexp</code> and Folio’s <code>library.json</code>. Distinguish missing, invalid and empty input. The current HN loader can return empty state after an error. Never mark that as a successful migration.</li>
-<li>Namespace HN IDs. Validate counts, saved text and deltas, then atomically publish a versioned import with a completion marker. Re-running it must avoid duplicates and preserve newer edits. Leave both original stores recoverable. Test a restart after interruption.</li>
-<li>Keep <code>OPEN-HACKER-NEWS</code> and the Lisp entry point, including feed and backend selection. Route them to Folio only after parity and import tests pass. Then remove the duplicate menu entry. Keep a reversible launcher switch through the transition. Rollback reopens the original store and retains new Folio saves for recovery.</li>
-</ol>
+<p>Folio owns Hacker News browsing, search and profiles. Its native reader keeps stories and saved replies separate. A saved reply opens offline with its ancestors.</p>
+<p>The existing <code>OPEN-HACKER-NEWS</code> command opens Folio. The original saved stories, read flags and comment counts are imported once. The legacy file stays intact.</p>
 </div></details>
 <details><summary>Subsequent milestones</summary><div class="detailbody">
 <h3>2 · Lobsters and matching articles</h3>
@@ -1145,10 +1124,10 @@ window.addEventListener('hashchange',linkedView);linkedView()
 <ul>
 <li>Use the checked destination and bounded transport in transport.lisp as the baseline. Apply the same checks to paging URLs and redirects. Bound bytes, page counts, nesting and total time. Honor rate limits and cache restrictions. Render remote markup as inert text and validated links.</li>
 <li>Keep private data out of automatic persistence, Notes and agent packets. Preview the exact source and selected reply before clipping. Explicitly distinguish a saved excerpt, a saved reply and a snapshot of loaded comments.</li>
-<li>Retain Gopher, Gemini, NomadNet and RSS/Atom behavior. Run <code>make test-smallweb</code>, <code>make test-hacker-news</code>, <code>make test-handbook</code> and <code>make test-ui-toolkit</code>, plus a new offline integration suite. Exercise both light and dark themes at narrow and wide sizes.</li>
+<li>Retain Gopher, Gemini, NomadNet and RSS/Atom behavior. Run <code>make test-smallweb</code>, <code>make test-folio-hn</code>, <code>make test-handbook</code> and <code>make test-ui-toolkit</code>, plus <code>make test-folio-packages</code>. Exercise both light and dark themes at narrow and wide sizes.</li>
 <li>Measure 4,096 idle session steps with zero allocation, repaint or upload and 60 warmed paints with zero allocation. Verify a large collapsed thread after resizing and changing fonts. Keep screenshots and fixture results with each change.</li>
 </ul>
-<p><b>After Change 1, compare the same fixture in both windows.</b> If reading, folding and returning to a reply feel at least as good in Folio, proceed to live HN. Keep the standalone launcher until Change 3 passes.</p>
+<p>Check that the launcher reopens the same Folio window and saved replies open offline.</p>
 </div></details>
 </template>
 </body>
