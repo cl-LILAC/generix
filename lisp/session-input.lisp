@@ -519,7 +519,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          (win (and entry (not (surface-shaded-p entry)) (surface-entry-peer entry)))
          (node (and (typep win 'native-lisp-window) (typep (native-window-app win) 'generix.ui:ui-window-app)
                     (generix.ui::window-node-at win x y)))
-         (box (or overlay (and (typep win 'native-lisp-window) (native-window-hit-test win x y)))))
+         (box (or overlay
+                  (and (typep win 'native-lisp-window) (native-window-hit-test win x y))
+                  (and entry (eq (surface-entry-kind entry) :foreign)
+                       (%foreign-strip-hit-test session entry
+                                                (- (truncate x) (surface-entry-x entry))
+                                                (- (truncate y) (surface-entry-y entry)))))))
     (when (hud-probe-mode-p (session-hud session)) (set-inspection-mode session nil))
     (cond (node (generix.ui::host-presentation-action session node :inspect))
           (box (let ((obj (presentation-box-object box)) (type (presentation-box-ptype box)))
@@ -984,8 +989,14 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                    (%mark-focus-transition-dirty session old-hl hl))))
               ((and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
                     (typep (surface-entry-peer surf) 'native-lisp-window))
+               (%foreign-strip-hover session nil 0 0)
                (window-handle-pointer-motion (surface-entry-peer surf) eng a b))
               (t
+               (when *foreign-strip-providers*
+                 (let ((lx (if surf (- (truncate a) (surface-entry-x surf)) 0))
+                       (ly (if surf (- (truncate b) (surface-entry-y surf)) 0)))
+                   (when (%foreign-strip-hover session surf lx ly)
+                     (engine-mark-dirty eng))))
                (when (/= (engine-highlighted-surface-id eng) +hal-handle-null+)
                  (setf (engine-highlighted-surface-id eng) +hal-handle-null+)
                  (engine-mark-dirty eng))))))))
@@ -993,10 +1004,16 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
        (when (or (engine-locked-p eng) (capture-window session) (%overlay-at-point session (engine-pointer-x eng) (engine-pointer-y eng)))
          (return-from %dispatch-workspace-input nil))
        (let ((surf (engine-surface-at-point eng (engine-pointer-x eng) (engine-pointer-y eng))))
-         (when (and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
-                    (typep (surface-entry-peer surf) 'native-lisp-window))
-           (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
-             (engine-mark-dirty eng)))))
+         (cond
+           ((and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
+                 (typep (surface-entry-peer surf) 'native-lisp-window))
+            (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
+              (engine-mark-dirty eng)))
+           ((and surf (eq (surface-entry-kind surf) :foreign))
+            (let ((lx (- (truncate (engine-pointer-x eng)) (surface-entry-x surf)))
+                  (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y surf))))
+              (when (%foreign-strip-scroll session surf lx ly (normalize-scroll-steps b c))
+                (engine-mark-dirty eng)))))))
       (:gesture-swipe
        (session-handle-gesture-swipe session a b c d mods))
       (:pointer-button
@@ -1098,7 +1115,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                          (when (and (null surf) (= c 273) (backdrop-menu-allowed-p session a b))
                            (open-desktop-menu session a b))
                          (when (and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native))
-                           (%send-window-button session (surface-entry-peer surf) a b c d mods)))))))
+                           (%send-window-button session (surface-entry-peer surf) a b c d mods))
+                         (when (and surf (eq (surface-entry-kind surf) :foreign))
+                           (let ((lx (- (truncate a) (surface-entry-x surf)))
+                                 (ly (- (truncate b) (surface-entry-y surf))))
+                             (when (%foreign-strip-click session surf lx ly c mods)
+                               (engine-mark-dirty eng)))))))))
            ;; Standard Left-click
            ((and (= c 272) (= d 1) (not (engine-locked-p eng)))
             (let ((box (%overlay-at-point session a b))
@@ -1164,7 +1186,9 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                           ;; Foreign Wayland client with unified 5px Motif SSD frame!
                           (let* ((lx (- (truncate a) (surface-entry-x surf)))
                                  (ly (- (truncate b) (surface-entry-y surf)))
-                                 (title-p (and (/= (engine-fullscreen-surface-id eng) new-foc)
+                                 (strip-handled-p (%foreign-strip-click session surf lx ly c mods))
+                                 (title-p (and (not strip-handled-p)
+                                               (/= (engine-fullscreen-surface-id eng) new-foc)
                                                (or (and (surface-shaded-p surf)
                                                         (< ly (surface-visible-height surf)))
                                                    (and (generix.theme:show-window-titlebars-p)
@@ -1180,6 +1204,10 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                             (setf (engine-focused-surface-id eng) new-foc)
                             (%sync-focus-to-backend session)
                             (cond
+                              (strip-handled-p
+                               (if (/= old-foc new-foc)
+                                   (%mark-focus-transition-dirty session old-foc new-foc)
+                                   (engine-mark-dirty eng)))
                               ((eq gadget :close)
                                (invoke-command 'close-window surf))
                               ((eq gadget :zoom)

@@ -63,6 +63,7 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
   (chrome-w 0 :type fixnum)
   (chrome-h 0 :type fixnum)
   (chrome-dirty-p t :type boolean)
+  (extra-bottom-inset 0 :type fixnum)    ;; Per-surface bottom chrome strip height (e.g. Firefox modeline)
   (activity :dev :type symbol)           ;; An Activity keyword, or NIL while parked
   (peer nil)                             ;; Optional Tier 2 CLOS desktop-window-base
   (x 0 :type fixnum)
@@ -83,6 +84,8 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
 
 (setf (documentation 'surface-entry-gpu-quads 'function)
       "Return or set the list of GPU-SUB-QUAD entries embedded inside a native SURFACE-ENTRY.")
+(setf (documentation 'surface-entry-extra-bottom-inset 'function)
+      "Return or set the per-surface extra bottom inset in logical pixels reserved for an attached compositor strip.")
 
 (defun surface-entry-upsert-gpu-quad (entry owner texture-id x y w h &key (visible-p t))
   "Attach or update in place (0 B when already registered) an embedded Tier 0 GPU-SUB-QUAD
@@ -367,10 +370,13 @@ and *LITHO-MIN-WINDOW-GAP* from the active theme.")
      (or (getf (surface-entry-ext entry) :render-y-offset) 0)))
 
 (defun configure-entry (engine entry w h flags)
-  (let ((insets (and (not (surface-client-decorated-p entry)) (not (logtest flags 2)))))
+  (let* ((fullscreen-p (logtest flags 2))
+         (insets (and (not (surface-client-decorated-p entry)) (not fullscreen-p)))
+         (extra-bot (if fullscreen-p 0 (surface-entry-extra-bottom-inset entry))))
     (backend-configure-surface (engine-backend engine) (surface-entry-id entry)
       (max 1 (- w (if insets (* 2 (engine-foreign-inset-x engine)) 0)))
-      (max 1 (- h (if insets (+ (engine-foreign-inset-top engine) (engine-foreign-inset-bottom engine)) 0)))
+      (max 1 (- h (if insets (+ (engine-foreign-inset-top engine) (engine-foreign-inset-bottom engine)) 0)
+                extra-bot))
       flags)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -611,9 +617,11 @@ Returns T if at least one quad was emitted."
            (type surface-entry entry)
            (type single-float x y w h)
            (optimize (speed 3) (safety 1)))
-  (let ((sid (surface-entry-id entry))
-        (kind (surface-entry-kind entry))
-        (motif-p (> (engine-foreign-inset-top engine) 0)))
+  (let* ((sid (surface-entry-id entry))
+         (kind (surface-entry-kind entry))
+         (motif-p (> (engine-foreign-inset-top engine) 0))
+         (fs-p (= sid (engine-fullscreen-surface-id engine)))
+         (extra-bot (if fs-p 0.0f0 (float (surface-entry-extra-bottom-inset entry) 1.0f0))))
     (when (surface-shaded-p entry)
       (let ((tex (surface-entry-chrome-texture-id entry))
             (rh (float (surface-render-height entry) 1.0f0)))
@@ -621,7 +629,9 @@ Returns T if at least one quad was emitted."
           (frame-buffer-emit-textured-quad fbuf-sap off-ops tex x y w rh)))
       (return-from %emit-one-window))
     (when (and (eq kind :foreign) (surface-client-decorated-p entry))
-      (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w h)
+      (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w (max 32.0f0 (- h extra-bot)))
+      (when (and (not fs-p) (surface-entry-gpu-quads entry))
+        (%emit-window-gpu-quads fbuf-sap off-ops entry x y w h))
       (return-from %emit-one-window))
     (let ((rh (float (surface-render-height entry) 1.0f0)))
       (if (eq kind :foreign)
@@ -634,10 +644,12 @@ Returns T if at least one quad was emitted."
                   (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid
                                                      (+ x ix) (+ y itop)
                                                      (max 32.0f0 (- w (* 2.0f0 ix)))
-                                                     (max 32.0f0 (- rh itop ibot))))
+                                                     (max 32.0f0 (- rh itop ibot extra-bot))))
                 (progn
                   (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w rh)
-                  (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w rh))))
+                  (frame-buffer-emit-foreign-surface fbuf-sap off-ops sid x y w (max 32.0f0 (- rh extra-bot)))))
+            (when (and (not fs-p) (surface-entry-gpu-quads entry))
+              (%emit-window-gpu-quads fbuf-sap off-ops entry x y w rh)))
           (progn
             (unless motif-p
               (%emit-window-chrome engine fbuf-sap off-ops sid kind x y w rh))
@@ -1611,6 +1623,8 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-chrome-w entry) 0
             (surface-entry-chrome-h entry) 0
             (surface-entry-chrome-dirty-p entry) t
+            (surface-entry-extra-bottom-inset entry) 0
+            (surface-entry-gpu-quads entry) nil
             (surface-entry-peer entry) nil)
       ;; Shrink the surface high-water mark over any trailing inactive slots
       ;; so per-frame loops don't scan empty tail slots forever after bursts.

@@ -24,7 +24,8 @@
 
 (defparameter *tab-rows*
   '(("101" "7" "Common Lisp HyperSpec" "https://clhs.lisp.se/" "active" "ANSI Common Lisp standard.")
-    ("102" "7" "Wayland Protocols" "https://wayland.app/protocols/" "" "")
+    ("102" "7" "Wayland Protocols" "https://wayland.app/protocols/" "audible" "")
+    ("103" "7" "SBCL Compiler Internals" "https://www.sbcl.org/" "muted loading" "")
     ("205" "9" "Generix Architecture Notes" "https://github.com/cl-LILAC/generix" "pinned" "Compositor notes.")))
 
 (defparameter *bookmark-rows*
@@ -59,6 +60,7 @@
        (:open (list "ok" "300" (second parsed)))
        (:navigate (list "ok" *active-id* (second parsed)))
        (:tab-step (list "ok" "Wayland Protocols" "7"))
+       (:focus-index (list "ok" "Wayland Protocols" "7"))
        (:reopen (list "ok" "301" "Reopened Tab"))
        (:detach (list "ok" "Generix Architecture Notes" "12"))
        ((:history-step :reload :toggle-pin :toggle-mute :duplicate :theme) (list "ok"))
@@ -84,6 +86,12 @@
   (let ((missing (wb:audit-exported-docstrings '(:generix.firefox-bridge))))
     (check (format nil "Every exported symbol in generix.firefox-bridge has a docstring (missing: ~S)" missing)
            (null missing)))
+  (check "New tier1 and session foreign-strip exports carry docstrings"
+         (and (stringp (documentation 'surface-entry-extra-bottom-inset 'function))
+              (stringp (documentation 'register-foreign-strip-provider 'function))
+              (stringp (documentation 'unregister-foreign-strip-provider 'function))
+              (stringp (documentation 'ensure-overlay-surface 'function))
+              (stringp (documentation 'upload-overlay-surface 'function))))
 
   ;; 2. Strict zero-eval reader & URL validation.
   (check "Reader rejects #. read-time evaluation"
@@ -162,12 +170,23 @@
                       (check "Event listener acknowledges pushed snapshot"
                              (equal "(\"ok\")" ack)))
                     (wait-idle)
-                    (check "Snapshot push transitions bridge to connected with 3 tabs & 2 bookmarks"
+                    (check "Snapshot push transitions bridge to connected with 4 tabs & 2 bookmarks"
                            (and (f:firefox-connected-p)
-                                (= 3 (length (f:firefox-tabs)))
+                                (= 4 (length (f:firefox-tabs)))
                                 (= 2 (length (f:firefox-bookmarks)))
                                 (= 1 (length (f:firefox-history)))
                                 (equal "101" (f:firefox-id (f:active-firefox-tab)))))
+                    (let ((t1 (first (f:firefox-tabs)))
+                          (t2 (second (f:firefox-tabs)))
+                          (t3 (third (f:firefox-tabs)))
+                          (t4 (fourth (f:firefox-tabs))))
+                      (check "Tab status predicates decode active, pinned, audible, muted, and loading flags"
+                             (and (f:firefox-tab-active-p t1)
+                                  (not (f:firefox-tab-pinned-p t1))
+                                  (f:firefox-tab-audible-p t2)
+                                  (f:firefox-tab-muted-p t3)
+                                  (f:firefox-tab-loading-p t3)
+                                  (f:firefox-tab-pinned-p t4))))
 
                     ;; Meta-Run surfacing (tabs, bookmarks, history + Shift/Ctrl actions).
                     (let* ((cands (f:firefox-palette-candidates))
@@ -241,18 +260,302 @@
                              (and (eq :web (engine-active-activity engine))
                                   (= win-b-id (engine-focused-surface-id engine)))))
 
-                    ;; Outbound tab-step, reopen-tab, toggle-pin, toggle-mute.
+                    ;; Outbound tab-step, focus-tab-index, reopen-tab, toggle-pin, toggle-mute.
                     (setf *calls* nil)
                     (f:firefox-tab-next nil)
+                    (f:firefox-focus-tab-index 2)
                     (f:firefox-reopen-tab nil)
                     (f:firefox-toggle-pin nil)
                     (f:firefox-toggle-mute nil)
                     (wait-idle)
-                    (check "Vimium+ browser commands dispatch tab-step, reopen, toggle-pin, toggle-mute"
+                    (check "Vimium+ browser commands dispatch tab-step, focus-tab-index, reopen, toggle-pin, toggle-mute"
                            (and (find :tab-step *calls* :key #'first)
+                                (find-if (lambda (c)
+                                           (and (eq (first c) :focus-index)
+                                                (equal '("focus-tab-index" 2) (second c))))
+                                         *calls*)
                                 (find :reopen *calls* :key #'first)
                                 (find :toggle-pin *calls* :key #'first)
                                 (find :toggle-mute *calls* :key #'first)))
+
+                    ;; 4b. Minimal Vim-modeline compositor tab strip on Firefox windows (SSD + CSD).
+                    (invoke-command 'switch-activity :dev)
+                    (setf (setting-value :firefox-tab-bar-mode :by :test) :modeline)
+                    (check "Default :firefox-tab-bar-mode is :modeline (20px) and cycles :full (26px) -> :hidden (0px)"
+                           (and (eq :modeline (f:firefox-tab-bar-mode))
+                                (= 20 (f:firefox-modeline-height :modeline))
+                                (= 26 (f:firefox-modeline-height :full))
+                                (= 0 (f:firefox-modeline-height :hidden))))
+                    (session-sync-workspace session :force t)
+                    (let ((quad (find :firefox-modeline (surface-entry-gpu-quads entry-a)
+                                      :key #'gpu-sub-quad-owner)))
+                      (check "Firefox window receives compositor bottom inset and flush 20px :firefox-modeline GPU quad"
+                             (and (plusp (surface-entry-extra-bottom-inset entry-a))
+                                  quad
+                                  (gpu-sub-quad-visible-p quad)
+                                  (= 20.0f0 (gpu-sub-quad-h quad)))))
+
+                    ;; Multi-window tab matching: entry-a ("Common Lisp HyperSpec") sees window 7's 3 tabs,
+                    ;; while entry-b ("Generix Architecture Notes") sees window 9's 1 tab.
+                    (multiple-value-bind (tabs-a act-a idx-a) (f::%tabs-for-surface entry-a)
+                      (declare (ignore act-a))
+                      (multiple-value-bind (tabs-b act-b idx-b) (f::%tabs-for-surface entry-b)
+                        (declare (ignore act-b))
+                        (check "Multi-window modeline matches each Firefox window to its own tabs"
+                               (and (= 3 (length tabs-a)) (= 0 idx-a)
+                                    (= 1 (length tabs-b)) (= 0 idx-b)
+                                    (equal "205" (f:firefox-id (first tabs-b)))))))
+
+                    ;; CSD Firefox window also receives the 20px modeline strip cleanly.
+                    (setf (getf (surface-entry-ext entry-a) :csd) t)
+                    (session-sync-workspace session :force t)
+                    (let ((quad (find :firefox-modeline (surface-entry-gpu-quads entry-a)
+                                      :key #'gpu-sub-quad-owner)))
+                      (check "CSD Firefox window also mounts full-width 20px modeline quad flush at bottom"
+                             (and (= 20 (surface-entry-extra-bottom-inset entry-a))
+                                  quad
+                                  (= 0.0f0 (gpu-sub-quad-x quad))
+                                  (= (float (surface-entry-width entry-a) 1.0f0) (gpu-sub-quad-w quad)))))
+                    (setf (getf (surface-entry-ext entry-a) :csd) nil)
+                    (session-sync-workspace session :force t)
+
+                    ;; Interactive modeline clicks & scroll wheel on entry-a!
+                    (let* ((strip (f::%find-strip win-a-id))
+                           (boxes (and strip (f::strip-boxes strip)))
+                           (tab2-box (find (second (f:firefox-tabs)) boxes
+                                           :key #'generix.canvas:presentation-box-object))
+                           (close1-box (find-if (lambda (b)
+                                                  (let ((o (generix.canvas:presentation-box-object b)))
+                                                    (and (consp o) (eq (car o) :close-tab))))
+                                                boxes)))
+                      (check "Modeline exposes hit boxes for sibling tabs and active tab close button"
+                             (and strip tab2-box close1-box))
+                      (when tab2-box
+                        (let ((lx (+ (f::strip-x strip) (generix.canvas:presentation-box-x tab2-box) 6))
+                              (ly (+ (f::strip-y strip) (generix.canvas:presentation-box-y tab2-box) 6)))
+                          (setf *calls* nil)
+                          (check "Left-clicking sibling tab in modeline focuses that tab"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 272 0)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :focus)
+                                                             (equal '("focus-tab" "102" "7") (second c))))
+                                                      *calls*))))
+                          (setf *calls* nil)
+                          (check "Middle-clicking tab in modeline closes that tab"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 274 0)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :close)
+                                                             (equal '("close-tab" "102") (second c))))
+                                                      *calls*))))
+                          (setf *calls* nil)
+                          (check "Right-clicking tab in modeline toggles pin on that tab"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 273 0)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :toggle-pin)
+                                                             (equal '("toggle-pin" "102") (second c))))
+                                                      *calls*))))
+                          (setf *calls* nil)
+                          (check "Scrolling mouse wheel on modeline steps next/prev tab"
+                                 (and (generix.session::%foreign-strip-scroll session entry-a lx ly 1)
+                                      (generix.session::%foreign-strip-scroll session entry-a lx ly -1)
+                                      (progn (wait-idle)
+                                             (and (find-if (lambda (c) (equal '("tab-step" "next") (second c))) *calls*)
+                                                  (find-if (lambda (c) (equal '("tab-step" "prev") (second c))) *calls*)))))))
+                      (when close1-box
+                        (let ((lx (+ (f::strip-x strip) (generix.canvas:presentation-box-x close1-box) 4))
+                              (ly (+ (f::strip-y strip) (generix.canvas:presentation-box-y close1-box) 6)))
+                          (setf *calls* nil)
+                          (check "Left-clicking active tab close cross closes that tab"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 272 0)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :close)
+                                                             (equal '("close-tab" "101") (second c))))
+                                                      *calls*)))))))
+
+                    ;; Inbound cycle-tab-bar event cycles :modeline -> :full -> :hidden -> :modeline.
+                    (send-unix-event events-sock (wire '("cycle-tab-bar")))
+                    (wait-idle)
+                    (session-sync-workspace session :force t)
+                    (let ((quad (find :firefox-modeline (surface-entry-gpu-quads entry-a)
+                                      :key #'gpu-sub-quad-owner)))
+                      (check "cycle-tab-bar switches to :full (26px)"
+                             (and (eq :full (f:firefox-tab-bar-mode))
+                                  quad
+                                  (= 26.0f0 (gpu-sub-quad-h quad)))))
+                    (f:firefox-cycle-tab-bar-mode nil)
+                    (session-sync-workspace session :force t)
+                    (check "cycle-tab-bar switches to :hidden (0px, removes quad)"
+                           (and (eq :hidden (f:firefox-tab-bar-mode))
+                                (= 0 (surface-entry-extra-bottom-inset entry-a))
+                                (null (find :firefox-modeline (surface-entry-gpu-quads entry-a)
+                                            :key #'gpu-sub-quad-owner))))
+                    (f:firefox-cycle-tab-bar-mode nil)
+                    (session-sync-workspace session :force t)
+                    (let ((quad (find :firefox-modeline (surface-entry-gpu-quads entry-a)
+                                      :key #'gpu-sub-quad-owner)))
+                      (check "cycle-tab-bar returns to :modeline (20px)"
+                             (and (eq :modeline (f:firefox-tab-bar-mode))
+                                  quad
+                                  (= 20.0f0 (gpu-sub-quad-h quad)))))
+
+                    ;; Render multi-theme PNG showcase + live desktop verification capture.
+                    (let* ((themes '(:litho-stone :litho-botanical :litho-charcoal
+                                     :motif-crimson :motif-parchment :genera-beos :amiga-wb3))
+                           (demo-tabs
+                             (list
+                              (make-instance 'f:firefox-tab :id "1" :window-id "7"
+                                             :title "GitHub" :url "https://github.com/cl-LILAC/generix"
+                                             :mode "pinned")
+                              (make-instance 'f:firefox-tab :id "2" :window-id "7"
+                                             :title "Common Lisp HyperSpec" :url "https://clhs.lisp.se/"
+                                             :mode "")
+                              (make-instance 'f:firefox-tab :id "3" :window-id "7"
+                                             :title "Generix Compositor Architecture" :url "https://lilac.local/docs"
+                                             :mode "active")
+                              (make-instance 'f:firefox-tab :id "4" :window-id "7"
+                                             :title "Lofi Synth Stream" :url "https://radio.example/"
+                                             :mode "audible")
+                              (make-instance 'f:firefox-tab :id "5" :window-id "7"
+                                             :title "SBCL Build Log" :url "https://ci.example/"
+                                             :mode "muted loading")
+                              (make-instance 'f:firefox-tab :id "6" :window-id "7"
+                                             :title "Wayland Protocols" :url "https://wayland.app/"
+                                             :mode "")))
+                           (w 920)
+                           (row-h 54)
+                           (sheet-h (+ 24 (* (+ (length themes) 3) row-h) 12))
+                           (sheet (generix.canvas:make-rgba-canvas w sheet-h))
+                           (saved-theme (generix.theme:theme-name (generix.theme:active-theme))))
+                      (flet ((blit-strip (dst src dx dy)
+                               (let ((dsap (generix.canvas:canvas-sap dst))
+                                     (ssap (generix.canvas:canvas-sap src))
+                                     (dstr (generix.canvas:canvas-stride dst))
+                                     (sstr (generix.canvas:canvas-stride src))
+                                     (sw (generix.canvas:canvas-width src))
+                                     (sh (generix.canvas:canvas-height src)))
+                                 (dotimes (row sh)
+                                   (dotimes (col sw)
+                                     (setf (sb-sys:sap-ref-32 dsap (+ (* (+ dy row) dstr) (* (+ dx col) 4)))
+                                           (sb-sys:sap-ref-32 ssap (+ (* row sstr) (* col 4)))))))))
+                        (unwind-protect
+                             (progn
+                               (generix.canvas:canvas-fill-rect sheet 0 0 w sheet-h #x1A1B19FF)
+                               (generix.canvas:canvas-draw-text
+                                sheet "GENERIX FIREFOX VIM-MODELINE TAB BAR  /  THEMES + :FULL + OVERFLOW + UNFOCUSED"
+                                12 5 #xF0ECE0FF :font :mono-small)
+                               (loop for th-name in themes for row from 0
+                                     for th = (generix.theme:find-theme th-name)
+                                     for y = (+ 22 (* row row-h))
+                                     do (generix.theme:set-active-theme th)
+                                        (generix.canvas:canvas-draw-text
+                                         sheet (format nil "~A  (:modeline 20px)" th-name)
+                                         12 (+ y 2) #xC8C4B8FF :font :mono-small)
+                                        (let ((strip-c (generix.canvas:make-rgba-canvas (- w 24) 20)))
+                                          (unwind-protect
+                                               (progn
+                                                 (f:firefox-modeline-render strip-c (- w 24) 20 th
+                                                                            :tabs demo-tabs
+                                                                            :active-tab (third demo-tabs)
+                                                                            :active-idx 2
+                                                                            :mode :modeline
+                                                                            :focused-p t
+                                                                            :connected-p t)
+                                                 (blit-strip sheet strip-c 12 (+ y 18)))
+                                            (generix.canvas:destroy-rgba-canvas strip-c))))
+                               ;; Extra row 1: :full (26px) mode on :litho-stone
+                               (let* ((th (generix.theme:find-theme :litho-stone))
+                                      (y (+ 22 (* (length themes) row-h)))
+                                      (strip-c (generix.canvas:make-rgba-canvas (- w 24) 26)))
+                                 (generix.theme:set-active-theme th)
+                                 (generix.canvas:canvas-draw-text
+                                  sheet ":LITHO-STONE  (:full 26px)" 12 (+ y 2) #xC8C4B8FF :font :mono-small)
+                                 (unwind-protect
+                                      (progn
+                                        (f:firefox-modeline-render strip-c (- w 24) 26 th
+                                                                   :tabs demo-tabs
+                                                                   :active-tab (third demo-tabs)
+                                                                   :active-idx 2
+                                                                   :mode :full
+                                                                   :focused-p t
+                                                                   :connected-p t)
+                                        (blit-strip sheet strip-c 12 (+ y 18)))
+                                   (generix.canvas:destroy-rgba-canvas strip-c)))
+                               ;; Extra row 2: 12-tab overflow with < / > steppers on :litho-charcoal
+                               (let* ((th (generix.theme:find-theme :litho-charcoal))
+                                      (y (+ 22 (* (+ (length themes) 1) row-h)))
+                                      (many-tabs (append demo-tabs
+                                                         (loop for k from 7 to 12
+                                                               collect (make-instance 'f:firefox-tab
+                                                                                      :id (format nil "~D" k)
+                                                                                      :window-id "7"
+                                                                                      :title (format nil "Reference Doc ~D" k)
+                                                                                      :url "https://example.org/"))))
+                                      (strip-c (generix.canvas:make-rgba-canvas (- w 24) 20)))
+                                 (generix.theme:set-active-theme th)
+                                 (generix.canvas:canvas-draw-text
+                                  sheet ":LITHO-CHARCOAL  (:modeline 20px — 12 tabs overflow)"
+                                  12 (+ y 2) #xC8C4B8FF :font :mono-small)
+                                 (unwind-protect
+                                      (progn
+                                        (f:firefox-modeline-render strip-c (- w 24) 20 th
+                                                                   :tabs many-tabs
+                                                                   :active-tab (nth 5 many-tabs)
+                                                                   :active-idx 5
+                                                                   :mode :modeline
+                                                                   :focused-p t
+                                                                   :connected-p t)
+                                        (blit-strip sheet strip-c 12 (+ y 18)))
+                                   (generix.canvas:destroy-rgba-canvas strip-c)))
+                               ;; Extra row 3: unfocused Firefox window on :litho-stone
+                               (let* ((th (generix.theme:find-theme :litho-stone))
+                                      (y (+ 22 (* (+ (length themes) 2) row-h)))
+                                      (strip-c (generix.canvas:make-rgba-canvas (- w 24) 20)))
+                                 (generix.theme:set-active-theme th)
+                                 (generix.canvas:canvas-draw-text
+                                  sheet ":LITHO-STONE  (:modeline 20px — unfocused)"
+                                  12 (+ y 2) #xC8C4B8FF :font :mono-small)
+                                 (unwind-protect
+                                      (progn
+                                        (f:firefox-modeline-render strip-c (- w 24) 20 th
+                                                                   :tabs demo-tabs
+                                                                   :active-tab (third demo-tabs)
+                                                                   :active-idx 2
+                                                                   :mode :modeline
+                                                                   :focused-p nil
+                                                                   :connected-p t)
+                                        (blit-strip sheet strip-c 12 (+ y 18)))
+                                   (generix.canvas:destroy-rgba-canvas strip-c)))
+                               (let* ((octets (make-array (* 4 w sheet-h) :element-type '(unsigned-byte 8)))
+                                      (sap (generix.canvas:canvas-sap sheet))
+                                      (stride (generix.canvas:canvas-stride sheet)))
+                                 (dotimes (row sheet-h)
+                                   (dotimes (col w)
+                                     (let ((src (+ (* row stride) (* col 4)))
+                                           (dst (* 4 (+ (* row w) col))))
+                                       (setf (aref octets dst)       (sb-sys:sap-ref-8 sap (+ src 2))
+                                             (aref octets (+ dst 1)) (sb-sys:sap-ref-8 sap (+ src 1))
+                                             (aref octets (+ dst 2)) (sb-sys:sap-ref-8 sap src)
+                                             (aref octets (+ dst 3)) (sb-sys:sap-ref-8 sap (+ src 3))))))
+                                 (write-rgba-png "build/firefox-modeline-themes.png" octets w sheet-h))
+                               (check "Multi-theme Firefox modeline PNG sheet captured"
+                                      (probe-file "build/firefox-modeline-themes.png")))
+                          (generix.theme:set-active-theme saved-theme)
+                          (generix.canvas:destroy-rgba-canvas sheet))))
+                    ;; Also capture a live headless desktop session frame with Firefox + modeline attached!
+                    (let ((saved-theme (generix.theme:theme-name (generix.theme:active-theme))))
+                      (unwind-protect
+                           (progn
+                             (generix.theme:set-active-theme :litho-stone)
+                             (session-sync-workspace session :force t)
+                             (engine-tick engine)
+                             (ignore-errors
+                               (capture-session-png session "build/firefox-modeline-desktop.png")))
+                        (generix.theme:set-active-theme saved-theme)
+                        (session-sync-workspace session :force t)))
 
                     ;; Live theme sync triggered on hello event.
                     (setf *calls* nil)
@@ -286,18 +589,24 @@
                              (and desk-win (typep (native-window-app desk-win) 'f:firefox-bridge-app)))
                       (invoke-command 'close-window (window-entry desk-win)))
 
-                    ;; 5. Strict 0 B steady-state idle allocation gate (4,096 cycles).
+                    ;; 5. Strict 0 B steady-state idle allocation gate (4,096 cycles: poller + modeline sync).
                     (wait-idle)
+                    (generix.notifications:dismiss-notification :all)
+                    (session-sync-workspace session :force t)
                     (dotimes (i 64)
                       (f::poll-firefox-session session)
-                      (f:poll-firefox))
+                      (f:poll-firefox)
+                      (f:firefox-modeline-sync session nil))
+                    (sb-ext:gc :full t)
+                    (sb-impl::run-pending-finalizers)
                     (sb-ext:gc :full t)
                     (let ((before (sb-ext:get-bytes-consed)))
                       (dotimes (i 4096)
                         (f::poll-firefox-session session)
-                        (f:poll-firefox))
+                        (f:poll-firefox)
+                        (f:firefox-modeline-sync session nil))
                       (let ((delta (- (sb-ext:get-bytes-consed) before)))
-                        (check (format nil "Steady-state idle poll allocates 0 bytes (~D B across 4096 cycles)" delta)
+                        (check (format nil "Steady-state idle poll + modeline sync allocates 0 bytes (~D B across 4096 cycles)" delta)
                                (zerop delta)))))
                (engine-unregister-window engine win-a-id)
                (engine-unregister-window engine win-b-id)

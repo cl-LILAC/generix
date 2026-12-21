@@ -213,7 +213,8 @@
   :components
   ((:module "apps/firefox-bridge"
     :serial t
-    :components ((:file "firefox-bridge")))))
+    :components ((:file "firefox-bridge")
+                 (:file "firefox-modeline")))))
 
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"

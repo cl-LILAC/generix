@@ -107,6 +107,9 @@ async function collectTabs() {
       url: tab.url || "",
       active: Boolean(tab.active),
       pinned: Boolean(tab.pinned),
+      audible: Boolean(tab.audible),
+      muted: Boolean(tab.mutedInfo && tab.mutedInfo.muted),
+      loading: tab.status === "loading",
       excerpt: "",
     });
   }
@@ -246,6 +249,24 @@ async function pushTabAction(eventName, tabId = null) {
   const row = await extractTabRow(tabId);
   if (!row) return false;
   return postNative({ type: "event", event: eventName, row });
+}
+
+async function focusTabByIndex(index1Based) {
+  const idx = Number(index1Based);
+  if (!Number.isInteger(idx) || idx < 1) {
+    return { ok: false, error: "invalid-tab-index" };
+  }
+  const win = await browser.windows.getLastFocused({ populate: true });
+  const tabs = (win && win.tabs) || [];
+  if (tabs.length === 0) return { ok: false, error: "no-tabs" };
+  const target = tabs[Math.min(idx - 1, tabs.length - 1)];
+  await browser.tabs.update(target.id, { active: true });
+  scheduleSnapshot();
+  return {
+    ok: true,
+    title: target.title || target.url || "",
+    windowId: String(target.windowId ?? ""),
+  };
 }
 
 async function stepTab(direction) {
@@ -391,6 +412,11 @@ async function handleRequest(msg) {
 
     if (op === "tab-step") {
       reply(await stepTab(msg.direction || "next"));
+      return;
+    }
+
+    if (op === "focus-tab-index") {
+      reply(await focusTabByIndex(msg.index));
       return;
     }
 
@@ -572,6 +598,9 @@ browser.tabs.onUpdated.addListener((_tabId, changeInfo) => {
     changeInfo.title !== undefined ||
     changeInfo.url !== undefined ||
     changeInfo.pinned !== undefined ||
+    changeInfo.audible !== undefined ||
+    changeInfo.mutedInfo !== undefined ||
+    changeInfo.status === "loading" ||
     changeInfo.status === "complete"
   ) {
     scheduleSnapshot();
@@ -627,7 +656,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (!nativePort) connectNativeHost();
     return pushSnapshotNow().then((ok) => ({ ok, ...bridgeState }));
   }
-  if (msg.action === "open-desk" || msg.action === "cycle-theme") {
+  if (msg.action === "open-desk" || msg.action === "cycle-theme" || msg.action === "cycle-tab-bar") {
     const ok = postNative({ type: "event", event: msg.action });
     return Promise.resolve({ ok });
   }
@@ -667,6 +696,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   }
   if (msg.action === "tab-step") {
     return stepTab(msg.direction || "next");
+  }
+  if (msg.action === "focus-tab-index") {
+    return focusTabByIndex(msg.index);
   }
   if (msg.action === "close-tab") {
     return getTargetTab(senderTabId).then((t) =>
