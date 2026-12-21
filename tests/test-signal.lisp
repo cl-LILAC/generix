@@ -107,7 +107,7 @@
                     :launch-listener-p nil :launch-inspector-p nil))
          (s:*active-session* session))
     (unwind-protect
-         (let* ((win (g:open-signal)) (app (w:native-window-app win)))
+         (let* ((win (generix.protocol:invoke-command 'g:open-signal nil)) (app (w:native-window-app win)))
            (flet ((node (id) (g::node app id))
                   (click (id) (ui-handle-key (g::node app id) 0 #xff0d 0 1)))
              (theme:switch-theme :litho-stone)

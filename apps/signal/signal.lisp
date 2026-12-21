@@ -369,8 +369,9 @@
   "Inspect local Reticulum interfaces, traffic and known paths."
   (make-instance 'signal-app))
 
-(define-command open-signal () ()
+(define-command open-signal ((ignored presentation-object)) ()
   "Open Generix Signal to compare interface traffic and inspect Reticulum paths."
+  (declare (ignore ignored))
   (when session:*active-session*
     (session:open-session-tool 'signal
       :existing (find-if (lambda (w) (and (win:native-window-live-p w)
