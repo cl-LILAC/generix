@@ -110,8 +110,10 @@
   (jump)
   (let* ((source (ed:buffer-text (buffer)))
          (at (search "(#xFF0D " source)))
+    (run-check "The test binding starts out unmapped"
+      (equal "0xF123" (format-key-chord 0 #xf123)))
     (ed:buffer-replace-text (buffer)
-      (concatenate 'string (subseq source 0 at) "(#xFFBE \"F1\") " (subseq source at)))
+      (concatenate 'string (subseq source 0 at) "(#xF123 \"Test1\") " (subseq source at)))
     (run-check "Save World catches an unsaved working source buffer"
       (and (null (world:save-world nil)) (search "open buffer" world::*world-message*)))
     (wb::save-document *app* (buffer)))
@@ -128,7 +130,7 @@
       (generix.hal:hal-inject-key backend 0 #x72 #x41 0)
       (wait-for-job))
     (run-check "Super+Shift+R applies a real source edit, config and external plugin"
-      (and (equal "F1" (format-key-chord 0 #xffbe))
+      (and (equal "Test1" (format-key-chord 0 #xf123))
            (= 1 *startup-count* *plugin-count*)
            (search "Loaded 1" world::*world-message*)))
     (invoke-command 'reload-generix nil)

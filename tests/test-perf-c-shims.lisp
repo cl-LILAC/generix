@@ -1,8 +1,9 @@
 ;;;; Standalone regression tests for Wave 3C:
 ;;;; Generix Native Shims Performance & Concurrency Fixes
-;;;; (c/font_ft.c, c/term_emu.c, lisp/terminal.lisp, apps/side2/side2-client.lisp).
+;;;; (c/font_ft.c, c/term_emu.c, lisp/terminal.lisp, apps/side2/side2-cl-backend.lisp).
 ;;;;
 ;;;; Run standalone via:
+;;;;   make font term side2-grid
 ;;;;   sbcl --noinform --non-interactive --load tests/test-perf-c-shims.lisp
 
 (require :asdf)
@@ -194,12 +195,12 @@ ENDFONT
                                  (zerop (ft::%ft-has-glyph f #xE902))
                                  (= (ft::%ft-measure f (string (code-char #xE900)))
                                     (ft::%ft-measure f (string (code-char #xE901))))
-                                 ;; Missing Latin-1 'é' before fallback
-                                 (zerop (ft::%ft-has-glyph f #x00E9))
-                                 ;; Lazy fallback registration accepts valid path & resolves 'é' on demand
+                                 ;; The built-in symbols include é. Use ñ to exercise a real miss.
+                                 (zerop (ft::%ft-has-glyph f #x00F1))
+                                 ;; Lazy fallback registration accepts valid path & resolves 'ñ' on demand
                                  (or (null fallback-path)
                                      (and (plusp (ft::%ft-add-fallback f fallback-path))
-                                          (plusp (ft::%ft-has-glyph f #x00E9))
+                                          (plusp (ft::%ft-has-glyph f #x00F1))
                                           (zerop (ft::%ft-has-glyph f #xE900))))))
                        (when (and f (not (sb-sys:sap= f (sb-sys:int-sap 0))))
                          (ft::%ft-close f)))))))
@@ -352,23 +353,25 @@ ENDFONT
                           (search ":END-249" extracted)))))
             (terminal-destroy v))))))
 
-(defun test-side2-copy-foreign ()
-  (run-check "side2-client %copy-foreign matches byte-by-byte sap-ref-8 across sizes 0..131072"
-    (loop for len in '(0 1 7 64 4096 131072)
-          always
-          (let ((buf (sb-alien:make-alien (sb-alien:unsigned 8) (max 1 len))))
-            (unwind-protect
-                 (let ((sap (sb-alien:alien-sap buf)))
-                   (dotimes (i len)
-                     (setf (sb-sys:sap-ref-8 sap i) (logand (+ (* i 37) 13) #xFF)))
-                   (let ((got (s2::%copy-foreign sap len)))
-                     (and (typep got '(simple-array (unsigned-byte 8) (*)))
-                          (= (length got) len)
-                          (loop for i from 0 below len
-                                always (= (aref got i) (sb-sys:sap-ref-8 sap i))))))
-              (sb-alien:free-alien buf))))))
+(defun test-side2-pinned-frame ()
+  ;; The shared client pins received octets instead of copying a foreign buffer.
+  ;; Only the used prefix of a reusable receive buffer belongs to this frame.
+  (let* ((frame (cl-side2:encode-s2f2-frame
+                 :snapshot t :cols 40 :rows 12 :session-id 42 :generation 1
+                 :dirty-rows (list (cons 0 (list (list :text "AB"))))))
+         (buffer (make-array 131072 :element-type '(unsigned-byte 8) :initial-element 255))
+         (grid (s2:side2-grid-create 40 12)))
+    (replace buffer frame)
+    (unwind-protect
+         (run-check "Native SIDE2 grid consumes only the indicated prefix of a 128 KiB buffer"
+           (and grid
+                (minusp (s2:side2-grid-apply-s2f2 grid buffer (1- (length frame))))
+                (zerop (s2:side2-grid-apply-s2f2 grid buffer (length frame)))
+                (= (char-code #\A) (s2:side2-grid-read-cell grid 0 0))
+                (= (char-code #\B) (s2:side2-grid-read-cell grid 0 1))))
+      (s2:side2-grid-destroy grid))))
 
 (with-checks ("perf-c-shims")
   (test-font-shim)
   (test-terminal-shim)
-  (test-side2-copy-foreign))
+  (test-side2-pinned-frame))

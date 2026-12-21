@@ -572,7 +572,8 @@
 
 (ensure-directories-exist "build/")
 (with-checks ("Wave 3A Perf Apps")
-  (with-temp-dir (dir "perf-apps-" :in "build/")
+  ;; Unix socket names include the parent path. Keep the fixture independent of checkout depth.
+  (with-temp-dir (dir "perf-apps-")
     (test-file-browser dir)
     (test-workbench dir)
     (test-agentic)
