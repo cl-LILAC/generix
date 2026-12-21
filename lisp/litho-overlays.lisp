@@ -219,7 +219,7 @@
 
 (defun hover-peek-enabled-p ()
   "True when automatic Presentation Hover Peek is permitted under :hover-peek-mode (0 B GC)."
-  (when *hover-peek-enabled*
+  (when (and *hover-peek-enabled* (not generix.theme:*minimal-session-p*))
     (case (%hover-peek-mode)
       (:off nil)
       (:always (litho-theme-p (active-theme)))
@@ -245,6 +245,8 @@
 
 (defun litho-overlays-dwelling-p ()
   "True during the brief dwell countdown before a pending Hover Peek or Toolkit Tooltip appears (0 B GC)."
+  (when generix.theme:*minimal-session-p*
+    (return-from litho-overlays-dwelling-p nil))
   (or (and *hover-peek-pending-obj*
            (not *hover-peek-visible-p*)
            (hover-peek-enabled-p))
@@ -375,6 +377,8 @@
 (defun note-widget-tooltip (owner spec sx sy &optional now-ms)
   "Record hovered widget OWNER and its tooltip SPEC at logical (SX, SY).
 Strictly 0 B GC when SPEC is NIL (already hidden) or OWNER/SPEC are EQ to the last tooltip."
+  (when generix.theme:*minimal-session-p*
+    (return-from note-widget-tooltip nil))
   (when (%tooltip-spec-empty-p spec)
     (unless *tooltip-imperative-p*
       (hide-ui-tooltip))
@@ -1188,6 +1192,8 @@ Returns (VALUES CARD-W CARD-H TITLE-FIT BODY-LINES SHORTCUT-FIT ACCENT-KW)."
   "Synchronize Chroma Lithograph Hover Peek Card, Toolkit Tooltips, and Structural X-Ray Overlay once per session-step.
 STRICT 0 B GC FAST PATH when all overlays are inactive and idle."
   ;; Critical 0-B-GC fast path (~4 instructions when idle)
+  (when generix.theme:*minimal-session-p*
+    (return-from sync-litho-overlays nil))
   (when (and (not *xray-mode-p*)
              (not *xray-was-active-p*)
              (not *hover-peek-active-p*)

@@ -1484,7 +1484,14 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   (%bump-theme-generation))
 (register-setting-observer :ui-chrome-finish 'chrome-finish-changed)
 
-(defun theme-chrome-finish () (setting-value :ui-chrome-finish))
+(defvar *minimal-session-p* nil
+  "When T, the active Generix session runs in minimal WM mode (flat chrome, zero hover full-repaints, zero shaders).")
+
+(defun theme-chrome-finish ()
+  "Return the active chrome finish keyword, forcing :FLAT-MOTIF during minimal sessions."
+  (if *minimal-session-p*
+      :flat-motif
+      (setting-value :ui-chrome-finish)))
 
 (defun theme-paint-bevel (canvas x y w h base hi lo
                           &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
