@@ -25,12 +25,13 @@ Stage the updated Handbook into Generix (`make -C ../generix stage-handbook HAND
 
 ### Apps under `apps/<app>/` → Tier 2 Epoch Live Package
 - **Pure Common Lisp app changes** (compatible with the current `:generix-api` base image):
-  1. On first touch, bootstrap `apps/<app>/generix-pkg-<id>.asd` and exported `(<id>-package-version)` + `(<id>-package-self-check)` helpers (see `apps/calendar/` as template).
-  2. Bump SemVer, update the app's Handbook chapter (`pages/apps/`), and run the app tests + `tests/test-packages.lisp` (including the 0 B idle gate).
-  3. After merging cleanly to `main`, create an annotated release tag `pkg/<id>/v<ver>` on `main`, build and verify with `lilac-build pkg`, and publish the signed Tier 2 live package to the configured Herbarium registry.
-- **Removing or retiring an app:** remove code, `generix.asd` entries, command/launcher registrations, tests, and Handbook coverage; prepare a Tier 1 `gen-NNN` desktop generation so built-in copies are removed from dumped cores, and check whether an existing Tier 2 package entry should be deprecated.
-- **Core-coupled app changes** (requiring new `lisp/` or `c/` APIs): do **not** publish a standalone Tier 2 package against the old `:generix-api` — ship them in a Tier 1 `gen-NNN` desktop generation instead.
+  1. Acquire a per-channel Herbarium lease (`herbarium_lease_acquire` on `pkg/<id>` with `claim_id: "<id>-<ver>"`) so parallel agents cannot collide on the same package channel or SemVer.
+  2. On first touch, bootstrap `apps/<app>/generix-pkg-<id>.asd` and exported `(<id>-package-version)` + `(<id>-package-self-check)` helpers (see `apps/calendar/` as template).
+  3. Bump SemVer, update the app's Handbook chapter (`pages/apps/`), and run the app tests + `tests/test-packages.lisp` (including the 0 B idle gate).
+  4. After merging cleanly to `main`, create an annotated release tag `pkg/<id>/v<ver>` on `main`, build and verify with `lilac-build pkg`, publish the signed Tier 2 live package to the configured Herbarium registry, and release your channel lease.
+- **Removing or retiring an app:** remove code, `generix.asd` entries, command/launcher registrations, tests, and Handbook coverage; stage the removal in Herbarium's `:desktop` release train (`herbarium_train_stage` with `retires_apps`) for the next Tier 1 `gen-NNN` build, and check whether an existing Tier 2 package entry should be deprecated.
+- **Core-coupled app changes** (requiring new `lisp/` or `c/` APIs): do **not** publish a standalone Tier 2 package against the old `:generix-api` — stage them in the Tier 1 release train instead.
 
-### Core `lisp/` or `c/` Changes → Tier 1 Herbarium Desktop Generation (`gen-NNN`)
-- After merging core changes to `main` and addressing Handbook drift, automatically prepare the next desktop generation in `../lilac-os` via `scripts/lilac-release` (`init`, `build`, `audit`, `verify-workers`, VM rehearsal, `fixture`, and read-only `preflight`; pass `--no-host` if no host payload changed).
-- **Stop before publishing** and wait for explicit operator confirmation before running `scripts/lilac-release publish ... --confirm-publish`.
+### Core `lisp/` or `c/` Changes → Tier 1 Herbarium Release Train (`gen-NNN`)
+- **Feature agents do NOT run `scripts/lilac-release` directly per PR.** After merging core changes to `main` and addressing Handbook drift, stage your merged commit into Herbarium's open release accumulator batch via **`herbarium_train_stage`** (`slot: "desktop"`, `repo`, `commit`, `summary`, `handbook_commit`, `requires_host_p`).
+- **One serialized Release Builder claims and cuts the accumulated batch:** call **`herbarium_train_claim`** to lock the slot and mint the authoritative next `gen-NNN`, prepare the generation in `../lilac-os` via `scripts/lilac-release` (`init`, `build`, `audit`, `verify-workers`, VM rehearsal, `fixture`, `preflight`; pass `--no-host` if no host payload changed), call **`herbarium_train_ready`**, and **stop before publishing** to wait for explicit operator confirmation before running `scripts/lilac-release publish ... --confirm-publish` and `herbarium_train_complete`.
