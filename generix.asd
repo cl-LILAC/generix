@@ -617,6 +617,18 @@
                  (:file "export")
                  (:file "sheet")))))
 
+(asdf:defsystem "generix/akiba"
+  :description "Akiba: native Amazon Japan browser with Avalon EN<->JP translation, USD conversion, Vision OCR, and Japan Rabbit basket estimator"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/akiba"
+    :serial t
+    :components ((:file "protocol")
+                 (:file "backends")
+                 (:file "state")
+                 (:file "akiba")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -652,4 +664,5 @@
                "generix/epoch"
                "generix/service-manager"
                "generix/passwords"
-               "generix/sheet"))
+               "generix/sheet"
+               "generix/akiba"))
