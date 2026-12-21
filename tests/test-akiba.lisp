@@ -28,7 +28,7 @@
     (check (format nil "All exported symbols in GENERIX.AKIBA carry docstrings (missing: ~S)" missing)
       (null missing)))
   (let ((sc (ak:akiba-package-self-check)))
-    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.2"
+    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.3"
       (and (getf sc :ok)
            (eq (getf sc :app) :akiba)
            (string= (getf sc :version) (ak:akiba-package-version)))))

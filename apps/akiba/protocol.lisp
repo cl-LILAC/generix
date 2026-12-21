@@ -173,7 +173,7 @@
 
 (defun akiba-package-version ()
   "Return the SemVer string for the Akiba Tier 2 live package."
-  "0.1.2")
+  "0.1.3")
 
 (defvar *akiba-backend* nil
   "Active AKIBA-BACKEND instance (defaults lazily to LIVE-AKIBA-BACKEND).")
@@ -184,8 +184,8 @@
 (defvar *akiba-avalon-model* nil
   "Optional override LLM model tag on Avalon. When NIL, auto-discovers the active model from /v1/models.")
 
-(defvar *akiba-translate-url* nil
-  "Optional dedicated fast translation OpenAI-compatible endpoint (e.g. TranslateGemma-4B / Qwen3-4B on chungus1/bc250-1). Falls back to *AKIBA-AVALON-URL* when NIL.")
+(defvar *akiba-translate-url* "http://192.168.1.120:18191/v1/chat/completions"
+  "Dedicated fast translation OpenAI-compatible endpoint (Qwen3-4B-Instruct-2507 Vulkan on chungus1). Automatically falls back to *AKIBA-AVALON-URL* if unreachable or NIL.")
 
 (defvar *akiba-translate-model* nil
   "Optional override model tag for *AKIBA-TRANSLATE-URL*. Auto-discovers from /v1/models when NIL.")

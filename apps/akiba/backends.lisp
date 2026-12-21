@@ -414,14 +414,8 @@ or AKIBA_CANOPY_API_KEY env var. Returns the trimmed key string or NIL."
                       (%backend-discovered-at backend) now))
               (or found (and (consp cached) (cdr cached)) "qwen4-35b-a3b-avalon"))))))
 
-(defun %avalon-chat (backend messages &key (max-tokens 1536) (temperature 0.1d0) (timeout 28) (role :translate))
-  "Call OpenAI-compatible chat completions (using *AKIBA-TRANSLATE-URL* for :TRANSLATE when configured,
-or *AKIBA-AVALON-URL* for :VISION)."
-  (let* ((url (if (eq role :vision) (%live-avalon-url backend) (%live-translate-url backend)))
-         (override (if (eq role :vision)
-                       (or (backend-avalon-model backend) *akiba-avalon-model*)
-                       (or *akiba-translate-model* (backend-avalon-model backend) *akiba-avalon-model*)))
-         (model (%discover-model-for-url backend url override))
+(defun %avalon-chat-single (backend url override messages max-tokens temperature timeout)
+  (let* ((model (%discover-model-for-url backend url override))
          (payload (list (cons "model" model)
                         (cons "messages" messages)
                         (cons "temperature" temperature)
@@ -435,8 +429,24 @@ or *AKIBA-AVALON-URL* for :VISION)."
          (first-c (first choices))
          (content (and first-c (%jget first-c "message" "content"))))
     (unless (and (stringp content) (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) content))))
-      (error "Avalon returned empty content"))
+      (error "LLM endpoint ~A returned empty content" url))
     (%strip-fences content)))
+
+(defun %avalon-chat (backend messages &key (max-tokens 1536) (temperature 0.1d0) (timeout 28) (role :translate))
+  "Call OpenAI-compatible chat completions (using *AKIBA-TRANSLATE-URL* for :TRANSLATE with automatic
+fallback to *AKIBA-AVALON-URL* if unreachable, and *AKIBA-AVALON-URL* for :VISION)."
+  (let* ((primary-url (if (eq role :vision) (%live-avalon-url backend) (%live-translate-url backend)))
+         (fallback-url (%live-avalon-url backend))
+         (primary-ov (if (eq role :vision)
+                         (or (backend-avalon-model backend) *akiba-avalon-model*)
+                         (or *akiba-translate-model* (backend-avalon-model backend) *akiba-avalon-model*)))
+         (fallback-ov (or (backend-avalon-model backend) *akiba-avalon-model*)))
+    (if (and (eq role :translate) (not (string= primary-url fallback-url)))
+        (handler-case
+            (%avalon-chat-single backend primary-url primary-ov messages max-tokens temperature timeout)
+          (error ()
+            (%avalon-chat-single backend fallback-url fallback-ov messages max-tokens temperature timeout)))
+        (%avalon-chat-single backend primary-url primary-ov messages max-tokens temperature timeout))))
 
 (defmethod akiba-fetch-fx ((backend live-akiba-backend))
   (handler-case
