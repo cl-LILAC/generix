@@ -463,7 +463,9 @@ constructor. Views use NIL and may submit their first job immediately."
         (error "Failed to start worker ~A~@[: ~A~]" name (worker-failure-reason worker))))
     worker))
 
-(defun submit-worker-job (worker id source package receiver)
+(defun submit-worker-job (worker id source package receiver &key (debug (not (null receiver))))
+  "Submit job ID to WORKER. When RECEIVER is non-NIL, replies are delivered to RECEIVER
+instead of the legacy WORKER-COMPLETION slot. DEBUG controls interactive :STOP frames."
   (when (> (length source) +source-limit+) (error "Worker source too large"))
   (sb-thread:with-mutex ((worker-lock worker))
     (unless (member (worker-status worker) '(:starting :ready))
@@ -471,7 +473,7 @@ constructor. Views use NIL and may submit their first job immediately."
              (worker-failure-reason worker)))
     (setf (worker-status worker) :busy (worker-pending-job-id worker) id
           (worker-pending-expr worker) source (worker-receiver worker) receiver
-          (worker-outgoing worker) (list :eval id source package (not (null receiver)))))
+          (worker-outgoing worker) (list :eval id source package (not (null debug)))))
   (sb-thread:signal-semaphore (worker-wake worker))
   id)
 
@@ -500,14 +502,34 @@ constructor. Views use NIL and may submit their first job immediately."
         (shiftf (worker-completion worker) nil)))))
 
 (defun worker-eval-in-package-sync (worker expr-string package-name &key (timeout-sec 5.0))
-  (worker-eval-in-package-async worker expr-string package-name)
-  (let ((deadline (+ (get-internal-real-time) (* timeout-sec internal-time-units-per-second))))
-    (loop for result = (worker-poll-result worker)
-          when result return result
-          when (>= (get-internal-real-time) deadline) do (kill-worker worker) (return nil)
-          do (sleep 0.005))))
+  "Evaluate EXPR-STRING synchronously on WORKER in PACKAGE-NAME with private completion delivery.
+Bypasses WORKER-COMPLETION so the compositor's %POLL-WORKERS loop can never steal the reply."
+  (let* ((sem (sb-thread:make-semaphore :name "worker-sync"))
+         (reply nil)
+         (id (next-job-id)))
+    (submit-worker-job
+     worker id expr-string
+     (and package-name (string-upcase (string package-name)))
+     (lambda (msg)
+       (unless (eq (first msg) :stop)
+         (setf reply msg)
+         (sb-thread:signal-semaphore sem)))
+     :debug nil)
+    (if (sb-thread:wait-on-semaphore sem :timeout timeout-sec)
+        (or (let ((last (worker-last-result worker)))
+              (when (and last (eql (worker-eval-result-job-id last) id))
+                last))
+            (make-worker-eval-result
+             :job-id id :worker-name (worker-name worker) :expr expr-string
+             :ok-p (eq :ok (first reply))
+             :value-str (or (third reply) "Aborted")
+             :elapsed-ms (or (fourth reply) 0)))
+        (progn
+          (kill-worker worker)
+          nil))))
 
 (defun worker-eval-sync (worker expr-string &key (timeout-sec 3.0))
+  "Evaluate EXPR-STRING synchronously on WORKER and return a WORKER-EVAL-RESULT or NIL on timeout."
   (worker-eval-in-package-sync worker expr-string nil :timeout-sec timeout-sec))
 
 (defun kill-worker (worker)
