@@ -2401,7 +2401,8 @@ reviewer wrote, and the sandbox verdict if there is a current one."
    (click-streak :initform 0 :accessor term-click-streak)
    (on-input :initarg :on-input :initform nil :accessor term-on-input)
    (on-focus-toggle :initarg :on-focus-toggle :initform nil :accessor term-on-focus-toggle)
-   (on-zoom :initarg :on-zoom :initform nil :accessor term-on-zoom))
+   (on-zoom :initarg :on-zoom :initform nil :accessor term-on-zoom)
+   (owner-app :initarg :owner-app :initform nil :accessor term-owner-app))
   (:default-initargs :focusable-p t :weight 1 :min-w 80 :min-h 40)
   (:documentation "The screen of one attached side2 terminal. Keys typed while
 it has the focus go to the terminal; drag/2x/3x-click selects cells for
@@ -3128,12 +3129,18 @@ Returns (VALUES target line col suffix) or NIL."
                (fboundp 'side2-handle-finder-shortcut))
       (when (funcall 'side2-handle-finder-shortcut node)
         (return-from ui-handle-key t)))
-    ;; Flat shell shortcuts (Ctrl+Shift+T add shell, Ctrl+Shift+[ / ] prev/next shell in tab).
-    (when (and (= (logand mods #x4d) 5) (member ks '(#x74 #x54 #x5b #x7b #x5d #x7d))
-               (fboundp 'side2-handle-dialog-shortcut) (fboundp '%app-for-ui-node))
-      (let ((owner (funcall '%app-for-ui-node node)))
-        (when (and owner (funcall 'side2-handle-dialog-shortcut owner ks mods state))
-          (return-from ui-handle-key t))))
+    ;; Dialog, quick-rename, and flat shell shortcuts (never forwarded to side2d PTY):
+    ;; F2 (Quick-Rename viewed shell), Ctrl+N (Create), Ctrl+Shift+M (Manage modal),
+    ;; Ctrl+Shift+D (Delete), Ctrl+Shift+T (Add shell), Ctrl+Shift+[ / ] (Prev/Next shell).
+    (let ((clean-mods (logand mods #x4d)))
+      (when (and (or (and (zerop clean-mods) (= ks #xffbf))
+                     (and (= clean-mods 4) (member ks '(#x4e #x6e)))
+                     (and (= clean-mods 5) (member ks '(#x4d #x6d #x44 #x64 #x74 #x54 #x5b #x7b #x5d #x7d))))
+                 (fboundp 'side2-handle-dialog-shortcut))
+        (let ((owner (or (term-owner-app node)
+                         (and (fboundp '%app-for-ui-node) (funcall '%app-for-ui-node node)))))
+          (when (and owner (funcall 'side2-handle-dialog-shortcut owner ks mods state))
+            (return-from ui-handle-key t)))))
     ;; Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 zoom the terminal font (before forwarding to side2d).
     (let ((clean (logand mods #x4d)))
       (when (and (logbitp 2 clean) (not (logbitp 3 clean)) (not (logbitp 6 clean)))
@@ -4409,6 +4416,7 @@ Visible only in compact chrome / Workbench mode."
 (defun build-terminal (app)
   "The Terminal tab: responsive header, optional chips strip (classic mode), live grid, and Chat view."
   (let ((view (control app 'ui-side2-terminal :terminal-view
+                       :owner-app app
                        :on-focus-toggle (lambda () (toggle-side2-terminal-focus app))
                        :on-zoom (lambda (delta)
                                   (zoom-side2-terminal delta app)
@@ -4555,9 +4563,24 @@ that were disconnected and not forgotten."
   "One line on ENDPOINT for the Hosts bar's status field."
   (%host-detail-ext endpoint))
 
+(defun %target-endpoint-for-obj (obj)
+  "Return the SIDE2-ENDPOINT owning OBJ (endpoint, daemon, or side2-object), or NIL."
+  (typecase obj
+    (side2-endpoint obj)
+    (side2-daemon (side2-daemon-endpoint obj))
+    (side2-object (let ((d (side2-object-daemon obj)))
+                    (and d (side2-daemon-endpoint d))))
+    (otherwise nil)))
+
 (defun select-host (app endpoint)
   (setf (selected-host app) endpoint (host-note app) "")
-  (refresh-hosts app))
+  (when (and endpoint (not (eq endpoint (%target-endpoint-for-obj (layout-target app)))))
+    (setf (layout-target app) (or (endpoint-daemon endpoint) endpoint)
+          (layout-note app) ""))
+  (refresh-hosts app)
+  (refresh-layout app)
+  (when (fboundp 'refresh-side2-dialogs)
+    (funcall 'refresh-side2-dialogs app)))
 
 (defun refresh-hosts (app)
   (let* ((hosts (known-hosts)) (table (host-chip-table app)) (strip (widget app :hosts)))
@@ -4843,10 +4866,15 @@ user turned pairing on."
                                       (after "+ TAB" (lambda (result)
                                                        (and (typep result 'side2-tab) result))))))
         (:close-tab (when tab
-                      (let ((home (side2-tab-space tab)))
-                        (side2-close-tab tab (after "CLOSE TAB"
-                                                    (lambda (result) (declare (ignore result))
-                                                      home))))))
+                      (if (fboundp 'side2-open-tree-ops-dialog)
+                          (funcall 'side2-open-tree-ops-dialog app
+                                   :mode :delete :kind :tab
+                                   :space (side2-tab-space tab)
+                                   :tab tab)
+                          (let ((home (side2-tab-space tab)))
+                            (side2-close-tab tab (after "CLOSE TAB"
+                                                        (lambda (result) (declare (ignore result))
+                                                          home)))))))
         (:select (typecase target
                    (side2-space (side2-select-space target (after "SELECT" #'same)))
                    (side2-tab (side2-select-tab target (after "SELECT" #'same)))
@@ -4857,13 +4885,20 @@ user turned pairing on."
         (:prev-shell (side2-prev-shell-in-tab app))
         (:next-shell (side2-next-shell-in-tab app))
         (:close-shell (when pane
-                        (let ((home (side2-pane-tab pane)))
-                          (side2-close-shell
-                           pane (after "CLOSE SHELL"
-                                       (lambda (result)
-                                         (cond ((typep result 'side2-tab)
-                                                (side2-tab-active-pane result))
-                                               (t (side2-tab-space home))))))))))
+                        (if (fboundp 'side2-open-tree-ops-dialog)
+                            (let* ((ptab (side2-pane-tab pane))
+                                   (psp (and ptab (side2-tab-space ptab))))
+                              (funcall 'side2-open-tree-ops-dialog app
+                                       :mode :delete :kind :shell
+                                       :space psp :tab ptab :pane pane
+                                       :terminal (side2-pane-terminal pane)))
+                            (let ((home (side2-pane-tab pane)))
+                              (side2-close-shell
+                               pane (after "CLOSE SHELL"
+                                           (lambda (result)
+                                             (cond ((typep result 'side2-tab)
+                                                    (side2-tab-active-pane result))
+                                                   (t (side2-tab-space home)))))))))))
       (refresh-layout app))))
 
 (defun build-layout-bar (app)
@@ -4889,7 +4924,8 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                                                                                      (when (fboundp 'side2-begin-add-space)
                                                                                        (funcall 'side2-begin-add-space app))))
                                                                   (action :layout-add-tab "+ TAB" :add-tab)
-                                                                  (action :layout-close-tab "CLOSE TAB" :close-tab)
+                                                                  (action :layout-close-tab "CLOSE TAB" :close-tab
+                                                                          "Delete selected tab with confirmation (Ctrl+Shift+D)")
                                                                   (action :layout-select "SELECT" :select)))
                                    (make-instance 'ui-hstack :padding 0
                                                   :children (list (action :layout-add-shell "+ SHELL" :add-shell
@@ -4899,7 +4935,7 @@ In compact chrome mode the rows collapse behind :LAYOUT-TOGGLE."
                                                                   (action :layout-next-shell "SHELL >" :next-shell
                                                                           "Next shell in active tab (Ctrl+Shift+])")
                                                                   (action :layout-close-shell "CLOSE SHELL" :close-shell
-                                                                          "Close selected shell (or tab if sole shell)")))
+                                                                          "Delete selected shell with confirmation (Ctrl+Shift+D)")))
                                    (control app 'ui-badge :layout-status)))))
       (control app 'ui-vstack :layout-bar :padding 0
                :children (append (list toggle buttons)

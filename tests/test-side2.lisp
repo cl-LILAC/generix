@@ -2777,6 +2777,411 @@ theme sweep, and exported docstring audit."
       (dismiss-notification :all)
       (pump 2))))
 
+(defun tree-ops-and-rename-tests ()
+  "Test host-chip target sync, Unread/viewed-terminal resolution, F2 quick-rename,
+terminal shortcut interception, unified Create/Rename/Delete modal with Live ASCII Tree Preview,
+safe layout-bar close routing, 0 B steady-state modal render, and exported docstrings."
+  (let* ((tr-a (cl-side2:make-mock-transport :auto-open-p t))
+         (tr-b (cl-side2:make-mock-transport :auto-open-p t))
+         (ep-a (side2-connect :name "alpha" :transport tr-a))
+         (ep-b (side2-connect :name "beta" :transport tr-b))
+         (app nil)
+         (embedded-view nil))
+    (labels ((deliver (tr msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (preview-has-p (rows substr &optional role)
+               (some (lambda (pair)
+                       (and (search substr (car pair))
+                            (or (null role) (eq role (cdr pair)))))
+                     rows)))
+      (unwind-protect
+           (progn
+             (deliver
+              tr-a
+              (cl-side2:jhash
+               "type" "welcome" "protocol" "side2.v2" "peer_id" "alpha"
+               "epoch" "1" "daemon_id" "951"
+               "workspace"
+               (cl-side2:jhash
+                "active_space_id" "10"
+                "spaces" (vector (cl-side2:jhash "space_id" "10" "name" "alpha-sp1" "cwd" "/tmp"
+                                                 "active_tab_id" "100" "tab_order" #("100" "101"))
+                                 (cl-side2:jhash "space_id" "11" "name" "alpha-sp2" "cwd" "/tmp"
+                                                 "active_tab_id" "102" "tab_order" #("102")))
+                "tabs" (vector (cl-side2:jhash
+                                "tab_id" "100" "space_id" "10" "title" "tab-a1"
+                                "shells" (vector (cl-side2:jhash "kind" "terminal" "session_id" "1001")
+                                                 (cl-side2:jhash "kind" "terminal" "session_id" "1002")))
+                               (cl-side2:jhash
+                                "tab_id" "101" "space_id" "10" "title" "tab-a2"
+                                "shells" (vector (cl-side2:jhash "kind" "terminal" "session_id" "1003")))
+                               (cl-side2:jhash
+                                "tab_id" "102" "space_id" "11" "title" "tab-a3"
+                                "shells" (vector (cl-side2:jhash "kind" "terminal" "session_id" "1004")))))
+               "terminals"
+               (vector (cl-side2:jhash "session_id" "1001" "alive" :true "cols" 80 "rows" 24 "name" "shell-a1")
+                       (cl-side2:jhash "session_id" "1002" "alive" :true "cols" 80 "rows" 24 "name" "shell-a2")
+                       (cl-side2:jhash "session_id" "1003" "alive" :true "cols" 80 "rows" 24 "name" "shell-a3")
+                       (cl-side2:jhash "session_id" "1004" "alive" :true "cols" 80 "rows" 24 "name" "shell-a4"))))
+             (deliver
+              tr-b
+              (cl-side2:jhash
+               "type" "welcome" "protocol" "side2.v2" "peer_id" "beta"
+               "epoch" "1" "daemon_id" "952"
+               "workspace"
+               (cl-side2:jhash
+                "active_space_id" "20"
+                "spaces" (vector (cl-side2:jhash "space_id" "20" "name" "beta-sp1" "cwd" "/var/tmp"
+                                                 "active_tab_id" "200" "tab_order" #("200")))
+                "tabs" (vector (cl-side2:jhash
+                                "tab_id" "200" "space_id" "20" "title" "tab-b1"
+                                "shells" (vector (cl-side2:jhash "kind" "terminal" "session_id" "2001")))))
+               "terminals"
+               (vector (cl-side2:jhash "session_id" "2001" "alive" :true "cols" 80 "rows" 24 "name" "shell-b1"))))
+             (setf app (make-instance 'mc:mission-control-app))
+             (let* ((da (endpoint-daemon ep-a))
+                    (db (endpoint-daemon ep-b))
+                    (sp-a1 (side2-find-space da 10))
+                    (sp-a2 (side2-find-space da 11))
+                    (tab-a1 (side2-find-tab da 100))
+                    (tab-a2 (side2-find-tab da 101))
+                    (term-a1 (side2-find-terminal da 1001))
+                    (term-a2 (side2-find-terminal da 1002))
+                    (term-a3 (side2-find-terminal da 1003))
+                    (pane-a1 (side2-terminal-pane term-a1))
+                    (sp-b1 (side2-find-space db 20))
+                    (tab-b1 (side2-find-tab db 200))
+                    (term-b1 (side2-find-terminal db 2001))
+                    (pane-b1 (side2-terminal-pane term-b1))
+                    (tv (mc::widget app :terminal-view))
+                    (panel (mc::widget app :side2-tree-ops-dialog)))
+               ;; 1. Host-chip sync keeps layout-target coherent with chosen host
+               (setf (mc::layout-target app) pane-a1)
+               (mc::select-host app ep-b)
+               (check "Host chip select-host syncs layout-target to the chosen host's daemon"
+                 (and (eq ep-b (mc::selected-host app))
+                      (eq db (mc::layout-target app))))
+               (mc:side2-open-tree-ops-dialog app :mode :create)
+               (check "Opening Create after host-chip switch targets beta with zero cross-host drift"
+                 (and (eq ep-b (mc::tree-ops-dialog-endpoint panel))
+                      (eq sp-b1 (mc::tree-ops-dialog-space panel))
+                      (eq tab-b1 (mc::tree-ops-dialog-tab panel))))
+               (mc:side2-close-tree-ops-dialog app)
+               (setf (mc::layout-target app) sp-b1)
+               (mc::select-host app ep-b)
+               (check "Clicking already-active host chip preserves specific space selection on that host"
+                 (eq sp-b1 (mc::layout-target app)))
+
+               ;; 2. Viewed terminal context & Unread pick resolution
+               (setf (mc::layout-target app) sp-a2)
+               (mc::show-terminal app term-b1)
+               (multiple-value-bind (vep vd vsp vtb vp vtm)
+                   (mc::%viewed-terminal-context-for-app app)
+                 (check "%viewed-terminal-context-for-app resolves displayed terminal despite stale layout-target"
+                   (and (eq vep ep-b) (eq vd db) (eq vsp sp-b1)
+                        (eq vtb tab-b1) (eq vp pane-b1) (eq vtm term-b1))))
+               (setf (mc::layout-target app) sp-a1
+                     (mc::selected-host app) ep-a)
+               (let ((unread-entry (mc::%intern-unread-entry term-b1)))
+                 (mc::side2-handle-unread-tree-pick app unread-entry)
+                 (check "Unread pick resolves viewed shell, updates layout-target to pane, and syncs host"
+                   (and (eq term-b1 (mc::term-choice app))
+                        (eq term-b1 (mc::term-terminal tv))
+                        (eq pane-b1 (mc::layout-target app))
+                        (eq ep-b (mc::selected-host app)))))
+
+               ;; 3. F2 quick-rename always resolves currently viewed shell (not stale layout-target)
+               (setf (mc::layout-target app) sp-a1)
+               (mc::show-terminal app term-b1)
+               (setf (mc::term-choice app) term-b1)
+               (let ((tabs (mc::widget app :tabs)))
+                 (setf (ui-selected-index tabs) mc::*terminal-tab*
+                       (mc::last-tab app) mc::*terminal-tab*))
+               (let ((mc:*side2-names-persist-p* nil))
+                 (cl-side2:mock-transport-clear-sent tr-a)
+                 (cl-side2:mock-transport-clear-sent tr-b)
+                 (check "F2 shortcut opens inline quick-rename targeting currently viewed shell with breadcrumb"
+                   (and (mc::side2-handle-dialog-shortcut app #xffbf 0 1)
+                        (let* ((bar (mc::widget app :target-rename-bar))
+                               (crumb (mc::widget app :target-rename-breadcrumb))
+                               (inp (mc::widget app :target-rename-input)))
+                          (and bar (ui-visible-p bar)
+                               (eq term-b1 (mc::rename-bar-target bar))
+                               (string= "beta / beta-sp1 / tab-b1" (ui-label-text crumb))
+                               (string= (mc::terminal-name term-b1) (ui-value inp))))))
+                 ;; Escape cancels without sending RPC and returns focus to terminal
+                 (ui-handle-key (mc::widget app :target-rename-input) 0 #xff1b 0 1)
+                 (check "Escape cancels F2 quick-rename, leaves wire quiet, and refocuses terminal"
+                   (and (not (ui-visible-p (mc::widget app :target-rename-bar)))
+                        (null (cl-side2:mock-transport-pop-sent tr-b))
+                        (eq tv (ui-focused-node (ui-app-root app)))))
+                 ;; Reopen F2, commit new name via Enter -> renames via side2-rename-terminal & refocuses
+                 (mc::side2-handle-dialog-shortcut app #xffbf 0 1)
+                 (let ((inp (mc::widget app :target-rename-input)))
+                   (setf (ui-value inp) "beta-worker")
+                   (ui-handle-key inp 0 #xff0d 0 1))
+                 (check "Enter commits F2 quick-rename for viewed shell and refocuses terminal"
+                   (and (not (ui-visible-p (mc::widget app :target-rename-bar)))
+                        (string= "beta-worker" (mc:side2-terminal-display-name term-b1))
+                        (eq tv (ui-focused-node (ui-app-root app)))))
+                 ;; Fallback when no terminal is viewed -> renames layout-target
+                 (setf (mc::term-terminal tv) nil
+                       (mc::term-choice app) nil
+                       (mc::layout-target app) sp-a1)
+                 (mc::side2-handle-dialog-shortcut app #xffbf 0 1)
+                 (check "F2 falls back to layout-target when no terminal is currently viewed"
+                   (let ((bar (mc::widget app :target-rename-bar))
+                         (inp (mc::widget app :target-rename-input)))
+                     (and (ui-visible-p bar)
+                          (eq sp-a1 (mc::rename-bar-target bar))
+                          (string= "alpha-sp1" (ui-value inp)))))
+                 (mc:side2-cancel-rename-target app :focus nil))
+
+               ;; 4. ui-side2-terminal intercepts Ctrl+Shift+M, Ctrl+N, Ctrl+Shift+D, and F2 BEFORE PTY
+               (setf embedded-view (mc:make-side2-workbench-view :auto-connect-p nil))
+               (let* ((emb-app (mc::embedded-control embedded-view))
+                      (emb-tv (mc::widget emb-app :terminal-view))
+                      (emb-panel (mc::widget emb-app :side2-tree-ops-dialog)))
+                 (mc::show-terminal emb-app term-a1)
+                 (setf (mc::term-choice emb-app) term-a1)
+                 (side2-attach-terminal term-a1)
+                 (cl-side2:mock-transport-clear-sent tr-a)
+                 (check "Embedded ui-side2-terminal intercepts Ctrl+Shift+M without forwarding to PTY"
+                   (and (ui-handle-key emb-tv 0 #x4d 5 1)
+                        (ui-visible-p emb-panel)
+                        (null (cl-side2:mock-transport-pop-sent tr-a))))
+                 (check "Embedded ui-side2-terminal toggles Manage modal closed on second Ctrl+Shift+M"
+                   (and (ui-handle-key emb-tv 0 #x6d 5 1)
+                        (not (ui-visible-p emb-panel))
+                        (null (cl-side2:mock-transport-pop-sent tr-a))))
+                 (check "Embedded ui-side2-terminal intercepts Ctrl+N into CREATE tab without forwarding to PTY"
+                   (and (ui-handle-key emb-tv 0 #x6e 4 1)
+                        (ui-visible-p emb-panel)
+                        (eq :create (mc::tree-ops-dialog-mode emb-panel))
+                        (null (cl-side2:mock-transport-pop-sent tr-a))))
+                 (check "Embedded ui-side2-terminal intercepts Ctrl+Shift+D into DELETE tab without forwarding to PTY"
+                   (and (ui-handle-key emb-tv 0 #x44 5 1)
+                        (ui-visible-p emb-panel)
+                        (eq :delete (mc::tree-ops-dialog-mode emb-panel))
+                        (null (cl-side2:mock-transport-pop-sent tr-a))))
+                 (check "Embedded ui-side2-terminal intercepts F2 into quick-rename without forwarding to PTY"
+                   (and (ui-handle-key emb-tv 0 #xffbf 0 1)
+                        (not (ui-visible-p emb-panel))
+                        (ui-visible-p (mc::widget emb-app :target-rename-bar))
+                        (eq term-a1 (mc::rename-bar-target (mc::widget emb-app :target-rename-bar)))
+                        (null (cl-side2:mock-transport-pop-sent tr-a))))
+                 (mc:side2-cancel-rename-target emb-app :focus nil))
+
+               ;; 5. Unified modal pickers & Live ASCII Tree Preview across Create/Rename/Delete x Space/Tab/Shell
+               (setf (mc::layout-target app) pane-a1)
+               (mc:side2-open-tree-ops-dialog app :mode :create :kind :space)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "new-space")
+               (mc:side2-tree-ops-set-template app "claude")
+               (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                 (check "Preview for CREATE SPACE shows [+ Space: new-space] and starter tab under Host"
+                   (and (preview-has-p rows "Host: alpha" :muted)
+                        (preview-has-p rows "[+ Space: new-space]" :ok)
+                        (preview-has-p rows "[+ Tab: claude (claude)]" :ok))))
+               (mc:side2-tree-ops-set-kind app :tab)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "build")
+               (mc:side2-tree-ops-set-template app "codex")
+               (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                 (check "Preview for CREATE TAB shows [+ Tab: build (codex)] under selected Space"
+                   (and (preview-has-p rows "Space: alpha-sp1" :fg)
+                        (preview-has-p rows "[+ Tab: build (codex)]" :ok))))
+               (mc:side2-tree-ops-set-kind app :shell)
+               (mc:side2-tree-ops-set-place-mode app :current-tab)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "worker")
+               (mc:side2-tree-ops-set-template app "agy")
+               (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                 (check "Preview for CREATE SHELL (Current Tab) appends [+ worker (agy)] under selected Tab"
+                   (and (preview-has-p rows "Tab: tab-a1" :fg)
+                        (preview-has-p rows "[+ worker (agy)]" :ok))))
+               (mc:side2-tree-ops-set-place-mode app :new-tab)
+               (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                 (check "Preview for CREATE SHELL (New Tab) nests [+ worker (agy)] inside [+ New Tab: worker]"
+                   (and (preview-has-p rows "[+ New Tab: worker]" :ok)
+                        (preview-has-p rows "[+ worker (agy)]" :ok))))
+
+               ;; RENAME previews & pre-fill
+               (mc:side2-tree-ops-set-mode app :rename)
+               (mc:side2-tree-ops-set-kind app :space)
+               (check "RENAME SPACE pre-fills current space name"
+                 (string= "alpha-sp1" (ui-value (mc::widget app :side2-ops-name))))
+               (setf (ui-value (mc::widget app :side2-ops-name)) "alpha-main")
+               (check "Preview for RENAME SPACE updates live via :on-change to [~ Space: alpha-sp1 -> alpha-main]"
+                 (preview-has-p (mc:side2-tree-ops-preview-lines app)
+                                "[~ Space: alpha-sp1 -> alpha-main]" :warn))
+               (mc:side2-tree-ops-set-kind app :tab)
+               (check "RENAME TAB pre-fills current tab title"
+                 (string= "tab-a1" (ui-value (mc::widget app :side2-ops-name))))
+               (setf (ui-value (mc::widget app :side2-ops-name)) "dev-tab")
+               (check "Preview for RENAME TAB shows [~ Tab: tab-a1 -> dev-tab]"
+                 (preview-has-p (mc:side2-tree-ops-preview-lines app)
+                                "[~ Tab: tab-a1 -> dev-tab]" :warn))
+               (mc:side2-tree-ops-set-kind app :shell)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "coder-1")
+               (check "Preview for RENAME SHELL shows [~ <old> -> coder-1] beside sibling shell"
+                 (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                   (and (preview-has-p rows "-> coder-1]" :warn)
+                        (preview-has-p rows (mc::terminal-name term-a2) :fg))))
+               ;; Hierarchy cyclers cascade cleanly
+               (mc:side2-tree-ops-cycle-space app)
+               (check "Cycling Space picker updates Space, Tab, and Shell pickers together"
+                 (and (eq sp-a2 (mc::tree-ops-dialog-space panel))
+                      (eq (side2-find-tab da 102) (mc::tree-ops-dialog-tab panel))
+                      (eq (side2-find-terminal da 1004) (mc::tree-ops-dialog-terminal panel))))
+               (mc:side2-tree-ops-cycle-host app ep-b)
+               (check "Cycling Host picker switches entire hierarchy cleanly to beta"
+                 (and (eq ep-b (mc::tree-ops-dialog-endpoint panel))
+                      (eq sp-b1 (mc::tree-ops-dialog-space panel))
+                      (eq tab-b1 (mc::tree-ops-dialog-tab panel))
+                      (eq term-b1 (mc::tree-ops-dialog-terminal panel))))
+
+               ;; DELETE previews & safety focus
+               (mc:side2-tree-ops-cycle-host app ep-a)
+               (mc:side2-tree-ops-cycle-space app sp-a1)
+               (mc:side2-tree-ops-cycle-tab app tab-a1)
+               (mc:side2-tree-ops-set-mode app :delete)
+               (check "DELETE mode focuses CANCEL button by default for safety"
+                 (eq (mc::widget app :side2-ops-cancel) (ui-focused-node (ui-app-root app))))
+               (mc:side2-tree-ops-set-kind app :space)
+               (check "Preview for DELETE SPACE shows [- Space: alpha-sp1] with tab and shell counts"
+                 (preview-has-p (mc:side2-tree-ops-preview-lines app)
+                                "[- Space: alpha-sp1] (2 tabs, 3 shells)" :err))
+               (mc:side2-tree-ops-set-kind app :tab)
+               (check "Preview for DELETE TAB shows [- Tab: tab-a1] with shell count"
+                 (preview-has-p (mc:side2-tree-ops-preview-lines app)
+                                "[- Tab: tab-a1] (2 shells)" :err))
+               (mc:side2-tree-ops-set-kind app :shell)
+               (check "Preview for DELETE SHELL on multi-shell tab marks target [- ...] and keeps sibling"
+                 (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                   (and (preview-has-p rows "[- " :err)
+                        (preview-has-p rows (mc::terminal-name term-a2) :fg))))
+               (mc:side2-tree-ops-cycle-tab app tab-a2)
+               (check "Preview for DELETE SHELL on sole-shell tab warns that tab closes with last shell"
+                 (let ((rows (mc:side2-tree-ops-preview-lines app)))
+                   (and (preview-has-p rows "tab closes with last shell" :warn)
+                        (preview-has-p rows (mc::terminal-name term-a3) :err))))
+
+               ;; 6. 0 B steady-state render check on visible Tree Ops modal & preview widget
+               (let* ((root (ui-app-root app))
+                      (canvas (make-rgba-canvas 900 500))
+                      (theme (generix.theme:active-theme)))
+                 (unwind-protect
+                      (progn
+                        (ui-layout root 0 0 900 500)
+                        (dotimes (i 2) (ui-render panel canvas theme root))
+                        (let ((before (sb-ext:get-bytes-consed)))
+                          (dotimes (i 16) (ui-render panel canvas theme root))
+                          (let ((delta (- (sb-ext:get-bytes-consed) before)))
+                            (check (format nil "Steady-state visible Tree Ops modal + Live Preview renders at 0 B (actual ~D B)" delta)
+                              (zerop delta))))
+                        (mc:side2-close-tree-ops-dialog app)
+                        (dotimes (i 2) (mc:refresh-side2-dialogs app))
+                        (let ((before (sb-ext:get-bytes-consed)))
+                          (dotimes (i 16) (mc:refresh-side2-dialogs app))
+                          (let ((delta (- (sb-ext:get-bytes-consed) before)))
+                            (check (format nil "Hidden refresh-side2-dialogs allocates 0 B (actual ~D B)" delta)
+                              (zerop delta)))))
+                   (destroy-rgba-canvas canvas)))
+
+               ;; 6b. Unified Modal Rename RPC execution (Space rename & Tab rename)
+               (mc:side2-open-tree-ops-dialog app :mode :rename :kind :space :space sp-a1)
+               (cl-side2:mock-transport-clear-sent tr-a)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "alpha-primary")
+               (mc:side2-tree-ops-commit app)
+               (let* ((raw-req (cl-side2:mock-transport-pop-sent tr-a))
+                      (req (and raw-req (cl-side2:json-parse (cdr raw-req)))))
+                 (check "Unified Modal RENAME SPACE sends space.rename with chosen name"
+                   (and req
+                        (equal "space.rename" (cl-side2:jget req "type"))
+                        (equal "10" (cl-side2:jget req "space_id"))
+                        (equal "alpha-primary" (cl-side2:jget req "name")))))
+               (mc:side2-close-tree-ops-dialog app)
+               (mc:side2-open-tree-ops-dialog app :mode :rename :kind :tab :space sp-a1 :tab tab-a1)
+               (cl-side2:mock-transport-clear-sent tr-a)
+               (setf (ui-value (mc::widget app :side2-ops-name)) "tab-primary")
+               (mc:side2-tree-ops-commit app)
+               (let* ((raw-req (cl-side2:mock-transport-pop-sent tr-a))
+                      (req (and raw-req (cl-side2:json-parse (cdr raw-req)))))
+                 (check "Unified Modal RENAME TAB sends tab.update with chosen title"
+                   (and req
+                        (equal "tab.update" (cl-side2:jget req "type"))
+                        (equal "100" (cl-side2:jget req "tab_id"))
+                        (equal "tab-primary" (cl-side2:jget req "title")))))
+               (mc:side2-close-tree-ops-dialog app)
+
+               ;; 7. Layout bar CLOSE SHELL / CLOSE TAB route through Delete modal without silent close
+               (cl-side2:mock-transport-clear-sent tr-a)
+               (setf (mc::layout-target app) pane-a1)
+               (mc::layout-act app :close-shell)
+               (check "Layout bar CLOSE SHELL opens Delete confirmation modal for that shell (wire stays quiet)"
+                 (and (ui-visible-p panel)
+                      (eq :delete (mc::tree-ops-dialog-mode panel))
+                      (eq :shell (mc::tree-ops-dialog-kind panel))
+                      (eq term-a1 (mc::tree-ops-dialog-terminal panel))
+                      (null (cl-side2:mock-transport-pop-sent tr-a))))
+               (mc:side2-close-tree-ops-dialog app)
+               (setf (mc::layout-target app) tab-a1)
+               (mc::layout-act app :close-tab)
+               (check "Layout bar CLOSE TAB opens Delete confirmation modal for that tab (wire stays quiet)"
+                 (and (ui-visible-p panel)
+                      (eq :delete (mc::tree-ops-dialog-mode panel))
+                      (eq :tab (mc::tree-ops-dialog-kind panel))
+                      (eq tab-a1 (mc::tree-ops-dialog-tab panel))
+                      (null (cl-side2:mock-transport-pop-sent tr-a))))
+               (mc:side2-close-tree-ops-dialog app)
+               (check "Toolbar has crisp + NEW, MANAGE, DELETE buttons with no duplicate RENAME button"
+                 (and (mc::widget app :side2-add-btn)
+                      (mc::widget app :side2-manage-btn)
+                      (mc::widget app :side2-delete-btn)
+                      (null (mc::widget app :side2-rename-btn))))
+
+               ;; 8. Docstring audit for every exported symbol in side2-dialogs
+               (let* ((missing (generix.workbench:audit-exported-docstrings '(:generix.side2-ui)))
+                      (dialog-syms '(mc:side2-tree-ops-dialog-panel
+                                     mc:side2-tree-preview-widget
+                                     mc:side2-open-tree-ops-dialog
+                                     mc:side2-close-tree-ops-dialog
+                                     mc:side2-tree-ops-set-mode
+                                     mc:side2-tree-ops-set-kind
+                                     mc:side2-tree-ops-cycle-host
+                                     mc:side2-tree-ops-cycle-space
+                                     mc:side2-tree-ops-cycle-tab
+                                     mc:side2-tree-ops-cycle-shell
+                                     mc:side2-tree-ops-set-template
+                                     mc:side2-tree-ops-set-place-mode
+                                     mc:side2-tree-ops-commit
+                                     mc:side2-tree-ops-preview-lines
+                                     mc:side2-open-add-dialog
+                                     mc:side2-close-add-dialog
+                                     mc:side2-commit-add-dialog
+                                     mc:side2-add-dialog-set-kind
+                                     mc:side2-add-dialog-set-template
+                                     mc:side2-add-dialog-set-place-mode
+                                     mc:side2-add-dialog-cycle-host
+                                     mc:side2-open-delete-dialog
+                                     mc:side2-close-delete-dialog
+                                     mc:side2-delete-dialog-set-kind
+                                     mc:side2-confirm-delete-dialog
+                                     mc:side2-add-dialog-panel
+                                     mc:side2-delete-dialog-panel
+                                     mc:ensure-side2-dialogs
+                                     mc:refresh-side2-dialogs))
+                      (missing-dialog (remove-if-not (lambda (entry) (member (second entry) dialog-syms))
+                                                     missing)))
+                 (check (format nil "All exported side2-dialogs symbols have docstrings (missing: ~S)" missing-dialog)
+                   (null missing-dialog)))))
+        (when embedded-view
+          (let ((ea (mc::embedded-control embedded-view)))
+            (mc::close-terminal ea)
+            (mc::close-reviewer ea)))
+        (when app (mc::close-terminal app) (mc::close-reviewer app))
+        (side2-disconnect ep-a)
+        (side2-disconnect ep-b)))))
+
 (with-checks ("Side2 Workbench")
   (unwind-protect
        (progn
@@ -2801,6 +3206,7 @@ theme sweep, and exported docstring audit."
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
                   (delete-shell-tests)
+                  (tree-ops-and-rename-tests)
                   (transcript-window-tests)
                   ;; Opening the full Workbench also starts unrelated background jobs.
                   (link-tests))
