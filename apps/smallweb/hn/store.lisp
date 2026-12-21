@@ -1,16 +1,97 @@
-;;;; HN's numeric IDs stop at this adapter. No shared library or feed records
-;;;; are rewritten by the import, and rollback can still use hn-state.sexp.
-(defpackage #:generix.folio-hn
-  (:use #:cl #:generix.ui #:generix.protocol #:generix.hacker-news)
-  (:local-nicknames (#:f #:generix.smallweb) (#:hn #:generix.hacker-news)
-                    (#:win #:generix.windows) (#:agent #:generix.agentic)))
+;;;; Folio owns the JSON store. The original hn-state.sexp is read only during import.
 (in-package #:generix.folio-hn)
+
+(defvar *hn-state-path* nil
+  "Optional override for the legacy Hacker News import path.
+Defaults to ~/.local/share/generix/hn-state.sexp.")
+
+(defun resolve-hn-state-path ()
+  "Return the legacy Hacker News state pathname for one-time import."
+  (if *hn-state-path*
+      (pathname *hn-state-path*)
+      (merge-pathnames ".local/share/generix/hn-state.sexp" (user-homedir-pathname))))
+
+(defclass hn-local-state ()
+  ((read-ids :initarg :read-ids :initform (make-hash-table :test 'eql)
+             :accessor hn-state-read-ids)
+   (saved-stories :initarg :saved-stories :initform nil
+                  :accessor hn-state-saved-stories)
+   (seen-comment-counts :initarg :seen-comment-counts :initform (make-hash-table :test 'eql)
+                        :accessor hn-state-seen-comment-counts))
+  (:documentation "Local persistent reader state: read story IDs, offline saved story snapshots,
+and last-seen comment counts for computing +N new comment deltas."))
+
+(defun make-hn-local-state ()
+  "Return an empty reader state without accessing the saved state file."
+  (make-instance 'hn-local-state))
+
+(dolist (pair '((hn-state-read-ids . "Hash table of story IDs marked as read.")
+                (hn-state-saved-stories . "Offline story snapshots, most recently saved first.")
+                (hn-state-seen-comment-counts . "Table mapping story IDs to comment counts at last read.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
+(defun hn-story-saved-in-state-p (state story-id)
+  (and state (not (null (find story-id (hn-state-saved-stories state)
+                              :key #'story-id :test #'eql)))))
+
+(defun hn-decorate-story-with-state (state story)
+  "Apply local read/saved/seen-comment-count metadata to STORY and compute +N new delta."
+  (when (and state story)
+    (let* ((id (story-id story))
+           (readp (not (null (gethash id (hn-state-read-ids state)))))
+           (savedp (hn-story-saved-in-state-p state id))
+           (seen (gethash id (hn-state-seen-comment-counts state)))
+           (delta (if (and (integerp seen) (integerp (story-descendants story)))
+                      (max 0 (- (story-descendants story) seen))
+                      0)))
+      (setf (story-read-p story) readp
+            (story-saved-p story) savedp
+            (story-last-seen-comments story) seen
+            (story-new-comments-delta story) delta)))
+  story)
+
+(defun hn-mark-story-read (state story)
+  "Mark STORY read in STATE and record its current comment count as seen."
+  (when (and state story)
+    (let ((id (story-id story))
+          (desc (or (story-descendants story) 0)))
+      (setf (gethash id (hn-state-read-ids state)) t
+            (gethash id (hn-state-seen-comment-counts state)) desc
+            (story-read-p story) t
+            (story-last-seen-comments story) desc
+            (story-new-comments-delta story) 0)))
+  story)
+
+(defun hn-toggle-story-saved (state story)
+  "Toggle saved/bookmarked status of STORY in STATE. Returns new saved boolean."
+  (when (and state story)
+    (let* ((id (story-id story))
+           (existing (find id (hn-state-saved-stories state) :key #'story-id :test #'eql)))
+      (if existing
+          (progn
+            (setf (hn-state-saved-stories state)
+                  (remove id (hn-state-saved-stories state) :key #'story-id :test #'eql)
+                  (story-saved-p story) nil)
+            nil)
+          (let ((snap (%copy-story story)))
+            (setf (story-feed snap) :saved
+                  (story-read-p snap) (story-read-p story)
+                  (story-saved-p snap) t
+                  (story-saved-p story) t)
+            (push snap (hn-state-saved-stories state))
+            t)))))
+
+(defun hn-saved-stories-list (state)
+  "Return offline copies of all saved stories decorated with STATE."
+  (when state
+    (loop for s in (hn-state-saved-stories state)
+          collect (hn-decorate-story-with-state state (%copy-story s)))))
 
 (defstruct store (state (make-hn-local-state)) replies (origin "missing"))
 (defstruct reply story chain)
 
-(defun item-p (n) (typep n '(integer 1 #.most-positive-fixnum)))
-(defun count-p (n) (typep n '(integer 0 #.most-positive-fixnum)))
+(defun item-p (n) (and (typep n 'fixnum) (plusp n)))
+(defun count-p (n) (and (typep n 'fixnum) (not (minusp n))))
 (defun key (id &optional parent)
   (f::make-post-key :provider "hn" :instance "news.ycombinator.com"
                     :item (write-to-string id) :parent (when parent (write-to-string parent))))
@@ -103,9 +184,24 @@
       (setf (hn-state-saved-stories state) (map 'list #'unpack-story stories))
       (make-store :state state :origin origin :replies (map 'list #'unpack-reply replies)))))
 
+(defun legacy-story (pl)
+  (when (and (listp pl) (integerp (getf pl :id)))
+    (make-hn-story
+     :id (getf pl :id)
+     :title (or (getf pl :title) "")
+     :url (getf pl :url)
+     :domain (getf pl :domain)
+     :by (or (getf pl :by) "")
+     :score (or (getf pl :score) 0)
+     :time (or (getf pl :time) 0)
+     :descendants (or (getf pl :descendants) 0)
+     :text (or (getf pl :text) "")
+     :kind (or (getf pl :kind) :story)
+     :feed :saved
+     :saved-p t)))
+
 (defun read-legacy (path)
-  ;; The standalone loader deliberately tolerates bad records. Import must
-  ;; distinguish those from a real, empty v1 file before publishing anything.
+  ;; Reject corrupt records before recording a completed import.
   (with-open-file (in path :external-format :utf-8)
     (f::required (< 0 (file-length in) (* 16 1024 1024)) "Empty or oversized HN state.")
     (with-standard-io-syntax
@@ -127,9 +223,9 @@
           (dolist (pl (getf form :saved-stories))
             (f::required (and (stringp (getf pl :text)) (stringp (getf pl :title))
                               (count-p (getf pl :descendants))
-                              (not (hn::hn-story-saved-in-state-p state (getf pl :id))))
+                              (not (hn-story-saved-in-state-p state (getf pl :id))))
                          "Invalid HN snapshot.")
-            (push (validate-story (hn::%plist-to-story pl)) (hn-state-saved-stories state)))
+            (push (validate-story (legacy-story pl)) (hn-state-saved-stories state)))
           (setf (hn-state-saved-stories state) (nreverse (hn-state-saved-stories state)))
           (make-store :state state
                       :origin (if (or (getf form :read-ids) (getf form :seen-comment-counts)
@@ -157,7 +253,7 @@
     (validate-tree story comments)
     (let ((chain nil))
       (loop for c = selected then (find (comment-parent-id c) comments :key #'comment-id)
-            while c do (push (hn::%copy-comment c) chain))
+            while c do (push (%copy-comment c) chain))
       (dolist (c chain) (setf (comment-collapsed-p c) nil))
-      (push (make-reply :story (hn::%copy-story story) :chain chain) (store-replies store))
+      (push (make-reply :story (%copy-story story) :chain chain) (store-replies store))
       t)))

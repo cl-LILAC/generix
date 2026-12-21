@@ -183,9 +183,12 @@
       (dolist (s (split (plain-text doc) #\Newline))
         (write-string "> " out) (escaped (safe-label s)) (terpri out)))))
 
-(defun write-clip (text)
+(defun clipping-directory (subdirectory)
   (let* ((wb (find-symbol "*NOTES-DIR*" :generix.workbench))
          (root (or *notes-root* (and wb (boundp wb) (symbol-value wb))
-                   (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname))))
-         (name (format nil "Clippings/Smallweb/folio-~D-~8,'0X.md" (get-universal-time) (random #x100000000))))
-    (atomic-write (merge-pathnames name (uiop:ensure-directory-pathname root)) text :exclusive t)))
+                   (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname)))))
+    (merge-pathnames subdirectory (uiop:ensure-directory-pathname root))))
+
+(defun write-clip (text)
+  (let ((name (format nil "folio-~D-~8,'0X.md" (get-universal-time) (random #x100000000))))
+    (atomic-write (merge-pathnames name (clipping-directory "Clippings/Smallweb/")) text :exclusive t)))

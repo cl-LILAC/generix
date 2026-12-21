@@ -4,7 +4,8 @@
   (:local-nicknames (#:net #:sb-bsd-sockets) (#:async #:generix.async)
                     (#:win #:generix.windows) (#:session #:generix.session)
                     (#:agent #:generix.agentic))
-  (:export #:open-smallweb #:smallweb-backend-protocol #:sw-fetch #:sw-decode
+  (:export #:smallweb-package-version #:smallweb-package-self-check
+           #:open-smallweb #:smallweb-backend-protocol #:sw-fetch #:sw-decode
            #:sw-resolve #:sw-cancel #:sw-capabilities #:mock-smallweb-backend
            #:feed-source #:feed-entry #:gopher-item #:gemini-page #:nomadnet-node #:micron-page
            #:document-title #:document-url #:document-source #:*smallweb-boost-predicates*

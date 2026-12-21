@@ -92,13 +92,11 @@ All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`gener
 - **Lisp Machine Twist:** Tracks, playlists, and radio stations are typed presentations (`audio-track`, `playlist`) usable from the Command Palette, Front Panel mini-transport, or Lisp hooks (e.g., auto-pause or activity-linked playlists).
 - **Explicit Exceptions:** Thin native audio playback/decode shim (`libmpv` or PipeWire + decoders) and PipeWire monitor tap for FFT visualization; official web playback stays inside Nyxt/browser for streaming services.
 
-### Hacker News Desktop Reader (`generix/hacker-news`)
-- **Goal:** Tactile Motif/CDE split-pane Hacker News reader with feed tabs (`Top`, `Best`, `New`, `Ask`, `Show`, `Saved`), Algolia live search (`/`), persistent read/saved state with `+N new` comment deltas, and a keyboard-driven foldable comment tree (`j`/`k`, `n`/`p` top-level jumps, `Space`/`z`/`Z` subtree folding).
-- **APIs:** Talks directly to the official public **Firebase HN API** (`hacker-news.firebaseio.com/v0/`) and **Algolia HN Search/Items API** (`hn.algolia.com/api/v1/` — single-request full comment trees and search) behind a CLOS `hn-backend-protocol`, paired with a deterministic `mock-hn-backend` for offline/headless tests.
-- **Lisp Machine Twist:**
-  - Every story (`hn-story`), comment (`hn-comment`), and user (`hn-user`) is a first-class typed presentation with Object Inspector drill-down, `present-to-agent` context serialization, and one-key access to **SilverBullet Notes** clippings in Super-Workbench. Open the article (`o`) or discussion (`Shift+o`) in your default browser.
-  - Live Lisp filter/boost predicates (`*hn-mute-domains*`, `*hn-boost-predicates*`) can be edited interactively from the Workbench REPL to mute domains or highlight/filter stories matching custom Lisp predicates.
-- **Explicit Exceptions:** Invokes `curl` via `generix.async:run-bounded-command` (strict argument vector, no shell interpolation) on background worker threads for HTTPS JSON fetches.
+### Hacker News in Folio (`generix/smallweb`)
+
+- [Folio](../apps/smallweb/README.md#hacker-news) owns the feeds, search, comment tree, local filters and offline saves. `OPEN-HACKER-NEWS` opens the source in Folio.
+- [HN presentations](../apps/smallweb/hn/protocol.lisp) support inspection and explicit agent handoff. A saved reply includes its parent chain. A Notes clipping requires confirmation.
+- The [provider](../apps/smallweb/hn/provider.lisp) uses Folio's bounded transport for Algolia and Firebase. `mock-hn-backend` supplies offline fixtures.
 
 ### LLM Studio (`generix/llm-chat`)
 - **Goal:** Native Motif/CDE + Chroma Lithograph desktop studio for local and LAN LLMs with a unified multi-backend CLOS protocol (`Avalon / llama.cpp`, `Ollama`, `Open WebUI` API, localhost OpenAI-compatible servers, and an offline `mock-llm-backend`), incremental SSE/NDJSON token streaming with clean mid-stream cancellation, live VRAM / context / `tok/s` telemetry, collapsible `<think>` reasoning cards, and local branchable S-exp/Markdown conversations (`~/.local/share/generix/chats/`).

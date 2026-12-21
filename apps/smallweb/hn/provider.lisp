@@ -10,35 +10,12 @@
            story comments selected loaded excerpt (mode :discussion) (focus :list)
            list-restricted restricted (positions nil) list-token detail-token)
 
-(defun permitted-api-p (url)
-  (multiple-value-bind (scheme host port) (f::endpoint url)
-    (and (equal scheme "https") (= port 443)
-         (member host '("hn.algolia.com" "hacker-news.firebaseio.com") :test #'equal))))
-
 (defun bounded-backend (backend req result)
-  ;; Injected fixture readers and CLOS backends stay injectable. Live JSON
-  ;; uses Folio's DNS pinning and never follows curl redirects implicitly.
-  (if (or (not (typep backend 'firebase-hn-backend)) (hn::backend-json-reader backend))
+  (if (or (not (typep backend 'firebase-hn-backend)) (backend-json-reader backend))
       backend
-      (let ((left 36) (bytes (* 8 1024 1024)) (http (make-instance 'f::feed)))
-        (make-instance 'firebase-hn-backend
-          :algolia-base (hn::backend-algolia-base backend) :firebase-base (hn::backend-firebase-base backend)
-          :json-reader
-          (lambda (url)
-            (loop repeat 4 do
-              (when (or (minusp (decf left)) (car (f::request-cancelled req)) (not (permitted-api-p url)))
-                (throw 'stop-fetch "Cancelled or blocked HN request."))
-              (let* ((part (f::make-request :url url :cancelled (f::request-cancelled req)))
-                     (answer (handler-case (f:sw-fetch http part)
-                               (f::rate-limited () (throw 'stop-fetch "Rate limited. Try again later.")))))
-                (case (f::result-status answer)
-                  (:redirect (setf url (f::link-target http url (f::result-meta answer))))
-                  (:ok (let ((body (f::result-data answer)))
-                         (when (minusp (decf bytes (length body))) (throw 'stop-fetch "Oversized HN response."))
-                         (when (f::result-no-store answer) (setf (f::result-no-store result) t))
-                         (return (generix.json:parse-json (f::decode body) :reject-duplicates t))))
-                  (t (error "Unexpected HN response."))))
-              finally (error "Too many HN redirects.")))))))
+      (make-instance 'firebase-hn-backend
+        :algolia-base (backend-algolia-base backend) :firebase-base (backend-firebase-base backend)
+        :json-reader (make-json-reader req result))))
 
 (defmethod f:sw-fetch ((b adapter) req)
   (let* ((op (f::request-kind req)) (subject (operation-subject op))
@@ -51,14 +28,18 @@
                                   (hn-fetch-feed backend subject :limit 30)
                                   (hn-search backend subject :limit 30))))
                    (f::required (and (listp posts) (<= (length posts) 30)) "Invalid HN listing.")
-                   (make-listing :stories (mapcar #'validate-story posts))))
+                   (mapc #'validate-story posts)
+                   (f::required (= (length posts) (length (remove-duplicates posts :key #'story-id)))
+                                "Duplicate HN submission.")
+                   (make-listing :stories posts)))
                 (:thread
-                 (let* ((copy (hn::%copy-story subject))
+                 (let* ((copy (%copy-story subject))
                         (comments (hn-fetch-comments backend copy :max-depth 8 :max-count 120)))
                    (make-discussion :story (validate-story copy) :comments (validate-tree copy comments))))
-                (:user
-                 (let ((user (hn-fetch-user backend subject)))
-                   (f::required (and (typep user 'hn-user) (equal subject (user-id user))
+                ((:user :commenter)
+                 (let* ((name (if (eq :commenter (operation-kind op)) (comment-by subject) subject))
+                        (user (hn-fetch-user backend name)))
+                   (f::required (and (typep user 'hn-user) (equal name (user-id user))
                                      (integerp (user-karma user)) (stringp (user-about user)))
                                 "Profile unavailable.")
                    user))))))
@@ -87,4 +68,7 @@
                               (equal (operation-subject op)
                                      (if (eq (view-feed v) :search) (view-query v) (view-feed v)))))
          (:thread (and (eq op (view-detail-token v)) (eq (operation-subject op) (view-story v))))
-         (:user (eq op (view-detail-token v))))))
+         (:user (and (eq op (view-detail-token v)) (view-story v)
+                     (equal (operation-subject op) (story-by (view-story v)))))
+         (:commenter (and (eq op (view-detail-token v)) (eq :discussion (view-mode v))
+                          (eql (view-selected v) (comment-id (operation-subject op))))))))

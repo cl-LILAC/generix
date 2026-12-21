@@ -191,7 +191,7 @@
                                  (let ((ic (generix.icons:find-icon id)))
                                    (and ic (= 32 (generix.icons:icon-width ic)
                                                  (generix.icons:icon-height ic)))))
-                               '(:gbc-studio :lispamp :hacker-news :lispcalc :calendar
+                               '(:gbc-studio :lispamp :docs-examiner :lispcalc :calendar
                                  :hardware-rack :nyxt-bridge :process-inspector
                                  :screenshot-studio :image-viewer :meta-run :agent-bus)))
 

@@ -34,7 +34,7 @@ This stages the data in the ignored `handbook/edition/` directory. The desktop b
 (generix.handbook:open-handbook "setting:ui-font-mode")
 (generix.handbook:open-handbook "cmd:snap-window")
 (generix.handbook:open-handbook (generix.protocol:find-setting :window-gap))
-(generix.handbook:open-handbook (generix.hacker-news:make-hn-story :id 5))
+(generix.handbook:open-handbook (generix.folio-hn:make-hn-story :id 5))
 (generix.workbench:open-workbench-handbook "studio-anatomy")
 (generix.workbench:open-workbench-handbook :quickstart)
 (generix.handbook:handbook-path)

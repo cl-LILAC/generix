@@ -52,10 +52,15 @@
                 (shelf-bookmarks s)))
       (refresh-list app) (sync-controls app) (safely app (persist s)))))
 
+(defun inspect-presentation (object)
+  (when (and object session:*active-session*)
+    (invoke-command 'open-inspector nil)
+    (invoke-command 'inspect-anything object)
+    object))
+
 (defun inspect-current (app)
   (when (and (shown app) (not (private-p (shown app))) (not (modal-p app)))
-    (invoke-command 'open-inspector nil)
-    (invoke-command 'inspect-anything (shown app))))
+    (inspect-presentation (shown app))))
 
 (defun stop-request (app)
   (when (active app) (sw-cancel (car (active app)) (cdr (active app))))
@@ -461,7 +466,7 @@
   (unless *readers* (session:unregister-session-poller :folio)))
 
 (define-application folio (:title "Folio" :default-activity :dev)
-  "Read feeds and browse the small web."
+  "Browse feeds, small-web pages and Hacker News discussions."
   (make-instance 'folio-app))
 
 (define-command open-smallweb ((target presentation-object)) ()

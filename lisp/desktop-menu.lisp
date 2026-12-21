@@ -202,7 +202,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
     :ai-quota :nyxt-bridge :firefox-bridge :browser-desk :gbc-studio :image-viewer
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar
-    :hardware-rack :lispcalc :lispamp :hacker-news :irc :agent-bus
+    :hardware-rack :lispcalc :lispamp :irc :agent-bus
     :llm-chat :llm-studio :diffusion-studio :darkroom
     :epoch :service-manager :services :passwords
     :layout :workspaces :theme :reload :quit
@@ -341,7 +341,6 @@ names, or a list of those of which the first registered one is used.")
     (:relay             . :relay)
     (:handbook          . :docs-examiner)
     (:folio             . :docs-examiner)
-    (:hacker-news       . :hacker-news)
     (:irc               . :irc)
     (:diffusion-studio  . :diffusion-studio)
     (:browser-desk      . :nyxt-bridge)

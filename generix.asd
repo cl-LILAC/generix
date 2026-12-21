@@ -421,8 +421,8 @@
                  (:file "signal")))))
 
 (asdf:defsystem "generix/smallweb"
-  :description "Folio, a native feed and small-web reader"
-  :version "0.1.0"
+  :description "Folio feed, small-web and Hacker News reader"
+  :version "0.2.0"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :components
   ((:module "apps/smallweb"
@@ -434,30 +434,15 @@
                  (:file "transport")
                  (:file "library")
                  (:file "reader")
-                 (:file "folio")))))
-
-(asdf:defsystem "generix/hacker-news"
-  :description "Native Hacker News desktop reader with Firebase/Algolia backends, live Lisp filter/boost predicates, foldable comment tree, default browser integration, and SilverBullet Notes clipping"
-  :version "0.1.0"
-  :depends-on ("generix/base" "generix/agentic")
-  :components
-  ((:module "apps/hacker-news"
-    :serial t
-    :components ((:file "protocol")
-                 (:file "backends")
-                 (:file "state")
-                 (:file "widgets")
-                 (:file "hacker-news")))))
-
-(asdf:defsystem "generix/folio-hn"
-  :description "Read Hacker News discussions in Folio"
-  :depends-on ("generix/smallweb" "generix/hacker-news")
-  :components
-  ((:module "apps/folio-hn"
-    :serial t
-    :components ((:file "store")
-                 (:file "provider")
-                 (:file "reader")))))
+                 (:file "folio")
+                 (:module "hn" :serial t
+                   :components ((:file "protocol")
+                                (:file "backends")
+                                (:file "store")
+                                (:file "provider")
+                                (:file "widgets")
+                                (:file "reader")))
+                 (:file "package")))))
 
 (asdf:defsystem "generix/irc"
   :description "Native IRC messaging with verified TLS, channel and direct-message buffers, and offline demo"
@@ -659,7 +644,6 @@
                "generix/handbook"
                "generix/signal"
                "generix/smallweb"
-               "generix/folio-hn"
                "generix/irc"
                "generix/llm-chat"
                "generix/diffusion-studio"

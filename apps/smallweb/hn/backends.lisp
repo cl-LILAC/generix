@@ -1,8 +1,5 @@
-;;;; Generix Hacker News — HTML entity/tag decoder, Algolia + Firebase HTTPS
-;;;; backend (via generix.async:run-bounded-command + curl), and deterministic
-;;;; offline mock backend.
-
-(in-package #:generix.hacker-news)
+;;;; Hacker News HTML, JSON transport and offline fixtures for Folio.
+(in-package #:generix.folio-hn)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Pure-Lisp URL Encoding & HN HTML Decoder
@@ -169,7 +166,8 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                          ((string= name "p")
                                           (unless in-pre
                                             (unless closing
-                                              (write-string #.(format nil "~%~%") out))))
+                                              (terpri out)
+                                              (terpri out))))
                                          ((string= name "br")
                                           (emit-ch #\Newline))
                                          ((string= name "a")
@@ -234,31 +232,47 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
 
 (defclass firebase-hn-backend ()
   ((json-reader :initarg :json-reader :initform nil :reader backend-json-reader
-                :documentation "Optional function of URL returning parsed JSON in place of curl.")
-   (timeout :initarg :timeout :initform 10 :reader backend-timeout)
+                :documentation "Optional function of URL returning parsed JSON in place of Folio transport.")
    (firebase-base :initarg :firebase-base
                   :initform "https://hacker-news.firebaseio.com/v0"
                   :reader backend-firebase-base)
    (algolia-base :initarg :algolia-base
                  :initform "https://hn.algolia.com/api/v1"
                  :reader backend-algolia-base))
-  (:documentation "Live Hacker News backend using Algolia HN API + Firebase v0 fallback over curl."))
+  (:documentation "Live Hacker News backend using Algolia HN API + Firebase v0 fallback through Folio."))
+
+(defun permitted-api-p (url)
+  (multiple-value-bind (scheme host port) (f::endpoint url)
+    (and (equal scheme "https") (= port 443)
+         (member host '("hn.algolia.com" "hacker-news.firebaseio.com") :test #'equal))))
+
+(defun make-json-reader (req result)
+  ;; Every request in one operation shares its cancellation flag and budgets.
+  (let ((left 36) (bytes (* 8 1024 1024)) (http (make-instance 'f::feed)))
+    (lambda (url)
+      (loop repeat 4 do
+        (when (or (minusp (decf left)) (car (f::request-cancelled req)) (not (permitted-api-p url)))
+          (throw 'stop-fetch "Cancelled or blocked HN request."))
+        (let* ((part (f::make-request :url url :cancelled (f::request-cancelled req)))
+               (answer (handler-case (f:sw-fetch http part)
+                         (f::rate-limited () (throw 'stop-fetch "Rate limited. Try again later.")))))
+          (case (f::result-status answer)
+            (:redirect (setf url (f::link-target http url (f::result-meta answer))))
+            (:ok (let ((body (f::result-data answer)))
+                   (when (minusp (decf bytes (length body))) (throw 'stop-fetch "Oversized HN response."))
+                   (when (f::result-no-store answer) (setf (f::result-no-store result) t))
+                   (return (generix.json:parse-json (f::decode body) :reject-duplicates t))))
+            (t (error "Unexpected HN response."))))
+        finally (error "Too many HN redirects.")))))
 
 (defun %hn-http-get-json (backend url)
-  "Fetch URL with bounded curl (strict argument list, no shell) and parse JSON."
-  (when (backend-json-reader backend)
-    (return-from %hn-http-get-json (funcall (backend-json-reader backend) url)))
-  (let ((timeout (max 2 (backend-timeout backend))))
-    (multiple-value-bind (stdout stderr exit-code)
-        (async:run-bounded-command
-         (list "curl" "-fsSL" "--max-time" (format nil "~D" timeout) url)
-         :timeout (+ timeout 2)
-         :output-limit (* 8 1024 1024)
-         :error-limit 16384)
-      (unless (zerop exit-code)
-        (error "HN HTTP request failed (exit ~D): ~A"
-               exit-code (subseq stderr 0 (min 180 (length stderr)))))
-      (json:parse-json stdout))))
+  ;; Direct protocol calls use the same checked transport as the reader.
+  (if (backend-json-reader backend)
+      (funcall (backend-json-reader backend) url)
+      (let ((reason (catch 'stop-fetch
+                      (return-from %hn-http-get-json
+                        (funcall (make-json-reader (f::make-request) (f::make-result)) url)))))
+        (error "~A" reason))))
 
 (defun %parse-int-id (val)
   (cond
@@ -342,7 +356,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
       (:new (format nil "~A/search_by_date?tags=story&hitsPerPage=~D" base limit))
       (:ask (format nil "~A/search?tags=ask_hn&hitsPerPage=~D" base limit))
       (:show (format nil "~A/search?tags=show_hn&hitsPerPage=~D" base limit))
-      (:best (format nil "~A/search?tags=story&numericFilters=points>150&hitsPerPage=~D" base limit))
+      (:best (format nil "~A/search?tags=story&numericFilters=points%3E150&hitsPerPage=~D" base limit))
       (otherwise nil))))
 
 (defun %firebase-feed-name (feed)
@@ -411,6 +425,12 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
                                 :op-p (and story-author (string-equal by story-author))
                                 :deleted-p deleted
                                 :children-loaded-p t)))
+                 ;; Algolia nests replies and may also include explicit IDs.
+                 ;; Never silently attach a conflicting reply to this thread.
+                 (dolist (field (list (cons "parent_id" parent-id) (cons "story_id" story-id)))
+                   (let ((value (json:json-field child (car field))))
+                     (when (and value (not (eql (%parse-int-id value) (cdr field))))
+                       (error "Mismatched reply ancestry."))))
                  (unless (and deleted (null kid-ids))
                    (vector-push-extend comment acc)
                    (%flatten-algolia-children sub story-id story-author cid
@@ -497,8 +517,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
 (defclass mock-hn-backend ()
   ((stories :initarg :stories :initform nil :accessor mock-stories)
    (comments :initarg :comments :initform (make-hash-table :test 'eql) :accessor mock-comments)
-   (users :initarg :users :initform (make-hash-table :test 'equal) :accessor mock-users)
-   (sync-p :initarg :sync-p :initform t :accessor hn-backend-sync-p))
+   (users :initarg :users :initform (make-hash-table :test 'equal) :accessor mock-users))
   (:documentation "Deterministic zero-network Hacker News backend for tests and offline demos."))
 
 (defun %default-mock-dataset ()

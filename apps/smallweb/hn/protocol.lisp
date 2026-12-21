@@ -1,14 +1,12 @@
-;;;; Generix Hacker News — CLOS presentation models, backend protocol, and live
-;;;; Lisp filter/boost predicates.
-
-(defpackage #:generix.hacker-news
+;;;; Folio's Hacker News source. Keep existing Listener forms and user filters working.
+(defpackage #:generix.folio-hn
+  (:nicknames #:generix.hacker-news)
   (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
   (:local-nicknames (#:agent #:generix.agentic)
-                    (#:async #:generix.async)
+                    (#:f #:generix.smallweb)
                     (#:json #:generix.json)
                     (#:win #:generix.windows)
-                    (#:session #:generix.session)
-                    (#:fp #:generix.front-panel))
+                    (#:session #:generix.session))
   (:export
    ;; Domain presentation models
    #:hn-story #:make-hn-story
@@ -37,26 +35,13 @@
    #:*hn-state-path* #:resolve-hn-state-path
    #:hn-local-state #:make-hn-local-state
    #:hn-state-read-ids #:hn-state-saved-stories #:hn-state-seen-comment-counts
-   #:load-hn-state #:save-hn-state
    #:hn-mark-story-read #:hn-toggle-story-saved
    #:hn-decorate-story-with-state #:hn-saved-stories-list
    ;; Notes clipping & browser hooks
    #:*hn-notes-directory* #:*hn-open-url-fn* #:*hn-open-note-fn*
-   #:hn-format-story-markdown #:hn-clip-story-to-notes
-   ;; Desktop application & commands
-   #:hacker-news #:hacker-news-app #:*standalone-hacker-news-p* #:open-hacker-news #:poll-hacker-news
-   #:hn-app-backend #:hn-app-state #:hn-app-feed #:hn-app-stories
-   #:hn-app-selected-story #:hn-app-comments #:hn-app-selected-comment
-   #:hn-app-boosted-only-p #:hn-app-search-query #:hn-app-focus-pane
-   #:hn-app-select-feed #:hn-app-select-story #:hn-app-search
-   #:hn-app-toggle-boosted-only #:hn-app-refresh
-   #:hn-app-toggle-stories #:hn-app-toggle-collapse #:hn-app-toggle-collapse-all
-   #:hn-app-jump-top-level #:hn-app-toggle-save
-   #:hn-app-open-article #:hn-app-open-thread
-   #:hn-app-clip-notes #:hn-app-send-to-agent #:hn-app-inspect
-   #:hn-story-list #:hn-comment-tree #:hn-visible-comments))
+   #:open-hacker-news #:hn-visible-comments))
 
-(in-package #:generix.hacker-news)
+(in-package #:generix.folio-hn)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 1. Domain Helpers (URLs, Domains, Ages)

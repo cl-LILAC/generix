@@ -416,7 +416,7 @@
       (hb::show-target panel (find-setting :window-gap))
       (run-check "A setting jumps to the declaration when present in this edition"
         (and (eq :reference (kind)) (equal "window-gap" (hb::item-target (here)))))
-      (hb::show-target panel (generix.hacker-news:make-hn-story :title "unpublished story text"))
+      (hb::show-target panel (generix.folio-hn:make-hn-story :title "unpublished story text"))
       (run-check "A presented object opens its type without looking up private text"
         (and (eq :reference (kind)) (equal "hn-story" (hb::item-target (here)))
              (not (search "unpublished" (ui-value (node :reader-query))))))

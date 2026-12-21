@@ -8,7 +8,7 @@
   (:use #:cl #:generix.windows #:generix.protocol #:generix.session
         #:generix.tier1 #:generix.test-helpers)
   (:local-nicknames (#:lc #:generix.llm-chat)
-                    (#:hn #:generix.hacker-news)
+                    (#:hn #:generix.folio-hn)
                     (#:ds #:generix.diffusion-studio)
                     (#:sm #:generix.service-manager)
                     (#:ep #:generix.epoch)))
@@ -44,7 +44,7 @@
          (generix.settings:*auto-save-config-p* nil)
          (generix.sound:*sound-player-command* nil)
          (lc::*llm-chat-window* nil)
-         (hn::*hn-window* nil)
+         (generix.smallweb::*storage-root* dir)
          (generix.irc::*irc-window* nil)
          (generix.irc:*profile-path* (merge-pathnames "irc.tsv" dir))
          (sm::*service-manager-window* nil)
@@ -69,7 +69,7 @@
          (progn
            (check-reveal s "Diffusion Studio" (lambda () (ds:open-diffusion-studio :backend images)))
            (check-reveal s "LLM Studio" (lambda () (lc:open-llm-chat :backend llm)))
-           (check-reveal s "Hacker News" (lambda () (hn:open-hacker-news :backend news)))
+           (check-reveal s "Folio via Hacker News" (lambda () (hn:open-hacker-news :backend news)))
            (check-reveal s "IRC" #'generix.irc:open-irc)
            (check-reveal s "Service Manager"
                          (lambda () (sm:open-service-manager :backend services :backend-choice :mock)))

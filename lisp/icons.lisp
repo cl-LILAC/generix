@@ -575,7 +575,6 @@
     (:hardware-rack         . "assets/icons/apps/hardware-rack.png")
     (:lispcalc              . "assets/icons/apps/lispcalc.png")
     (:lispamp               . "assets/icons/apps/lispamp.png")
-    (:hacker-news           . "assets/icons/apps/hacker-news.png")
     (:diffusion-studio      . "assets/icons/apps/diffusion-studio.png")
     (:darkroom              . "assets/icons/apps/diffusion-studio.png")
     (:agent-bus             . "assets/icons/apps/agent-bus.png")

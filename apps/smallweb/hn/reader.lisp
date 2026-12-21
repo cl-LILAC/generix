@@ -15,6 +15,11 @@
     (setf (gethash :hn-store (f::source-data app)) (commit-store fresh))
     answer))
 
+(defun article-url (story)
+  ;; Only validated web links may enter Folio's general-purpose link handler.
+  (let ((url (story-url story)))
+    (when (and url (f::web-p url) (ignore-errors (f::endpoint url))) url)))
+
 (defun stories (v app)
   (let* ((state (store-state (data app)))
          (posts (case (view-feed v)
@@ -25,7 +30,7 @@
         (progn
           (dolist (s posts)
             (hn-decorate-story-with-state state s)
-            (when (and (not (view-list-restricted v)) (story-url s) (f::web-p (story-url s)))
+            (when (and (not (view-list-restricted v)) (article-url s))
               (when (>= (hash-table-count (f::article-index app)) 2048)
                 (clrhash (f::article-index app)))
               (pushnew (key (story-id s)) (gethash (story-url s) (f::article-index app)) :test #'equalp)))
@@ -34,11 +39,11 @@
 
 (defun rebuild-list (app)
   (let* ((v (f::source app)) (list (node app :hn-list)))
-    (hn::hn-story-list-rebuild-cache list (stories v app) :keep-story-id (view-highlighted v)
+    (hn-story-list-rebuild-cache list (stories v app) :keep-story-id (view-highlighted v)
       :replies (when (eq (view-feed v) :replies)
                  (mapcar (lambda (r) (car (last (reply-chain r)))) (store-replies (data app)))))
-    (let ((selected (hn::hn-story-list-selected list)))
-      (setf (view-highlighted v) (when selected (hn::item-id selected))))))
+    (let ((selected (hn-story-list-selected list)))
+      (setf (view-highlighted v) (when selected (item-id selected))))))
 
 (defun focus-list (app)
   (let ((p (node app :panel)))
@@ -95,7 +100,7 @@
           (ui-btn "Search" (lambda () (search-hn (node app :search))) :id :search-hn))
         (make-instance 'f::reading-scroll :id :source-scroll :auto-hide-p t :weight 1 :shrink-p t
           :well-p t :children
-          (list (make-instance 'hn::reading-list :id :hn-list :min-w 100
+          (list (make-instance 'hn-story-list :id :hn-list :min-w 100
                   :on-select (lambda (story) (f::safely app (open-post app story))))))
         (ui-row :padding 0
           (ui-btn "Boosted" (lambda () (toggle-boost app)) :id :boost :weight 1
@@ -119,7 +124,7 @@
           (ui-enabled-p (node app :search-hn)) online
           (ui-enabled-p (node app :boost)) (not (member (view-feed v) '(:saved :replies)))
           (ui-label-text (node app :save-post))
-          (if (and s (hn::hn-story-saved-in-state-p state (story-id s))) "Unsave" "Save"))
+          (if (and s (hn-story-saved-in-state-p state (story-id s))) "Unsave" "Save"))
     (dolist (id '(:save-post :clip-post :agent :inspect-post))
       (setf (ui-enabled-p (node app id)) (and ok (or (eq id :inspect-post) (not (view-restricted v))))))
     (dolist (id '(:submitter :profile :default-browser :thread-browser :bridge))
@@ -135,10 +140,10 @@
                 :on-select (lambda (c)
                              (setf (view-selected v) (comment-id c) (view-focus v) :reader)
                              (f::source-sync v app)))))
-    (setf (hn::ctree-all-comments tree) (view-comments v))
-    (hn::hn-comment-tree-rebuild tree :keep-comment-id (view-selected v))
-    (when (hn::hn-comment-tree-selected tree)
-      (setf (view-selected v) (comment-id (hn::hn-comment-tree-selected tree))))
+    (setf (ctree-all-comments tree) (view-comments v))
+    (hn-comment-tree-rebuild tree :keep-comment-id (view-selected v))
+    (when (hn-comment-tree-selected tree)
+      (setf (view-selected v) (comment-id (hn-comment-tree-selected tree))))
     tree))
 
 (defun article (app s hints)
@@ -150,8 +155,58 @@
                              (loop for p in (f::split (story-text s) #\Newline)
                                    when (f::nonempty p) collect (list :body p))
                              '((:caption "No article text was included with this submission.")))
-                         (when (story-url s) (list (list :body (story-url s) (story-url s))))))))
+                         (when (article-url s) (list (list :body (story-url s) (story-url s))))))))
     (f::article-nodes app doc hints)))
+
+(defvar *hn-open-url-fn* nil
+  "Optional test/override hook (URL &KEY TARGET) invoked when opening an article or thread URL.")
+
+(defun %launch-default-browser (backend url)
+  "Ask the desktop to open URL without waiting for the browser to exit."
+  (let* ((xdg (find-executable-in-path "xdg-open"))
+         (gio (unless xdg (find-executable-in-path "gio")))
+         (argv (cond (xdg (list xdg url))
+                     (gio (list gio "open" url)))))
+    (when argv
+      (sb-ext:run-program
+       "/usr/bin/env"
+       (generix.palette:build-desktop-env-args
+        (and backend (generix.hal:backend-display-name backend))
+        (and backend (generix.hal:backend-xwayland-display backend))
+        argv)
+       :wait nil :input nil :output nil :error nil))))
+
+(defun %open-url-in-browser (url &key (target :article))
+  "Hand a web link to the override hook or the default browser in interactive sessions."
+  ;; Desktop openers also accept file paths and other protocols. Only pass web links.
+  (unless (and (stringp url)
+               (or (and (> (length url) 8) (string-equal "https://" url :end2 8))
+                   (and (> (length url) 7) (string-equal "http://" url :end2 7)))
+               (not (some (lambda (ch) (< (char-code ch) 32)) url)))
+    (return-from %open-url-in-browser (values nil "Invalid web URL")))
+  (let ((backend (and session:*active-session* (session:session-backend session:*active-session*))))
+    (cond
+      (*hn-open-url-fn*
+       (funcall *hn-open-url-fn* url :target target)
+       (values t "Opened URL"))
+      ((and generix.settings:*auto-save-config-p*
+            (ignore-errors (%launch-default-browser backend url)))
+       (values t "Opening in browser"))
+      ((generix.hal:copy-clipboard-text backend url)
+       (values nil "Browser unavailable — URL copied to clipboard"))
+      (t (values nil "Browser unavailable — URL copy failed")))))
+
+(defvar *hn-notes-directory* nil
+  "Optional override for Hacker News SilverBullet clippings directory.
+When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/SilverBulletAiMemory/Clippings/HN/.")
+
+(defvar *hn-open-note-fn* nil
+  "Optional hook (PATH STORY) called after clipping a story to SilverBullet Notes.")
+
+(defun resolve-hn-notes-directory ()
+  (if *hn-notes-directory*
+      (uiop:ensure-directory-pathname *hn-notes-directory*)
+      (f::clipping-directory "Clippings/HN/")))
 
 (defun browser (app &optional thread bridge)
   (let* ((s (action-post app))
@@ -160,14 +215,17 @@
     (f::required (and (f::web-p url) (f::endpoint url)) "Invalid web URL.")
     (if bridge (f::open-browser app url)
         (multiple-value-bind (ok message)
-            (hn::%open-url-in-browser url :target (if thread :thread :article))
+            (%open-url-in-browser url :target (if thread :thread :article))
           (f::status app message (unless ok :warn))))))
 
 (defmethod f::source-body ((v view) app hinting)
   (let ((s (view-story v)) (comments (view-comments v)))
     (setf (f::hints app) nil)
     (flet ((button (label fn &optional id)
-             (ui-btn label (lambda () (f::safely app (funcall fn))) :id id :weight 1)))
+             (ui-btn label (lambda ()
+                             (f::safely app
+                               (setf (view-focus v) :reader)
+                               (funcall fn))) :id id :weight 1)))
       (cond
         ((not s)
          (list (f::text-block "Hacker News" :title)
@@ -196,12 +254,12 @@
                                   (story-descendants s)) :caption)
            (ui-toolbar :padding 0
              (button "Submitter" (lambda () (request app :user (story-by s))) :submitter)
-             (when comments (button "Profile" (lambda () (request app :user (comment-by (selected v)))) :profile))
-             (button "Fold all" (lambda () (fold-comments app t)))
-             (ui-btn "Save reply" (lambda () (f::safely app (save-comment app))) :id :save-comment :weight 1))
+             (when comments (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
+             (when comments (button "Fold all" (lambda () (fold-comments app t))))
+             (button "Save reply" (lambda () (save-comment app)) :save-comment))
            (f::text-block
              (cond ((view-excerpt v) "Saved reply and parent context")
-                   ((not (view-loaded v)) "Discussion not loaded · Reload to retry")
+                   ((not (view-loaded v)) "No replies loaded")
                    ((< (length comments) (story-descendants s))
                     (format nil "~D of ~D comments loaded" (length comments) (story-descendants s)))
                    ((null comments) "No replies yet")
@@ -242,7 +300,7 @@
           (t (open-feed app (if (f::offline-p app) :saved :top))))))
 
 (defun open-post (app story)
-  (let* ((v (f::source app)) (id (hn::item-id story))
+  (let* ((v (f::source app)) (id (item-id story))
          (reply (when (eq (view-feed v) :replies)
                   (f::required (find id (store-replies (data app)) :key #'saved-reply-id)
                                "Saved reply is no longer available.")))
@@ -259,7 +317,7 @@
                            :list-restricted (view-list-restricted v) :restricted (view-list-restricted v)
                            :story s :mode (if (and local (not reply)) :story :discussion)
                            :excerpt reply :selected (when reply id) :loaded (not (null reply))
-                           :comments (when reply (mapcar #'hn::%copy-comment (reply-chain reply)))
+                           :comments (when reply (mapcar #'%copy-comment (reply-chain reply)))
                            :focus :reader))
           (y (ui-scroll-y (node app :source-scroll))))
       (f::visit app nil :source next)
@@ -286,7 +344,7 @@
         (listing
          (setf (view-posts v) (listing-stories body) (view-list-restricted v) (f::result-no-store result))
          (rebuild-list app)
-         (f::status app (format nil "Hacker News · ~D stories" (length (hn::s-list-rows (node app :hn-list))))))
+         (f::status app (format nil "Hacker News · ~D stories" (length (s-list-rows (node app :hn-list))))))
         (discussion
          (let* ((s (discussion-story body)) (comments (discussion-comments body))
                 (old (view-comments v)) (y (f::offset app)))
@@ -318,7 +376,7 @@
   (let ((v (f::source app)))
     (f::required
       (if (eq (view-focus v) :list)
-          (let ((item (hn::hn-story-list-selected (node app :hn-list))))
+          (let ((item (hn-story-list-selected (node app :hn-list))))
             (if (typep item 'hn-comment)
                 (reply-story (find (comment-id item) (store-replies (data app)) :key #'saved-reply-id))
                 item))
@@ -346,7 +404,7 @@
 (defun target (app)
   (let ((v (f::source app)))
     (or (if (eq :reader (view-focus v)) (selected v)
-            (hn::hn-story-list-selected (node app :hn-list)))
+            (hn-story-list-selected (node app :hn-list)))
         (action-post app))))
 
 (defun handoff (app kind)
@@ -354,7 +412,7 @@
     (ecase kind
       (:agent (shareable app) (agent:present-to-agent object :notify nil)
               (f::status app "Sent selection to Agent Desk."))
-      (:inspect (hn::%inspect-hn-object object)))))
+      (:inspect (f::inspect-presentation object)))))
 
 (defun clip-markdown (story comment)
   ;; Render all remote text through Folio's inert Markdown escaping. Only
@@ -362,7 +420,7 @@
   (when comment (f::required (eql (comment-story-id comment) (story-id story)) "Mismatched reply."))
   (with-output-to-string (out)
     (format out "---~%tags: [clipping, hacker-news]~%hn_id: ~D~%date: ~A~%---~%# "
-            (story-id story) (hn::hn-format-iso-date))
+            (story-id story) (hn-format-iso-date))
     (f::escape-markdown (f::safe-label (story-title story)) out)
     (format out "~%~%<~A>~%~%" (hn-story-hn-url story))
     (when (story-url story)
@@ -386,7 +444,7 @@
   (let* ((s (action-post app)) (obj (target app)) (c (when (typep obj 'hn-comment) obj))
          (text (clip-markdown s c))
          (path (merge-pathnames (format nil "hn-~D-~8,'0X.md" (story-id s) (random #x100000000))
-                                (hn::resolve-hn-notes-directory))))
+                                (resolve-hn-notes-directory))))
     (f::stop-request app)
     (f::prompt app "Clippings/HN" (list (f::text-block text :code)) "Write to Notes"
       (lambda ()
@@ -403,8 +461,8 @@
           (let ((collapse (some (lambda (item) (not (comment-collapsed-p item))) (view-comments v))))
             (dolist (item (view-comments v)) (setf (comment-collapsed-p item) collapse)))
           (setf (comment-collapsed-p c) (not (comment-collapsed-p c))))
-      (hn::hn-comment-tree-rebuild tree :keep-comment-id (comment-id c))
-      (setf (view-selected v) (comment-id (hn::hn-comment-tree-selected tree)))
+      (hn-comment-tree-rebuild tree :keep-comment-id (comment-id c))
+      (setf (view-selected v) (comment-id (hn-comment-tree-selected tree)))
       (f::source-sync v app)
       (focus-reader app))))
 
@@ -417,22 +475,22 @@
   (let* ((v (f::source app)) (tree (node app :tree)) (list (node app :hn-list)))
     (cond
       ((and tree (or top-level (eq (view-focus v) :reader)))
-       (let* ((blocks (hn::ctree-blocks tree))
-              (i (loop for i = (+ delta (hn::ctree-selected-index tree)) then (+ i delta)
+       (let* ((blocks (ctree-blocks tree))
+              (i (loop for i = (+ delta (ctree-selected-index tree)) then (+ i delta)
                        while (< -1 i (length blocks))
-                       when (or (not top-level) (zerop (hn::cblk-depth (aref blocks i)))) return i)))
+                       when (or (not top-level) (zerop (cblk-depth (aref blocks i)))) return i)))
          (when i
            (focus-reader app)
-           (hn::hn-comment-tree-select-index tree i :notify t)
+           (hn-comment-tree-select-index tree i :notify t)
            (let ((block (aref blocks i)))
-             (ensure-visible (node app :scroll) (+ (ui-y tree) (hn::cblk-y-offset block))
-                             (min 120 (hn::cblk-height block)))))))
+             (ensure-visible (node app :scroll) (+ (ui-y tree) (cblk-y-offset block))
+                             (min 120 (cblk-height block)))))))
       (t
        (focus-list app)
-       (let ((i (hn::hn-story-list-select-index list (+ (hn::s-list-selected-index list) delta))))
+       (let ((i (hn-story-list-select-index list (+ (s-list-selected-index list) delta))))
          (when i
-           (setf (view-highlighted v) (hn::item-id (hn::hn-story-list-selected list)))
-           (ensure-visible (node app :source-scroll) (+ (ui-y list) (* i (hn::row-height list))) (hn::row-height list))))))))
+           (setf (view-highlighted v) (item-id (hn-story-list-selected list)))
+           (ensure-visible (node app :source-scroll) (+ (ui-y list) (* i (row-height))) (row-height))))))))
 
 (defmethod f::source-key ((v view) app ks)
   (let ((list-p (eq :list (view-focus v))))
@@ -448,15 +506,16 @@
       ((#xff0d 32)
        (when (typep (ui-focused-node (ui-app-root app)) 'ui-button)
          (return-from f::source-key nil))
-       (if list-p (let ((post (hn::hn-story-list-selected (node app :hn-list))))
+       (if list-p (let ((post (hn-story-list-selected (node app :hn-list))))
                     (when post (open-post app post)))
            (fold-comments app)))
-      (122 (fold-comments app))
-      (90 (fold-comments app t))
+      (122 (unless list-p (fold-comments app)))
+      (90 (unless list-p (fold-comments app t)))
       (115 (f::toggle-list app))
       (102 (cond (list-p (toggle-boost app))
-                 ((eq :story (view-mode v)) (f::draw-page app t (f::offset app)))
-                 (t (focus-list app) (toggle-boost app))))
+                 ((eq :story (view-mode v))
+                  (f::draw-page app t (f::offset app))
+                  (f::status app (if (f::hints app) "Type a link number and press Enter." "No links on this page.")))))
       (111 (browser app))
       (79 (browser app t))
       (98 (save-post app))
@@ -480,7 +539,8 @@
 
 (f::register-source :hacker-news "Hacker News" #'resume-hn :saved #'saved-buttons)
 
-(defun launch (backend feed)
+(defun open-hacker-news (&key backend (feed :top))
+  "Open or focus Folio at Hacker News FEED, optionally using BACKEND."
   (let ((w (invoke-command 'f:open-smallweb nil)))
     (when w
       (let* ((app (win:native-window-app w)) (v (f::source app)) (requested (or backend *hn-backend*)))
@@ -489,4 +549,20 @@
           (f::safely app (open-feed app feed :backend requested)))))
     w))
 
-(setf hn::*folio-opener* #'launch)
+(define-command generix.front-panel::open-hacker-news ((object presentation-object)) ()
+  "Open Hacker News in Folio."
+  (declare (ignore object))
+  (open-hacker-news))
+
+(defun check-source ()
+  "Exercise a Folio discussion and saved reply without disk or network access."
+  (let* ((backend (make-instance 'mock-hn-backend))
+         (story (first (hn-fetch-feed backend :top :limit 1)))
+         (op (make-operation :kind :thread :backend backend :subject story))
+         (thread (f::result-data (f::transaction (make-instance 'adapter) (f::make-request :kind op))))
+         (comments (discussion-comments thread))
+         (store (make-store)))
+    (assert (assoc :hacker-news f::*sources*))
+    (toggle-reply store story comments (first comments))
+    (assert (eql (comment-id (first comments))
+                 (saved-reply-id (first (store-replies (restore-records (records store)))))))))
