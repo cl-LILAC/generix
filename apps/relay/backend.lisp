@@ -89,6 +89,7 @@
             do (write-command (sb-ext:process-input process) message))
     (error () (kill-worker b))))
 
+(defvar *relay-shim-path* nil)
 (defun project-file (name)
   (asdf:system-relative-pathname :generix name))
 (defun run-worker (b endpoint)
@@ -96,11 +97,13 @@
     (unwind-protect
          (handler-case
              (unless (closed-p b)
-               (let* ((script (project-file "apps/relay/worker.lisp"))
+               (let* ((script (truename (project-file "apps/relay/worker.lisp")))
+                      (shim (truename (or *relay-shim-path* (project-file "build/libgenerix_relay.so"))))
                       (p (sb-ext:run-program "sbcl"
                            (list "--noinform" "--dynamic-space-size" "192" "--disable-debugger"
                                  "--script" (namestring script) endpoint)
                            :search t :wait nil :input :stream :output :stream :error nil :external-format :utf-8)))
+                 (declare (ignore shim))
                  (setf (process-of b) p)
                  (unless (closed-p b)
                    (setf writer (sb-thread:make-thread (lambda () (write-commands b p)) :name "Relay writer"))
@@ -109,7 +112,11 @@
                          do (when (or (> (length line) 32768)
                                       (nthcdr 64 (symbol-value (events b))))
                               (error "Relay backlog"))
-                            (async:channel-post (events b) (json:parse-json line :reject-duplicates t))))))
+                            (async:channel-post (events b) (json:parse-json line :reject-duplicates t)))
+                   (unless (closed-p b)
+                     (sb-ext:process-wait p)
+                     (unless (zerop (sb-ext:process-exit-code p))
+                       (error "Worker exited with status ~D" (sb-ext:process-exit-code p)))))))
            (error () (event b "notice" "message" "Worker unavailable. Check the Relay build.")))
       (kill-worker b)
       (mb:send-message (commands b) :stop)

@@ -115,5 +115,14 @@
   (and (generix.desktop-menu:find-desktop-menu-item :relay) (generix.bar-widgets:find-bar-widget :relay)))
 (let ((missing (generix.workbench:audit-exported-docstrings '(:generix.relay :generix.relay.policy))))
   (run-check (format nil "Public documentation ~S" missing) (null missing)))
+(let* ((r::*relay-shim-path* "/nonexistent/libgenerix_relay.so")
+       (b (make-instance 'r:kde-connect-backend)))
+  (r::run-worker b "127.0.0.2")
+  (let* ((evs (generix.async:channel-drain (r::events b)))
+         (notice (find "notice" evs :key (lambda (e) (r::field e "event")) :test #'equal))
+         (exit (find "exit" evs :key (lambda (e) (r::field e "event")) :test #'equal)))
+    (run-check "Missing Relay shim reports worker build error before exit"
+      (and notice exit
+           (search "Worker unavailable" (r::field notice "message"))))))
 (test-desk)
 (finish-checks "Generix Relay")
