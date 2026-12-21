@@ -508,6 +508,7 @@
     :components ((:file "model")
                  (:file "herbarium")
                  (:file "operations")
+                 (:file "graphics")
                  (:file "widgets")
                  (:file "views")
                  (:file "epoch")))))
