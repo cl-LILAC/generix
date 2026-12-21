@@ -41,6 +41,82 @@
       (finish-output out)
       (uiop:rename-file-overwriting-target tmp path))))
 
+(defun same-login-p (a b)
+  (and (string-equal (profile-host a) (profile-host b))
+       (= (profile-port a) (profile-port b))
+       (eq (profile-tls-p a) (profile-tls-p b))
+       (eq (profile-sasl-p a) (profile-sasl-p b))
+       (equal (profile-username a) (profile-username b))
+       (equal (profile-nick a) (profile-nick b))))
+
+;;; Private, opt-in store beside the *non-secret* TSV. No Lisp reader,
+;;; condition text, command line, widget value or profile carries a password.
+(defun credential-path ()
+  (sb-ext:native-namestring (make-pathname :type "credentials" :defaults (merge-pathnames (profile-path)))))
+
+(defun credential-key (profile)
+  (unless (profile-tls-p profile) (error "Remembered passwords require verified TLS."))
+  (with-output-to-string (out)
+    (dolist (field (list (string-downcase (profile-host profile)) (profile-port profile)
+                         (if (profile-sasl-p profile) "sasl" "nickserv")
+                         (profile-nick profile) (profile-username profile)))
+      (princ field out)
+      (write-char #\Tab out))))
+
+(defun map-credentials (fn)
+  ;; Validate the opened descriptor, including when the path is a link or FIFO.
+  (handler-case
+      (let ((fd (handler-case
+                    (sb-posix:open (credential-path)
+                                   (logior sb-posix:o-rdonly sb-posix:o-nofollow sb-posix:o-nonblock))
+                  (sb-posix:syscall-error (e)
+                    (unless (= sb-posix:enoent (sb-posix:syscall-errno e)) (error e))))))
+        (when fd
+          (with-open-stream (in (sb-sys:make-fd-stream fd :input t :external-format :utf-8 :auto-close t))
+            (let* ((stat (sb-posix:fstat fd)) (mode (sb-posix:stat-mode stat)))
+              (unless (and (sb-posix:s-isreg mode) (= (logand mode #o777) #o600)
+                           (= (sb-posix:stat-uid stat) (sb-posix:geteuid))
+                           (= (sb-posix:stat-nlink stat) 1))
+                (error "Unsafe credential file.")))
+            (loop for line = (read-line in nil) while line do
+              (unwind-protect (funcall fn line) (fill line #\Nul))))))
+    (error () (error "Cannot read IRC passwords. Check file ownership and mode 0600."))))
+
+(defun saved-password (profile &key present-only)
+  ;; Only Connect needs a mutable copy. The form only probes for a match.
+  (let ((key (credential-key profile)))
+    (map-credentials
+     (lambda (line)
+       (when (uiop:string-prefix-p key line)
+         (unless (and (< (length key) (length line) (+ (length key) 129))
+                      (not (position-if-not #'graphic-char-p line :start (length key))))
+           (error "Invalid password record."))
+         (return-from saved-password (or present-only (subseq line (length key)))))))))
+
+(defun store-password (profile password)
+  ;; NIL removes this account. mkstemp creates a private inode *before*
+  ;; writing. Replace atomically only after the old store was safely read.
+  (let ((key (credential-key profile)) (path (credential-path)))
+    (when (and password (not (and (<= 1 (length password) 128) (every #'graphic-char-p password))))
+      (error "Use a single-line password of up to 128 characters."))
+    (handler-case
+        (progn
+          (ensure-directories-exist path)
+          (multiple-value-bind (fd tmp) (sb-posix:mkstemp (concatenate 'string path ".XXXXXX"))
+            (unwind-protect
+                 (progn
+                   (with-open-stream (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :auto-close t))
+                     (sb-posix:fchmod fd #o600)
+                     (map-credentials (lambda (line)
+                                        (unless (uiop:string-prefix-p key line) (write-line line out))))
+                     (when password (write-string key out) (write-line password out))
+                     (finish-output out)
+                     (sb-posix:fsync fd))
+                   (sb-posix:rename tmp path)
+                   (setf tmp nil))
+              (when tmp (ignore-errors (sb-posix:unlink tmp))))))
+      (error () (error "Could not update private IRC passwords. Check file permissions.")))))
+
 (defstruct network
   profile backend nick (status :connecting) buffers requested)
 
@@ -99,12 +175,7 @@
   ;; Do not attach the drafts or history of one account to a different
   ;; endpoint if the user edited the reconnect form.
   (let* ((old (and existing (network-profile existing)))
-         (reuse (and old (string-equal (profile-host old) (profile-host profile))
-                     (= (profile-port old) (profile-port profile))
-                     (eq (profile-tls-p old) (profile-tls-p profile))
-                     (eq (profile-sasl-p old) (profile-sasl-p profile))
-                     (equal (profile-username old) (profile-username profile))
-                     (same-name-p (profile-nick old) (profile-nick profile))))
+         (reuse (and old (same-login-p old profile)))
          (network (if reuse existing (make-network))))
     (backend-open backend profile password)
     (unless reuse
@@ -215,11 +286,23 @@
         (append-entry b :system (if new (format nil "~A is now ~A" sender new)
                                     (format nil "~A quit" sender)))))))
 
+(defun record-membership (network name joining)
+  ;; Update only on our own confirmed membership changes. An EOF clears
+  ;; rosters but must preserve the reconnect list, including pending joins.
+  (let* ((profile (network-profile network)) (channels (profile-channels profile)))
+    (cond (joining
+           (unless (member name channels :test #'same-name-p)
+             (set-profile-channels (append channels (list name)) profile)))
+          (t (set-profile-channels (remove name channels :test #'same-name-p) profile)))))
+
 (defun handle-message (desk network m)
   (let* ((cmd (message-command m)) (params (message-params m)) (tail (message-trailing m))
          (a (first params)) (b (second params)) (sender (message-nick m))
          (body (or tail b "")) (self (and sender (same-name-p sender (network-nick network))))
          (status (status-buffer network)) (buffer (and a (find-buffer network a))))
+    (when (and self (message-user m) (message-host m))
+      (setf (relay-userhost (network-backend network))
+            (subseq (message-prefix m) (length sender))))
     (flet ((is (name) (equal cmd name)))
       (cond
         ((is "PING") (send-command network "PONG" params tail))
@@ -230,12 +313,14 @@
          (append-entry status :system body)
          (dolist (channel (profile-channels (network-profile network)))
            (send-command network "JOIN" (list channel))))
+        ((and self (is "PRIVMSG") (same-name-p a "NickServ")) nil)
         ((and (or (is "PRIVMSG") (is "NOTICE")) (valid-target-p a))
          (incoming-chat desk network (or sender "server") a body (is "NOTICE")))
-        ((and (is "JOIN") sender (channel-p (or a tail)))
+        ((and (is "JOIN") sender (channel-p (or a tail)) (valid-target-p (or a tail)))
          (let* ((name (or a tail)) (room (ensure-buffer network name)))
            (when self
              (setf (conversation-joined room) t)
+             (record-membership network name t)
              (send-command network "MODE" (list name))
              (when (and (network-requested network) (same-name-p name (network-requested network)))
                (when (eq network (conversation-network (desk-current desk))) (select-buffer desk room))
@@ -243,10 +328,13 @@
            (add-member room sender)
            (append-entry room :system (format nil "~A joined ~A" sender name))))
         ((and (is "PART") sender buffer)
-         (if self (leave-channel buffer) (remove-member buffer sender))
+         (if self (progn (leave-channel buffer) (record-membership network a nil))
+             (remove-member buffer sender))
          (append-entry buffer :system (format nil "~A left~@[ (~A)~]" sender tail)))
         ((and (is "KICK") b buffer)
-         (if (same-name-p b (network-nick network)) (leave-channel buffer) (remove-member buffer b))
+         (if (same-name-p b (network-nick network))
+             (progn (leave-channel buffer) (record-membership network a nil))
+             (remove-member buffer b))
          (append-entry buffer :error (format nil "~A kicked ~A~@[ (~A)~]" sender b tail)))
         ((and (is "QUIT") sender) (rename-or-quit network sender nil))
         ((and (is "NICK") sender (valid-target-p (or a tail))) (rename-or-quit network sender (or a tail)))
@@ -297,11 +385,37 @@
   (let ((space (position #\Space s)))
     (values (subseq s 0 space) (if space (string-left-trim " " (subseq s space)) ""))))
 
+(defun chat-budget (network target action)
+  ;; The receiving client sees ":nick!user@host " before PRIVMSG. Before
+  ;; the first self mask, reserve a 63-byte host and room for a leading ~.
+  (let ((suffix (relay-userhost (network-backend network))))
+    (- +line-limit+ 2 (utf8-length (network-nick network))
+       (if suffix (utf8-length suffix)
+           (+ 2 (max 10 (1+ (utf8-length (profile-username (network-profile network))))) 63))
+       (length "PRIVMSG  :") (utf8-length target)
+       (if action 9 0)))) ; SOH, "ACTION ", SOH
+
+(defun draft-size (buffer line)
+  "Return payload and budget in bytes for a chat draft, or NIL for local/other commands."
+  (let ((network (conversation-network buffer)))
+    (multiple-value-bind (word args) (split-word line)
+      (cond ((string-equal word "/msg")
+             (multiple-value-bind (target text) (split-word args)
+               (when (valid-target-p target)
+                 (values (utf8-length text) (chat-budget network target nil)))))
+            ((and (not (eq :server (conversation-kind buffer)))
+                  (or (string-equal word "/me") (not (uiop:string-prefix-p "/" line))))
+             (let ((action (string-equal word "/me")))
+               (values (utf8-length (if action args line))
+                       (chat-budget network (conversation-name buffer) action))))))))
+
 (defun send-chat (desk network target text &optional action)
   (unless (and (valid-target-p target) (plusp (length text)))
     (error "Supply a nick or channel and a message."))
   (when (same-name-p target "NickServ")
     (error "Use the masked NickServ field in Connect."))
+  (let ((over (- (utf8-length text) (chat-budget network target action))))
+    (when (plusp over) (error "Message is ~D byte~:P over the limit. Shorten it before sending." over)))
   (let ((body (if action (format nil "~CACTION ~A~C" (code-char 1) text (code-char 1)) text)))
     (send-command network "PRIVMSG" (list target) body)
     (incoming-chat desk network (network-nick network) target body nil)))

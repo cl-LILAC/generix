@@ -4,6 +4,7 @@
 (defclass irc-app (ui-window-app)
   ((desk :initform (make-desk) :reader model)
    (profiles :initform nil :accessor profiles)
+   (stored-login :initform nil :accessor stored-login)
    (reconnect :initform nil :accessor reconnecting)
    (shown :initform nil :accessor shown)
    (member-key :initform nil :accessor member-key)
@@ -193,6 +194,19 @@
                                 ((profile-tls-p (network-profile network)) "TLS") (t "PLAIN TCP"))
           (network-status network)))
 
+(defun update-counter (app text)
+  (let ((badge (ui-widget app :budget)))
+    (multiple-value-bind (used limit) (when (current app) (draft-size (current app) text))
+      (let* ((left (when used (- limit used)))
+             (role (cond ((not left) :muted) ((minusp left) :err) ((<= left 40) :warn) (t :muted))))
+        (setf (ui-badge-color-role badge) role
+              (ui-badge-led-role badge) (unless (eq role :muted) role)
+              (ui-label-text badge)
+              (if left
+                  (format nil "~D / ~D bytes~A" used limit
+                          (case role (:err "  OVER LIMIT") (:warn "  Near limit") (t "")))
+                  "Enter to send"))))))
+
 (defun refresh (app)
   (unless (current app) (return-from refresh))
   (let* ((buffer (current app)) (network (active-network app))
@@ -220,6 +234,7 @@
           (ui-badge-led-role (ui-widget app :status)) (if online :ok :warn)
           (ui-label-text (ui-widget app :connection))
           (if (eq (network-status network) :offline) "Reconnect" "Disconnect"))
+    (update-counter app (ui-value (composer app)))
     (refresh-rail app)
     (refresh-members app buffer)
     (ui-invalidate log :layout t)
@@ -238,11 +253,30 @@
     (ui-repair-root (ui-app-root app))
     (ui-focus (ui-app-root app) (composer app))))
 
-;;; Connection editor. Only non-secret fields are restored or persisted.
+;;; The editor only remembers which identity may use a stored password.
+;;; A blank password field never transfers a secret to an edited endpoint.
 (defun switch-page (app page)
   (ui-clear-secret (ui-widget app :secret))
   (setf (ui-selected-index (ui-widget app :pages)) page)
   (ui-focus (ui-app-root app) (if (zerop page) (composer app) (ui-widget app :host))))
+
+(defun show-stored-login (app profile)
+  (setf (stored-login app) profile
+        (ui-value (ui-widget app :remember-password)) (not (null profile))
+        (ui-visible-p (ui-widget app :forget)) (not (null profile))
+        (ui-label-text (ui-widget app :password-hint))
+        (if profile
+            "Leave Password blank to reuse the saved login. Uncheck Remember to skip it this time."
+            "Ctrl+V pastes a password. Use your username for SASL or leave SASL off for NickServ.")))
+
+(defun forget-password (app)
+  (handler-case
+      (progn
+        (store-password (stored-login app) nil)
+        (ui-clear-secret (ui-widget app :secret))
+        (show-stored-login app nil)
+        (setf (ui-label-text (ui-widget app :problem)) ""))
+    (error () (setf (ui-label-text (ui-widget app :problem)) "Could not remove the saved password."))))
 
 (defun edit-profile (app &optional profile existing)
   (setf (reconnecting app) existing)
@@ -255,9 +289,14 @@
         do (set-text (ui-widget app id) value))
   (setf (ui-value (ui-widget app :tls)) (or (null profile) (profile-tls-p profile))
         (ui-value (ui-widget app :sasl)) (and profile (profile-sasl-p profile))
-        (ui-value (ui-widget app :remember)) nil
+        (ui-value (ui-widget app :remember)) (not (null (member profile (profiles app))))
         (ui-label-text (ui-widget app :cancel)) (if (current app) "Cancel" "Reset")
         (ui-label-text (ui-widget app :problem)) "")
+  (show-stored-login app nil)
+  (when (and profile (profile-tls-p profile))
+    (handler-case
+        (when (saved-password profile :present-only t) (show-stored-login app profile))
+      (error () (setf (ui-label-text (ui-widget app :problem)) "Cannot read IRC passwords. Check mode 0600."))))
   (switch-page app 1))
 
 (defun cancel-profile (app)
@@ -268,21 +307,23 @@
   (ui-rebuild-children
    (ui-widget app :saved)
    (loop for p in (profiles app) collect
-     (let ((item p))
-       (ui-btn (format nil "~A @ ~A" (profile-nick p) (profile-host p))
-               (lambda () (edit-profile app item)))))))
+     (let ((item p)
+           (port (profile-port p))
+           (mode (cond ((profile-sasl-p p) "SASL") ((profile-tls-p p) "TLS") (t "TCP"))))
+       (make-instance 'rail-item :font :mono-small
+                      :text (format nil "~A@~A~@[:~D~] ~A" (profile-nick p) (profile-host p)
+                                    (unless (= port (if (profile-tls-p p) 6697 6667)) port) mode)
+                      :tooltip (format nil "~A (~A) on ~A:~D / ~A"
+                                       (profile-nick p) (profile-username p) (profile-host p) port mode)
+                      :on-click (lambda () (edit-profile app item)))))))
 
 (defun remember-profile (app profile)
-  (let ((updated (cons profile
-                       (remove-if (lambda (p)
-                                    (and (string-equal (profile-host p) (profile-host profile))
-                                         (same-name-p (profile-nick p) (profile-nick profile))))
-                                  (profiles app)))))
+  (let ((updated (cons profile (remove profile (profiles app) :test #'same-login-p))))
     (save-profiles updated)
     (setf (profiles app) updated)
     (refresh-profiles app)))
 
-(defun connect-form (app)
+(defun connect-form (app &optional (backend (make-instance 'tcp-backend)))
   (flet ((field (id) (ui-value (ui-widget app id))))
     (when (and (field :sasl) (not (field :tls)))
       (setf (ui-label-text (ui-widget app :problem)) "Turn on TLS to use SASL.")
@@ -292,15 +333,27 @@
                          :host (field :host) :port (parse-integer (field :port)) :tls-p (field :tls)
                          :sasl-p (field :sasl) :nick (field :nickname) :username (field :username)
                          :channels (channel-list (field :channels))))
-               (secret (ui-widget app :secret)))
-          (when (and (plusp (ui-secret-length secret)) (not (profile-tls-p profile)))
-            (error "Turn on TLS to use NickServ."))
-          (when (and (profile-sasl-p profile) (zerop (ui-secret-length secret)))
-            (error "Enter your SASL password."))
-          (when (field :remember) (remember-profile app profile))
-          (start-network (model app) profile (make-instance 'tcp-backend)
-                         (when (plusp (ui-secret-length secret)) (ui-take-secret secret))
-                         (reconnecting app))
+               (secret (ui-widget app :secret))
+               (entered (plusp (ui-secret-length secret)))
+               (remember (field :remember-password)))
+          (when (and (or entered remember) (not (profile-tls-p profile)))
+            (error "Turn on TLS to use passwords."))
+          (when (and remember (not entered)
+                     (not (and (stored-login app) (same-login-p profile (stored-login app)))))
+            (error "Enter a password for this server and account."))
+          (let ((password (cond (entered (ui-take-secret secret))
+                                (remember (saved-password profile)))))
+            (unwind-protect
+                 (progn
+                   (when (and (or remember (profile-sasl-p profile)) (not password))
+                     (error "Enter a password."))
+                   (when (and password (not (profile-sasl-p profile)) (> (utf8-length password) 483))
+                     (error "NickServ password exceeds 483 bytes."))
+                   (when (or remember (field :remember)) (remember-profile app profile))
+                   (when (and remember entered) (store-password profile password))
+                   (start-network (model app) profile backend password (reconnecting app))
+                   (setf password nil)) ; now owned by the worker
+              (when password (fill password #\Nul))))
           (switch-page app 0)
           (refresh app))
       (error (e)
@@ -329,13 +382,23 @@
         (ui-row :padding 0
           (make-instance 'ui-toggle :id :tls :label "Verified TLS" :value t)
           (make-instance 'ui-toggle :id :sasl :label "SASL PLAIN")
-          (make-instance 'ui-toggle :id :remember :label "Save profile"))
+          (make-instance 'ui-toggle :id :remember :label "Save profile"
+                         :action (lambda (n)
+                                   (unless (ui-value n)
+                                     (setf (ui-value (ui-widget app :remember-password)) nil)))))
         (field "Nickname" :nickname)
         (field "Username" :username)
         (field "Channels (CSV)" :channels)
         (field "Password" :secret 'ui-secret-input)
+        (ui-row :padding 0
+          (make-instance 'ui-toggle :id :remember-password :label "Remember password"
+                         :tooltip "Save profile and password locally in separate files. Passwords are unencrypted (0600)."
+                         :action (lambda (n)
+                                   (when (ui-value n) (setf (ui-value (ui-widget app :remember)) t))))
+          (ui-btn "Forget password" (lambda () (forget-password app)) :id :forget))
+        (make-instance 'ui-wrapped-label :id :password-hint :color-role :muted :text "")
         (make-instance 'ui-wrapped-label :color-role :muted
-                       :text "Use your username for SASL or leave SASL off for NickServ. Passwords are never saved.")
+                       :text "Saved passwords are unencrypted in an owner-only file (0600).")
         (ui-lbl "" :id :problem :color-role :err :shrink-p t)
         (ui-row :padding 0
           (ui-btn "Connect" (lambda () (connect-form app)) :primary t :id :connect)
@@ -359,11 +422,17 @@
                (ui-lbl "" :id :topic :shrink-p t))
              (ui-scroll (make-instance 'transcript :id :log)
                         :id :history :shrink-p t :well-p t)
+             ;; The shared composer measures the whole offered width. Give it
+             ;; its own row so wraps and hit testing use the same dimensions.
+             (make-instance 'generix.side2-ui:chat-composer-input :id :compose :font :mono
+                            :placeholder "Message or /command"
+                            :tooltip "Enter sends. Tab completes a nickname. Type /help for commands."
+                            :on-change (lambda (input text) (declare (ignore input)) (update-counter app text))
+                            :action (lambda (input) (declare (ignore input)) (send-input app)))
              (ui-row :padding 0
-               (make-instance 'ui-badge :id :nick :color-role :ok)
-               (make-instance 'ui-text-input :id :compose :weight 1 :font :mono
-                              :tooltip "Enter sends. Tab completes a nickname. Type /help for commands."
-                              :action (lambda (input) (declare (ignore input)) (send-input app)))
+               (make-instance 'ui-badge :id :nick :weight 1 :color-role :ok)
+               (make-instance 'ui-badge :id :budget :surface :chrome
+                              :tooltip "UTF-8 payload after reserving the sender, target, command and CRLF.")
                (ui-btn "Send" (lambda () (send-input app)) :primary t :id :send))))
          (inner (make-instance 'ui-split-pane :id :right :ratio 0.78f0 :preserve-ratio-p t
                                :collapse-side :second :click-sash-to-reopen-p t :min-w 300
@@ -395,7 +464,14 @@
             (setf changed t))
           (setf (desk-focused desk) focused)
           (dolist (network (desk-networks desk))
-            (when (drain-network desk network) (setf changed t)))
+            (let* ((profile (network-profile network)) (before (profile-channels profile)))
+              (when (drain-network desk network)
+                (setf changed t)
+                (when (and (not (equal before (profile-channels profile)))
+                           (member profile (profiles app)))
+                  (handler-case (save-profiles (profiles app))
+                    (error () (append-entry (status-buffer network) :error
+                                            "Could not save channels for the next login.")))))))
           (when changed (refresh app)))))))
 
 (defmethod initialize-instance :after ((app irc-app) &key)
@@ -407,7 +483,48 @@
   (edit-profile app)
   (session:register-session-poller :irc 'poll-irc))
 
+(defun paste-irc (app field engine)
+  ;; Both HALs return a fresh string. Erase the local copy, leaving the
+  ;; system clipboard and the global no-paste policy for secrets alone.
+  (let ((clip (ignore-errors (generix.hal:backend-clipboard-get (generix.tier1:engine-backend engine)))))
+    (when (plusp (length clip))
+      (unwind-protect
+           (if (eq field (composer app))
+               ;; A single editable draft. Never submit a second command
+               ;; (or silently lose the rest of a multi-line selection).
+               (ui-text-insert field
+                               (with-output-to-string (out)
+                                 (loop for ch across clip for i from 0
+                                       unless (and (plusp i) (char= ch #\Newline)
+                                                   (char= (char clip (1- i)) #\Return))
+                                         do (write-char (if (graphic-char-p ch) ch #\Space) out))))
+               (let ((problem (ui-widget app :problem)))
+                 (handler-case
+                     (let ((end (or (position-if-not #'graphic-char-p clip) (length clip))))
+                       (unless (and (plusp end)
+                                    (not (position-if-not (lambda (c) (member c '(#\Return #\Newline)))
+                                                          clip :start end)))
+                         (error "Invalid password."))
+                       ;; The masked input ignores trailing line endings.
+                       (ui-text-insert field clip)
+                       (setf (ui-label-text problem) ""))
+                   (error () (setf (ui-label-text problem)
+                                   "Paste one password of up to 128 characters.")))))
+        (fill clip #\Nul)))))
+
 (defmethod win:app-handle-key ((app irc-app) win engine kc ks mods state)
+  (let ((field (ui-focused-node (ui-app-root app))))
+    (when (and (= state 1) (or (eq field (composer app)) (eq field (ui-widget app :secret)))
+               (or (and (logbitp 2 mods) (member ks '(#x76 #x56)))
+                   (and (logbitp 0 mods) (= ks #xff63))))
+      (paste-irc app field engine)
+      (return-from win:app-handle-key t))
+    ;; IRC has no literal newlines. Keep modified Return from sending
+    ;; unexpectedly or leaving a draft that cannot be encoded.
+    (when (and (= state 1) (eq field (composer app))
+               (or (and (member ks '(#xff0d #xff8d)) (logtest mods #x9))
+                   (and (logbitp 2 mods) (member ks '(#x6a #x4a)))))
+      (return-from win:app-handle-key t)))
   (when (and (= state 1) (zerop mods))
     (cond
       ((and (= ks #xff1b) (= 1 (ui-selected-index (ui-widget app :pages))))
@@ -437,3 +554,38 @@
   "Open the IRC desktop or raise its existing window. No automatic network connections."
   (let ((window (session:open-session-tool 'irc :existing *irc-window*)))
     (when (win:native-window-live-p window) (setf *irc-window* window))))
+
+(defun upgrade-irc-window (app)
+  ;; Loading the first live package over a built-in window leaves the old
+  ;; retained widgets in place. Keep its connections and unsent drafts.
+  (let* ((pages (ui-widget app :pages)) (page (ui-selected-index pages))
+         (fields '(:host :port :nickname :username :channels :tls :sasl :remember))
+         (values (mapcar (lambda (id) (ui-value (ui-widget app id))) fields)))
+    (when (shown app) (setf (conversation-draft (shown app)) (ui-value (composer app))))
+    (ui-clear-secret (ui-widget app :secret))
+    (setf (shown app) nil (rail-key app) nil (member-key app) nil)
+    (ui-rebuild-children pages (list (chat-page app) (profile-editor app)))
+    (refresh-profiles app)
+    (show-stored-login app nil)
+    (loop for id in fields for value in values for field = (ui-widget app id)
+          do (if (stringp value) (set-text field value) (setf (ui-value field) value)))
+    (setf (ui-label-text (ui-widget app :cancel)) (if (current app) "Cancel" "Reset"))
+    (refresh app)
+    (switch-page app page)))
+
+(when (win:native-window-live-p *irc-window*)
+  (let ((app (win:native-window-app *irc-window*)))
+    (unless (ui-widget app :budget) (upgrade-irc-window app))))
+
+(defun irc-package-version ()
+  "Return the version of the live IRC package."
+  "0.1.0")
+
+(defun irc-package-self-check ()
+  "Exercise IRC framing and UTF-8 accounting offline before hot-loading."
+  (let* ((line (format-irc-line "PRIVMSG" :params '("#irc") :trailing "café"))
+         (msg (parse-irc-line line)))
+    (assert (and (equal "PRIVMSG" (message-command msg))
+                 (equal '("#irc") (message-params msg))
+                 (= 5 (utf8-length (message-trailing msg)))))
+    (list :ok t :app :irc :version (irc-package-version))))

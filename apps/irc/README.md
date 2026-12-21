@@ -19,12 +19,28 @@ connections.
   The client sends IDENTIFY after the welcome and before auto-join.
 - For an unauthenticated connection, leave the password blank and SASL off.
 
-Both password options require TLS. **Save profile** writes connection
-settings to `$XDG_CONFIG_HOME/generix/irc.tsv` (normally
-`~/.config/generix/irc.tsv`). Passwords, drafts and transcripts stay out of
-the file. Choose **Reconnect** after disconnecting to review the settings
-and reenter credentials. Use **Add server** to connect to another network
-while keeping the current one open.
+Both password options require **Verified TLS**. Paste with **Ctrl+V** or
+**Shift+Insert**. The field shows bullets, accepts one password of up to 128
+characters and ignores trailing line endings. **Ctrl+U** clears the field.
+Pasting leaves the system clipboard alone.
+
+**Save profile** stores connection settings in
+`$XDG_CONFIG_HOME/generix/irc.tsv` (normally `~/.config/generix/irc.tsv`).
+When the server confirms that you joined, left or were kicked from a
+channel, IRC updates the list for that login. Disconnecting preserves the
+list. Review **Channels** before connecting to change what gets rejoined
+after welcome. Unsaved profiles retain this list only in the open window.
+
+**Remember password** also saves the profile. Passwords are stored
+**unencrypted** in a separate owner-only file named `irc.credentials`
+(mode `0600`) beside `irc.tsv`. Anyone with access to your account or its
+backups may be able to read them. Neither file includes drafts or history.
+Select the profile or choose **Reconnect**. Leave the masked field empty
+and keep **Remember password** checked to use the saved login. A change to
+the host, port, nickname, username or authentication method requires a new
+password. Uncheck the option to skip the stored login this time, or choose
+**Forget password** to remove it immediately. Use **Add server** to connect
+to another network while keeping the current one open.
 
 ## Conversations
 
@@ -35,8 +51,17 @@ a pane. Each buffer keeps its own draft and up to 1,000 entries while the
 window is open. A number marks unread messages and `@N` counts mentions or
 direct messages. Turn off **Alerts** to silence desktop notifications.
 
-Press **Enter** to send or **Tab** to complete a nickname at the end of the
-draft. Use **Commands** or `/help` for the command list.
+The draft wraps and grows to six lines, then scrolls. Select with the mouse,
+**Shift+Arrow** or **Ctrl+A**, then use **Ctrl+C**, **Ctrl+X** or **Ctrl+V**.
+Pasting multiple lines joins them with spaces in one draft. Use **Tab** to
+complete a nickname and **Enter** to send.
+
+The counter measures the UTF-8 message body in bytes. It reserves the
+command, target, sender prefix and CRLF within the 512-byte IRC limit,
+including the action delimiters for `/me`. Until IRC sees your server mask
+it estimates the user and host overhead. The counter warns with 40 bytes
+left. Over-limit messages stay editable without sending or truncation.
+Use **Commands** or `/help` for the command list.
 
 | Command | Action |
 | --- | --- |
