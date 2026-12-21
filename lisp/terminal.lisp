@@ -173,6 +173,7 @@
   nil)
 
 (defun terminal-library-available-p ()
+  "Return T when build/libgenerix_term.so is loaded or loadable."
   (or *term-lib-loaded* (load-terminal-library)))
 
 ;;; ---------------------------------------------------------------------------
@@ -340,10 +341,17 @@
   (let* ((h (terminal-handle view))
          (col (if h (%term-cursor-col h) 0))
          (row (if h (%term-cursor-row h) 0))
-         (cw (%term-cell-w view))
-         (ch (%term-cell-h view)))
-    (values (float (+ 4 (* col cw) (ash cw -1)) 1.0f0)
-            (float (+ 4 (* row ch) (ash ch -1)) 1.0f0))))
+         (sfp (%term-scale-fp view)))
+    (if (> sfp +canvas-scale-fp-one+)
+        (let ((cw (%term-phys-cell-w view))
+              (ch (%term-phys-cell-h view))
+              (inv (/ #.(float +canvas-scale-fp-one+ 1.0f0) (float sfp 1.0f0))))
+          (values (+ 4.0f0 (* (float (+ (* col cw) (ash cw -1)) 1.0f0) inv))
+                  (+ 4.0f0 (* (float (+ (* row ch) (ash ch -1)) 1.0f0) inv))))
+        (let ((cw (%term-cell-w view))
+              (ch (%term-cell-h view)))
+          (values (float (+ 4 (* col cw) (ash cw -1)) 1.0f0)
+                  (float (+ 4 (* row ch) (ash ch -1)) 1.0f0))))))
 
 (defun terminal-juice-active-p (view)
   "Return T when VIEW currently has active typing particles, caret comet, or status pulse."
@@ -533,8 +541,13 @@ Returns T when any particle/pulse remains active or just finished (needing a rep
         ;; Optional caret comet echo (:arcade mode)
         (let ((ca (%tj-comet-alpha j)))
           (when (> ca 0.01f0)
-            (let* ((cw (%term-cell-w view))
-                   (ch (%term-cell-h view))
+            (let* ((sfp (%term-scale-fp view))
+                   (cw (if (> sfp +canvas-scale-fp-one+)
+                           (max 1 (round (* (%term-phys-cell-w view) +canvas-scale-fp-one+) sfp))
+                           (%term-cell-w view)))
+                   (ch (if (> sfp +canvas-scale-fp-one+)
+                           (max 1 (round (* (%term-phys-cell-h view) +canvas-scale-fp-one+) sfp))
+                           (%term-cell-h view)))
                    (cx (+ x (truncate (%tj-comet-x j)) (- (ash cw -1))))
                    (cy (+ y (truncate (%tj-comet-y j)) (- (ash ch -1))))
                    (col (%juice-role-rgba theme +juice-role-accent+ (* 0.35f0 ca))))
@@ -569,6 +582,12 @@ Returns T when any particle/pulse remains active or just finished (needing a rep
    (bold-spec    :initform :mono-bold :accessor %term-bold-spec)
    (cell-w       :initform 8 :accessor %term-cell-w)
    (cell-h       :initform 17 :accessor %term-cell-h)
+   (scale-fp     :initform +canvas-scale-fp-one+ :accessor %term-scale-fp)
+   (phys-cell-w  :initform 8 :accessor %term-phys-cell-w)
+   (phys-cell-h  :initform 17 :accessor %term-phys-cell-h)
+   (metrics-font :initform :unset :accessor %term-metrics-font)
+   (metrics-sfp  :initform 0 :accessor %term-metrics-sfp)
+   (metrics-px   :initform 0 :accessor %term-metrics-px)
    (sel-active   :initform nil :accessor %term-sel-active)
    (sel-dragging :initform nil :accessor %term-sel-dragging)
    (sel-r0       :initform 0 :accessor %term-sel-r0)
@@ -579,20 +598,123 @@ Returns T when any particle/pulse remains active or just finished (needing a rep
    (on-exit      :initarg :on-exit :initform nil :accessor terminal-on-exit)
    (on-zoom      :initarg :on-zoom :initform nil :accessor terminal-on-zoom)
    (on-open-path :initarg :on-open-path :initform nil :accessor terminal-on-open-path)
+   (on-resize    :initarg :on-resize :initform nil :accessor %term-on-resize)
    (label-prefix :initarg :label-prefix :initform "Terminal" :accessor %term-label-prefix))
   (:default-initargs :focusable-p t :weight 1 :min-w 120 :min-h 64)
   (:documentation "Native VT100/xterm/Kitty-keyboard PTY terminal emulator widget."))
 
-(defun %sync-term-metrics (view)
-  (let* ((px (max 9 (min 28 (round (terminal-font-size view)))))
-         (spec (if (= px 13) :mono (cons :mono px)))
-         (bspec (if (= px 13) :mono-bold (cons :mono-bold px))))
-    (setf (terminal-font-size view) px
-          (%term-font-spec view) spec
-          (%term-bold-spec view) bspec)
-    (multiple-value-bind (cw ch) (font-metrics :font spec)
-      (setf (%term-cell-w view) (max 5 cw)
-            (%term-cell-h view) (max (+ px 3) ch)))))
+(setf (documentation 'terminal-handle 'function)
+      "Return the foreign C gx_term_t handle backing a UI-TERMINAL-VIEW."
+      (documentation 'terminal-font-size 'function)
+      "Return the logical monospace pixel font size (9..28) of a UI-TERMINAL-VIEW."
+      (documentation 'terminal-on-meta 'function)
+      "Return the callback invoked when OSC metadata changes on a UI-TERMINAL-VIEW."
+      (documentation 'terminal-on-exit 'function)
+      "Return the callback invoked when a UI-TERMINAL-VIEW's child process exits."
+      (documentation 'terminal-on-zoom 'function)
+      "Return the callback invoked when a UI-TERMINAL-VIEW's font size changes."
+      (documentation 'terminal-on-open-path 'function)
+      "Return the callback invoked on Ctrl+click of a file:line token in a UI-TERMINAL-VIEW.")
+
+(defun %ensure-term-font-specs (view)
+  "Keep VIEW's cached font-spec and bold-spec in sync with its clamped font-size (0 B when unchanged)."
+  (let ((px (max 9 (min 28 (round (terminal-font-size view))))))
+    (unless (= px (%term-metrics-px view))
+      (setf (terminal-font-size view) px
+            (%term-font-spec view) (if (= px 13) :mono (cons :mono px))
+            (%term-bold-spec view) (if (= px 13) :mono-bold (cons :mono-bold px))))
+    px))
+
+(defun %resolve-term-fonts (view sfp)
+  "Return (VALUES f-reg f-bld) for VIEW at 16.16 scale factor SFP with 0 B allocation on cache hit."
+  (let* ((px (%ensure-term-font-specs view))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (f-reg (if hi-p
+                    (scaled-font-handle (%term-font-spec view) sfp)
+                    (mono-font-handle px :bold-p nil)))
+         (f-bld (or (if hi-p
+                        (scaled-font-handle (%term-bold-spec view) sfp)
+                        (mono-font-handle px :bold-p t))
+                    f-reg)))
+    (values f-reg f-bld)))
+
+(defun %term-detect-scale-fp (view)
+  "Return the active 16.16 display scale-fp for VIEW from its window/canvas, or its last known scale-fp."
+  (let* ((root (ui-root-of view))
+         (win (and root (generix.ui::root-window root)))
+         (canvas (and win (native-window-canvas win))))
+    (cond
+      (canvas (canvas-scale-fp canvas))
+      ((and win (slot-boundp win 'generix.windows::scale-fp))
+       (max +canvas-scale-fp-one+ (generix.windows::%native-window-scale-fp win)))
+      (t (max +canvas-scale-fp-one+ (%term-scale-fp view))))))
+
+(defun %term-interior-physical-bounds (x y w h sfp)
+  "Compute physical pixel interior bounds (VALUES ix0 iy0 ix1 iy1 iw ih) matching canvas-fill-rect 4px inset."
+  (declare (type fixnum x y w h) (type (unsigned-byte 32) sfp))
+  (let* ((hi-p (> sfp +canvas-scale-fp-one+))
+         (ix0 (if hi-p (canvas-scale-px (+ x 4) sfp) (+ x 4)))
+         (iy0 (if hi-p (canvas-scale-px (+ y 4) sfp) (+ y 4)))
+         (ix1 (if hi-p (canvas-scale-px (+ x w -4) sfp) (+ x w -4)))
+         (iy1 (if hi-p (canvas-scale-px (+ y h -4) sfp) (+ y h -4))))
+    (values ix0 iy0 ix1 iy1 (max 0 (- ix1 ix0)) (max 0 (- iy1 iy0)))))
+
+(defun %sync-term-metrics (view &optional scale-fp font-handle)
+  "Synchronize VIEW's logical and physical cell metrics for SCALE-FP and FONT-HANDLE.
+Uses the actual FreeType metrics of the rendered handle so cell dimensions match painted glyphs.
+Allocates 0 B when font size, scale factor, and font handle are unchanged."
+  (let* ((px (%ensure-term-font-specs view))
+         (sfp (let ((cand (or scale-fp (%term-scale-fp view))))
+                (if (> cand +canvas-scale-fp-one+) cand +canvas-scale-fp-one+)))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (f-reg (or font-handle
+                    (if hi-p
+                        (scaled-font-handle (%term-font-spec view) sfp)
+                        (mono-font-handle px :bold-p nil)))))
+    (when (and (= px (%term-metrics-px view))
+               (= sfp (%term-metrics-sfp view))
+               (eq f-reg (%term-metrics-font view)))
+      (return-from %sync-term-metrics
+        (values (%term-phys-cell-w view) (%term-phys-cell-h view))))
+    (multiple-value-bind (lcw lch) (font-metrics :font (%term-font-spec view))
+      (let* ((base-cw (max 5 lcw))
+             (base-ch (max (+ px 3) lch))
+             (pcw base-cw)
+             (pch base-ch))
+        (if hi-p
+            (if (and f-reg (generix.canvas::%font-metrics-available-p))
+                (sb-alien:with-alien ((fcw sb-alien:int 0)
+                                      (fch sb-alien:int 0)
+                                      (fasc sb-alien:int 0))
+                  (generix.canvas::%ft-metrics f-reg
+                                               (sb-alien:addr fcw)
+                                               (sb-alien:addr fch)
+                                               (sb-alien:addr fasc))
+                  (setf pcw (max 5 fcw)
+                        pch (max (+ (canvas-scale-px px sfp) 3) fch)))
+                (setf pcw (max 5 (canvas-scale-px base-cw sfp))
+                      pch (max 8 (canvas-scale-px base-ch sfp))))
+            (when (and f-reg (generix.canvas::%font-metrics-available-p))
+              (sb-alien:with-alien ((fcw sb-alien:int 0)
+                                    (fch sb-alien:int 0)
+                                    (fasc sb-alien:int 0))
+                (generix.canvas::%ft-metrics f-reg
+                                             (sb-alien:addr fcw)
+                                             (sb-alien:addr fch)
+                                             (sb-alien:addr fasc))
+                (setf pcw (max 5 fcw)
+                      pch (max (+ px 3) fch)
+                      base-cw pcw
+                      base-ch pch))))
+        (setf (%term-cell-w view) base-cw
+              (%term-cell-h view) base-ch
+              (%term-scale-fp view) sfp
+              (%term-phys-cell-w view) pcw
+              (%term-phys-cell-h view) pch
+              (%term-metrics-px view) px
+              (%term-metrics-sfp view) sfp
+              (%term-metrics-font view) f-reg)
+        (values pcw pch)))))
 
 (defmethod initialize-instance :after ((view ui-terminal-view) &key (cols 80) (rows 24))
   (%sync-term-metrics view)
@@ -706,12 +828,14 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
     changed))
 
 (defun terminal-resize (view cols rows)
+  "Resize VIEW's terminal grid to COLS by ROWS cells and notify any attached PTY."
   (let ((h (terminal-handle view)))
     (when h
       (%term-resize h cols rows)
       (ui-invalidate view))))
 
 (defun terminal-clear (view &key (scrollback t))
+  "Clear VIEW's screen buffer and optionally its scrollback ring."
   (let ((h (terminal-handle view)))
     (when h
       (%term-clear h (if scrollback 1 0))
@@ -720,28 +844,60 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
       (ui-invalidate view))))
 
 (defun terminal-signal (view sig)
+  "Send POSIX signal number SIG to VIEW's child process group."
   (let ((h (terminal-handle view)))
     (when h (%term-signal h sig))))
 
 (defun terminal-close-pty (view)
+  "Close VIEW's PTY master file descriptor and reap any child process."
   (let ((h (terminal-handle view)))
     (when h (%term-close-pty h))))
 
-(defun terminal-cols (view) (let ((h (terminal-handle view))) (if h (%term-cols h) 0)))
-(defun terminal-rows (view) (let ((h (terminal-handle view))) (if h (%term-rows h) 0)))
-(defun terminal-cursor-col (view) (let ((h (terminal-handle view))) (if h (%term-cursor-col h) 0)))
-(defun terminal-cursor-row (view) (let ((h (terminal-handle view))) (if h (%term-cursor-row h) 0)))
-(defun terminal-scroll-offset (view) (let ((h (terminal-handle view))) (if h (%term-scroll-offset h) 0)))
-(defun terminal-scrollback-count (view) (let ((h (terminal-handle view))) (if h (%term-sb-count h) 0)))
-(defun terminal-child-pid (view) (let ((h (terminal-handle view))) (if h (%term-child-pid h) -1)))
-(defun terminal-alive-p (view) (let ((h (terminal-handle view))) (and h (not (zerop (%term-child-alive h))))))
-(defun terminal-exit-code (view) (let ((h (terminal-handle view))) (if h (%term-exit-code h) 0)))
-(defun terminal-modes (view) (let ((h (terminal-handle view))) (if h (%term-modes h) 0)))
-(defun terminal-kitty-flags (view) (let ((h (terminal-handle view))) (if h (%term-kitty-flags h) 0)))
-(defun terminal-osc133-exit-code (view) (let ((h (terminal-handle view))) (if h (%term-osc133-exit h) 0)))
-(defun terminal-title (view) (let ((h (terminal-handle view))) (if h (or (%term-title h) "") "")))
-(defun terminal-cwd (view) (let ((h (terminal-handle view))) (if h (or (%term-cwd h) "") "")))
-(defun terminal-osc7502 (view) (let ((h (terminal-handle view))) (if h (or (%term-osc7502 h) "") "")))
+(defun terminal-cols (view)
+  "Return the current column count of VIEW's terminal grid."
+  (let ((h (terminal-handle view))) (if h (%term-cols h) 0)))
+(defun terminal-rows (view)
+  "Return the current row count of VIEW's terminal grid."
+  (let ((h (terminal-handle view))) (if h (%term-rows h) 0)))
+(defun terminal-cursor-col (view)
+  "Return the 0-based cursor column of VIEW."
+  (let ((h (terminal-handle view))) (if h (%term-cursor-col h) 0)))
+(defun terminal-cursor-row (view)
+  "Return the 0-based cursor row of VIEW."
+  (let ((h (terminal-handle view))) (if h (%term-cursor-row h) 0)))
+(defun terminal-scroll-offset (view)
+  "Return the number of scrollback lines VIEW is currently scrolled up."
+  (let ((h (terminal-handle view))) (if h (%term-scroll-offset h) 0)))
+(defun terminal-scrollback-count (view)
+  "Return the total number of lines stored in VIEW's scrollback buffer."
+  (let ((h (terminal-handle view))) (if h (%term-sb-count h) 0)))
+(defun terminal-child-pid (view)
+  "Return the PID of VIEW's child process, or -1 if none is running."
+  (let ((h (terminal-handle view))) (if h (%term-child-pid h) -1)))
+(defun terminal-alive-p (view)
+  "Return T when VIEW has a live child process attached to its PTY."
+  (let ((h (terminal-handle view))) (and h (not (zerop (%term-child-alive h))))))
+(defun terminal-exit-code (view)
+  "Return the exit status of VIEW's last reaped child process."
+  (let ((h (terminal-handle view))) (if h (%term-exit-code h) 0)))
+(defun terminal-modes (view)
+  "Return the bitmask of active DEC/xterm terminal modes on VIEW."
+  (let ((h (terminal-handle view))) (if h (%term-modes h) 0)))
+(defun terminal-kitty-flags (view)
+  "Return the active Kitty keyboard protocol flags bitmask on VIEW."
+  (let ((h (terminal-handle view))) (if h (%term-kitty-flags h) 0)))
+(defun terminal-osc133-exit-code (view)
+  "Return the last shell command exit status reported via OSC 133;D on VIEW."
+  (let ((h (terminal-handle view))) (if h (%term-osc133-exit h) 0)))
+(defun terminal-title (view)
+  "Return the current window/tab title reported via OSC 0/2 on VIEW."
+  (let ((h (terminal-handle view))) (if h (or (%term-title h) "") "")))
+(defun terminal-cwd (view)
+  "Return the current working directory reported via OSC 7 on VIEW."
+  (let ((h (terminal-handle view))) (if h (or (%term-cwd h) "") "")))
+(defun terminal-osc7502 (view)
+  "Return the most recent OSC 7502 presentation payload reported on VIEW."
+  (let ((h (terminal-handle view))) (if h (or (%term-osc7502 h) "") "")))
 
 (defun terminal-extract-text (view r0 c0 r1 c1)
   "Extract UTF-8 text from cell range [R0,C0]..[R1,C1] inclusive."
@@ -770,32 +926,45 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
         (terminal-extract-text view 0 0 (1- r) (1- c))
         "")))
 
-(defun %resize-to-geometry (view)
+(defun %resize-to-geometry (view &optional scale-fp draw-x draw-y)
   (let ((h (terminal-handle view))
         (w (ui-w view)) (vh (ui-h view)))
     (when (and h (> w 16) (> vh 16))
-      (let ((cols (max 10 (floor (- w 8) (max 1 (%term-cell-w view)))))
-            (rows (max 4 (floor (- vh 8) (max 1 (%term-cell-h view))))))
-        (when (or (/= cols (%term-cols h)) (/= rows (%term-rows h)))
-          (%term-resize h cols rows))))))
+      (let* ((sfp (or scale-fp (%term-detect-scale-fp view)))
+             (root (unless (and draw-x draw-y) (ui-root-of view)))
+             (x (or draw-x (+ (if root (generix.ui::root-origin-x root) 0) (ui-x view))))
+             (y (or draw-y (+ (if root (generix.ui::root-origin-y root) 0) (ui-y view)))))
+        (multiple-value-bind (pcw pch) (%sync-term-metrics view sfp)
+          (multiple-value-bind (ix0 iy0 ix1 iy1 iw ih)
+              (%term-interior-physical-bounds x y w vh sfp)
+            (declare (ignore ix0 iy0 ix1 iy1))
+            (let ((cols (max 10 (floor iw (max 1 pcw))))
+                  (rows (max 4 (floor ih (max 1 pch)))))
+              (when (or (/= cols (%term-cols h)) (/= rows (%term-rows h)))
+                (%term-resize h cols rows)
+                (when (%term-on-resize view)
+                  (funcall (%term-on-resize view) view cols rows))))))))))
 
 (defun terminal-set-font-size (view px)
   "Set VIEW's monospace pixel size (9..28), recomputing grid size and notifying PTY."
   (let ((clamped (max 9 (min 28 (round px)))))
     (setf (terminal-font-size view) clamped)
-    (%sync-term-metrics view)
+    (%sync-term-metrics view (%term-detect-scale-fp view))
     (%resize-to-geometry view)
     (ui-invalidate view :layout t)
     (when (terminal-on-zoom view) (funcall (terminal-on-zoom view) view clamped))
     clamped))
 
 (defun terminal-zoom-in (view &optional (delta 1))
+  "Increase VIEW's monospace font size by DELTA pixels (clamped to 9..28)."
   (terminal-set-font-size view (+ (terminal-font-size view) delta)))
 
 (defun terminal-zoom-out (view &optional (delta 1))
+  "Decrease VIEW's monospace font size by DELTA pixels (clamped to 9..28)."
   (terminal-set-font-size view (- (terminal-font-size view) delta)))
 
 (defun terminal-zoom-reset (view)
+  "Reset VIEW's monospace font size to the 13px default."
   (terminal-set-font-size view 13))
 
 ;;; ---------------------------------------------------------------------------
@@ -934,57 +1103,60 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
        (canvas-fill-rect canvas x (- (+ y h) 4) w 4 ground)
        (canvas-fill-rect canvas x (+ y 4) 4 (- h 8) ground)
        (canvas-fill-rect canvas (- (+ x w) 4) (+ y 4) 4 (- h 8) ground)
-       (let* ((px (terminal-font-size view))
-              (sfp (canvas-scale-fp canvas))
+       (let* ((sfp (canvas-scale-fp canvas))
               (hi-p (> sfp +canvas-scale-fp-one+))
-              (f-reg (if hi-p
-                         (scaled-font-handle (cons :mono px) sfp)
-                         (mono-font-handle px :bold-p nil)))
-              (f-bld (or (if hi-p
-                             (scaled-font-handle (cons :mono-bold px) sfp)
-                             (mono-font-handle px :bold-p t))
-                         f-reg))
               (draw-addr (%font-draw-clipped-addr))
               (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
-              (focused (eq view (ui-focused-node root)))
-              (ix0 (if hi-p (canvas-scale-px (+ x 4) sfp) (+ x 4)))
-              (iy0 (if hi-p (canvas-scale-px (+ y 4) sfp) (+ y 4)))
-              (ix1 (if hi-p (canvas-scale-px (+ x w -4) sfp) (+ x w -4)))
-              (iy1 (if hi-p (canvas-scale-px (+ y h -4) sfp) (+ y h -4)))
-              (cw (if hi-p (max 1 (canvas-scale-px (%term-cell-w view) sfp)) (%term-cell-w view)))
-              (ch (if hi-p (max 1 (canvas-scale-px (%term-cell-h view) sfp)) (%term-cell-h view))))
-         (multiple-value-bind (cx0 cy0 cx1 cy1)
-             (if hi-p
-                 (generix.canvas::%physical-clip-bounds canvas)
-                 (generix.canvas::%clip-bounds canvas))
-           (setf (sb-alien:slot cfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
-                 (sb-alien:slot cfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
-                 (sb-alien:slot cfg 'draw-fn) (or draw-addr 0)
-                 (sb-alien:slot cfg 'x) ix0
-                 (sb-alien:slot cfg 'y) iy0
-                 (sb-alien:slot cfg 'w) (max 0 (- ix1 ix0))
-                 (sb-alien:slot cfg 'h) (max 0 (- iy1 iy0))
-                 (sb-alien:slot cfg 'clip-x0) cx0
-                 (sb-alien:slot cfg 'clip-y0) cy0
-                 (sb-alien:slot cfg 'clip-x1) cx1
-                 (sb-alien:slot cfg 'clip-y1) cy1
-                 (sb-alien:slot cfg 'cell-w) cw
-                 (sb-alien:slot cfg 'cell-h) ch
-                 (sb-alien:slot cfg 'sel-active) (if (%term-sel-active view) 1 0)
-                 (sb-alien:slot cfg 'sel-r0) (%term-sel-r0 view)
-                 (sb-alien:slot cfg 'sel-c0) (%term-sel-c0 view)
-                 (sb-alien:slot cfg 'sel-r1) (%term-sel-r1 view)
-                 (sb-alien:slot cfg 'sel-c1) (%term-sel-c1 view)
-                 (sb-alien:slot cfg 'flags) (if focused 1 0)
-                 (sb-alien:slot cfg 'fg) (%rgba->rgb (theme-well-fg theme))
-                 (sb-alien:slot cfg 'bg) (%rgba->rgb ground)
-                 (sb-alien:slot cfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
-                 (sb-alien:slot cfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
-           (dotimes (i 16)
-             (setf (sb-alien:deref (sb-alien:slot cfg 'ansi) i) (aref pal i)))
-           (%term-paint handle (canvas-sap canvas)
-                        (canvas-pixel-width canvas) (canvas-pixel-height canvas) cfg)
-           (%juice-render view canvas theme x y w h))))
+              (focused (eq view (ui-focused-node root))))
+         (multiple-value-bind (f-reg f-bld) (%resolve-term-fonts view sfp)
+           (multiple-value-bind (cw ch) (%sync-term-metrics view sfp f-reg)
+             (multiple-value-bind (ix0 iy0 ix1 iy1 iw ih)
+                 (%term-interior-physical-bounds x y w h sfp)
+               (declare (ignore ix1 iy1))
+               ;; Keep PTY grid strictly within physical interior (iw, ih) at all scales (0 B steady-state).
+               (when (and (> w 16) (> h 16))
+                 (let ((want-cols (max 10 (floor iw (max 1 cw))))
+                       (want-rows (max 4 (floor ih (max 1 ch)))))
+                   (when (or (/= want-cols (%term-cols handle))
+                             (/= want-rows (%term-rows handle)))
+                     (%term-resize handle want-cols want-rows)
+                     (when (%term-on-resize view)
+                       (funcall (%term-on-resize view) view want-cols want-rows)))))
+               (multiple-value-bind (cx0 cy0 cx1 cy1)
+                   (if hi-p
+                       (generix.canvas::%physical-clip-bounds canvas)
+                       (generix.canvas::%clip-bounds canvas))
+                 (let ((pcfg cfg))
+                   (declare (type (sb-alien:alien (* gx-term-paint-cfg)) pcfg))
+                   (setf (sb-alien:slot pcfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
+                         (sb-alien:slot pcfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
+                         (sb-alien:slot pcfg 'draw-fn) (or draw-addr 0)
+                         (sb-alien:slot pcfg 'x) ix0
+                         (sb-alien:slot pcfg 'y) iy0
+                         (sb-alien:slot pcfg 'w) iw
+                         (sb-alien:slot pcfg 'h) ih
+                         (sb-alien:slot pcfg 'clip-x0) cx0
+                         (sb-alien:slot pcfg 'clip-y0) cy0
+                         (sb-alien:slot pcfg 'clip-x1) cx1
+                         (sb-alien:slot pcfg 'clip-y1) cy1
+                         (sb-alien:slot pcfg 'cell-w) cw
+                         (sb-alien:slot pcfg 'cell-h) ch
+                         (sb-alien:slot pcfg 'sel-active) (if (%term-sel-active view) 1 0)
+                         (sb-alien:slot pcfg 'sel-r0) (%term-sel-r0 view)
+                         (sb-alien:slot pcfg 'sel-c0) (%term-sel-c0 view)
+                         (sb-alien:slot pcfg 'sel-r1) (%term-sel-r1 view)
+                         (sb-alien:slot pcfg 'sel-c1) (%term-sel-c1 view)
+                         (sb-alien:slot pcfg 'flags) (if focused 1 0)
+                         (sb-alien:slot pcfg 'fg) (%rgba->rgb (theme-well-fg theme))
+                         (sb-alien:slot pcfg 'bg) (%rgba->rgb ground)
+                         (sb-alien:slot pcfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
+                         (sb-alien:slot pcfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
+                   (let ((ansi (sb-alien:slot pcfg 'ansi)))
+                     (dotimes (i 16)
+                       (setf (sb-alien:deref ansi i) (aref pal i))))
+                   (%term-paint handle (canvas-sap canvas)
+                                (canvas-pixel-width canvas) (canvas-pixel-height canvas) pcfg))
+                 (%juice-render view canvas theme x y w h)))))))
       (t
        (canvas-fill-rect canvas x y w h ground)
        (unless handle
@@ -992,10 +1164,24 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                            (+ x 10) (+ y 10) (theme-warn-fg theme) :font :mono))))))
 
 (defun %point->cell (view x y)
-  (let* ((cw (max 1 (%term-cell-w view)))
-         (ch (max 1 (%term-cell-h view)))
-         (c (max 0 (min (max 0 (1- (terminal-cols view))) (floor (- x (ui-x view) 4) cw))))
-         (r (max 0 (min (max 0 (1- (terminal-rows view))) (floor (- y (ui-y view) 4) ch)))))
+  (let* ((sfp (%term-scale-fp view))
+         (hi-p (> sfp +canvas-scale-fp-one+))
+         (cw (max 1 (if hi-p (%term-phys-cell-w view) (%term-cell-w view))))
+         (ch (max 1 (if hi-p (%term-phys-cell-h view) (%term-cell-h view))))
+         (dx (if hi-p
+                 (let* ((root (ui-root-of view))
+                        (ox (if root (generix.ui::root-origin-x root) 0)))
+                   (- (canvas-scale-px (+ ox x) sfp)
+                      (canvas-scale-px (+ ox (ui-x view) 4) sfp)))
+                 (- x (ui-x view) 4)))
+         (dy (if hi-p
+                 (let* ((root (ui-root-of view))
+                        (oy (if root (generix.ui::root-origin-y root) 0)))
+                   (- (canvas-scale-px (+ oy y) sfp)
+                      (canvas-scale-px (+ oy (ui-y view) 4) sfp)))
+                 (- y (ui-y view) 4)))
+         (c (max 0 (min (max 0 (1- (terminal-cols view))) (floor dx cw))))
+         (r (max 0 (min (max 0 (1- (terminal-rows view))) (floor dy ch)))))
     (values r c)))
 
 (defun %path-token-char-p (ch)
