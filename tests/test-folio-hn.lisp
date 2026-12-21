@@ -59,6 +59,10 @@
          (new (f::storage "hacker-news")) (legacy hn:*hn-state-path*)
          (post (hn:make-hn-story :id 54 :title "Test" :by "test" :text "A note λ" :descendants 17))
          (shelf (f::make-shelf :read '("54") :saved (list (first (f::samples))))))
+    (run-check "The HN clipping directory follows Folio’s Notes root unless overridden"
+      (let ((f::*notes-root* dir) (hn:*hn-notes-directory* nil))
+        (and (equal (merge-pathnames "Clippings/HN/" dir) (hn::resolve-hn-notes-directory))
+             (let ((hn:*hn-notes-directory* dir)) (equal dir (hn::resolve-hn-notes-directory))))))
     (f::persist shelf)
     (run-check "Missing input does not publish a migration"
       (and (equal "missing" (hn::store-origin (hn::load-store))) (not (probe-file new))))

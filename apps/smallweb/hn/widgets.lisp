@@ -29,14 +29,6 @@
               (ui-focus (ui-app-root wapp) field)
               w)))))))
 
-(defun %inspect-hn-object (obj)
-  (when (and obj session:*active-session*)
-    (when (find-command 'open-inspector)
-      (ignore-errors (invoke-command 'open-inspector nil)))
-    (when (find-command 'inspect-anything)
-      (ignore-errors (invoke-command 'inspect-anything obj)))
-    obj))
-
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Zero-Allocation Ranked Story List Widget (HN-STORY-LIST)
 ;;; ---------------------------------------------------------------------------
@@ -124,7 +116,7 @@
               (%splice-object-to-repl story)
               t)
              ((= button 273)
-              (%inspect-hn-object story)
+              (f::inspect-presentation story)
               t))))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -499,5 +491,5 @@
              (%splice-object-to-repl comment)
              t)
             ((= button 273)
-             (%inspect-hn-object comment)
+             (f::inspect-presentation comment)
              t)))))))

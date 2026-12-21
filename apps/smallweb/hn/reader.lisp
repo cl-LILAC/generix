@@ -204,16 +204,9 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
   "Optional hook (PATH STORY) called after clipping a story to SilverBullet Notes.")
 
 (defun resolve-hn-notes-directory ()
-  "Return the ensured directory pathname for Hacker News SilverBullet clippings."
-  (let* ((wb-pkg (find-package :generix.workbench))
-         (wb-sym (and wb-pkg (find-symbol "*NOTES-DIR*" wb-pkg)))
-         (wb-dir (and wb-sym (boundp wb-sym) (symbol-value wb-sym)))
-         (base (or *hn-notes-directory*
-                   (and wb-dir (merge-pathnames "Clippings/HN/"
-                                                (uiop:ensure-directory-pathname wb-dir)))
-                   (merge-pathnames "Documents/SilverBulletAiMemory/Clippings/HN/"
-                                    (user-homedir-pathname)))))
-    (uiop:ensure-directory-pathname base)))
+  (if *hn-notes-directory*
+      (uiop:ensure-directory-pathname *hn-notes-directory*)
+      (f::clipping-directory "Clippings/HN/")))
 
 (defun browser (app &optional thread bridge)
   (let* ((s (action-post app))
@@ -262,11 +255,11 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
            (ui-toolbar :padding 0
              (button "Submitter" (lambda () (request app :user (story-by s))) :submitter)
              (when comments (button "Profile" (lambda () (request app :commenter (selected v))) :profile))
-             (button "Fold all" (lambda () (fold-comments app t)))
+             (when comments (button "Fold all" (lambda () (fold-comments app t))))
              (button "Save reply" (lambda () (save-comment app)) :save-comment))
            (f::text-block
              (cond ((view-excerpt v) "Saved reply and parent context")
-                   ((not (view-loaded v)) "Discussion not loaded · Reload to retry")
+                   ((not (view-loaded v)) "No replies loaded")
                    ((< (length comments) (story-descendants s))
                     (format nil "~D of ~D comments loaded" (length comments) (story-descendants s)))
                    ((null comments) "No replies yet")
@@ -419,7 +412,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
     (ecase kind
       (:agent (shareable app) (agent:present-to-agent object :notify nil)
               (f::status app "Sent selection to Agent Desk."))
-      (:inspect (%inspect-hn-object object)))))
+      (:inspect (f::inspect-presentation object)))))
 
 (defun clip-markdown (story comment)
   ;; Render all remote text through Folio's inert Markdown escaping. Only
