@@ -204,6 +204,21 @@ ENDFONT" out)
     (let ((delta (- (sb-ext:get-bytes-consed) before)))
       (check (format nil "~A: ~D B in 4096 calls" name delta) (zerop delta)))))
 
+(defun chooser-allocation-tests ()
+  ;; A quiet session can skip painting. Exercise the three nested text clips directly.
+  (let* ((root (make-instance 'ui-root))
+         (canvas (make-rgba-canvas 360 30))
+         (theme (find-theme :motif-crimson))
+         (field (make-instance 'ui-readline-input :value "query"))
+         (row (make-instance 'ui-chooser-row :badge "CMD" :label "Search" :detail "Files")))
+    (unwind-protect
+         (progn
+           (ui-layout field 0 0 360 30)
+           (ui-layout row 0 0 360 30)
+           (allocation-gate "Readline caret render" (lambda () (ui-render field canvas theme root)))
+           (allocation-gate "Chooser row render" (lambda () (ui-render row canvas theme root))))
+      (destroy-rgba-canvas canvas))))
+
 ;; The mock HAL deliberately stores no pixels. Observe the actual upload call
 ;; on both backends, then independently read back the real compositor output.
 (defvar *watched-window* nil)
@@ -529,5 +544,5 @@ ENDFONT" out)
                                     :headless-p t :nested-p nil :width 760 :height 540
                                     :launch-listener-p nil :launch-inspector-p nil)))
     (unwind-protect
-         (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (font-discovery-test) (session-tests s)))
+         (if capture (capture-demo s) (progn (clip-tests) (unicode-tests) (fallback-test) (font-discovery-test) (chooser-allocation-tests) (session-tests s)))
       (destroy-desktop-session s))))
