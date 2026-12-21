@@ -6,7 +6,8 @@
                     (#:win #:generix.windows) (#:session #:generix.session)
                     (#:async #:generix.async) (#:host #:generix.hostd)
                     (#:pkgs #:generix.packages))
-  (:export #:epoch #:epoch-app #:open-epoch #:epoch-view #:epoch-refresh #:poll-epoch))
+  (:export #:epoch #:epoch-app #:open-epoch #:epoch-view #:epoch-refresh #:poll-epoch
+           #:epoch-package-version #:epoch-package-self-check))
 
 (in-package #:generix.epoch)
 

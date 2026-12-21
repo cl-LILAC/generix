@@ -11,23 +11,25 @@
     (when (or trial os note)
       (ui-col :padding 0 :gap 3
         (when (or trial os)
-          (ui-row :padding 1 :gap 6
+          (ui-row :padding 0 :gap 6
             (when trial
-              (action app :trial-banner
-                      (if next-login
-                          (format nil "Desktop trial   ~A    •    Sign out and back in    •    Fallback   ~A"
-                                  trial (or (ledger app :known-good) "—"))
-                          (format nil "Desktop trial   ~A    •    Fallback   ~A"
-                                  trial (or (ledger app :known-good) "—")))
-                      (lambda () (show-page app :local :desktop trial)) :weight 1))
+              (let ((label (if next-login
+                               (format nil "Desktop trial  ~A  ·  Sign out and back in  ·  Fallback ~A"
+                                       trial (or (ledger app :known-good) "—"))
+                               (format nil "Desktop trial  ~A  ·  Fallback ~A"
+                                       trial (or (ledger app :known-good) "—")))))
+                (make-instance 'alert-banner :id :trial-banner :label label :role :warn
+                               :weight 1 :tooltip label
+                               :on-click (lambda () (guarded app (lambda () (show-page app :local :desktop trial)))))))
             (when os
-              (action app :os-banner
-                      (if next-boot
-                          (format nil "OS trial   ~A    •    Reboot to try    •    Fallback   ~A"
-                                  os (or (os-selection app :known-good-p) "—"))
-                          (format nil "OS trial   ~A    •    Fallback   ~A"
-                                  os (or (os-selection app :known-good-p) "—")))
-                      (lambda () (show-page app :os :boot os)) :weight 1))))
+              (let ((label (if next-boot
+                               (format nil "OS trial  ~A  ·  Reboot to try  ·  Fallback ~A"
+                                       os (or (os-selection app :known-good-p) "—"))
+                               (format nil "OS trial  ~A  ·  Fallback ~A"
+                                       os (or (os-selection app :known-good-p) "—")))))
+                (make-instance 'alert-banner :id :os-banner :label label :role :warn
+                               :weight 1 :tooltip label
+                               :on-click (lambda () (guarded app (lambda () (show-page app :os :boot os)))))))))
         (when note
           (ui-well :padding 4 :gap 0
             (make-instance 'ui-wrapped-label :id :host-update-banner :text note
@@ -175,3 +177,27 @@
   "Open Generix Epoch to manage desktops, OS recovery and transfers."
   (declare (ignore object))
   (open-epoch))
+
+(defun epoch-package-version ()
+  "Return the semantic version string of the Generix Epoch live package."
+  "0.1.0")
+
+(defun epoch-package-self-check ()
+  "Verify Epoch app instantiation and HiDPI vector icon rendering in an isolated worker."
+  (let* ((app (make-instance 'epoch-app :auto-load nil :snapshot '(:provider :offline)))
+         (canvas (make-rgba-canvas 64 64)))
+    (unwind-protect
+         (progn
+           (draw-epoch-icon canvas (active-theme) :desktop 32 32 :size 48 :surface :well)
+           (draw-epoch-icon canvas (active-theme) :package 32 32 :size 38 :surface :chrome)
+           (assert (typep app 'epoch-app))
+           (assert (not (null (ui-app-root app))))
+           (list :ok t :app :epoch :version (epoch-package-version)))
+      (destroy-rgba-canvas canvas)
+      (win:app-window-closing app nil))))
+
+;; When hot-loaded live over a running desktop, refresh any open Epoch window
+;; so updated vector graphics and layout appear immediately without reopening.
+(dolist (app *apps*)
+  (unless (closed-p app)
+    (ignore-errors (rebuild app))))

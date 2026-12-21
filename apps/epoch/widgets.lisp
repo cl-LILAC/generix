@@ -6,184 +6,336 @@
    (glyph :initarg :glyph :reader glyph)
    (detail :initarg :detail :reader detail)
    (extra :initarg :extra :reader extra)
+   (eyebrow :initarg :eyebrow :initform nil :reader eyebrow)
+   (tag :initarg :tag :initform nil :reader tile-tag)
+   (tag-role :initarg :tag-role :initform nil :reader tile-tag-role)
    (marked :initarg :marked :reader marked)
    (role :initarg :role :reader role)))
 
-(defun tile (app id variant glyph title detail role action &key selected extra marked)
+(defun tile (app id variant glyph title detail role action
+             &key selected extra marked eyebrow tag tag-role)
   (make-instance 'tile :id id :variant variant :glyph glyph :label title
-    :detail detail :extra extra :role role :marked marked :latched selected
-    :weight (if (eq variant :entry) 0 1) :tooltip (format nil "~A  ·  ~A" title detail)
+    :detail detail :extra extra :eyebrow eyebrow :tag tag :tag-role tag-role
+    :role role :marked marked :latched selected
+    :weight (if (eq variant :entry) 0 1)
+    :tooltip (format nil "~A  ·  ~A" title detail)
     :on-click (lambda () (guarded app action))))
 
 (defmethod ui-measure ((node tile) w h)
   (declare (ignore w h))
   (ecase (variant node)
-    (:entry (values 140 60)) (:status (values 70 63)) (:map (values 78 120))))
-
-(defun iso-layer (c x y color fg bg)
-  (let ((lo (mix-rgba color bg 0.50)) (hi (mix-rgba color fg 0.22)))
-    (dotimes (i 25)
-      (let ((start (- (+ y 12) (floor i 2))))
-        (canvas-fill-rect c (- x i) start 1 8 lo)
-        (canvas-fill-rect c (+ x i) start 1 8 color)))
-    (dotimes (i 25)
-      (let ((d (- 24 (* 2 (abs (- i 12))))))
-        (canvas-fill-rect c (- x d) (+ y i -12) (1+ (* 2 d)) 1 hi)))
-    (canvas-draw-line c (- x 24) y x (+ y 12) fg)
-    (canvas-draw-line c (+ x 24) y x (+ y 12) fg)
-    (canvas-draw-line c (- x 22) (+ y 3) (- x 14) (+ y 7) color)
-    (canvas-draw-line c (+ x 20) (+ y 5) (+ x 16) (+ y 7) bg)))
-
-(defun emblem (c theme kind x y)
-  (let* ((fg (theme-well-fg theme)) (bg (theme-well-base theme))
-         (palette (theme-ansi-palette theme))
-         (color (aref palette (case kind (:herbarium 2) (:fork 3) (:home 1)
-                               (:point 3) (:desktop 5) (:child 6) (:os 4) (t 8))))
-         (ink (mix-rgba bg color 0.17)))
-    (flet ((line (ax ay bx by value thickness)
-             (canvas-draw-line c (+ x ax) (+ y ay) (+ x bx) (+ y by) value :thickness thickness)))
-      (case kind
-        (:home
-         (canvas-fill-rect c (- x 15) (- y 3) 30 22 fg)
-         (canvas-fill-rect c (- x 5) (+ y 6) 10 13 ink)
-         (dotimes (i 17)
-           (canvas-fill-rect c (- x i) (+ y i -19) (1+ (* 2 i)) 2 color))
-         (line -21 0 0 -20 color 3) (line 0 -20 21 0 color 3))
-        (:make
-         (line -23 0 0 -12 color 2) (line 23 0 0 -12 color 2)
-         (line -23 0 0 12 color 2) (line 23 0 0 12 color 2)
-         (line 0 -20 0 3 fg 3) (line -9 -9 9 -9 fg 3))
-        (:herbarium
-         (iso-layer c x (+ y 4) (aref palette 6) fg bg)
-         (line 0 5 0 -14 ink 4) (line 0 0 0 -13 color 2)
-         (line 0 -10 13 -23 color 6) (line -1 -7 -12 -17 color 6)
-         (line 2 -13 11 -21 fg 1))
-        (:fork
-         (iso-layer c x y (aref palette 6) fg bg)
-         (line -12 -1 1 -7 ink 1) (line -7 2 5 -4 ink 1)
-         (line 1 7 20 -13 ink 6) (line 1 6 19 -14 color 4) (line 2 5 0 8 fg 2))
-        (otherwise
-         (iso-layer c x (+ y 3) (aref palette 8) fg bg)
-         (iso-layer c x (- y 7) color fg bg)
-         (case kind
-           ((:desktop :child)
-            (line -7 -12 -2 -14 ink 3) (line -2 -14 9 -4 ink 3) (line 2 -10 -9 -5 ink 3))
-           (:point
-            (canvas-stroke-rect c (+ x 12) (+ y 1) 11 14 2 fg)
-            (canvas-fill-rect c (+ x 8) (+ y 7) 19 14 ink)
-            (canvas-fill-rect c (+ x 9) (+ y 8) 17 12 color)
-            (line 17 12 17 16 ink 2))
-           (otherwise (line -8 -7 0 -11 ink 2) (line 0 -11 8 -7 ink 2)
-                      (line 8 -7 0 -3 ink 2) (line 0 -3 -8 -7 ink 2))))))))
-
-(defun status-symbol (canvas id x y color)
-  (flet ((stroke (a b c d) (canvas-draw-line canvas (+ x a) (+ y b) (+ x c) (+ y d) color :thickness 2)))
-    (case id
-      (:running
-       (canvas-stroke-rect canvas (- x 9) (- y 8) 19 13 2 color)
-       (stroke 0 4 0 8) (stroke -4 8 4 8))
-      (:running-os
-       (dolist (step '(-8 2))
-         (canvas-stroke-rect canvas (- x 9) (+ y step) 19 7 1 color)
-         (canvas-fill-disc canvas (- x 5) (+ y step 3) 1 color)))
-      (otherwise (stroke -8 0 8 0) (stroke 2 -6 8 0) (stroke 2 6 8 0)))))
+    (:entry (values 140 62))
+    (:status (values 70 68))
+    (:map (values 88 134))))
 
 (defun centered (c text x y width color font)
-  (canvas-draw-text c text (+ x (max 2 (floor (- width (measure-text text :font font)) 2)))
+  (canvas-draw-text c text (+ x (max 2 (floor (- width (canvas-measure-text c text :font font)) 2)))
                     y color :font font))
+
+(defun %pill-colors (theme role &optional (surface :well))
+  "Return (VALUES fg-rgba bg-rgba border-rgba) for a compact semantic pill (0 B GC)."
+  (let* ((light-p (if (eq surface :chrome) (theme-chrome-light-p theme) (theme-well-light-p theme)))
+         (base (if (eq surface :chrome) (theme-chrome-base theme) (theme-well-base theme)))
+         (fg (theme-semantic-fg theme (or role :muted) :surface surface))
+         (bg (case role
+               (:ok   (if light-p (mix-rgba base fg 0.14f0) (mix-rgba base fg 0.17f0)))
+               (:warn (if light-p (mix-rgba base fg 0.15f0) (mix-rgba base fg 0.19f0)))
+               (:err  (if light-p (mix-rgba base fg 0.15f0) (mix-rgba base fg 0.21f0)))
+               (:kw   (if light-p (mix-rgba base fg 0.13f0) (mix-rgba base fg 0.17f0)))
+               (:def  (if light-p (mix-rgba base fg 0.13f0) (mix-rgba base fg 0.17f0)))
+               (:accent (if light-p (mix-rgba base fg 0.13f0) (mix-rgba base fg 0.17f0)))
+               (otherwise (mix-rgba base (if light-p #x1B2028FF #xDCE4EEFF) 0.10f0))))
+         (border (mix-rgba bg fg (if light-p 0.42f0 0.45f0))))
+    (values fg bg border)))
+
+(defun %status-glyph-kind (id role)
+  (case id
+    (:running :status-desktop)
+    (:running-os :status-os)
+    (otherwise (if (eq role :warn) :status-trial :status-next))))
 
 (defmethod ui-render ((node tile) c theme root)
   (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root)) (w (ui-w node)) (h (ui-h node))
          (fg (theme-well-fg theme)) (muted (theme-semantic-fg theme :muted))
          (accent (theme-semantic-fg theme (role node)))
          (selected (ui-button-latched-p node))
-         (active (or (eq node (ui-hovered-node root)) (ui-pressed-p node)))
-         (bg (theme-well-base theme)))
+         (hovered (eq node (ui-hovered-node root)))
+         (active (or hovered (ui-pressed-p node)))
+         (bg (theme-well-base theme))
+         (light-p (theme-well-light-p theme))
+         (card-bg (mix-rgba bg fg (if light-p 0.03f0 0.045f0)))
+         (border-col (if (litho-theme-p theme)
+                         (theme-rule-muted theme)
+                         (mix-rgba bg fg (if light-p 0.18f0 0.16f0)))))
     (with-widget-clip (c x y w h)
-      (canvas-fill-rect c x y w h (if (or selected active) (mix-rgba bg accent (if active 0.16 0.10)) bg))
-      (when (and (eq (variant node) :map) (not (or selected active)))
-        (let ((dot (mix-rgba bg fg 0.13)))
-          (loop for a from (+ x 7) below (+ x w) by 16
-                do (loop for b from (+ y 8) below (+ y h) by 16
-                         do (canvas-fill-rect c a b 1 1 dot)))))
-      (when selected
-        (canvas-stroke-rect c x y w h 1 accent)
-        (if (eq :map (variant node))
-            (dolist (dy '(0 -1))
-              (let ((edge (if (zerop dy) y (+ y h -2))))
-                (canvas-fill-rect c x edge 11 2 accent)
-                (canvas-fill-rect c (+ x w -11) edge 11 2 accent)))
-            (canvas-fill-rect c x y 3 h accent)))
-      (when (eq node (ui-focused-node root))
-        (draw-reticle c (+ x 2) (+ y 2) (- w 4) (- h 4) fg))
       (ecase (variant node)
+        ;; -------------------------------------------------------------------
+        ;; Top 4-Card Status Strip: Desktop (per-user) & OS (machine-wide)
+        ;; -------------------------------------------------------------------
         (:status
-         (canvas-fill-rect c (+ x 1) (+ y 8) 1 (- h 16) (theme-hairline theme))
-         (let ((left (+ x (if (>= w 210) 45 12))))
-           (when (>= w 210) (status-symbol c (ui-id node) (+ x 23) (+ y 32) accent))
-           (canvas-draw-text c (ui-label-text node) left (+ y 4) muted :font :mono-small)
-           (canvas-draw-text c (detail node) left (+ y 18) fg :font '(:ui-bold . 17))
-           (canvas-fill-disc c (+ left 3) (+ y 49) 3 accent)
-           (canvas-draw-text c (extra node) (+ left 13) (+ y 40) accent :font :ui)))
+         (let* ((fill-col (if active (mix-rgba bg accent 0.14f0) bg))
+                (strip-col (if (eq (role node) :warn)
+                               (theme-semantic-fg theme :warn)
+                               accent))
+                (show-icon (>= w 168))
+                (left (+ x (if show-icon 44 10)))
+                (tag (tile-tag node)))
+           (canvas-fill-rect c x y w h fill-col)
+           ;; Crisp 2px top semantic indicator bar + subtle perimeter border
+           (canvas-stroke-rect c x y w h 1 border-col)
+           (canvas-fill-rect c x y w 2 strip-col)
+           ;; Stronger left separator between Desktop pair (:running/:login) and OS pair (:running-os/:boot-os)
+           (when (eq (ui-id node) :running-os)
+             (canvas-fill-rect c x y 2 h (theme-hairline theme)))
+           (when show-icon
+             (draw-epoch-icon c theme (%status-glyph-kind (ui-id node) (role node))
+                              (+ x 23) (+ y 36) :size 24 :surface :well :accent strip-col))
+           ;; Eyebrow + optional right scope/taint tag
+           (canvas-draw-text c (ui-label-text node) left (+ y 6) muted :font :mono-small)
+           (when (and tag (>= w 190))
+             (let* ((tw (+ 16 (canvas-measure-text c tag :font :mono-small)))
+                    (tx (- (+ x w) tw 6)))
+               (when (> tx (+ left (canvas-measure-text c (ui-label-text node) :font :mono-small) 6))
+                 (multiple-value-bind (pfg pbg pbd)
+                     (%pill-colors theme (or (tile-tag-role node) (role node)) :well)
+                   (draw-aa-pill c theme tx (+ y 5) tw 16 tag pfg pbg :border-rgba pbd)))))
+           ;; Generation ID (primary focus)
+           (with-widget-clip (c left (+ y 20) (max 1 (- (+ x w) left 6)) 24)
+             (canvas-draw-text c (detail node) left (+ y 20) fg :font '(:ui-bold . 17)))
+           ;; Bottom state line with crisp status dot
+           (canvas-fill-disc c (+ left 3) (+ y 52) 3 strip-col)
+           (with-widget-clip (c (+ left 12) (+ y 43) (max 1 (- (+ x w) left 18)) 20)
+             (canvas-draw-text c (extra node) (+ left 12) (+ y 43) strip-col :font :ui))))
+
+        ;; -------------------------------------------------------------------
+        ;; Epoch Map Architecture Node Card
+        ;; -------------------------------------------------------------------
         (:map
-         (let ((mid (+ y (floor h 2))))
-           (emblem c theme (glyph node) (+ x (floor w 2)) (- mid 18))
+         (let* ((fill-col (cond (active (mix-rgba card-bg accent 0.16f0))
+                                (selected (mix-rgba card-bg accent 0.11f0))
+                                (t card-bg)))
+                (mid (+ y (floor h 2)))
+                (eye (eyebrow node))
+                (icon-y (- mid 14))
+                (title-font (if (> w 145) '(:ui-bold . 16) :ui-bold)))
+           (canvas-fill-rect c x y w h fill-col)
+           ;; Crisp card border (subtle when idle, bold accent + registration corners when selected)
+           (if selected
+               (progn
+                 (canvas-stroke-rect c x y w h 2 accent)
+                 (canvas-fill-rect c x y 12 3 accent)
+                 (canvas-fill-rect c (+ x w -12) y 12 3 accent)
+                 (canvas-fill-rect c x (+ y h -3) 12 3 accent)
+                 (canvas-fill-rect c (+ x w -12) (+ y h -3) 12 3 accent))
+               (progn
+                 (canvas-stroke-rect c x y w h 1 (if active accent border-col))
+                 (canvas-fill-rect c (+ x 1) (+ y 1) (max 0 (- w 2)) 2 (mix-rgba card-bg accent 0.45f0))))
+           ;; Top category eyebrow
+           (when (and eye (> h 108))
+             (centered c eye x (+ y 7) w muted :mono-small))
+           ;; HiDPI-native anti-aliased vector emblem
+           (draw-epoch-icon c theme (glyph node) (+ x (floor w 2)) icon-y
+                            :size 48 :surface :well)
+           ;; Known-good AA checkmark seal badge
            (when (marked node)
-             (let ((a (+ x (floor w 2) 19)) (b (- mid 5)))
-               (canvas-fill-disc c a b 9 bg)
-               (canvas-fill-disc c a b 7 (theme-semantic-fg theme :ok))
-               (canvas-draw-line c (- a 4) b (- a 1) (+ b 3) bg :thickness 2)
-               (canvas-draw-line c (- a 1) (+ b 3) (+ a 4) (- b 3) bg :thickness 2)))
-           (centered c (ui-label-text node) x (+ mid 12) w fg (if (> w 145) '(:ui-bold . 16) :ui-bold))
-           (centered c (detail node) x (+ mid 34) w accent (if (> w 145) :ui :mono-small))))
+             (draw-epoch-icon c theme :check-badge
+                              (+ x (floor w 2) 19) (+ icon-y 13)
+                              :size 18 :surface :well))
+           ;; Primary object title
+           (centered c (ui-label-text node) x (+ mid 14) w fg title-font)
+           ;; Crisp semantic status pill at bottom of card
+           (let* ((det (detail node))
+                  (text-w (canvas-measure-text c det :font :mono-small))
+                  (dot-p (> (- w 16) (+ text-w 26)))
+                  (pw (min (max 24 (- w 12)) (+ (if dot-p 26 18) text-w)))
+                  (px (+ x (max 4 (floor (- w pw) 2))))
+                  (py (+ mid 37)))
+             (multiple-value-bind (pfg pbg pbd) (%pill-colors theme (role node) :well)
+               (draw-aa-pill c theme px py pw 19 det pfg pbg :dot-p dot-p :border-rgba pbd)))))
+
+        ;; -------------------------------------------------------------------
+        ;; Scannable List Row Entry
+        ;; -------------------------------------------------------------------
         (:entry
-         (let* ((right (if (extra node) (+ 20 (measure-text (extra node) :font :mono-small)) 0))
-                (start (if (> w 350) 72 14)))
-           (when (> w 350) (emblem c theme (glyph node) (+ x 35) (+ y 30)))
-           (with-widget-clip (c (+ x start) y (max 1 (- w right start)) 30)
+         (let* ((fill-col (cond (active (mix-rgba bg accent 0.15f0))
+                                (selected (mix-rgba bg accent 0.10f0))
+                                (t bg)))
+                (badge (extra node))
+                (badge-w (if badge (+ 26 (canvas-measure-text c badge :font :mono-small)) 0))
+                (show-icon (> w 260))
+                (start (if show-icon 64 14)))
+           (canvas-fill-rect c x y w h fill-col)
+           (when selected
+             (canvas-stroke-rect c x y w h 1 accent)
+             (canvas-fill-rect c x y 3 h accent))
+           (when show-icon
+             (draw-epoch-icon c theme (glyph node) (+ x 32) (+ y (floor h 2))
+                              :size 38 :surface :well)
+             (when (marked node)
+               (draw-epoch-icon c theme :check-badge (+ x 46) (+ y (floor h 2) 11)
+                                :size 15 :surface :well)))
+           (with-widget-clip (c (+ x start) y (max 1 (- w badge-w start 14)) 32)
              (canvas-draw-text c (ui-label-text node) (+ x start) (+ y 10) fg :font :ui-bold))
-           (when (extra node)
-             (canvas-draw-text c (extra node) (+ x w 8 (- right)) (+ y 11) accent :font :mono-small))
-           (canvas-draw-text c (detail node) (+ x start) (+ y 33) muted :font :mono-small)
-           (canvas-fill-rect c x (+ y h -1) w 1 (mix-rgba bg fg 0.20))))))))
+           (when badge
+             (let ((bx (- (+ x w) badge-w 10))
+                   (by (+ y 10)))
+               (multiple-value-bind (pfg pbg pbd) (%pill-colors theme (role node) :well)
+                 (draw-aa-pill c theme bx by badge-w 20 badge pfg pbg :dot-p t :border-rgba pbd))))
+           (with-widget-clip (c (+ x start) (+ y 32) (max 1 (- w start 12)) 24)
+             (canvas-draw-text c (detail node) (+ x start) (+ y 35) muted :font :mono-small))
+           (canvas-fill-rect c x (+ y h -1) w 1 (mix-rgba bg fg (if light-p 0.16f0 0.14f0))))))
+      (when (eq node (ui-focused-node root))
+        (draw-reticle c (+ x 2) (+ y 2) (- w 4) (- h 4) fg)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Crisp AA Vector Flow Connector Arrow
+;;; ---------------------------------------------------------------------------
 
 (defclass link-arrow (ui-node) ((reverse :initarg :reverse :reader arrow-reversed-p)))
 (defmethod ui-measure ((arrow link-arrow) w h)
-  (declare (ignore w h)) (values 56 38))
+  (declare (ignore w h)) (values 64 42))
 
 (defmethod ui-render ((arrow link-arrow) c theme root)
-  (let* ((x (+ 2 (ui-draw-x arrow root))) (w (- (ui-w arrow) 4))
-         (y (+ (ui-draw-y arrow root) (floor (ui-h arrow) 2) -14))
-         (fg (theme-semantic-fg theme :muted)) (rev (arrow-reversed-p arrow))
-         (to (if rev x (+ x w))) (back (+ to (if rev 5 -5))))
-    (centered c (ui-label-text arrow) x (- y 21) w fg :mono-small)
-    (if (equal (ui-label-text arrow) "fork")
-        (loop for dot from x below (+ x w -4) by 9 do (canvas-fill-rect c dot y 5 1 fg))
-        (unless (zerop (length (ui-label-text arrow)))
-          (canvas-draw-line c x y (+ x w) y fg)))
-    (unless (zerop (length (ui-label-text arrow)))
-      (canvas-draw-line c to y back (- y 4) fg)
-      (canvas-draw-line c to y back (+ y 4) fg))))
+  (let* ((x (+ 3 (ui-draw-x arrow root))) (w (max 16 (- (ui-w arrow) 6)))
+         (y (+ (ui-draw-y arrow root) (floor (ui-h arrow) 2) -10))
+         (fg (theme-semantic-fg theme :muted))
+         (bg (theme-well-base theme))
+         (label (ui-label-text arrow))
+         (rev (arrow-reversed-p arrow)))
+    (when (plusp (length label))
+      (let* ((pw (min (+ w 4) (+ 16 (canvas-measure-text c label :font :mono-small))))
+             (px (+ x (floor (- w pw) 2))))
+        (draw-aa-pill c theme px (- y 25) pw 17 label fg (mix-rgba bg fg 0.10f0)
+                      :border-rgba (mix-rgba bg fg 0.25f0)))
+      ;; Shaft (dashed for fork, solid 2px for pull/parent/save/clone)
+      (if (equal label "fork")
+          (let ((sx (if rev (+ x 8) x))
+                (ex (if rev (+ x w) (+ x w -8))))
+            (loop for dot from sx below ex by 8
+                  do (canvas-fill-rect c dot y (min 4 (- ex dot)) 2 fg)))
+          (let ((sx (if rev (+ x 7) x))
+                (ex (if rev (+ x w) (+ x w -7))))
+            (canvas-fill-rect c sx y (max 1 (- ex sx)) 2 fg)))
+      ;; Razor-sharp HiDPI AA filled arrowhead
+      (draw-epoch-icon c theme (if rev :arrow-left :arrow-right)
+                       (if rev (+ x 5) (+ x w -5)) (+ y 1)
+                       :size 12 :surface :well :accent fg))))
 
 (defun arrow (text &optional reverse)
   (make-instance 'link-arrow :label text :reverse reverse))
 
+;;; ---------------------------------------------------------------------------
+;;; Desktop <-> OS Relationship Bridge Strip (:os-link)
+;;; ---------------------------------------------------------------------------
+
+(defclass link-bridge (ui-button)
+  ((status-role :initarg :status-role :initform :muted :reader bridge-role)
+   (sublabel :initarg :sublabel :initform nil :reader bridge-sublabel)))
+
+(defmethod ui-measure ((node link-bridge) w h)
+  (declare (ignore w h))
+  (values 140 30))
+
+(defmethod ui-render ((node link-bridge) c theme root)
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node))
+         (bg (theme-well-base theme))
+         (fg (theme-well-fg theme))
+         (muted (theme-semantic-fg theme :muted))
+         (accent (theme-semantic-fg theme (bridge-role node)))
+         (selected (ui-button-latched-p node))
+         (active (or (eq node (ui-hovered-node root)) (ui-pressed-p node)))
+         (fill (cond (active (mix-rgba bg accent 0.16f0))
+                     (selected (mix-rgba bg accent 0.12f0))
+                     (t (mix-rgba bg fg 0.05f0))))
+         (border (if (or selected active) accent (mix-rgba bg fg 0.20f0)))
+         (mid-x (+ x (floor w 2)))
+         (mid-y (+ y (floor h 2))))
+    (with-widget-clip (c x y w h)
+      (canvas-fill-rect c x y w h fill)
+      (canvas-stroke-rect c x y w h 1 border)
+      ;; Subtle 3px left semantic rail
+      (canvas-fill-rect c x y 3 h accent)
+      ;; Subtle vertical bridge connection ticks at horizontal center
+      (canvas-fill-rect c mid-x y 1 4 accent)
+      (canvas-fill-rect c mid-x (+ y h -4) 1 4 accent)
+      ;; Status LED dot + primary link label
+      (canvas-fill-disc c (+ x 14) mid-y 3 accent)
+      (let* ((lbl (ui-label-text node))
+             (sub (bridge-sublabel node))
+             (sub-w (if (and sub (> w 380)) (+ 18 (canvas-measure-text c sub :font :mono-small)) 0)))
+        (with-widget-clip (c (+ x 24) y (max 1 (- w sub-w 30)) h)
+          (canvas-draw-text c lbl (+ x 24) (+ y 7)
+                            (if (eq (bridge-role node) :muted) fg accent) :font :ui-bold))
+        (when (plusp sub-w)
+          (canvas-draw-text c sub (- (+ x w) sub-w -4) (+ y 8) muted :font :mono-small)))
+      (when (eq node (ui-focused-node root))
+        (draw-reticle c (+ x 2) (+ y 2) (- w 4) (- h 4) fg)))))
+
+;;; ---------------------------------------------------------------------------
+;;; High-Visibility Semantic Trial Alert Banner (:trial-banner / :os-banner)
+;;; ---------------------------------------------------------------------------
+
+(defclass alert-banner (ui-button)
+  ((role :initarg :role :initform :warn :reader banner-role)))
+
+(defmethod ui-measure ((node alert-banner) w h)
+  (declare (ignore w h))
+  (values 140 34))
+
+(defmethod ui-render ((node alert-banner) c theme root)
+  (let* ((x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node))
+         (bg (theme-well-base theme))
+         (fg (theme-well-fg theme))
+         (accent (theme-semantic-fg theme (banner-role node)))
+         (active (or (eq node (ui-hovered-node root)) (ui-pressed-p node)))
+         (fill (mix-rgba bg accent (if active 0.24f0 0.16f0)))
+         (cue "Inspect →")
+         (cue-w (+ 16 (canvas-measure-text c cue :font :mono-small))))
+    (with-widget-clip (c x y w h)
+      (canvas-fill-rect c x y w h fill)
+      (canvas-stroke-rect c x y w h 1 accent)
+      (canvas-fill-rect c x y 4 h accent)
+      (draw-epoch-icon c theme :status-trial (+ x 20) (+ y (floor h 2))
+                       :size 18 :surface :well :accent accent)
+      (with-widget-clip (c (+ x 34) y (max 1 (- w cue-w 40)) h)
+        (canvas-draw-text c (ui-label-text node) (+ x 34) (+ y 9) fg :font :ui-bold))
+      (when (> w 240)
+        (canvas-draw-text c cue (- (+ x w) cue-w) (+ y 10) accent :font :mono-small))
+      (when (eq node (ui-focused-node root))
+        (draw-reticle c (+ x 2) (+ y 2) (- w 4) (- h 4) fg)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Standard Epoch Controls & Layout Helpers
+;;; ---------------------------------------------------------------------------
 
 (defun action (app id text fn &key primary selected hint (enabled t) (weight 0))
   (ui-btn text (lambda () (when enabled (guarded app fn)))
-          :id id :weight weight :min-h (if primary 34 29) :font (if primary '(:ui-bold . 15) '(:ui . 14)) :hint hint :tooltip hint :primary primary :latched selected
+          :id id :weight weight :min-h (if primary 34 29)
+          :font (if primary '(:ui-bold . 15) '(:ui . 14))
+          :hint hint :tooltip hint :primary primary :latched selected
           :enabled-p enabled :align :center))
 
 (defun paragraph (text &optional role (font :ui))
-  (make-instance 'ui-wrapped-label :text text :font (if (eq font :ui) '(:ui . 14) font) :color-role role :tooltip text))
+  (make-instance 'ui-wrapped-label :text text :font (if (eq font :ui) '(:ui . 14) font)
+                 :color-role role :tooltip text))
 
 (defun heading (text)
   (ui-lbl text :font :mono-bold :color-role :accent :shrink-p t))
 
+(defun lane-heading (title &optional scope-hint right-widget)
+  "Render a crisp section lane header with optional plain-language scope hint or action."
+  (ui-row :padding 0 :gap 6 :align :center
+    (ui-lbl title :font :mono-bold :color-role :accent :weight (if (or scope-hint right-widget) 0 1))
+    (when scope-hint
+      (ui-lbl scope-hint :font :mono-small :color-role :muted :align :right :shrink-p t :weight 1))
+    right-widget))
+
 (defun datum (key value &optional role)
   (let ((text (if (null value) "—" (format nil "~A" value))))
-    (ui-row :padding 0 :gap 2
-      (ui-lbl key :font :ui :color-role :muted :min-w 100 :shrink-p t :tooltip key)
+    (ui-row :padding 0 :gap 4
+      (ui-lbl key :font :ui :color-role :muted :min-w 96 :shrink-p t :tooltip key)
       (ui-lbl text :font :ui :color-role role :weight 1 :shrink-p t :tooltip text))))
 
 (defun paragraph-lines (lines &optional (font :ui))
@@ -202,27 +354,46 @@
       :value (field app name default)
       :on-change (lambda (control text) (declare (ignore control)) (setf (field app name) text)))))
 
-(defun entry (app kind id symbol title detail badge role &optional action)
+(defun entry (app kind id symbol title detail badge role &optional action marked)
   (tile app kind :entry symbol title detail role
         (or action (lambda () (select-object app kind id)))
-        :selected (selected-p app kind id) :extra badge))
+        :selected (selected-p app kind id) :extra badge :marked marked))
 
 (defclass inspector-heading (ui-node)
-  ((kind :initarg :kind :reader glyph) (caption :initarg :caption :reader caption)))
+  ((kind :initarg :kind :reader glyph)
+   (caption :initarg :caption :reader caption)
+   (badge :initarg :badge :initform nil :reader heading-badge)
+   (badge-role :initarg :badge-role :initform :ok :reader heading-badge-role)))
 
-(defun object-heading (kind caption title)
-  (make-instance 'inspector-heading :kind kind :label title :caption caption :tooltip title))
+(defun object-heading (kind caption title &key badge (badge-role :ok))
+  (make-instance 'inspector-heading :kind kind :label title :caption caption
+                 :badge badge :badge-role badge-role :tooltip title))
 
 (defmethod ui-measure ((n inspector-heading) w h)
   (declare (ignore w h))
-  (values 120 55))
+  (values 120 60))
 
 (defmethod ui-render ((n inspector-heading) c theme root)
-  (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)))
-    (with-widget-clip (c x y (ui-w n) (ui-h n))
-      (emblem c theme (glyph n) (+ x 26) (+ y 26))
-      (canvas-draw-text c (caption n) (+ x 63) (+ y 4) (bevel-ramp-fg (theme-chrome-ramp theme)) :font :mono-bold)
-      (canvas-draw-text c (ui-label-text n) (+ x 63) (+ y 19) (bevel-ramp-fg (theme-chrome-ramp theme)) :font '(:ui-bold . 22)))))
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+         (w (ui-w n)) (h (ui-h n))
+         (ink (bevel-ramp-fg (theme-chrome-ramp theme)))
+         (muted (theme-chrome-muted-fg theme))
+         (rule (theme-rule-muted theme))
+         (badge (heading-badge n)))
+    (with-widget-clip (c x y w h)
+      ;; Surface-aware HiDPI vector emblem rendered specifically for :chrome!
+      (draw-epoch-icon c theme (glyph n) (+ x 26) (+ y 27) :size 46 :surface :chrome)
+      (canvas-draw-text c (caption n) (+ x 60) (+ y 5) muted :font :mono-bold)
+      (when (and badge (> w 200))
+        (let* ((bw (+ 24 (canvas-measure-text c badge :font :mono-small)))
+               (bx (- (+ x w) bw 2)))
+          (when (> bx (+ x 60 (canvas-measure-text c (caption n) :font :mono-bold) 8))
+            (multiple-value-bind (pfg pbg pbd) (%pill-colors theme (heading-badge-role n) :chrome)
+              (draw-aa-pill c theme bx (+ y 3) bw 18 badge pfg pbg :dot-p t :border-rgba pbd)))))
+      (with-widget-clip (c (+ x 60) (+ y 20) (max 1 (- w 62)) 32)
+        (canvas-draw-text c (ui-label-text n) (+ x 60) (+ y 21) ink :font '(:ui-bold . 21)))
+      ;; Crisp bottom structural rule separating header from details
+      (canvas-fill-rect c x (+ y h -1) w 1 rule))))
 
 (defun panel (name &rest controls)
   (ui-col :padding 10 :gap 7 :raised-p t
@@ -249,10 +420,14 @@
    (threshold :initarg :threshold :reader threshold)))
 (defmethod ui-measure ((n tile-grid) width height)
   (declare (ignore height))
-  (values 0 (if (< width (threshold n)) (+ 3 (* 2 (row-height n))) (row-height n))))
+  (let* ((count (length (ui-children n)))
+         (cols (if (< width (threshold n)) (max 1 (ceiling count 2)) (max 1 count)))
+         (rows (max 1 (ceiling count cols))))
+    (values 0 (+ (* (1- rows) 3) (* rows (row-height n))))))
 (defmethod ui-layout ((n tile-grid) x y w h)
   (declare (ignore h))
-  (let* ((count (length (ui-children n))) (cols (if (< w (threshold n)) (floor count 2) count)))
+  (let* ((count (length (ui-children n)))
+         (cols (if (< w (threshold n)) (max 1 (ceiling count 2)) (max 1 count))))
     (loop for child in (ui-children n) for i from 0 for col = (mod i cols)
           for begin = (floor (* col (+ w 3)) cols)
           for end = (floor (* (1+ col) (+ w 3)) cols)

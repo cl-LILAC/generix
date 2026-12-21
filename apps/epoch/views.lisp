@@ -24,12 +24,13 @@
          (live-row (and live (desktop app live))))
     (multiple-value-bind (taint-short taint-role)
         (if live-row (row-taint-short live-row t) (values nil :ok))
-      (flet ((cell (id title value state kind color)
+      (flet ((cell (id title value state kind color &key tag tag-role)
                (tile app id :status nil title (or value "—") color
                      (lambda ()
                        (if (eq kind :desktop)
                            (show-page app :map :desktop value)
-                           (show-page app :os :boot value))) :extra state)))
+                           (show-page app :os :boot value)))
+                     :extra state :tag tag :tag-role tag-role)))
         (let ((base-state
                 (cond ((not live) (if (world:packaged-p) "Unavailable" "Standalone"))
                       ((not (world:packaged-p)) "Host report")
@@ -38,28 +39,34 @@
                       ((equal trial live) "Trial running")
                       ((equal live (ledger app :known-good)) "Known good")
                       (t "Current session"))))
-          (make-instance 'tile-grid :row-height 63 :threshold 608
+          (make-instance 'tile-grid :row-height 68 :threshold 620
             :children (list
                        (cell :running "RUNNING DESKTOP" live
-                             (if taint-short
-                                 (format nil "~A | ~A" base-state taint-short)
-                                 base-state)
+                             base-state
                              :desktop (cond ((eq taint-role :err) :warn)
                                             (trial :warn)
-                                            (t :ok)))
+                                            (t :ok))
+                             :tag (or taint-short "PER-USER")
+                             :tag-role (if taint-short taint-role :muted))
                        (cell :login "NEXT LOGIN" login
-                             (cond (trial "Trial") ((not login) "Unavailable")
+                             (cond (trial "Trial pending") ((not login) "Unavailable")
                                    ((equal live login) "Unchanged") (t "Scheduled"))
-                             :desktop (if trial :warn :ok))
+                             :desktop (if trial :warn :ok)
+                             :tag (if trial "TRIAL" "RE-LOGIN")
+                             :tag-role (if trial :warn :muted))
                        (cell :running-os "RUNNING OS" booted
                              (cond ((null booted) "No managed root")
                                    ((equal booted (os-selection app :known-good-p)) "Known good")
                                    (t "Booted"))
-                             :os :kw)
+                             :os :kw
+                             :tag "SYSTEM"
+                             :tag-role :muted)
                        (cell :boot-os "NEXT BOOT" boot
                              (cond (os-trial "Boot trial") ((not boot) "Unavailable")
                                    ((equal booted boot) "Unchanged") (t "Scheduled"))
-                             :os (if os-trial :warn :kw)))))))))
+                             :os (if os-trial :warn :kw)
+                             :tag (if os-trial "TRIAL" "REBOOT")
+                             :tag-role (if os-trial :warn :muted)))))))))
 
 (defun tabs (app)
   (make-instance 'tile-grid :row-height (max 29 (ui-control-height)) :threshold 656
@@ -70,9 +77,10 @@
                             (lambda () (show-page app page))
                             :selected (eq (epoch-view app) page))))))
 
-(defun map-object (app key kind id glyph title note role)
+(defun map-object (app key kind id glyph title note role &key eyebrow)
   (tile app key :map glyph title note role
         (lambda () (select-object app kind id))
+        :eyebrow eyebrow
         :marked (and id (case kind
                          ((:parent :desktop) (equal id (ledger app :known-good)))
                          (:boot (equal id (os-selection app :known-good-p)))))
@@ -84,57 +92,86 @@
     (:different "Different restore identity") (:untracked "Untracked OS identity")
     (:matched "Recorded OS base")))
 
+(defun os-link-role (status)
+  (case status
+    (:matched :ok)
+    ((:missing :different) :warn)
+    (otherwise :muted)))
+
 (defun map-page (app)
   (let* ((row (desktop app)) (id (getf row :id)) (meta (getf row :metadata))
          (parent (getf meta :parent)) (base (or parent id)) (fork (fork-row app base))
          (link (restore-link app row)) (matched (eq link :matched))
          (os (if matched (getf meta :os-snapshot) (ledger app :os-snapshot)))
-         (point (os-row app os)) (restore (metadata point :restore-subvol)))
-    (ui-well :padding 10 :gap 6
-      (heading "01    DESKTOP LINEAGE")
-      (ui-row :gap 3 :padding 0 :weight 1
+         (point (os-row app os)) (restore (metadata point :restore-subvol))
+         (active-pkgs (count-if (lambda (p) (stringp (getf p :active))) (local-packages app))))
+    (ui-well :padding 10 :gap 7
+      (lane-heading "01  DESKTOP LINEAGE"
+                    "Per-user · switches at next login"
+                    (when (plusp active-pkgs)
+                      (ui-btn (format nil "+~D live pkg" active-pkgs)
+                              (lambda () (guarded app (lambda () (show-page app :packages))))
+                              :id :map-live-pkgs :min-h 20 :font :mono-small
+                              :hint "Inspect active Tier 2 live packages"
+                              :tooltip "Inspect active Tier 2 live packages"
+                              :align :center)))
+      (ui-row :gap 4 :padding 0 :weight 1
         (if parent
-            (map-object app :map-parent :parent parent :desktop parent "Parent" :kw)
+            (map-object app :map-parent :parent parent :desktop parent "Parent" :kw
+                        :eyebrow "PARENT BUILD")
             (map-object app :map-origin :origin nil :herbarium "Herbarium"
-                        (or (getf meta :channel) "Browse releases") :ok))
+                        (or (getf meta :channel) "Browse releases") :ok
+                        :eyebrow "SIGNED ORIGIN"))
         (arrow (cond (parent "parent") ((getf meta :registry) "pull") (t "")))
         (map-object app :map-desktop :desktop id (if parent :child :desktop)
-                    (or id "Checkout") (if id (row-state row (session-generation)) "Development") :def)
+                    (or id "Checkout") (if id (row-state row (session-generation)) "Development") :def
+                    :eyebrow (if parent "SAVED CHILD" "ACTIVE BUILD"))
         (arrow (cond ((and parent fork) "save") (parent "base") (t "fork")) (and parent fork))
         (map-object app :map-fork :fork base (if fork :fork :make)
                     (if fork "Working copy" (if id "Fork World" "Build"))
-                    (cond (fork base) (id "Make editable") (t "From sources")) :warn))
-      (action app :os-link (os-link-label link) (lambda () (select-object app :link id))
-              :selected (selected-p app :link id)
-              :hint "Inspect how this desktop's saved OS identity relates to the current root")
-      (heading (if matched "02    RECORDED OS BASE" "02    OPERATING SYSTEM"))
-      (ui-row :gap 3 :padding 0 :weight 1
+                    (cond (fork base) (id "Make editable") (t "From sources")) :warn
+                    :eyebrow (if fork "EDITABLE FORK" "LIVE WORKSPACE")))
+      (make-instance 'link-bridge :id :os-link
+                     :label (os-link-label link)
+                     :status-role (os-link-role link)
+                     :sublabel (if matched
+                                   (format nil "Matched to ~A · Inspect →" (or os "—"))
+                                   "Desktop runs independently · Inspect →")
+                     :latched (selected-p app :link id)
+                     :tooltip "Inspect how this desktop's saved OS identity relates to the current root"
+                     :on-click (lambda () (guarded app (lambda () (select-object app :link id)))))
+      (lane-heading (if matched "02  RECORDED OS BASE" "02  OPERATING SYSTEM")
+                    "Machine-wide · switches on reboot")
+      (ui-row :gap 4 :padding 0 :weight 1
         (map-object app :map-home :home nil :home "Home"
                     (if (find "/home" (data app :volumes) :key (lambda (r) (getf r :mount)) :test #'equal)
-                        "Kept separate" "Check boundaries") :muted)
-        (make-instance 'ui-node :min-w 56)
+                        "Kept separate" "Check boundaries") :muted
+                    :eyebrow "USER DATA")
+        (make-instance 'ui-node :min-w 64)
         (map-object app :map-point :point os :point "Restore point"
                     (case (getf point :restore-mode)
                       (:read-only "Read-only") (:writable "Writable!") (:missing "Missing")
-                      (otherwise (if restore "Recorded" "Unavailable"))) :warn)
+                      (otherwise (if restore "Recorded" "Unavailable"))) :warn
+                    :eyebrow "SEALED SNAPSHOT")
         (arrow (if restore "clone" ""))
         (map-object app :map-boot :boot os :os (or os "OS root")
                     (cond ((null point) "Unmanaged")
                           ((equal os (ledger app :os-snapshot))
                            (if (eq :writable (getf point :boot-mode)) "Running · writable" "Running"))
-                          (t "Boot clone")) :kw))
+                          (t "Boot clone")) :kw
+                    :eyebrow "BOOTABLE ROOT"))
       (paragraph (cond ((null row) (or (data app :notice) "Waiting for desktop inventory."))
                        (matched "Save World records the root's base. Later system changes require a fresh capture.")
                        (t "Desktop trials change your next login. OS trials affect everyone after a reboot."))
                  :muted :mono-small))))
 
 (defun local-page (app)
-  (ui-well :padding 6 :gap 3
+  (ui-well :padding 8 :gap 4
     :children
     (append
      (when (service-context app)
        (list (paragraph (format nil "From Service Manager   ·   ~A" (service-context app)) :kw)))
-     (list (heading "INSTALLED DESKTOPS"))
+     (list (lane-heading "INSTALLED DESKTOPS" "Check mark indicates known-good rollback target"))
      (or (loop with session-id = (session-generation)
                for row in (data app :desktops) for id = (getf row :id)
                for is-live = (or (and session-id (equal session-id id)) (getf row :running-p))
@@ -142,22 +179,25 @@
                for (taint-short taint-role) = (multiple-value-list (row-taint-short row is-live))
                for badge = (if taint-short (format nil "~A | ~A" state taint-short) state)
                collect (entry app :desktop id (if (metadata row :parent) :child :desktop) id
-                              (format nil "~:(~A~)  |  ~A" (getf row :scope)
+                              (format nil "~:(~A~)  ·  ~A" (getf row :scope)
                                       (or (getf row :description) "Desktop"))
                               badge (cond ((getf row :unhealthy-p) :err)
                                           ((eq taint-role :err) :warn)
-                                          (t :ok))))
+                                          ((getf row :trial-p) :warn)
+                                          (t :ok))
+                              nil (getf row :known-good-p)))
          (list (paragraph (or (data app :notice) "No personal desktop provider available.") :muted)))
-     (list (heading "WORKING COPIES"))
+     (list (lane-heading "WORKING COPIES" "Private writable source trees for live editing"))
      (or (loop for fork in (data app :forks) for id = (getf fork :id)
                collect (entry app :fork id :fork (format nil "~A  ·  working copy" id)
                               (getf fork :path) "Editable" :warn))
          (list (paragraph "Select a source-complete desktop to create a private fork." :muted)))
      (when (data app :slots)
-       (cons (heading "SUPERVISOR SLOTS")
+       (cons (lane-heading "SUPERVISOR SLOTS" "Managed system services")
              (loop for row in (data app :slots) for id = (getf row :id) for slot = (getf row :slot)
                    collect (entry app :slot (list slot id) :os (format nil "~(~A~)   /   ~A" slot id)
-                                  (or (getf row :description) "") (row-state row) :kw)))))))
+                                  (or (getf row :description) "") (row-state row) :kw
+                                  nil (getf row :known-good-p))))))))
 
 
 (defun registry-controls (app)
@@ -269,52 +309,62 @@
                (when (packages-storage app)
                  (ui-lbl (if (eq (packages-storage app) :btrfs) "Btrfs sealed" "Dir sealed")
                          :font :mono-small :color-role :ok)))
-             (heading "01    INSTALLED LIVE PACKAGES"))
+             (paragraph "Hot-load individual app updates directly into your running desktop without logging out or rebooting."
+                        :muted :mono-small)
+             (lane-heading "01  INSTALLED LIVE PACKAGES" "Per-account overlays"))
        (if local
            (loop for rec in local
                  for id = (getf rec :id)
                  for count = (length (getf rec :installed))
                  for active = (getf rec :active)
                  collect (multiple-value-bind (badge role) (pkg-local-badge rec)
-                           (entry app :pkg-local id :desktop id
+                           (entry app :pkg-local id :package id
                                   (format nil "~D sealed version~:P   ·   known-good ~A"
                                           count (or (getf rec :known-good) "base"))
-                                  badge role)))
+                                  badge role nil (and (stringp active) (equal active (getf rec :known-good))))))
            (list (paragraph (if (loading app) "Reading per-account live packages…"
                                 "No overlay packages installed yet. Base desktop apps run from your active generation.")
                             :muted)))
-       (list (heading "02    HERBARIUM PACKAGES"))
+       (list (lane-heading "02  HERBARIUM PACKAGES" "Signed Tier 2 releases"))
        (if remote
            (loop for row in remote
                  for eid = (getf row :id)
                  for ch = (getf row :channel)
                  collect (multiple-value-bind (badge role) (pkg-remote-badge app row)
-                           (entry app :pkg-remote eid :herbarium eid
+                           (entry app :pkg-remote eid :package-remote eid
                                   (format nil "~A   ·   ~A" ch (or (getf row :description) ""))
                                   badge role)))
            (list (paragraph (if (loading app) "Checking signed Herbarium packages…"
                                 "No signed pkg/* channels available. Configure Herbarium and press Refresh.")
                             :muted)))))))
 
+(defun volume-icon-kind (mount)
+  (cond ((equal mount "/home") :home)
+        ((and (stringp mount) (uiop:string-prefix-p "/boot" mount)) :volume-boot)
+        (t :volume-store)))
+
 (defun os-page (app)
   (let ((rows (data app :snapshots)))
-    (ui-well :padding 6 :gap 3 :children
+    (ui-well :padding 8 :gap 4 :children
       (append
-       (list (heading "MANAGED OS ROOTS"))
+       (list (lane-heading "MANAGED OS ROOTS" "Boot clones paired with read-only restore points"))
        (if rows
            (loop for row in rows for id = (getf row :id) for point = (metadata row :restore-subvol)
                  append (list (entry app :boot id :os (getf row :subvol)
-                                     (format nil "~A   ·   ~A" id (or (getf row :description) "Boot clone"))
-                                     (if (equal id (ledger app :os-snapshot)) "Running" (row-state row)) :kw))
-                 when point collect (entry app :point id :point point (stamp (getf row :created-at))
+                                     (format nil "~A   ·   ~A" id (or (getf row :description) "Writable boot clone"))
+                                     (if (equal id (ledger app :os-snapshot)) "Running" (row-state row)) :kw
+                                     nil (getf row :known-good-p)))
+                 when point collect (entry app :point id :point point
+                                           (format nil "Restore point for ~A   ·   ~A" id (stamp (getf row :created-at)))
                                            (case (getf row :restore-mode)
                                              (:read-only "Read-only") (:writable "Writable!")
                                              (:missing "Missing") (otherwise "Recorded")) :warn))
            (list (paragraph "No managed Btrfs restore points on this host. Directory-backed desktops can still be saved." :muted)))
-       (list (heading "SEPARATE VOLUMES"))
+       (list (lane-heading "SEPARATE VOLUMES" "Never overwritten by OS rollback"))
        (loop for vol in (data app :volumes)
-             collect (entry app :volume (getf vol :mount) :home
-                            (getf vol :mount) (or (getf vol :subvol) "Separate filesystem")
+             for mount = (getf vol :mount)
+             collect (entry app :volume mount (volume-icon-kind mount)
+                            mount (or (getf vol :subvol) "Separate filesystem")
                             (string (getf vol :type)) :muted))
        (unless (data app :volumes)
          (list (paragraph "This host does not report mount boundaries." :muted)))))))
@@ -356,30 +406,32 @@
           (datum "Local home" "Keep mounted" :ok)
           (replica-files app))))
     (ui-well :padding 8 :gap 6
-      (heading "WHAT DO YOU WANT TO SEND?")
-      (entry app :transfer-kind :desktop :desktop "Send desktop"
+      (lane-heading "WHAT DO YOU WANT TO SEND?" "Choose transfer scope")
+      (entry app :transfer-kind :desktop :transfer-desktop "Send desktop"
              "The same saved build on another compatible computer" "Herbarium" :ok
              (lambda () (setf (transfer-kind app) :desktop) (select-object app :transfer-kind :desktop)))
-      (entry app :transfer-kind :replica :point "Replicate system"
+      (entry app :transfer-kind :replica :transfer-replica "Replicate system"
              "Pair a specific desktop with selected filesystem snapshots" "Private" :warn
              (lambda ()
                (setf (transfer-kind app) :replica)
                (when (eq :checkout (transfer-source app)) (setf (transfer-source app) (shown app)))
                (select-object app :transfer-kind :replica)))
-      (entry app :transfer-kind :source :fork "Source changes"
+      (entry app :transfer-kind :source :transfer-source "Source changes"
              "Compare a working copy with its base before sharing edits" "Review only" :kw
              (lambda () (setf (transfer-kind app) :source)
                (when (eq :checkout (transfer-source app)) (setf (transfer-source app) (shown app)))
                (select-object app :transfer-kind :source)))
-      (heading (if source "LOCAL COMPARISON" "WHAT TRAVELS"))
-      (datum "Source" (if (and (or full source) (null (transfer-source app))) "None selected" name))
-      (datum "Lisp code" (if source "Reviewed changes" "Saved executable") :ok)
-      (datum "Build files" (if source "Use target toolchain" "Sources, SBCL, shims & assets") :ok)
-      (datum "OS root" (if full (if (eq (capture app) :current) "Fresh snapshot" (capture app)) "Keep target OS")
-             (if full :warn :muted))
-      (datum "Home" (if (and full (include-home-p app)) "Separate snapshot" "Keep target home")
-             (if (and full (include-home-p app)) :warn :muted))
-      (datum "Session" "Fresh start" :muted)
+      (lane-heading (if source "LOCAL COMPARISON" "WHAT TRAVELS")
+                    (if full "Encrypted peer-to-peer" (if source "Read-only diff" "Signed archive only")))
+      (ui-well :padding 6 :gap 1
+        (datum "Source" (if (and (or full source) (null (transfer-source app))) "None selected" name))
+        (datum "Lisp code" (if source "Reviewed changes" "Saved executable") :ok)
+        (datum "Build files" (if source "Use target toolchain" "Sources, SBCL, shims & assets") :ok)
+        (datum "OS root" (if full (if (eq (capture app) :current) "Fresh snapshot" (capture app)) "Keep target OS")
+               (if full :warn :muted))
+        (datum "Home" (if (and full (include-home-p app)) "Separate snapshot" "Keep target home")
+               (if (and full (include-home-p app)) :warn :muted))
+        (datum "Session" "Fresh start" :muted))
       (unless (or full source)
         (if reference
             (paragraph "This release is already signed. Copy the reference for the other machine." :muted)
@@ -387,10 +439,11 @@
       (when full (replica-files app)))))
 
 (defun history-page (app)
-  (ui-well :padding 6 :gap 2 :children
-    (cons (heading "THIS SESSION  /  MOST RECENT FIRST")
+  (ui-well :padding 8 :gap 3 :children
+    (cons (lane-heading "THIS SESSION" "Most recent first")
           (or (loop for (time title status) in world::*history* for i from 0
-                    collect (entry app :event i :desktop title (stamp time) (string-capitalize status)
+                    for glyph = (case status (:error :event-err) (:started :event-warn) (t :event-ok))
+                    collect (entry app :event i glyph title (stamp time) (string-capitalize status)
                                    (case status (:error :err) (:started :warn) (t :ok))))
               (list (paragraph "Actions and outcomes will appear here. Source text and credentials are excluded."))))))
 
@@ -452,7 +505,12 @@
         (panel (object-heading (if parent :child :desktop)
                                (case (getf row :scope)
                                  ((:user :personal) "PERSONAL DESKTOP") (:system "SYSTEM DESKTOP")
-                                 (otherwise "DESKTOP GENERATION")) id)
+                                 (otherwise "DESKTOP GENERATION"))
+                               id
+                               :badge (row-state row (session-generation))
+                               :badge-role (cond (bad :err) (pending :warn)
+                                                 ((getf row :unhealthy-p) :err)
+                                                 (live :ok) (t :kw)))
           (paragraph (or (getf row :description) "Desktop generation"))
           (multiple-value-bind (taint-status taint-label taint-role)
               (row-taint-info row live)
@@ -619,7 +677,9 @@
       (panel "Herbarium" (paragraph "Choose a signed channel and select an entry to check its origin, digest and compatibility.")
              (action app :open-registry "Browse releases" (lambda () (show-page app :herbarium))))
       (let* ((id (getf row :id)) (existing (desktop app id)) (sha (getf row :sha256)))
-        (panel (object-heading :herbarium "SIGNED RELEASE" id)
+        (panel (object-heading :herbarium "SIGNED RELEASE" id
+                               :badge (if (getf row :abi-compatible-p) "Compatible" "Check ABI")
+                               :badge-role (if (getf row :abi-compatible-p) :ok :warn))
           (paragraph (or (getf row :description) "Remote generation"))
           (ui-well :gap 1
             (datum "Registry" (registry-name app))
@@ -675,7 +735,12 @@
         (panel "OS & Btrfs"
           (paragraph "No matching OS point is recorded here. Desktop generations can be stored separately.")
           (action app :os-list "Browse snapshots" (lambda () (show-page app :os))))
-        (panel (object-heading kind (if point "RESTORE POINT" "OS BOOT CLONE") id)
+        (panel (object-heading kind (if point "RESTORE POINT" "OS BOOT CLONE") id
+                               :badge (cond (point (case mode (:read-only "Read-only") (:writable "Writable!") (t "Sealed")))
+                                            (trial "Trial")
+                                            (running "Running")
+                                            (t (row-state row)))
+                               :badge-role (cond (trial :warn) (point :warn) (running :ok) (t :kw)))
           (paragraph path :kw :mono-small)
           (when (and trial (host-update-note app)) (paragraph (host-update-note app) :ok))
           (ui-well
@@ -973,7 +1038,9 @@
                                 (find prev installed :key (lambda (v) (getf v :version)) :test #'equal)))
                (git (and active-entry (getf active-entry :git)))
                (inactive (remove active installed :key (lambda (v) (getf v :version)) :test #'equal)))
-          (panel (object-heading :desktop "LIVE PACKAGE" id)
+          (panel (object-heading :package "LIVE PACKAGE" id
+                                 :badge (if (stringp active) (format nil "v~A" active) "Base")
+                                 :badge-role (if (stringp active) :ok :muted))
             (paragraph (or (and active-entry (getf active-entry :description))
                            "Per-account live overlay package."))
             (ui-well :gap 0
@@ -1037,7 +1104,9 @@
                (git (first (getf row :git)))
                (tag (and git (getf git :tag)))
                (sha (getf row :sha256)))
-          (panel (object-heading :herbarium "SIGNED PACKAGE" entry-id)
+          (panel (object-heading :package-remote "SIGNED PACKAGE" entry-id
+                                 :badge (if is-active "Active" (or ver "Release"))
+                                 :badge-role (if is-active :ok :accent))
             (paragraph (or (getf row :description) "Signed Herbarium package release."))
             (ui-well :gap 0
               (datum "Package" (or pkg-id entry-id))
