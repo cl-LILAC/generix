@@ -769,7 +769,7 @@ test-perf-multimon-hidpi: mock wlroots font
 test-perf-hidpi-canvas: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-perf-hidpi-canvas.lisp
 
-test-perf: mock wlroots font pty term
+test-perf: mock wlroots font pty term side2-grid
 	@set -e; for t in $(PERF_TESTS); do \
 		if [ -f "$$t" ]; then \
 			echo "=== Running $$t ==="; \
