@@ -100,7 +100,7 @@
                  (= (measure-octets font (sb-sys:vector-sap bytes)) (* 2 (measure-text "�"))))))
            (let ((generix.canvas::*font-fallback-available* nil))
              (check "Legacy DSO receives one replacement per non-ASCII character"
-               (and (= (measure-text "a⠋é") (measure-text "a??"))
+               (and (= (measure-text "a⠋é") (measure-text "a??") (measure-text "a⠋éX" :end 3))
                     (equal (draw "a⠋é") (draw "a??"))))))
       (destroy-rgba-canvas canvas))))
 

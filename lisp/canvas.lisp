@@ -1141,7 +1141,9 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
   ;; empty clip. Pin the same characters as CANVAS-DRAW-TEXT instead of
   ;; allocating a substring and a UTF-8 foreign buffer per label or caret.
   (if (%font-cells-available-p)
-      (sb-kernel:with-array-data ((data (the string text)) (start) (end count)
+      ;; Match CANVAS-DRAW-TEXT even if the cell entry point is present
+      ;; but the loaded font library lacks Unicode fallback support.
+      (sb-kernel:with-array-data ((data (the string (%font-text text))) (start) (end count)
                                   :force-inline t)
         (let ((unit (if (typep data 'simple-base-string) 1 4)))
           (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
