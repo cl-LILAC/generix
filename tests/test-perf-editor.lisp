@@ -9,6 +9,7 @@
 ;;;;   4. %col-for-pixel-x binary search exact pixel parity.
 ;;;;   5. Incremental buffer-form-at-point accuracy & locality at high line numbers.
 ;;;;   6. Search match-count caching & revision invalidation.
+;;;;   7. Delimiter lookup during redraws away from parentheses.
 
 (require :asdf)
 (let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
@@ -515,6 +516,21 @@
            (search "(401 matches)" (ed:editor-status-message app))
            (= (ed::%buffer-search-count-value buf) 401)))))
 
+(defun paren-lookup-tests ()
+  (let* ((lines (ed:buffer-lines (make-large-buffer 5000)))
+         (row (1- (length lines)))
+         (end (length (aref lines row))))
+    (flet ((no-match-p ()
+             (and (null (generix.lisp-structural:find-matching-paren lines row 1))
+                  (null (generix.lisp-structural:find-matching-paren lines row end)))))
+      (no-match-p)
+      (settle-gc)
+      (let* ((before (sb-ext:get-bytes-consed))
+             (ok (no-match-p))
+             (bytes (- (sb-ext:get-bytes-consed) before)))
+        (check (format nil "5,000-line buffer, ordinary cursor and line end allocate ~D B" bytes)
+          (and ok (zerop bytes)))))))
+
 (with-checks ("Wave 2A: Editor Performance & Scaling")
   (delta-undo-tests)
   (wrap-cache-and-view-scroll-tests)
@@ -522,4 +538,5 @@
   (col-for-pixel-x-tests)
   (form-at-point-tests)
   (search-count-cache-tests)
+  (paren-lookup-tests)
   (scaled-view-tests))

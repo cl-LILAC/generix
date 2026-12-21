@@ -344,7 +344,12 @@ BeOS / Amiga returns 94."
 (defun update-lambda-led (fp)
   (let ((generation (generix.side2:side2-model-generation)))
     (unless (= generation (lambda-generation fp))
-      (setf (lambda-generation fp) generation (lambda-model-state fp) (lambda-agent-state))))
+      ;; The agent bank also shows counts, prompts and the link. These
+      ;; can change while the lambda LED stays the same. Grid frames
+      ;; have their own damage tracking and leave the model untouched.
+      (setf (lambda-generation fp) generation
+            (lambda-model-state fp) (lambda-agent-state)
+            (front-panel-dirty-p fp) t)))
   (when (and (plusp (lambda-pulse-until fp))
              (>= (get-internal-real-time) (lambda-pulse-until fp)))
     (setf (lambda-pulse-until fp) 0))

@@ -1990,7 +1990,6 @@ Also brings back an endpoint that was disconnected. Returns the endpoint."
        (when (and parent (side2-fleet-mesh-available-p parent))
          (side2-reconnect-fleet-peer (endpoint-fleet-peer-id endpoint) :endpoint parent)))
      (%restart-endpoint endpoint)
-     (%touch)
      endpoint)
     (side2-forwarded-endpoint
      (when (endpoint-managed-p endpoint)
@@ -1999,7 +1998,6 @@ Also brings back an endpoint that was disconnected. Returns the endpoint."
        (pushnew endpoint *forwarded-endpoints*))
      (%restart-endpoint endpoint)
      (%maybe-save-remote-hosts)
-     (%touch)
      endpoint)))
 
 (defun side2-disconnect-remote-host (endpoint)

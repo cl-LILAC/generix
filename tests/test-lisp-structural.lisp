@@ -38,6 +38,13 @@
       (run-check "matching works in both directions across the buffer"
         (and (equal (multiple-value-list (find-matching-paren lines 0 0)) (list 5 outer-close))
              (equal (multiple-value-list (find-matching-paren lines 5 outer-close)) '(0 0))))
+      (run-check "ordinary text, line ends and off-buffer positions have no partner"
+        (and (null (find-matching-paren lines 0 1))
+             (null (find-matching-paren lines 0 (length (aref lines 0))))
+             (null (find-matching-paren lines 0 -1))
+             (null (find-matching-paren lines -1 0))
+             (null (find-matching-paren lines (length lines) 0))
+             (null (find-matching-paren #() 0 0))))
       (run-check "no matches inside comment, string, character literal, or for stray close"
         (every #'null (list (find-matching-paren lines 2 4) (find-matching-paren lines 4 5)
                             (find-matching-paren lines 5 (+ inner 3))

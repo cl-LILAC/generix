@@ -2252,12 +2252,9 @@ Caches the resolved target tuple on SESSION so repeated motion over the same tar
       (/= (engine-highlighted-surface-id eng) old-highlight)))
 
 (defun %sync-side2 (session)
-  "Apply side2d events on the compositor thread. With nothing pending this is a
-memory read plus one generation compare, and allocates nothing."
+  "Apply side2d events on the compositor thread without allocating when idle."
   (when (generix.side2:side2-poll)
-    (generix.side2-ui:side2-flush-attention)
-    (let ((fp (session-front-panel session)))
-      (when fp (setf (front-panel-dirty-p fp) t))))
+    (generix.side2-ui:side2-flush-attention))
   (let ((win (session-side2-win session)))
     (when win (generix.side2-ui:mission-control-sync (native-window-app win)))))
 

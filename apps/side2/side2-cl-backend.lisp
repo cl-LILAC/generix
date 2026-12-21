@@ -920,6 +920,8 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
       (cl-side2:client-disconnect client))
     (setf (retry-at ep) nil (endpoint-state ep) :connecting)
     (incf (endpoint-attempt ep))
+    ;; Both manual reconnects and scheduled retries can wait for :open.
+    (%touch)
     (handler-case (progn (cl-side2:client-connect client) t)
       (error (c)
         (cl-side2:client-handle-disconnect client :reason (princ-to-string c)
@@ -1010,8 +1012,7 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
                :target-peer (when (typep ep 'side2-fleet-endpoint) (endpoint-fleet-peer-id ep))
                :event-hook (lambda (kind payload) (%cl-handle-event ep kind payload)))))
       (setf *endpoints* (append *endpoints* (list ep)))
-      (%restart-endpoint ep)
-      (%touch))
+      (%restart-endpoint ep))
     ep))
 
 (defun %disconnect-cl-side2-endpoint (endpoint)

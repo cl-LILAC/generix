@@ -2669,8 +2669,13 @@ theme sweep, and exported docstring audit."
                                  :snapshot t :cols 80 :rows 24 :cursor-x 2 :cursor-y 0
                                  :session-id csid :generation 5
                                  :dirty-rows (list (cons 0 (list (list :text "cl-side2 live!")))))))
-                 (cl-side2:mock-transport-inject-binary tr bin-frame)
-                 (side2-poll)
+                 (let ((panel (session-front-panel *session*)))
+                   (fp::panel-needs-paint-p panel)
+                   (setf (fp:front-panel-dirty-p panel) nil)
+                   (cl-side2:mock-transport-inject-binary tr bin-frame)
+                   (generix.session::%sync-side2 *session*)
+                   (check "A grid-only frame leaves a clean agent panel clean"
+                     (not (fp::panel-needs-paint-p panel))))
                  (check "S2F2 binary WS frame routes directly into native C ABI grid with matching text & geometry"
                    (multiple-value-bind (gc gr gstate) (side2-terminal-geometry cterm)
                      (and (= gc 80) (= gr 24) (= gstate 2)
@@ -2750,7 +2755,21 @@ theme sweep, and exported docstring audit."
                  (pump 2)
                  (capture-embedded-selection)
                  (return-from lifecycle-tests t))
-               (check-backend-idle cl-ep))))
+               (check-backend-idle cl-ep)
+               (let ((panel (session-front-panel *session*)))
+                 (setf (fp:front-panel-dirty-p panel) nil)
+                 (cl-side2:mock-transport-inject-close tr)
+                 (generix.session::%sync-side2 *session*)
+                 (check "A link loss repaints the agent panel"
+                   (and (eq :disconnected (endpoint-state cl-ep))
+                        (fp::panel-needs-paint-p panel)))
+                 (setf (fp:front-panel-dirty-p panel) nil
+                       (generix.side2::retry-at cl-ep) 0
+                       (cl-side2::mock-auto-open-p tr) nil)
+                 (generix.session::%sync-side2 *session*)
+                 (check "A retry repaints the connecting state before the transport opens"
+                   (and (eq :connecting (endpoint-state cl-ep))
+                        (fp::panel-needs-paint-p panel)))))))
       (when (and mc-win (native-window-live-p mc-win))
         (ignore-errors (window-close-request mc-win (session-engine *session*))))
       (pump 4)
