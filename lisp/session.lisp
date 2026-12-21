@@ -1970,6 +1970,7 @@ presentation pills into scrollback."
         (hud (session-hud session)))
     (dolist (wk *workers*)
       (unless (or (not (eq (worker-status wk) :busy))
+                  (generix.worker::worker-receiver wk)
                   (loop for win in (session-native-windows session) for app = (native-window-app win)
                         thereis (and (typep app 'lisp-editor-app) (eq wk (editor-sandbox-worker app)))))
         (let ((res (worker-poll-result wk)))

@@ -123,20 +123,36 @@
                          (null (find-package :generix.broken.test))
                          (string= (generix.calendar:calendar-package-version) base-ver))))
 
-           ;; 5. Live hot-load upgrade from read-only sealed directory!
-           (multiple-value-bind (ok st)
-               (hot-load-live-package v011-dir :notify-p nil)
-             (check (format nil "hot-load-live-package precompiles in worker and upgrades Calendar live to ~A" vtest-ver)
-                    (and ok
-                         (typep st 'live-package-state)
-                         (eq (live-package-status st) :loaded)
-                         (string= (live-package-version st) vtest-ver)
-                         (string= (generix.calendar:calendar-package-version) vtest-ver)
-                         (let ((sym (find-symbol "CALENDAR-ISO-WEEK-MARKER" :generix.calendar)))
-                           (and sym (fboundp sym) (eq (funcall sym) :iso-week-vtest)))))
-             (check "FASLs written to generation-keyed cache, zero FASLs in read-only sealed dir"
-                    (and (plusp (length (uiop:directory-files (live-package-fasl-dir st) "*.fasl")))
-                         (null (uiop:directory-files v011-dir "*.fasl")))))
+           ;; 5. Live hot-load upgrade from read-only sealed directory while a
+           ;;    concurrent compositor-style poller hammers WORKER-POLL-RESULT!
+           ;;    Proves %POLL-WORKERS can never steal a sync precompile completion.
+           (let* ((stop-poller nil)
+                  (stolen 0)
+                  (poller (sb-thread:make-thread
+                           (lambda ()
+                             (loop until stop-poller do
+                               (dolist (wk (generix.worker:list-workers))
+                                 (when (generix.worker:worker-poll-result wk)
+                                   (incf stolen)))
+                               (sleep 0.0005)))
+                           :name "test-poll-workers-race")))
+             (unwind-protect
+                  (multiple-value-bind (ok st)
+                      (hot-load-live-package v011-dir :notify-p nil)
+                    (check (format nil "hot-load-live-package precompiles in worker and upgrades Calendar live to ~A (under concurrent poller)" vtest-ver)
+                           (and ok
+                                (zerop stolen)
+                                (typep st 'live-package-state)
+                                (eq (live-package-status st) :loaded)
+                                (string= (live-package-version st) vtest-ver)
+                                (string= (generix.calendar:calendar-package-version) vtest-ver)
+                                (let ((sym (find-symbol "CALENDAR-ISO-WEEK-MARKER" :generix.calendar)))
+                                  (and sym (fboundp sym) (eq (funcall sym) :iso-week-vtest)))))
+                    (check "FASLs written to generation-keyed cache, zero FASLs in read-only sealed dir"
+                           (and (plusp (length (uiop:directory-files (live-package-fasl-dir st) "*.fasl")))
+                                (null (uiop:directory-files v011-dir "*.fasl")))))
+               (setf stop-poller t)
+               (ignore-errors (sb-thread:join-thread poller))))
 
            ;; 6. Zero steady-state allocation after live hot-load (185 frames)
            (let* ((app (make-instance 'generix.calendar:calendar-app))
