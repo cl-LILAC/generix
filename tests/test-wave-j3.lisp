@@ -965,7 +965,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
                                (eql (wb::mode-accent-rgba :code theme)
                                     (keyword-argument :accent-top-rgba (nthcdr 7 call)))
                                (= (bevel-ramp-base (theme-active-ramp theme)) (fifth call))
-                               (null (call-at (node-rect (second buttons) root) bevels)))))
+                               (null (call-at (node-rect (third buttons) root) bevels)))))
                  (check "The Super-Workbench header is one machined bar across the window"
                         (let ((call (call-at (node-rect header root) bevels)))
                           (and (typep header 'wb::workbench-header) call
@@ -976,16 +976,16 @@ canvas of their own: the rest of the desktop may call these functions directly."
                              (every (lambda (button) (<= (ui-w button) 112)) buttons)))))
              (repaint s win)
              (let ((canvas (native-window-canvas win)))
-               (check "Painted: a hairline frames the header and the Code tab, and not the REPL key"
+               (check "Painted: a hairline frames the header and the Code tab, and not the Notes key"
                       (destructuring-bind (hx hy &rest ignored)
                           (node-rect (ui-parent (wb::widget app :actions)) root)
                         (declare (ignore ignored))
                         (destructuring-bind (cx cy &rest ignored) (node-rect (first buttons) root)
                           (declare (ignore ignored))
-                          (destructuring-bind (rx ry &rest ignored) (node-rect (second buttons) root)
+                          (destructuring-bind (nx ny &rest ignored) (node-rect (third buttons) root)
                             (declare (ignore ignored))
                             (and (= (argb +hairline+) (pixel canvas hx hy) (pixel canvas cx cy))
-                                 (/= (argb +hairline+) (pixel canvas rx ry))))))))
+                                 (/= (argb +hairline+) (pixel canvas nx ny))))))))
              (wb:select-mode app :docs)
              (repaint s win)
              (check "Selecting Docs moves the machined tab to it"

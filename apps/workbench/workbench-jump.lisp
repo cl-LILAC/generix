@@ -747,6 +747,13 @@ Returns the live mission-control-app if available."
            (lambda () (toggle-slim-rail app)))
       (cmd "Cycle Mode Rail (Full / Slim / Hidden)" "Right-click RAIL"
            (lambda () (cycle-rail-mode app)))
+      (cmd "Toggle REPL in Mode Rail" "Show/hide legacy :repl rail button"
+           (lambda ()
+             (let ((next (not (workbench-show-repl-in-rail-p))))
+               (when (find-setting :workbench-show-repl-in-rail)
+                 (setf (setting-value :workbench-show-repl-in-rail :by :workbench) next))
+               (sync-repl-rail-visibility app)
+               (status app (if next "REPL shown in mode rail" "REPL hidden from mode rail")))))
       (cmd "Toggle Context Drawer" "Ctrl+\\"
            (lambda () (toggle-drawer app)))
       (cmd "Toggle Notes Sidebar" "Alt+P"
@@ -1501,6 +1508,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
          (snap (list :schema :generix-workbench-state
                      :version 2
                      :rail-mode (if zen (getf zen :rail-mode :full) (rail-mode app))
+                     :show-repl-in-rail (workbench-show-repl-in-rail-p)
                      :drawer-open (if zen (getf zen :drawer t) (drawer-open-p app))
                      :notes-sidebar-open (if zen (getf zen :notes-sidebar t) (notes-sidebar-open-p app))
                      :ui-font-size generix.canvas:*ui-font-size*
@@ -1554,6 +1562,11 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                       (last (getf form :last-mode)))
                   (when (member rm '(:full :slim :hidden))
                     (setf (rail-mode app) rm))
+                  (when (member :show-repl-in-rail form)
+                    (let ((show (not (null (getf form :show-repl-in-rail)))))
+                      (when (find-setting :workbench-show-repl-in-rail)
+                        (setf (setting-value :workbench-show-repl-in-rail :by :workbench) show))
+                      (sync-repl-rail-visibility app)))
                   (when (member :drawer-open form)
                     (setf (drawer-open-p app) (not (null (getf form :drawer-open)))))
                   (when (member :notes-sidebar-open form)

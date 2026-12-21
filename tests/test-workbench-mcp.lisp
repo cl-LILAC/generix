@@ -112,12 +112,24 @@
              (run-check "wb_ui rejects out-of-range font size (-32602)"
                (= -32602 (jget (tool-call 7 "wb_ui" :args (jobj "fonts" (jobj "ui" 99)) :app app) "error" "code")))
 
-             ;; 3. wb_eval_lisp (sandbox + live)
+             ;; 3. wb_eval_lisp (sandbox + live + explicit package)
              (let ((sb (tool-payload (tool-call 8 "wb_eval_lisp" :args (jobj "code" "(+ 19 23)") :app app)))
-                   (lv (tool-payload (tool-call 9 "wb_eval_lisp" :args (jobj "code" "(* 6 7)" "target" "live") :app app))))
-               (run-check "wb_eval_lisp evaluates in sandbox (default) and live targets"
+                   (lv (tool-payload (tool-call 9 "wb_eval_lisp" :args (jobj "code" "(* 6 7)" "target" "live") :app app)))
+                   (lv-pkg (tool-payload (tool-call 91 "wb_eval_lisp"
+                                                    :args (jobj "code" "(package-name *package*)"
+                                                                "target" "live"
+                                                                "package" "GENERIX.WORKBENCH")
+                                                    :app app)))
+                   (bad-pkg (tool-payload (tool-call 92 "wb_eval_lisp"
+                                                     :args (jobj "code" "1"
+                                                                 "target" "live"
+                                                                 "package" "NO.SUCH.PKG")
+                                                     :app app))))
+               (run-check "wb_eval_lisp evaluates in sandbox (default), live, and explicit package targets"
                  (and (eq t (jget sb "ok")) (equal "sandbox" (jget sb "target")) (equal "42" (jget sb "value"))
-                      (eq t (jget lv "ok")) (equal "live" (jget lv "target")) (equal "42" (jget lv "value")))))
+                      (eq t (jget lv "ok")) (equal "live" (jget lv "target")) (equal "42" (jget lv "value"))
+                      (eq t (jget lv-pkg "ok")) (equal "\"GENERIX.WORKBENCH\"" (jget lv-pkg "value"))
+                      (eq :false (jget bad-pkg "ok")) (search "Package not found" (jget bad-pkg "error")))))
 
              ;; 4. wb_buffers (open, list, read, edit, save + remote-note read-only guard)
              (let* ((sample (merge-pathnames "sample.lisp" home))

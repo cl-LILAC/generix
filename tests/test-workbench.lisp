@@ -149,16 +149,34 @@
                                          :note-status :new-note :sync-now :reload-notes :tour :refresh-docs))))
       (check "Code shows Eval Form, Eval Buffer and Sandbox/Live"
         (equal '(:eval-form :eval-buffer :target) (controls)))
+      (check "REPL is hidden from the mode rail by default while remaining registered"
+        (and (not (wb:workbench-show-repl-in-rail-p))
+             (wb:find-workbench-mode :repl)
+             (not (showing-p :rail-repl))
+             (showing-p :rail-code)
+             (showing-p :rail-notes)
+             (showing-p :rail-docs)))
+      (invoke-command 'wb:open-workbench-shell nil) (pump)
+      (check "open-workbench-shell opens REPL, shows Clear/Run, and temporarily reveals its rail button"
+        (and (eq :repl (mode)) (equal '(:repl-clear :repl-run) (controls))
+             (eq (find-id :shell-input) (ui-focused-node root))
+             (showing-p :rail-repl)))
+      (rail :notes)
+      (check "Leaving REPL hides its rail button again while Notes shows sync controls"
+        (and (eq :notes (mode)) (not (showing-p :rail-repl))
+             (equal '(:note-status :new-note :sync-now :reload-notes) (controls))))
+      (setf (setting-value :workbench-show-repl-in-rail :by :test) t) (pump)
+      (check "Enabling :workbench-show-repl-in-rail immediately shows :rail-repl on the rail"
+        (showing-p :rail-repl))
       (rail :repl)
-      (check "The rail opens REPL, whose header shows Clear and Run"
+      (check "With :workbench-show-repl-in-rail enabled, clicking the rail button opens REPL"
         (and (eq :repl (mode)) (equal '(:repl-clear :repl-run) (controls))
              (eq (find-id :shell-input) (ui-focused-node root))))
-      (rail :notes)
-      (check "Notes shows the sync state, New Note, Sync Now and Reload"
-        (and (eq :notes (mode)) (equal '(:note-status :new-note :sync-now :reload-notes) (controls))))
+      (setf (setting-value :workbench-show-repl-in-rail :by :test) nil) (pump)
       (rail :docs)
-      (check "The rail opens Docs, whose header shows Tour and Refresh"
-        (and (eq :docs (mode)) (equal '(:tour :refresh-docs) (controls))
+      (check "The rail opens Docs, whose header shows Tour and Refresh, and REPL hides again"
+        (and (eq :docs (mode)) (not (showing-p :rail-repl))
+             (equal '(:tour :refresh-docs) (controls))
              (eq (find-id :docs-filter) (ui-focused-node root))))
       (check "Dock, Drawer and ? stay pinned on the right in every mode"
         (and (every #'showing-p '(:dock :drawer :keys))
@@ -1203,7 +1221,7 @@
     (allocation-test "Idle overlay")
     (wb:dock-super-workbench nil) (pump)
     ;; A window laid out by an earlier version is rebuilt in place on reload.
-    (rail :repl)
+    (wb:select-mode *app* :repl) (pump)
     (let ((job (wb::active-job *app*)))
       (wb::upgrade-studio *app*) (pump 2)
       (check "Rebuilding the studio keeps the workspace, documents, Shell and drawer state"
@@ -1264,13 +1282,14 @@
   (wb:select-mode *app* :code)
   (populate-rail)
   (let* ((root (ui-app-root *app*)) (rail (find-id :rail))
+         (full-w (ui-measure rail (ui-w root) (ui-h root)))
          (first (find-id :rail-code)) (last (find-id '(:rail-pin "note:plan"))))
     (flet ((in-view (button)
              (and (>= (ui-y button) (ui-y rail))
                   (<= (+ (ui-y button) (ui-h button))
                       (+ (ui-y rail) (generix.ui::viewport-height rail))))))
       (check "A long rail starts at the active mode and keeps the full width"
-        (and (= 112 (ui-w rail)) (in-view first) (not (in-view last)) (plusp (ui-h last))))
+        (and (= full-w (ui-w rail)) (in-view first) (not (in-view last)) (plusp (ui-h last))))
       (at (+ (ui-x first) 6) (+ (ui-y first) 6))
       (check "Wheel events over rail buttons reach the scroll view"
         (and (window-handle-scroll *win* (session-engine *session*) 0 1 120)
@@ -1307,7 +1326,7 @@
       (key #x31 4)
       (setf (wb:rail-mode *app*) :full) (pump 2)
       (check "Restoring the rail reveals a mode selected while hidden"
-        (and (eq :code (mode)) (in-view first) (= 112 (ui-w rail)))))))
+        (and (eq :code (mode)) (in-view first) (= full-w (ui-w rail)))))))
 
 (defun flush-test ()
   "Closing the window with an unsent edit hands it to the worker once more."

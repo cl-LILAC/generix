@@ -22,6 +22,8 @@
   "GLSL float/int precision qualifier for compiled shaders (:auto chooses :mediump on GLES 2.0 / ARM64 GPUs and :highp on GLES 3.x desktop GPUs).")
 (define-setting :terminal-typing-juice (member :off :subtle :arcade) :subtle
   "Terminal/glish typing particle & caret feedback level (:off, :subtle, or :arcade; 0 B idle when not typing).")
+(define-setting :workbench-show-repl-in-rail boolean nil
+  "Show the legacy :repl mode button in the Super-Workbench mode rail (NIL hides it by default; :repl stays accessible via open-workbench-shell, Ctrl+2, and wb_ui).")
 
 ;; Normalize legacy values at the public SETF place before validation. The
 ;; registry, its observers and the Studio all see the canonical three choices.
