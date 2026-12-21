@@ -204,7 +204,11 @@
    (mouse-doc-probe-p  :initform nil :accessor %session-mouse-doc-probe-p)
    (mouse-doc-title    :initform nil :accessor %session-mouse-doc-title)
    (fault-count        :initform 0   :accessor session-fault-count)
-   (last-fault         :initform nil :accessor session-last-fault))
+   (last-fault         :initform nil :accessor session-last-fault)
+   ;; Minimal WM profile state (generix-desktop --minimal + cadrlet cockpit)
+   (minimal-p          :initarg :minimal-p      :initform nil       :accessor session-minimal-p)
+   (minimal-top-strip-visible-p :initform nil                       :accessor %session-minimal-top-strip-visible-p)
+   (cadrlet-app-id     :initarg :cadrlet-app-id :initform "cadrlet" :accessor session-cadrlet-app-id))
   (:documentation "Live desktop session state (CLOS class for live slot evolution)."))
 
 (setf (documentation #'session-presentation-menu 'function)
@@ -212,7 +216,11 @@
       (documentation #'session-keymap-overlay 'function)
       "Return the live KEYMAP-OVERLAY-STATE for the Super+/ Contextual Keymap Cheat-Sheet."
       (documentation #'session-overview 'function)
-      "Return SESSION's Mission Control / Exposé overview state.")
+      "Return SESSION's Mission Control / Exposé overview state."
+      (documentation #'session-minimal-p 'function)
+      "Return T when SESSION is running in --minimal thin WM mode."
+      (documentation #'session-cadrlet-app-id 'function)
+      "Return the Wayland app_id string used to identify the cadrlet cockpit window in SESSION.")
 
 (defun %make-desktop-session (&rest initargs)
   (apply #'make-instance 'desktop-session initargs))
@@ -1679,6 +1687,80 @@ presentation pills into scrollback."
 ;;; Terminal launcher and default desktop keymap
 ;;; ---------------------------------------------------------------------------
 
+(defvar *cadrlet-launch-command* nil
+  "Optional explicit argv list overriding the default foot + cadrlet command launched in minimal sessions and by FOCUS-OR-SPAWN-CADRLET.")
+
+(defvar *cadrlet-spawn-fn* nil
+  "Optional override hook (lambda (session argv)) used by %SPAWN-CADRLET in tests or custom launchers.")
+
+(defun %find-executable-in-paths (candidates)
+  (dolist (p candidates)
+    (when (and (stringp p) (plusp (length p)) (probe-file p))
+      (return p))))
+
+(defun cadrlet-command-argv (&key (app-id "cadrlet"))
+  "Build the argv list used to launch the cadrlet cockpit inside a full-bleed foot tile.
+Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is installed."
+  (when (and (consp *cadrlet-launch-command*)
+             (every #'stringp *cadrlet-launch-command*))
+    (return-from cadrlet-command-argv (copy-list *cadrlet-launch-command*)))
+  (let* ((foot (or (%find-executable-in-paths '("/usr/bin/foot" "/usr/local/bin/foot")) "foot"))
+         (env-bin (uiop:getenvp "CADRLET_BIN"))
+         (cadrlet (%find-executable-in-paths
+                   (remove nil (list env-bin "/usr/local/bin/cadrlet" "/usr/bin/cadrlet"))))
+         (glish (%find-executable-in-paths '("/usr/local/bin/glish" "/usr/bin/glish"))))
+    (cond
+      ((and cadrlet glish)
+       (list foot "-a" app-id "-F" "/bin/sh" "-c"
+             (format nil "~A --no-intro; exec ~A -l" cadrlet glish)))
+      (cadrlet
+       (list foot "-a" app-id "-F" cadrlet "--no-intro"))
+      (t
+       (list foot "-a" app-id "-F")))))
+
+(defun %spawn-cadrlet (session)
+  (let ((argv (cadrlet-command-argv :app-id (session-cadrlet-app-id session))))
+    (when argv
+      (if *cadrlet-spawn-fn*
+          (funcall *cadrlet-spawn-fn* session argv)
+          (ignore-errors
+            (sb-ext:run-program
+             "/usr/bin/env"
+             (build-desktop-env-args (session-display-name session)
+                                     (backend-xwayland-display (session-backend session))
+                                     argv
+                                     :unset-display-p t)
+             :wait nil :output nil :error nil))))))
+
+(defun %find-cadrlet-surface (eng app-id)
+  "Find a live (active or parked) Wayland surface matching APP-ID in ENG (0 B GC)."
+  (let ((n (engine-surface-count eng)))
+    (dotimes (i n nil)
+      (let ((e (engine-surface-at eng i)))
+        (when (and (surface-entry-active-p e)
+                   (stringp (surface-entry-app-id e))
+                   (string-equal (surface-entry-app-id e) app-id))
+          (return e))))))
+
+(define-command focus-or-spawn-cadrlet ((ignored presentation-object))
+    (:keybinding "Super-c")
+  "Focus the live cadrlet cockpit window (unparking/switching Activity as needed), or respawn it on Activity 1."
+  (declare (ignore ignored))
+  (let ((s *active-session*))
+    (when s
+      (let* ((eng (session-engine s))
+             (entry (%find-cadrlet-surface eng (session-cadrlet-app-id s))))
+        (cond
+          (entry
+           (reveal-window (surface-entry-id entry))
+           :focused)
+          (t
+           (let ((home-act (first (engine-activities eng))))
+             (when (and home-act (not (eq home-act (engine-active-activity eng))))
+               (engine-set-activity eng home-act)))
+           (%spawn-cadrlet s)
+           :spawned))))))
+
 (defun %spawn-terminal (session &optional cmd-str)
   (let ((argv (terminal-command-argv cmd-str)))
     (when argv
@@ -1731,6 +1813,7 @@ presentation pills into scrollback."
     (#x41 #x52   reload-generix nil)
     (#x40 #x6C   open-listener nil)
     (#x40 #x69   open-inspector nil)
+    (#x40 #x63   focus-or-spawn-cadrlet nil)
     (#x40 #xFF0D spawn-terminal nil)
     (#x40 #x6A   focus-next-window nil)
     (#x40 #x6B   focus-prev-window nil)
@@ -2029,20 +2112,27 @@ presentation pills into scrollback."
     (%mark-all-native-dirty session)))
 
 (defun %sync-foreign-frame-insets (session)
-  "Update Tier-1 foreign SSD frame insets to match global titlebar visibility and active theme."
+  "Update Tier-1 foreign SSD frame insets to match global titlebar visibility and active theme.
+In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_RECT borders."
   (let ((eng (and session (session-engine session))))
     (when eng
-      (if (generix.theme:show-window-titlebars-p)
-          (setf (engine-foreign-inset-x eng) 6
-                (engine-foreign-inset-top eng) 31
-                (engine-foreign-inset-bottom eng) 6)
-          (let* ((th (active-theme))
-                 (fw (if (litho-theme-p th)
-                         (max 1 (theme-frame-border-w th))
-                         (1+ (theme-frame-border-w th)))))
-            (setf (engine-foreign-inset-x eng) fw
-                  (engine-foreign-inset-top eng) fw
-                  (engine-foreign-inset-bottom eng) fw)))
+      (cond
+        ((session-minimal-p session)
+         (setf (engine-foreign-inset-x eng) 0
+               (engine-foreign-inset-top eng) 0
+               (engine-foreign-inset-bottom eng) 0))
+        ((generix.theme:show-window-titlebars-p)
+         (setf (engine-foreign-inset-x eng) 6
+               (engine-foreign-inset-top eng) 31
+               (engine-foreign-inset-bottom eng) 6))
+        (t
+         (let* ((th (active-theme))
+                (fw (if (litho-theme-p th)
+                        (max 1 (theme-frame-border-w th))
+                        (1+ (theme-frame-border-w th)))))
+           (setf (engine-foreign-inset-x eng) fw
+                 (engine-foreign-inset-top eng) fw
+                 (engine-foreign-inset-bottom eng) fw))))
       eng)))
 
 (define-command toggle-window-titlebars () ()
@@ -2424,9 +2514,13 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
                                     (initial-layout :bsp)
                                     (launch-listener-p t)
                                     (launch-inspector-p t)
-                                    (launch-docs-p nil))
+                                    (launch-docs-p nil)
+                                    (minimal-p nil)
+                                    (cadrlet-app-id "cadrlet"))
   "Create a Milestone 2 unified desktop session: slim 28px top Genera status &
-Activity bar + tileable native Lisp windows as first-class peers to Wayland apps."
+Activity bar + tileable native Lisp windows as first-class peers to Wayland apps.
+When MINIMAL-P is true, runs in thin Wayland WM mode (solid clear backdrop, no front
+panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand apps)."
   (load-hal-library library)
   (ensure-fonts-loaded)
   (let* ((backend (make-c-hal-backend :nested-p nested-p :headless-p headless-p
@@ -2437,16 +2531,21 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                                          :engine engine
                                          :hud hud
                                          :workspace-mode :workspace
+                                         :minimal-p (and minimal-p t)
+                                         :cadrlet-app-id cadrlet-app-id
                                          :running-p t)))
     (let ((completed-p nil))
       (unwind-protect
            (progn
-             (setf *active-session* session)
-             ;; Enable unified SSD frame insets for foreign Wayland surfaces!
-             (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars))
+             (setf *active-session* session
+                   generix.theme:*minimal-session-p* (and minimal-p t))
+             ;; Enable unified SSD frame insets for foreign Wayland surfaces (zeroed in minimal mode).
+             (unless minimal-p
+               (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars)))
              (set-active-theme (setting-value :active-theme))
              (%sync-foreign-frame-insets session)
-             (setf (engine-window-gap engine) (float (setting-value :window-gap) 1.0f0)
+             (setf (engine-window-gap engine)
+                   (if minimal-p 0.0f0 (float (setting-value :window-gap) 1.0f0))
                    *ui-font-use-mono-p* (eq (setting-value :ui-font-mode) :mono))
              (setf *fault-observer* '%on-tier1-hook-fault)
              (setf (engine-input-callback engine)
@@ -2475,7 +2574,10 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
                       (engine-output-width engine) (engine-output-height engine)))
              (sync-session-xwayland-scaling session)
 
-             ;; Allocate optional slim 24px Motif top strip (hidden by default in pure :FRONT-PANEL mode!)
+             ;; Allocate optional slim 24px Motif top strip (conditional in --minimal mode)
+             (when minimal-p
+               (setf (%session-minimal-top-strip-visible-p session)
+                     (not (%minimal-cadrlet-solo-p session engine))))
              (%resize-top-bar session (engine-output-width engine))
              ;; Initialize procedural BGRA backdrop & bottom CDE Front Panel before first window layout!
              (%sync-backdrop session :force t)
@@ -2485,34 +2587,35 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (engine-set-layout-mode engine initial-layout)
 
              ;; Launch tileable Native Lisp Windows via DEFINE-APPLICATION!
-             ;; All inter-app communication flows through typed DEFINE-COMMAND calls — zero ad-hoc callbacks.
-             (when launch-listener-p
+             ;; Skipped in --minimal mode so no native canvases are allocated on boot.
+             (when (and launch-listener-p (not minimal-p))
                (let ((lwin (launch-application 'presentation-listener engine :activity :dev)))
                  (setf (session-listener-win session) lwin)
                  (push lwin (session-native-windows session))))
 
-             (when launch-inspector-p
+             (when (and launch-inspector-p (not minimal-p))
                (let ((iwin (launch-application 'object-inspector engine :activity :dev)))
                  (setf (session-inspector-win session) iwin)
                  (push iwin (session-native-windows session))))
 
-             (when launch-docs-p
+             (when (and launch-docs-p (not minimal-p))
                (let ((dwin (launch-application 'document-examiner engine :activity :dev)))
                  (push dwin (session-native-windows session))))
 
              (session-sync-workspace session :force t)
              (engine-tick engine)
              (unless headless-p
-               (let* ((pkg (find-package :generix.nyxt-bridge))
-                      (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
-                 (when (and fn (fboundp fn))
-                   (ignore-errors (funcall fn :sync-if-present-p t))))
-               (let* ((pkg (find-package :generix.firefox-bridge))
-                      (fn (and pkg (find-symbol "FIREFOX-START-EVENT-LISTENER" pkg))))
-                 (when (and fn (fboundp fn))
-                   (ignore-errors (funcall fn :sync-if-present-p t))))
+               (unless minimal-p
+                 (let* ((pkg (find-package :generix.nyxt-bridge))
+                        (fn (and pkg (find-symbol "NYXT-START-EVENT-LISTENER" pkg))))
+                   (when (and fn (fboundp fn))
+                     (ignore-errors (funcall fn :sync-if-present-p t))))
+                 (let* ((pkg (find-package :generix.firefox-bridge))
+                        (fn (and pkg (find-symbol "FIREFOX-START-EVENT-LISTENER" pkg))))
+                   (when (and fn (fboundp fn))
+                     (ignore-errors (funcall fn :sync-if-present-p t)))))
                ;; Auto-start the single unified Generix Desktop MCP server (sys_* + wb_*).
-               ;; Leave a manually started listener to its owner.
+               ;; Kept active in --minimal so cadrlet's generix.lisp bridge works out of the box.
                (let ((pkg (find-package :generix.agent-bus)))
                  (when (and pkg (fboundp (find-symbol "START-AGENT-BUS-SERVER" pkg))
                             (not (funcall (find-symbol "AGENT-BUS-RUNNING-P" pkg))))
@@ -2542,7 +2645,9 @@ Activity bar + tileable native Lisp windows as first-class peers to Wayland apps
              (wb-fn (and wb-pkg (find-symbol "STOP-WORKBENCH-MCP-SERVER" wb-pkg))))
         (when (and wb-fn (fboundp wb-fn)) (funcall wb-fn))))
     (ignore-errors (generix.side2:side2-disconnect-all))
-    (when (eq session *active-session*) (setf *inspection-mode-p* nil))
+    (when (eq session *active-session*)
+      (setf *inspection-mode-p* nil
+            generix.theme:*minimal-session-p* nil))
     (when (and (eq (session-workspace-mode session) :workspace)
                (ignore-errors (setting-value :auto-save-session)))
       (ignore-errors (save-workspace-session :session session)))
@@ -2899,27 +3004,47 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
        :timeout-ms 3500))
     paths))
 
-(defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005))
+(defun %enforce-minimal-session-invariants (session)
+  "Re-assert --minimal WM invariants after loading user config (zero shaders, zero gap, flat chrome)."
+  (when (session-minimal-p session)
+    (setf generix.theme:*minimal-session-p* t
+          (engine-window-gap (session-engine session)) 0.0f0)
+    (%sync-foreign-frame-insets session)
+    (%sync-backdrop session :force t)
+    (%sync-front-panel session :force t)
+    (%sync-chrome-mode session)))
+
+(defun run-nested-session (&key (width 1280) (height 720) (repl-port 4005) (minimal-p nil))
   "Launch generix nested inside an existing Wayland desktop (clean daily-driver workspace)."
   (generix.world:install-world-tools)
-  (let ((session (make-workspace-session :nested-p t :headless-p nil
-                                         :width width :height height
-                                         :initial-layout :bsp
-                                         :launch-listener-p nil
-                                         :launch-inspector-p nil)))
+  (let* ((eff-minimal-p (or minimal-p
+                            (string-equal "minimal" (or (uiop:getenvp "LILAC_SESSION_PROFILE") ""))))
+         (session (make-workspace-session :nested-p t :headless-p nil
+                                          :width width :height height
+                                          :initial-layout :bsp
+                                          :launch-listener-p nil
+                                          :launch-inspector-p nil
+                                          :minimal-p eff-minimal-p)))
     (unwind-protect
          (progn
            (%load-user-config-safe)
-           (%load-user-plugins-safe)
-           (%load-live-packages-safe)
-           (setf *auto-save-config-p* t)
-           (generix.sound:play-ui-sound :boot)
+           (if eff-minimal-p
+               (%enforce-minimal-session-invariants session)
+               (progn
+                 (%load-user-plugins-safe)
+                 (%load-live-packages-safe)))
+           (setf *auto-save-config-p* (not eff-minimal-p))
+           (unless eff-minimal-p
+             (generix.sound:play-ui-sound :boot))
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
-             (format t "~%=== generix nested workspace running ===~%")
+             (format t "~%=== generix nested ~Aworkspace running ===~%"
+                     (if eff-minimal-p "minimal " ""))
              (format t "  WAYLAND_DISPLAY=~A~%" (session-display-name session))
              (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
-             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+e (toggle Workbench), Super+x/v/[/]/= (BSP split), Super+t (shell), Super+, (settings), Super+Shift+Space (float), Super+f (fullscreen), Super+Esc (quit)~%~%")
+             (format t "  Keys: Super+c (cadrlet), Super+Space/r (Meta-Run), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+f (fullscreen), Super+Esc (quit)~%~%")
              (finish-output)
+             (when eff-minimal-p
+               (%spawn-cadrlet session))
              (loop while (session-running-p session) do
                (session-step-guarded session :timeout-ms 150))))
       (setf *auto-save-config-p* nil)
@@ -2946,37 +3071,47 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
                  names)
          :wait nil :output nil :error nil)))))
 
-(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t))
-  "Launch generix directly on bare DRM/KMS (clean daily-driver workspace).
+(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t) (minimal-p nil))
+  "Launch generix directly on bare DRM/KMS (clean daily-driver workspace, or thin minimal WM with cadrlet when MINIMAL-P is true).
 Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (generix.world:install-world-tools)
-  (let ((session (make-workspace-session :nested-p nil :headless-p nil
-                                         :width 0 :height 0
-                                         :initial-layout :bsp
-                                         :launch-listener-p nil
-                                         :launch-inspector-p nil)))
+  (let* ((eff-minimal-p (or minimal-p
+                            (string-equal "minimal" (or (uiop:getenvp "LILAC_SESSION_PROFILE") ""))))
+         (session (make-workspace-session :nested-p nil :headless-p nil
+                                          :width 0 :height 0
+                                          :initial-layout :bsp
+                                          :launch-listener-p nil
+                                          :launch-inspector-p nil
+                                          :minimal-p eff-minimal-p)))
     (unwind-protect
          (progn
            (%load-user-config-safe)
-           (%load-user-plugins-safe)
-           (%load-live-packages-safe)
-           (setf *auto-save-config-p* t)
-           (generix.sound:play-ui-sound :boot)
+           (if eff-minimal-p
+               (%enforce-minimal-session-invariants session)
+               (progn
+                 (%load-user-plugins-safe)
+                 (%load-live-packages-safe)))
+           (setf *auto-save-config-p* (not eff-minimal-p))
+           (unless eff-minimal-p
+             (generix.sound:play-ui-sound :boot))
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))
            (start-dbus-notification-bridge)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
-             (format t "~%=== generix standalone DRM/KMS workspace running ===~%")
+             (format t "~%=== generix standalone DRM/KMS ~Aworkspace running ===~%"
+                     (if eff-minimal-p "minimal " ""))
              (format t "  Output: ~Dx~D  WAYLAND_DISPLAY=~A~%"
                      (engine-output-width (session-engine session))
                      (engine-output-height (session-engine session))
                      (session-display-name session))
              (when repl-kind (format t "  Live REPL (~A): 127.0.0.1:~D~%" repl-kind repl-port))
              (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%")
-             (format t "  Keys: Super+Space/r (Meta-Run), Super+w (Mission Control), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+Arrows/u/o/n/. (snap), Super+Shift+f (:floating), Super+e (toggle Workbench), Super+, (settings)~%~%")
+             (format t "  Keys: Super+c (cadrlet), Super+Space/r (Meta-Run), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+f (fullscreen)~%~%")
              (finish-output)
              (when spawn-terminal-p
-               (%spawn-terminal session))
+               (if eff-minimal-p
+                   (%spawn-cadrlet session)
+                   (%spawn-terminal session)))
              (loop with trial = (and (generix.world:packaged-p)
                                      (equal "1" (uiop:getenvp "LILAC_WORLD_TRIAL")))
                    for faults = (session-fault-count session)
