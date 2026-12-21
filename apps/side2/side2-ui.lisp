@@ -3388,7 +3388,9 @@ Returns (VALUES target line col suffix) or NIL."
       (multiple-value-bind (cols rows cell-w cell-h) (terminal-grid-size node)
         (unless cols (return-from claim-terminal-size nil))
         (multiple-value-bind (now-cols now-rows) (side2-terminal-geometry terminal)
-          (let ((size (cons cols rows)))
+          ;; The character count may stay fixed across display scales while
+          ;; the PTY's pixel dimensions change.
+          (let ((size (list cols rows cell-w cell-h)))
             (unless (equal size (or (term-pending-size app) (term-claimed-size app)))
               (flet ((confirmed (reply)
                        (when (eq size (term-pending-size app))

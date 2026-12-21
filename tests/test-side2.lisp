@@ -2243,14 +2243,17 @@ theme sweep, and exported docstring audit."
                    (aref rgba (+ i 3)) 255))
     (write-rgba-png (format nil "build/side2-selection-~D.png" percent) rgba w h)))
 
-(defun terminal-fit-tests (term original-frame)
+(defun terminal-fit-tests (term original-frame tr)
   "Paint a marked final cell in the claimed grid across zoom, split and scale changes."
   (let* ((root (make-instance 'ui-root))
          (node (make-instance 'mc::ui-side2-terminal))
          (grid (generix.side2::%cl-terminal-grid term))
          (theme (generix.theme:active-theme))
          (mc:*side2-terminal-font-size* :auto)
-         (generation 5))
+         (generation 5)
+         (app (make-instance 'mc:mission-control-app))
+         (original-view (mc::widget app :terminal-view)))
+    (setf (gethash :terminal-view (mc::widgets app)) node)
     (ui-attach root node)
     (setf (mc::term-terminal node) term
           (generix.ui::root-origin-x root) 9 (generix.ui::root-origin-y root) 23)
@@ -2264,9 +2267,30 @@ theme sweep, and exported docstring audit."
              (unwind-protect
                   (progn
                     ;; Moving between displays need not trigger logical layout.
+                    (setf mc:*side2-terminal-font-size* :auto)
                     (ui-render root canvas theme root)
                     (check (format nil "A fresh canvas schedules a terminal size check at ~D%" percent)
                       (/= layouts (mc::term-layouts node)))
+                    ;; The grid has identical row and column counts at 1x and 2x.
+                    ;; The PTY still needs updated pixel dimensions exactly once.
+                    (when (member percent '(100 200))
+                      (cl-side2:mock-transport-clear-sent tr)
+                      (check (format nil "One resize with physical cell metrics at ~D%" percent)
+                        (and (mc::claim-terminal-size app)
+                             (not (mc::claim-terminal-size app))
+                             (let* ((msg (cl-side2:mock-transport-pop-sent tr))
+                                    (req (cl-side2:json-parse (cdr msg))))
+                               (cl-side2:mock-transport-inject-text
+                                tr (cl-side2:json-stringify
+                                    (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id")
+                                                    "ok" :true "payload" (cl-side2:jhash))))
+                               (side2-poll)
+                               (and (equal "terminal.resize" (cl-side2:jget req "type"))
+                                    (equal (multiple-value-list (mc::terminal-grid-size node))
+                                           (loop for field in '("cols" "rows" "cell_w_px" "cell_h_px")
+                                                 collect (cl-side2:jget req field)))
+                                    (mc::term-claimed-size app)
+                                    (not (mc::claim-terminal-size app)))))))
                     (dolist (size '(:auto 15 17))
                       (setf mc:*side2-terminal-font-size* size)
                       (dolist (w '(600 543 720))
@@ -2296,6 +2320,9 @@ theme sweep, and exported docstring audit."
                                    (= (char-code #\!) (side2-terminal-cell term (1- rows) (1- cols)))))))))
                     (ui-layout node 27 31 600 210))
                (destroy-rgba-canvas canvas))))
+      (setf (gethash :terminal-view (mc::widgets app)) original-view)
+      (mc::close-terminal app)
+      (mc::close-reviewer app)
       (mc::release-terminal-view node)
       (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))))
 
@@ -2633,7 +2660,7 @@ theme sweep, and exported docstring audit."
                      (and (= gc 80) (= gr 24) (= gstate 2)
                           (= 1 (side2-terminal-frames cterm))
                           (string= "cl-side2 live!" (side2-terminal-row-text cterm 0)))))
-                 (terminal-fit-tests cterm bin-frame))
+                 (terminal-fit-tests cterm bin-frame tr))
                (selection-tests cterm)
                ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
                (setf mc-win (invoke-command 'open-side2-mission-control nil))
