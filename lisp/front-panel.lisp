@@ -1888,27 +1888,44 @@ immediately and refreshes on a single-flight background thread."
     (setf (front-panel-dirty-p fp) t)))
 
 (defvar *bat-cached-pct* nil)
-(defvar *bat-cached-status* "AC")
+(defvar *bat-cached-status* "N/A")
 (defvar *bat-last-poll-ts* 0)
 (defvar *bat-probe-inflight-p* nil)
 
-(defun %probe-battery-sysfs ()
-  (let ((found-pct nil) (found-st "AC"))
-    (dolist (p (ignore-errors (directory #P"/sys/class/power_supply/BAT*/capacity")))
-      (let* ((pct-str (%read-sysfs-line p))
-             (pct (and pct-str (ignore-errors (parse-integer pct-str :junk-allowed t))))
-             (st-path (make-pathname :name "status" :type nil :defaults p))
-             (st (or (%read-sysfs-line st-path) "Unknown")))
-        (when pct
-          (setf found-pct (max 0 (min 100 pct))
-                found-st (cond ((string-equal st "Charging") "CHG")
-                               ((string-equal st "Discharging") "BAT")
-                               ((string-equal st "Full") "FULL")
-                               (t "PWR")))
-          (return))))
-    (values found-pct found-st)))
+(defun %battery-label (status)
+  (cond ((string-equal status "Charging") "CHG")
+        ((string-equal status "Discharging") "BAT")
+        ((string-equal status "Full") "FULL")
+        (t "PWR")))
 
-(defvar *battery-probe-fn* #'%probe-battery-sysfs)
+(defun %battery-from-status (snapshot)
+  (let ((battery (find-if (lambda (b) (typep (getf b :capacity) '(integer 0 100)))
+                          (getf snapshot :batteries))))
+    (if battery
+        (values (getf battery :capacity) (%battery-label (getf battery :status)))
+        (values nil (if (eq t (getf snapshot :ac-online-p)) "AC OK" "N/A")))))
+
+(defun %probe-battery ()
+  (let ((socket (generix.hostd:hostd-available-p)))
+    (when socket
+      (multiple-value-bind (snapshot ok) (generix.hostd:hostd-power-status :socket-path socket)
+        (when ok (return-from %probe-battery (%battery-from-status snapshot))))))
+  ;; Standalone desktop or unavailable host daemon.
+  (let ((ac nil))
+    (dolist (dir (ignore-errors (directory #P"/sys/class/power_supply/*/")))
+      (flet ((attr (name) (%read-sysfs-line (merge-pathnames name dir))))
+        (unless (or (equal "Device" (attr "scope")) (equal "0" (attr "present")))
+          (let ((type (attr "type")))
+            (cond ((equal type "Battery")
+                   (let ((pct (ignore-errors (parse-integer (attr "capacity")))))
+                     (when (typep pct '(integer 0 100))
+                       (return-from %probe-battery (values pct (%battery-label (attr "status")))))))
+                  ((and (member type '("Mains" "USB" "USB_C" "USB_PD") :test #'equal)
+                        (equal "1" (attr "online")))
+                   (setf ac t)))))))
+    (values nil (if ac "AC OK" "N/A"))))
+
+(defvar *battery-probe-fn* #'%probe-battery)
 
 (defun %apply-battery-probe (pct status &optional (notify-p t))
   (sb-thread:with-mutex (*probe-lock*)
@@ -1924,7 +1941,7 @@ immediately and refreshes on a single-flight background thread."
 (defun %schedule-battery-probe (now)
   (let ((probe-fn *battery-probe-fn*)
         (start-p nil))
-    (when (or (not (eq probe-fn #'%probe-battery-sysfs))
+    (when (or (not (eq probe-fn #'%probe-battery))
               (and generix.settings:*auto-save-config-p*
                    (not (%headless-backend-p))))
       (sb-thread:with-mutex (*probe-lock*)
@@ -1945,7 +1962,7 @@ immediately and refreshes on a single-flight background thread."
          :name "generix-bat-probe")))))
 
 (defun battery-get-state (&key force async)
-  "Read laptop battery capacity & status from /sys/class/power_supply/BAT* (cached 10s).
+  "Read battery capacity and status via hostd or local sysfs (cached 10s).
 When ASYNC is true (and *FRONT-PANEL-ASYNC-PROBES-P* is true), returns cached state
 immediately and refreshes on a single-flight background thread."
   (let ((now (get-internal-real-time))
@@ -1963,14 +1980,16 @@ immediately and refreshes on a single-flight background thread."
 
 (define-panel-instrument :battery-gauge
   :width 74
-  :documentation "Pure-sysfs laptop battery / AC power instrument."
+  :documentation "Laptop battery and external power instrument."
   :render-fn
   (lambda (inst c x y w h engine fp th)
     (declare (ignore inst engine fp))
     (multiple-value-bind (pct st) (battery-get-state :async t)
       (let* ((cr (theme-chrome-ramp th))
              (litho-p (litho-theme-p th))
-             (pad (if litho-p 4 6)))
+             (pad (if litho-p 4 6))
+             (missing-fg (if (equal st "AC OK") (theme-chrome-ok-fg th)
+                             (theme-chrome-muted-fg th))))
         (paint-instrument-well c x y w h th)
         (cond
           ((and litho-p (< h 28))
@@ -1989,10 +2008,10 @@ immediately and refreshes on a single-flight background thread."
                  (canvas-fill-rect c (+ x pad) (+ y h -3) bw 2 (theme-rule-muted th))
                  (when (plusp fw)
                    (canvas-fill-rect c (+ x pad) (+ y h -3) fw 2 fcol)))
-               (let ((tw (measure-text "AC OK" :font :mono-bold)))
-                 (canvas-draw-text c "AC OK" (+ x (max pad (floor (- w tw) 2)))
+               (let ((tw (measure-text st :font :mono-bold)))
+                 (canvas-draw-text c st (+ x (max pad (floor (- w tw) 2)))
                                    (+ y (max 1 (floor (- h 13) 2)))
-                                   (theme-chrome-ok-fg th) :font :mono-bold))))
+                                   missing-fg :font :mono-bold))))
           ((and litho-p (<= h 42))
            ;; Slim Litho Plinth: AC OK vertically centered, or PWR ~D% + sleek 4px bar
            (if pct
@@ -2008,10 +2027,10 @@ immediately and refreshes on a single-flight background thread."
                  (canvas-fill-rect c (+ x pad) (+ y 22) bw 4 (theme-rule-muted th))
                  (when (plusp fw)
                    (canvas-fill-rect c (+ x pad) (+ y 22) fw 4 fcol)))
-               (let ((tw (measure-text "AC OK" :font :mono-bold)))
-                 (canvas-draw-text c "AC OK" (+ x (max pad (floor (- w tw) 2)))
+               (let ((tw (measure-text st :font :mono-bold)))
+                 (canvas-draw-text c st (+ x (max pad (floor (- w tw) 2)))
                                    (+ y (max 1 (floor (- h 13) 2)))
-                                   (theme-chrome-ok-fg th) :font :mono-bold))))
+                                   missing-fg :font :mono-bold))))
           (t
            (canvas-draw-text c "PWR" (+ x pad) (+ y 4) (bevel-ramp-fg cr) :font :mono-small)
            (if pct
@@ -2026,14 +2045,14 @@ immediately and refreshes on a single-flight background thread."
                  (canvas-draw-text c (format nil "~D% ~A" pct st) (+ x (if litho-p 4 8)) (+ y 41)
                                    (bevel-ramp-fg cr) :font :mono-small))
                (progn
-                 (canvas-draw-text c "AC OK" (+ x (if litho-p 11 14)) (+ y 23)
-                                   (theme-chrome-ok-fg th) :font :mono-bold)
-                 (canvas-draw-text c "DESK" (+ x (if litho-p 15 18)) (+ y 41)
+                 (canvas-draw-text c st (+ x (if litho-p 11 14)) (+ y 23)
+                                   missing-fg :font :mono-bold)
+                 (canvas-draw-text c (if (equal st "AC OK") "DESK" "PWR") (+ x (if litho-p 15 18)) (+ y 41)
                                    (bevel-ramp-fg cr) :font :mono-small))))))))
   :click-fn
   (lambda (inst engine fp)
     (declare (ignore inst engine))
-    (battery-get-state :force t)
+    (%schedule-battery-probe (get-internal-real-time))
     (setf (front-panel-dirty-p fp) t)))
 
 ;;; ---------------------------------------------------------------------------

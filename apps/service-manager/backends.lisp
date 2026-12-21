@@ -452,6 +452,11 @@ Only service, fault and generation listings can fall back to lilac-ctl."
 
 (defmethod svc-system-power ((b lilac-init-backend) action)
   (validate-power-action action)
+  (when (member action '(:suspend :hibernate))
+    (return-from svc-system-power
+      (if session:*session-power-backend-fn*
+          (session:trigger-session-power action)
+          (values nil "LILAC sleep bridge unavailable"))))
   (if (eq action :lock)
       (%trigger-session-lock)
       (multiple-value-bind (ok _res err)

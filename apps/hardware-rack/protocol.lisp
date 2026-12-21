@@ -9,6 +9,7 @@
                 #:output-height #:output-refresh-mhz #:output-scale)
   (:import-from #:generix.json #:parse-json #:json-field)
   (:export
+   #:hardware-rack-package-version #:hardware-rack-package-self-check
    #:hardware-control-protocol #:linux-hardware-backend #:mock-hardware-backend
    #:read-hardware #:display-outputs #:set-audio-volume #:set-audio-mute
    #:select-audio-device #:set-audio-card-profile #:set-brightness #:set-power-profile

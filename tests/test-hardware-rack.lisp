@@ -984,6 +984,16 @@ done")
                              (= 80 (generix.brightness:brightness-get-percent))
                              (= 75 (generix.brightness:brightness-down 5))
                              (= 75 state-brightness))))
+                    (let ((generix.hostd:*hostd-socket-path* sock-path))
+                      (run-check "Panel uses the host battery snapshot"
+                        (equal '(84 "CHG") (multiple-value-list (fp:battery-get-state :force t)))))
+                    (let ((unknown '(:ac-online-p :unknown :batteries nil)))
+                      (run-check "Missing telemetry never implies AC in the panel or rack"
+                        (and (null (rack::%supplies-from-hostd unknown))
+                             (equal '(nil "N/A") (multiple-value-list (fp::%battery-from-status unknown)))
+                             (equal '(0 "BAT") (multiple-value-list
+                                                (fp::%battery-from-status
+                                                 '(:batteries ((:capacity 0 :status :discharging)))))))))
                     ;; 3. Hardware Rack reads & writes power profile and backlight through lilac-hostd.
                     (let* ((b (make-instance 'linux-hardware-backend
                                 :sysfs ro-sys-dir
