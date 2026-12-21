@@ -535,6 +535,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
         (let ((term (%lookup daemon 'side2-terminal sid))
               (agent (%lookup daemon 'side2-agent sid))
               (ep (side2-daemon-endpoint daemon)))
+          (%forget-terminal-activity (side2-daemon-id daemon) sid)
           (when term
             (setf (side2-terminal-alive-p term) nil
                   (side2-terminal-lifecycle term) :removed
@@ -556,11 +557,15 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                 (remhash sid (cl-endpoint-grids ep)))))
           nil)
         (let* ((term (%ensure-terminal daemon sid))
+               (prev-alive (side2-terminal-alive-p term))
+               (prev-lifecycle (side2-terminal-lifecycle term))
+               (prev-turn (%terminal-turn term))
                (was-unread (side2-terminal-unread-p term))
                (was-attention (side2-terminal-attention-p term))
                (now-unread (and (cl-side2:session-unread s) t))
                (now-attention (and (cl-side2:session-attention s) t))
-               (alive-p (and (cl-side2:session-alive s) (not (eq lifecycle :exited)) t)))
+               (alive-p (and (cl-side2:session-alive s) (not (eq lifecycle :exited)) t))
+               (agent-changed-p nil))
           (setf (side2-terminal-cols term) (cl-side2:session-cols s)
                 (side2-terminal-rows term) (cl-side2:session-rows s)
                 (side2-terminal-alive-p term) alive-p
@@ -609,7 +614,19 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                     (unless (or was-asking snapshot new-p)
                       (%signal :agent-question agent)))
                   (unless (eq new-state prev-state)
+                    (setf agent-changed-p t)
                     (%fire :on-agent-state-change agent prev-state))))))
+          (%sync-session-activity-timestamps
+           daemon term s
+           :snapshot snapshot
+           :event-activity-p
+           (or (eq lifecycle-override :active)
+               agent-changed-p
+               (not (eq prev-alive alive-p))
+               (not (eq prev-lifecycle lifecycle))
+               (not (eq was-unread now-unread))
+               (not (eq was-attention now-attention))
+               (not (eq prev-turn (%terminal-turn term)))))
           term))))
 
 (defun %cl-project-workspace (daemon fleet)
@@ -906,10 +923,12 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
             (when (zerop rc)
               (let* ((daemon (endpoint-daemon endpoint))
                      (term (and daemon (%lookup daemon 'side2-terminal sid))))
-                (when (and term (or (/= (side2-terminal-cols term) cols)
-                                    (/= (side2-terminal-rows term) rows)))
-                  (setf (side2-terminal-cols term) cols
-                        (side2-terminal-rows term) rows)))
+                (when term
+                  (when (or (/= (side2-terminal-cols term) cols)
+                            (/= (side2-terminal-rows term) rows))
+                    (setf (side2-terminal-cols term) cols
+                          (side2-terminal-rows term) rows))
+                  (%touch-fallback-terminal-activity daemon term)))
               (return-from %cl-apply-binary-s2f2 t)))))))
   nil)
 
@@ -989,6 +1008,7 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
     (let ((now (funcall *poll-clock*)) (changed nil))
       (dolist (ep *endpoints*)
         (when (%cl-poll-endpoint ep now) (setf changed t)))
+      (side2-flush-activity-timestamps)
       (or (%poll-completions now) changed))))
 
 (defun %connect-cl-side2-endpoint (socket-path name endpoint transport min-ms max-ms)

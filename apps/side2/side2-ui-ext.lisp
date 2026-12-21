@@ -1297,7 +1297,8 @@ Allocates 0 B on steady ticks."
 
 (defvar *side2-tree-font-size* nil
   "Explicit pixel size (11..24) for side2-nav-tree rows, or NIL for auto (max 14 (+ *ui-font-size* 1)).")
-(declaim (type fixnum *side2-tree-font-cache-px* *side2-tree-font-cell-h* *side2-tree-glyph-cell-h*))
+(declaim (type fixnum *side2-tree-font-cache-px* *side2-tree-font-cell-h*
+               *side2-tree-glyph-cell-h* *side2-tree-age-cell-h*))
 (defvar *side2-tree-font-cache-px* -1
   "Pixel size at which cached tree font specs and metrics were computed.")
 (defvar *side2-tree-font-normal* (cons :ui 14)
@@ -1306,10 +1307,14 @@ Allocates 0 B on steady ticks."
   "0-B reused font spec for structural side2-nav-tree header rows (hosts, daemons, spaces).")
 (defvar *side2-tree-glyph-font* (cons :mono 13)
   "0-B reused font spec for scaled Unicode status glyphs in side2-nav-tree.")
+(defvar *side2-tree-age-font* (cons :mono-small 11)
+  "0-B reused font spec for compact right-aligned age badges in side2-nav-tree.")
 (defvar *side2-tree-font-cell-h* 17
   "Cached pixel line height of *SIDE2-TREE-FONT-NORMAL*.")
 (defvar *side2-tree-glyph-cell-h* 16
   "Cached pixel line height of *SIDE2-TREE-GLYPH-FONT*.")
+(defvar *side2-tree-age-cell-h* 13
+  "Cached pixel line height of *SIDE2-TREE-AGE-FONT*.")
 
 (defun side2-tree-font-size ()
   "Effective pixel font size for side2-nav-tree rows (0 B)."
@@ -1331,6 +1336,7 @@ Allocates 0 B on steady ticks."
       (setf (cdr *side2-tree-font-normal*) px
             (cdr *side2-tree-font-bold*) px
             (cdr *side2-tree-glyph-font*) (max 12 (- px 1))
+            (cdr *side2-tree-age-font*) (max 10 (- px 3))
             *side2-tree-font-cache-px* px)
       (multiple-value-bind (_cw ch _asc)
           (generix.canvas:font-metrics :font *side2-tree-font-normal*)
@@ -1340,6 +1346,10 @@ Allocates 0 B on steady ticks."
           (generix.canvas:font-metrics :font *side2-tree-glyph-font*)
         (declare (ignore _gw _gasc))
         (setf *side2-tree-glyph-cell-h* (max 12 gh)))
+      (multiple-value-bind (_aw ah _aasc)
+          (generix.canvas:font-metrics :font *side2-tree-age-font*)
+        (declare (ignore _aw _aasc))
+        (setf *side2-tree-age-cell-h* (max 10 ah)))
       (let ((w (max (measure-text *status-glyph-blocked* :font *side2-tree-glyph-font*)
                     (measure-text *status-glyph-done-unread* :font *side2-tree-glyph-font*)
                     (measure-text *status-glyph-idle* :font *side2-tree-glyph-font*)
@@ -1374,13 +1384,20 @@ Allocates 0 B on steady ticks."
   *status-glyph-advance-px*)
 
 (defun %paint-status-glyph (canvas x y glyph color selected-p theme)
-  "Render Unicode status GLYPH via the scaled tree glyph font stack (0 B allocation)."
+  "Render Unicode status GLYPH via the scaled tree glyph font stack (0 B allocation).
+Falls back to pre-allocated crisp ASCII markers when the active font backend lacks Unicode."
   (%ensure-side2-tree-font-cache)
-  (when selected-p
-    ;; Subtle 1px drop shadow keeps colored glyphs crisp on highlighted selection bevels.
-    (canvas-draw-text canvas glyph (1+ x) (1+ y) (theme-well-base theme)
-                      :font *side2-tree-glyph-font*))
-  (canvas-draw-text canvas glyph x y color :font *side2-tree-glyph-font*))
+  (let ((draw-glyph (if (generix.canvas::%unicode-font-available-p)
+                        glyph
+                        (cond ((eq glyph *status-glyph-blocked*) "!")
+                              ((eq glyph *status-glyph-done-unread*) "+")
+                              ((eq glyph *status-glyph-idle*) "o")
+                              (t "*")))))
+    (when selected-p
+      ;; Subtle 1px drop shadow keeps colored glyphs crisp on highlighted selection bevels.
+      (canvas-draw-text canvas draw-glyph (1+ x) (1+ y) (theme-well-base theme)
+                        :font *side2-tree-glyph-font*))
+    (canvas-draw-text canvas draw-glyph x y color :font *side2-tree-glyph-font*)))
 
 (defun %sync-side2-tree-viewport (table vx vy vw vh)
   "Sync virtualized SIDE2-NAV-TREE viewport using SIDE2-TREE-ROW-HEIGHT (0 B steady-state)."
@@ -1570,11 +1587,30 @@ Allocates 0 B on steady ticks."
             (when glyph
               (%paint-status-glyph c lead-x glyph-y glyph (%dot-color dot theme dot-selected-p)
                                    (and selected (not litho)) theme))
-            (with-widget-clip (c text-x y clip-w rh)
-              (let ((cell (first cells)))
-                (canvas-draw-text c (if (stringp cell) cell (princ-to-string cell))
-                                  text-x text-y fg
-                                  :font font)))))
+            (multiple-value-bind (age-text age-w age-stale-p)
+                (if (fboundp 'side2-cached-row-age-badge)
+                    (funcall 'side2-cached-row-age-badge obj)
+                    (values nil 0 nil))
+              (let* ((show-age (and age-text (plusp age-w)
+                                    (> (- (+ rx rw) text-x) (+ age-w 24))))
+                     (label-clip-w (if show-age
+                                       (max 0 (- (+ rx rw) text-x age-w 12))
+                                       clip-w)))
+                (with-widget-clip (c text-x y label-clip-w rh)
+                  (let ((cell (first cells)))
+                    (canvas-draw-text c (if (stringp cell) cell (princ-to-string cell))
+                                      text-x text-y fg
+                                      :font font)))
+                (when show-age
+                  (let* ((badge-x (- (+ rx rw) age-w 6))
+                         (badge-y (+ y (max 1 (floor (- rh *side2-tree-age-cell-h*) 2))))
+                         (badge-surface (if dot-selected-p :active :well))
+                         (badge-fg (if age-stale-p
+                                       (theme-semantic-fg theme :muted :surface badge-surface)
+                                       (if selected fg (theme-well-fg theme)))))
+                    (with-widget-clip (c badge-x y (+ age-w 4) rh)
+                      (canvas-draw-text c age-text badge-x badge-y badge-fg
+                                        :font *side2-tree-age-font*))))))))
         (call-next-method))))
 
 ;;; ===========================================================================

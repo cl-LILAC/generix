@@ -317,7 +317,10 @@ guaranteeing every returned object belongs to the same live host/daemon (zero cr
   (unless (eq except :rename)
     (let ((bar (widget app :target-rename-bar)))
       (when (and bar (ui-visible-p bar))
-        (side2-cancel-rename-target app :focus nil)))))
+        (side2-cancel-rename-target app :focus nil))))
+  (unless (eq except :cleanup)
+    (when (fboundp 'side2-close-cleanup-dialog)
+      (funcall 'side2-close-cleanup-dialog app))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Unified Create / Rename / Delete Modal Class & Hierarchy Helpers
@@ -1939,11 +1942,15 @@ Ctrl+Shift+[ / ] (Prev / Next Shell in active tab), and Escape. Returns T if han
         ((and (= clean-mods 5) (member ks '(#x5d #x7d)))
          (side2-next-shell-in-tab app)
          t)
-        ;; Escape closes an open Tree Ops modal or quick-rename bar even when focus is on a button
+        ;; Escape closes an open Tree Ops modal, Cleanup modal, or quick-rename bar even when focus is on a button
         ((= ks #xff1b)
          (cond
            ((let ((p (widget app :side2-tree-ops-dialog))) (and p (ui-visible-p p)))
             (side2-close-tree-ops-dialog app) t)
+           ((let ((p (widget app :side2-cleanup-dialog))) (and p (ui-visible-p p)))
+            (when (fboundp 'side2-close-cleanup-dialog)
+              (funcall 'side2-close-cleanup-dialog app))
+            t)
            ((let ((b (widget app :target-rename-bar))) (and b (ui-visible-p b)))
             (side2-cancel-rename-target app :focus t) t)
            (t nil)))))))

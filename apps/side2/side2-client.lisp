@@ -128,7 +128,28 @@
           side2-prompt-custom-placeholder
           side2-prompt-questions
           side2-prompt-effective-questions
-          side2-send-prompt-answer-v2))
+          side2-send-prompt-answer-v2
+          ;; Activity timestamps, persisted local fallback, rollups & staleness
+          side2-terminal-created-at-ms
+          side2-terminal-last-activity-ms
+          *side2-now-ms-fn*
+          side2-default-now-ms
+          side2-now-ms
+          +side2-stale-threshold-ms+
+          +side2-default-cleanup-threshold-ms+
+          *side2-activity-path*
+          *side2-activity-persist-p*
+          *side2-activity-flush-interval-ms*
+          side2-load-activity-timestamps
+          side2-save-activity-timestamps
+          side2-flush-activity-timestamps
+          side2-record-terminal-activity
+          side2-object-last-activity-ms
+          side2-space-last-activity-ms
+          side2-tab-last-activity-ms
+          side2-daemon-last-activity-ms
+          side2-object-age-ms
+          side2-object-stale-p))
 (defconstant +image-fetch-revision+ 6
   "Minimum side2d protocol revision supporting ImageFetch.")
 (defconstant +terminal-rename-revision+ 7
@@ -360,7 +381,17 @@ belongs to the editor the user is actually typing in."
    ;; side2.v2 lifecycle state: :active, :exited, :detached, or :removed.
    (lifecycle :initform :active :accessor side2-terminal-lifecycle)
    ;; Last protocol pane_name observed for this terminal across WorkspaceState updates.
-   (last-pane-name :initform "" :accessor %terminal-last-pane-name)))
+   (last-pane-name :initform "" :accessor %terminal-last-pane-name)
+   ;; Activity timestamps (Unix epoch ms, or NIL before observed).
+   (created-at-ms :initform nil :accessor side2-terminal-created-at-ms)
+   (last-activity-ms :initform nil :accessor side2-terminal-last-activity-ms)
+   ;; True once authoritative timestamps were supplied by side2d for this terminal.
+   (server-timestamps-p :initform nil :accessor %terminal-server-timestamps-p)))
+
+(setf (documentation 'side2-terminal-created-at-ms 'function)
+      "Unix epoch millisecond timestamp when a SIDE2-TERMINAL was created, or NIL if unknown."
+      (documentation 'side2-terminal-last-activity-ms 'function)
+      "Unix epoch millisecond timestamp of the most recent activity on a SIDE2-TERMINAL, or NIL if unknown.")
 
 (defclass side2-buffer (side2-object)
   ((path :initform "" :accessor side2-buffer-path)
@@ -496,7 +527,10 @@ protocol pane_name.")
         (values (setf (gethash key table)
                       (apply #'make-instance class :daemon daemon :id id initargs))
                 t))))
-(defun %lookup (daemon class id) (gethash (cons class id) (%daemon-tables daemon)))
+(defun %lookup (daemon class id)
+  (let ((key (cons class id)))
+    (declare (dynamic-extent key))
+    (gethash key (%daemon-tables daemon))))
 (defun %retain (daemon class keep)
   "Forget interned CLASS instances that are not in KEEP."
   (let ((table (%daemon-tables daemon)) (dead nil))
@@ -1928,6 +1962,319 @@ listed in SIDE2-REMOTE-HOSTS ready for one-click RECONNECT."
                             (push ep restored))))))))
             (when restored (%touch))
             (nreverse restored)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Activity Timestamps, Persisted Local Fallback, Rollups & Staleness Checks
+;;; ---------------------------------------------------------------------------
+
+(defconstant +side2-stale-threshold-ms+ (* 48 60 60 1000)
+  "Default staleness threshold in milliseconds (48 hours = 172,800,000 ms).")
+
+(defconstant +side2-default-cleanup-threshold-ms+ (* 24 60 60 1000)
+  "Default stale cleanup age threshold in milliseconds (24 hours = 86,400,000 ms).")
+
+(defun side2-default-now-ms ()
+  "Return the current Unix epoch time in milliseconds (0 B fixnum on 64-bit SBCL)."
+  (multiple-value-bind (sec usec) (sb-ext:get-time-of-day)
+    (+ (* sec 1000) (truncate usec 1000))))
+
+(defvar *side2-now-ms-fn* #'side2-default-now-ms
+  "Zero-argument clock function returning Unix epoch milliseconds. Override in tests for deterministic age checks.")
+
+(declaim (inline side2-now-ms))
+(defun side2-now-ms ()
+  "Return the current Unix epoch millisecond timestamp via *SIDE2-NOW-MS-FN*."
+  (funcall *side2-now-ms-fn*))
+
+(defvar *side2-activity-path* nil
+  "Optional override pathname for local Side2 terminal activity fallback timestamps; NIL uses ~/.local/share/generix/side2-activity.sexp.")
+(defvar *side2-activity-persist-p* t
+  "When T, fallback terminal activity timestamps for older side2d peers persist to *SIDE2-ACTIVITY-PATH*.")
+(defvar *side2-activity-flush-interval-ms* 5000
+  "Minimum debounce interval in milliseconds between automatic disk flushes of fallback activity timestamps.")
+
+(defvar *side2-activity-table* (make-hash-table :test #'equal)
+  "Maps (daemon-id . terminal-id) -> (created-at-ms . last-activity-ms) for fallback timestamp persistence.")
+(defvar *side2-activity-loaded-path* :unloaded
+  "Resolved namestring most recently loaded into *SIDE2-ACTIVITY-TABLE*.")
+(defvar *side2-activity-dirty-p* nil
+  "Non-NIL when *SIDE2-ACTIVITY-TABLE* has unsaved mutations awaiting debounced flush.")
+(defvar *side2-activity-last-flush-ms* 0
+  "Clock timestamp (Unix epoch ms) of the last flush of *SIDE2-ACTIVITY-TABLE*.")
+
+(defun %side2-home-pathname ()
+  (let ((env-home (sb-posix:getenv "HOME")))
+    (if (and (stringp env-home) (plusp (length env-home)))
+        (uiop:ensure-directory-pathname env-home)
+        (user-homedir-pathname))))
+
+(defun %side2-activity-file (&optional path)
+  (or path *side2-activity-path*
+      (merge-pathnames ".local/share/generix/side2-activity.sexp" (%side2-home-pathname))))
+
+(defun side2-load-activity-timestamps (&key path force)
+  "Load persisted fallback terminal activity timestamps from PATH (or ~/.local/share/generix/side2-activity.sexp).
+Uses safe *READ-EVAL* NIL reading and reloads automatically when PATH changes or FORCE is true."
+  (let* ((file (%side2-activity-file path))
+         (key (namestring file)))
+    (when (and (not force) (equal key *side2-activity-loaded-path*))
+      (return-from side2-load-activity-timestamps *side2-activity-table*))
+    (clrhash *side2-activity-table*)
+    (setf *side2-activity-loaded-path* key
+          *side2-activity-dirty-p* nil)
+    (when (probe-file file)
+      (let ((data (ignore-errors
+                    (with-open-file (in file :direction :input :external-format :utf-8)
+                      (with-standard-io-syntax
+                        (let ((*read-eval* nil))
+                          (read in nil nil)))))))
+        (when (and (listp data) (eq (getf data :schema) :generix-side2-activity))
+          (dolist (entry (getf data :entries))
+            (when (and (listp entry) (>= (length entry) 4))
+              (destructuring-bind (did sid created last &rest ignored) entry
+                (declare (ignore ignored))
+                (when (and (integerp did) (integerp sid)
+                           (or (null created) (and (integerp created) (plusp created)))
+                           (or (null last) (and (integerp last) (plusp last))))
+                  (setf (gethash (cons did sid) *side2-activity-table*)
+                        (cons created last)))))))))
+    *side2-activity-table*))
+
+(defun side2-save-activity-timestamps (&optional path)
+  "Atomically persist fallback Side2 terminal activity timestamps as S-expressions."
+  (let* ((target (%side2-activity-file path))
+         (tmp (make-pathname :name (format nil ".~A.tmp" (pathname-name target)) :defaults target))
+         (entries nil))
+    (maphash (lambda (k v)
+               (when (and (consp k) (consp v)
+                          (integerp (car k)) (integerp (cdr k))
+                          (or (and (integerp (car v)) (plusp (car v)))
+                              (and (integerp (cdr v)) (plusp (cdr v)))))
+                 (push (list (car k) (cdr k) (car v) (cdr v)) entries)))
+             *side2-activity-table*)
+    (setf entries (sort entries (lambda (a b)
+                                  (if (= (first a) (first b))
+                                      (< (second a) (second b))
+                                      (< (first a) (first b))))))
+    (ensure-directories-exist target)
+    (with-open-file (out tmp :direction :output :if-exists :supersede :if-does-not-exist :create
+                             :external-format :utf-8)
+      (with-standard-io-syntax
+        (let ((*print-readably* nil) (*print-pretty* t) (*print-case* :downcase))
+          (prin1 (list :schema :generix-side2-activity :version 1 :entries entries) out)
+          (terpri out))))
+    (rename-file tmp target)
+    (setf *side2-activity-loaded-path* (namestring target)
+          *side2-activity-dirty-p* nil
+          *side2-activity-last-flush-ms* (side2-now-ms))
+    entries))
+
+(defun side2-flush-activity-timestamps (&key force path)
+  "Flush pending local fallback activity timestamps to disk when dirty and debounce interval elapsed.
+Allocates 0 B when nothing is dirty."
+  (when (and *side2-activity-dirty-p* *side2-activity-persist-p*)
+    (let ((now (side2-now-ms)))
+      (when (or force
+                (>= (- now *side2-activity-last-flush-ms*)
+                    *side2-activity-flush-interval-ms*))
+        (ignore-errors (side2-save-activity-timestamps path))
+        t))))
+
+(defun %ensure-activity-timestamps-loaded ()
+  "Load fallback activity timestamps if not yet loaded for the active path."
+  (when *side2-activity-persist-p*
+    (side2-load-activity-timestamps)))
+
+(defun %forget-terminal-activity (daemon-id session-id)
+  "Remove a deleted terminal's entry from the local fallback activity store."
+  (when (and (integerp daemon-id) (integerp session-id))
+    (let ((key (cons daemon-id session-id)))
+      (when (remhash key *side2-activity-table*)
+        (setf *side2-activity-dirty-p* t)))))
+
+(defun side2-record-terminal-activity (terminal &key created-at-ms last-activity-ms
+                                                  (now-ms nil) (persist-p t))
+  "Monotonically update TERMINAL's CREATED-AT-MS and LAST-ACTIVITY-MS timestamps and
+optionally record them in the local persisted fallback store for older side2d peers."
+  (when (typep terminal 'side2-terminal)
+    (let* ((daemon (side2-object-daemon terminal))
+           (did (and daemon (side2-daemon-id daemon)))
+           (sid (side2-object-id terminal))
+           (now (or now-ms (side2-now-ms)))
+           (changed nil))
+      (when (and (integerp created-at-ms) (plusp created-at-ms))
+        (unless (eql (side2-terminal-created-at-ms terminal) created-at-ms)
+          (setf (side2-terminal-created-at-ms terminal) created-at-ms
+                changed t)))
+      (let ((target-last (cond ((and (integerp last-activity-ms) (plusp last-activity-ms))
+                                last-activity-ms)
+                               ((null last-activity-ms) now)
+                               (t nil))))
+        (when (and (integerp target-last) (plusp target-last))
+          (let ((cur (side2-terminal-last-activity-ms terminal)))
+            (when (or (null cur) (> target-last cur))
+              (setf (side2-terminal-last-activity-ms terminal) target-last
+                    changed t)))))
+      (when (null (side2-terminal-created-at-ms terminal))
+        (setf (side2-terminal-created-at-ms terminal)
+              (or (side2-terminal-last-activity-ms terminal) now)
+              changed t))
+      (when (and persist-p *side2-activity-persist-p* (integerp did) (integerp sid))
+        (%ensure-activity-timestamps-loaded)
+        (let* ((key (cons did sid))
+               (entry (gethash key *side2-activity-table*))
+               (c (side2-terminal-created-at-ms terminal))
+               (l (side2-terminal-last-activity-ms terminal)))
+          (cond
+            ((null entry)
+             (setf (gethash key *side2-activity-table*) (cons c l)
+                   *side2-activity-dirty-p* t))
+            (t
+             (when (and (integerp c) (plusp c) (not (eql (car entry) c)))
+               (setf (car entry) c
+                     *side2-activity-dirty-p* t))
+             (when (and (integerp l) (plusp l) (or (null (cdr entry)) (> l (cdr entry))))
+               (setf (cdr entry) l
+                     *side2-activity-dirty-p* t)))))
+        (side2-flush-activity-timestamps))
+      changed)))
+
+(defun %touch-fallback-terminal-activity (daemon terminal)
+  "Low-overhead monotonic bump for fallback timestamps on older peers during live S2F2 output.
+Mutates existing table cons in-place when at least 1s has elapsed (0 B steady state)."
+  (when (and daemon terminal (not (%terminal-server-timestamps-p terminal)))
+    (let* ((now (side2-now-ms))
+           (cur (side2-terminal-last-activity-ms terminal)))
+      (when (or (null cur) (>= (- now cur) 1000))
+        (setf (side2-terminal-last-activity-ms terminal) now)
+        (when (null (side2-terminal-created-at-ms terminal))
+          (setf (side2-terminal-created-at-ms terminal) now))
+        (when *side2-activity-persist-p*
+          (let ((entry (gethash (cons (side2-daemon-id daemon) (side2-object-id terminal))
+                                *side2-activity-table*)))
+            (if entry
+                (progn
+                  (when (null (car entry)) (setf (car entry) now))
+                  (when (or (null (cdr entry)) (> now (cdr entry)))
+                    (setf (cdr entry) now
+                          *side2-activity-dirty-p* t)))
+                (setf (gethash (cons (side2-daemon-id daemon) (side2-object-id terminal))
+                               *side2-activity-table*)
+                      (cons (side2-terminal-created-at-ms terminal) now)
+                      *side2-activity-dirty-p* t))))))))
+
+(defun %sync-session-activity-timestamps (daemon terminal session &key snapshot event-activity-p)
+  "Synchronize TERMINAL's CREATED-AT-MS and LAST-ACTIVITY-MS from cl-side2 SESSION,
+falling back cleanly to the persisted local store when an older side2d omits timestamps."
+  (let ((server-created (cl-side2:session-created-at-ms session))
+        (server-last (cl-side2:session-last-activity-ms session)))
+    (let ((has-sc (and (integerp server-created) (plusp server-created)))
+          (has-sl (and (integerp server-last) (plusp server-last))))
+      (cond
+        ((or has-sc has-sl)
+         (let ((had-server (%terminal-server-timestamps-p terminal)))
+           (setf (%terminal-server-timestamps-p terminal) t)
+           (when has-sc
+             (setf (side2-terminal-created-at-ms terminal) server-created))
+           (when has-sl
+             (let ((cur (side2-terminal-last-activity-ms terminal)))
+               (when (or (not had-server) (null cur) (>= server-last cur))
+                 (setf (side2-terminal-last-activity-ms terminal) server-last))))
+           (when (and (null (side2-terminal-last-activity-ms terminal)) has-sc)
+             (setf (side2-terminal-last-activity-ms terminal) server-created))
+           (when (and (null (side2-terminal-created-at-ms terminal)) has-sl)
+             (setf (side2-terminal-created-at-ms terminal) server-last))))
+        (t
+         ;; Older side2d peer omitted timestamps: use persisted local fallback.
+         (%ensure-activity-timestamps-loaded)
+         (let* ((did (side2-daemon-id daemon))
+                (sid (side2-object-id terminal))
+                (key (cons did sid))
+                (entry (gethash key *side2-activity-table*)))
+           (when entry
+             (when (and (null (side2-terminal-created-at-ms terminal))
+                        (integerp (car entry)) (plusp (car entry)))
+               (setf (side2-terminal-created-at-ms terminal) (car entry)))
+             (when (and (null (side2-terminal-last-activity-ms terminal))
+                        (integerp (cdr entry)) (plusp (cdr entry)))
+               (setf (side2-terminal-last-activity-ms terminal) (cdr entry))))
+           (cond
+             ;; Live observed transition/creation -> bump monotonically to now.
+             ((and event-activity-p (not snapshot))
+              (side2-record-terminal-activity terminal :persist-p t))
+             ;; First ever observation with no persisted fallback -> seed to now.
+             ((and (null (side2-terminal-created-at-ms terminal))
+                   (null (side2-terminal-last-activity-ms terminal)))
+              (side2-record-terminal-activity terminal :persist-p t)))))))))
+
+(defun side2-object-last-activity-ms (object)
+  "Return the effective most-recent Unix epoch millisecond activity timestamp for OBJECT
+(terminal, agent, pane, tab, space, daemon, or endpoint), or NIL if none is known.
+Rolls up child terminals for tabs, spaces, and daemons with 0 B allocation."
+  (typecase object
+    (side2-terminal
+     (or (side2-terminal-last-activity-ms object)
+         (side2-terminal-created-at-ms object)))
+    (side2-agent
+     (let ((term (side2-agent-terminal object)))
+       (when term (side2-object-last-activity-ms term))))
+    (side2-pane
+     (let ((term (side2-pane-terminal object)))
+       (when term (side2-object-last-activity-ms term))))
+    (side2-tab
+     (let ((best nil))
+       (dolist (pane (side2-tab-panes object) best)
+         (let ((ts (side2-object-last-activity-ms pane)))
+           (when (and ts (or (null best) (> ts best)))
+             (setf best ts))))))
+    (side2-space
+     (let ((best nil))
+       (dolist (tab (side2-space-tabs object) best)
+         (let ((ts (side2-object-last-activity-ms tab)))
+           (when (and ts (or (null best) (> ts best)))
+             (setf best ts))))))
+    (side2-daemon
+     (let ((best nil))
+       (dolist (term (side2-daemon-terminals object))
+         (let ((ts (side2-object-last-activity-ms term)))
+           (when (and ts (or (null best) (> ts best)))
+             (setf best ts))))
+       (dolist (sp (side2-daemon-spaces object) best)
+         (let ((ts (side2-object-last-activity-ms sp)))
+           (when (and ts (or (null best) (> ts best)))
+             (setf best ts))))))
+    (side2-endpoint
+     (let ((d (endpoint-daemon object)))
+       (when d (side2-object-last-activity-ms d))))
+    (otherwise nil)))
+
+(defun side2-tab-last-activity-ms (tab)
+  "Return the effective most-recent activity timestamp (Unix epoch ms) across TAB's panes, or NIL."
+  (when (typep tab 'side2-tab)
+    (side2-object-last-activity-ms tab)))
+
+(defun side2-space-last-activity-ms (space)
+  "Return the effective most-recent activity timestamp (Unix epoch ms) across SPACE's tabs, or NIL."
+  (when (typep space 'side2-space)
+    (side2-object-last-activity-ms space)))
+
+(defun side2-daemon-last-activity-ms (daemon)
+  "Return the effective most-recent activity timestamp (Unix epoch ms) across DAEMON's terminals/spaces, or NIL."
+  (when (typep daemon 'side2-daemon)
+    (side2-object-last-activity-ms daemon)))
+
+(defun side2-object-age-ms (object &optional (now-ms (side2-now-ms)))
+  "Return the elapsed age in milliseconds since OBJECT's effective last activity, or NIL if unknown."
+  (let ((ts (side2-object-last-activity-ms object)))
+    (when (integerp ts)
+      (max 0 (- now-ms ts)))))
+
+(defun side2-object-stale-p (object &key (threshold-ms +side2-stale-threshold-ms+)
+                                      (now-ms (side2-now-ms)))
+  "True when OBJECT has a known activity timestamp whose age is at least THRESHOLD-MS
+(defaulting to +SIDE2-STALE-THRESHOLD-MS+ = 48h = 172,800,000 ms)."
+  (let ((age (side2-object-age-ms object now-ms)))
+    (and (integerp age) (>= age threshold-ms))))
 
 (defun side2-forget-remote-host (endpoint)
   "Disconnect a remote host and drop it from SIDE2-REMOTE-HOSTS."

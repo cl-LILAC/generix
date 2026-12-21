@@ -152,6 +152,7 @@
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control
+   #:open-side2-cleanup
    #:detach-side2-host
    #:detach-side2-space
    #:detach-side2-tab
@@ -1394,6 +1395,7 @@
   (:documentation "Side2 Mission Control window and the desktop toasts for waiting agents.")
   (:export #:side2-mission-control #:mission-control-app #:mission-control-sync
            #:side2-flush-attention #:ensure-side2-connection #:*side2-auto-connect*
+           #:open-side2-cleanup
            #:detach-side2-host #:detach-side2-space #:detach-side2-tab #:detach-side2-agent
            #:side2-toggle-sidebar-only #:side2-detach-scope #:side2-sidebar-only-p
            #:set-side2-sidebar-only #:make-side2-detach-scope
@@ -1518,6 +1520,7 @@
    #:open-editor
    #:open-workbench
    #:open-side2-mission-control
+   #:open-side2-cleanup
    #:detach-side2-host
    #:detach-side2-space
    #:detach-side2-tab
