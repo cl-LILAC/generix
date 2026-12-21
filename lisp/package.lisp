@@ -1120,6 +1120,7 @@
    #:meta-run #:meta-run-app #:meta-run-query #:meta-run-results #:meta-run-selected-index
    #:meta-run-category #:meta-run-categories #:meta-run-set-category #:meta-run-cycle-category #:meta-run-parse-query
    #:meta-run-refresh-candidates #:meta-run-execute-selected #:meta-run-window #:open-meta-run
+   #:open-meta-run-picker #:update-meta-run-picker
    #:meta-run-open-with-prefix #:open-command-palette #:open-run-launcher #:*meta-run-categories*
    #:*meta-run-result-limit* #:candidate-badge #:readline-edit #:list-home-files
    #:refresh-home-files
@@ -1343,6 +1344,7 @@
   (:local-nicknames (#:ed #:generix.editor) (#:ev #:generix.workbench-eval)
                     (#:tour #:generix.workbench-tour) (#:term #:generix.terminal))
   (:export
+   #:switch-workbench-buffer #:find-workbench-file
    #:open-workbench-docs #:open-workbench-inspector #:open-workbench-shell #:define-workbench-mode
    #:open-workbench-notes #:open-workbench-lisp-shell #:open-workbench-terminal
    #:open-workbench-logs #:open-workbench-settings #:open-shader-playground

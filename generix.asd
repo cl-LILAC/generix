@@ -133,6 +133,7 @@
      (:file "workbench-shaders"  :depends-on ())
      (:file "workbench-pins"     :depends-on ("workbench-notes" "workbench-terminal"))
      (:file "workbench-jump"     :depends-on ("workbench-logs" "workbench-pins"))
+     (:file "workbench-meta-run" :depends-on ("workbench-jump"))
      (:file "workbench-settings" :depends-on ("workbench-notes" "workbench-terminal" "workbench-logs"))
      (:file "workbench-marginalia" :depends-on ("workbench-settings" "workbench-jump"))
      (:file "workbench-mcp"      :depends-on ("workbench-pins" "workbench-settings"))))))

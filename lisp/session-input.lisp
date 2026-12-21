@@ -688,7 +688,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       t)))
 
 (defun %meta-run-allowed-global-chord-p (keysym mods)
-  "True when (KEYSYM, MODS) is bound in *GLOBAL-KEYMAP* to OPEN-META-RUN, QUIT-SESSION, or media keys."
+  "True when (KEYSYM, MODS) is bound to a Meta-Run mode, QUIT-SESSION, or media keys."
   (let ((clean-mods (logand mods #x4D)))
     (multiple-value-bind (cmd arg found-p) (lookup-key *global-keymap* clean-mods keysym)
       (declare (ignore arg))
@@ -696,6 +696,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
         (multiple-value-setq (cmd arg found-p)
           (lookup-key *global-keymap* clean-mods (+ keysym 32))))
       (and found-p (member cmd '(open-meta-run quit-session
+                                 generix.workbench:switch-workbench-buffer
+                                 generix.workbench:find-workbench-file
                                  media-play-pause media-pause media-stop
                                  media-next media-prev))))))
 

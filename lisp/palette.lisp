@@ -1468,6 +1468,7 @@ starting with ~/."
    (results          :initform nil :accessor meta-run-results :reader chooser-results)
    (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
    (category         :initform :all :reader meta-run-category)
+   (picker-empty-text :initform nil :accessor picker-empty-text)
    (explicit-category :initform nil :accessor %meta-run-explicit-category)
    (header           :initform nil :accessor %meta-run-header)
    (categories-gen   :initform -1  :accessor %meta-run-categories-gen)
@@ -1518,7 +1519,7 @@ presentation Target Lighting."))
 (defmethod chooser-prompt ((app meta-run-app)) "Run")
 
 (defmethod chooser-input-row ((app meta-run-app) field)
-  (let ((prompt (make-instance 'meta-run-prompt-label :text (chooser-prompt app)))
+  (let ((prompt (make-instance 'meta-run-prompt-label :id :meta-run-prompt :text (chooser-prompt app)))
         (ctx-badge (make-instance 'meta-run-context-badge :app app :visible-p nil))
         (slot-badge (make-instance 'meta-run-slot-badge :app app :visible-p nil)))
     (setf (%meta-run-context-badge app) ctx-badge
@@ -1532,6 +1533,8 @@ presentation Target Lighting."))
 (defmethod chooser-hint ((app meta-run-app))
   (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
     (cond
+      ((eq :picker (meta-run-category app))
+       "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel")
       ((parked-window-candidate-p sel)
        "Enter  Recall here   Esc  Leave parked")
       ((litho-theme-p (active-theme))
@@ -2034,11 +2037,19 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
     count))
 
 (defmethod chooser-empty-text ((app meta-run-app))
-  (if (member (meta-run-category app) '(:all :apps))
-      "Enter runs the typed command"
-      "No matching candidates"))
+  (or (picker-empty-text app)
+      (if (member (meta-run-category app) '(:all :apps))
+          "Enter runs the typed command"
+          "No matching candidates")))
 
 (defun %refilter-meta-run (app)
+  ;; Dedicated pickers treat prefixes as literal text and search both columns.
+  (when (eq :picker (meta-run-category app))
+    (setf (meta-run-results app)
+          (%rank-candidates (%meta-run-all-items app) (meta-run-query app)
+                            :limit *meta-run-result-limit*)
+          (meta-run-selected-index app) 0)
+    (return-from %refilter-meta-run))
   (multiple-value-bind (parsed-cat term) (meta-run-parse-query (meta-run-query app))
     (let* ((cats (meta-run-categories))
            (explicit (%meta-run-explicit-category app))
@@ -2488,6 +2499,12 @@ invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P) invokes
 SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes CTRL-ACTION-FN
 (copy TOTP). Returns the candidate, the command line, or NIL when there was
 nothing to run and the dialog stays open."
+  (when (eq :picker (meta-run-category app))
+    (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+      (when (and item (dismiss-meta-run win eng))
+        (funcall (palette-item-action-fn item))
+        (return-from meta-run-execute-selected item)))
+    (return-from meta-run-execute-selected nil))
   (multiple-value-bind (parsed-category term) (meta-run-parse-query (meta-run-query app))
     (let* ((category (if (eq parsed-category :all) (meta-run-category app) parsed-category))
            (runnable (member category '(:all :apps)))
@@ -2573,6 +2590,8 @@ nothing to run and the dialog stays open."
               ((or (and plain (member ks '(#xff0d #xff8d))) (and ctrl (member ks '(#x6a #x6d))))
                (execute-candidate app win eng shift)
                t)
+              ((and plain (member ks '(#xff09 #xfe20)) (eq :picker (meta-run-category app)))
+               (select (+ index (if (or shift (= ks #xfe20)) -1 1)) t))
               ;; Tab enters Target-Pick Mode when a pickable 1-arg typed command is highlighted
               ;; on a non-empty query with live matching targets; otherwise Tab / Shift+Tab walk chips.
               ((and plain (member ks '(#xff09 #xfe20)))
@@ -2616,7 +2635,17 @@ nothing to run and the dialog stays open."
     (string prefix)
     (t "")))
 
-(defun meta-run-open-with-prefix (&optional (prefix "") (session generix.session:*active-session*))
+(defun update-meta-run-picker (win items &optional empty-text)
+  "Replace the rows of the still-open picker WIN, preserving its current search."
+  (when (and win (eq win (meta-run-window)))
+    (let ((app (native-window-app win)))
+      (when (eq :picker (meta-run-category app))
+        (setf (%meta-run-all-items app) items
+              (picker-empty-text app) empty-text)
+        (%refilter-meta-run app)
+        (setf (native-window-dirty-p win) t)))))
+
+(defun %open-meta-run (session prefix &optional picker-title items empty-text)
   "Open Meta-Run with PREFIX as its query: \"\" for every category, or a prefix
 character such as \"!\" or #\\> with any search term after it. An open Meta-Run
 is given the new query instead. Returns the window, or NIL outside a workspace
@@ -2625,6 +2654,10 @@ session."
     (let ((eng (generix.session:session-engine session))
           (query (%prefix-query prefix))
           (win (meta-run-window)))
+      ;; Never let a delayed picker update reach another invocation.
+      (when (and win (or picker-title (eq :picker (meta-run-category (native-window-app win)))))
+        (dismiss-meta-run win eng)
+        (setf win nil))
       ;; Modal choosers never stack on each other.
       (dolist (other (list (generix.session:session-palette-win session)
                            (generix.session:session-launcher-win session)))
@@ -2668,13 +2701,31 @@ session."
              (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
              (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
                (engine-set-activity eng (surface-entry-activity entry)))
-             (meta-run-refresh-candidates (native-window-app win) eng
-                                          :editor-app (and (native-window-live-p editor)
-                                                           (native-window-app editor))
-                                          :query query
-                                          :context-object ctx-obj)))))
+             (let ((app (native-window-app win)))
+               (if picker-title
+                   (progn
+                     (setf (chooser-engine app) eng
+                           (slot-value app 'category) :picker
+                           (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
+                     (ui-rebuild-children (%meta-run-header app)
+                                          (list (make-instance 'ui-label :text picker-title :weight 1)))
+                     (update-meta-run-picker win items empty-text))
+                   (meta-run-refresh-candidates app eng
+                                                :editor-app (and (native-window-live-p editor)
+                                                                 (native-window-app editor))
+                                                :query query
+                                                :context-object ctx-obj)))))))
       (invoke-command 'focus-window (window-entry win))
       win)))
+
+(defun meta-run-open-with-prefix (&optional (prefix "") (session generix.session:*active-session*))
+  "Open or refilter Meta-Run with PREFIX and return its window in SESSION."
+  (%open-meta-run session prefix))
+
+(defun open-meta-run-picker (title items &optional empty-text)
+  "Open a dedicated Meta-Run search over PALETTE-ITEMs, without shell fallback.
+Return its window for subsequent calls to UPDATE-META-RUN-PICKER."
+  (%open-meta-run generix.session:*active-session* "" title items empty-text))
 
 (define-command open-meta-run ((prefix presentation-object))
     (:keybinding "Super-Space")

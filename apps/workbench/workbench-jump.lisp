@@ -62,16 +62,6 @@ When NIL, resolves lazily to the current working directory or Generix system roo
       (status app (format nil "Workspace root: ~A" (namestring root))))
     root))
 
-(defun %workspace-dir-basename (dir)
-  (let ((parts (pathname-directory dir)))
-    (when (and (consp parts) (stringp (car (last parts))))
-      (car (last parts)))))
-
-(defun %workspace-skip-dir-p (dir)
-  (let ((base (%workspace-dir-basename dir)))
-    (or (null base)
-        (member base *workspace-skip-dirs* :test #'string=))))
-
 (defun %workspace-skip-file-p (path)
   (let* ((name (or (file-namestring path) ""))
          (type (pathname-type path))
@@ -82,48 +72,79 @@ When NIL, resolves lazily to the current working directory or Generix system roo
         (and (stringp type)
              (member type *workspace-skip-exts* :test #'string-equal)))))
 
+(sb-alien:define-alien-routine ("fnmatch" %workspace-fnmatch) sb-alien:int
+  (pattern sb-alien:c-string) (name sb-alien:c-string) (flags sb-alien:int))
+
+(defun workspace-ignore-rules (dir inherited)
+  "Read a bounded subset of .gitignore. Later and deeper rules take precedence."
+  (let ((path (concatenate 'string dir ".gitignore")) (rules inherited))
+    (ignore-errors
+      (let ((stat (sb-posix:lstat path)))
+        (when (and (sb-posix:s-isreg (sb-posix:stat-mode stat))
+                   (<= (sb-posix:stat-size stat) 65536))
+          (with-open-file (in (sb-ext:parse-native-namestring path) :external-format :utf-8)
+            (loop repeat 256 for line = (read-line in nil) while line
+                  for raw = (string-right-trim '(#\Return #\Space) line)
+                  for keep = (uiop:string-prefix-p "!" raw)
+                  for spec = (if keep (subseq raw 1) raw)
+                  for glob = (string-right-trim "/" spec)
+                  unless (or (zerop (length glob)) (uiop:string-prefix-p "#" raw))
+                    do (push (list (string-left-trim "/" glob)
+                                   (and (position #\/ glob) (length dir))
+                                   (not (equal spec glob)) keep)
+                             rules))))))
+    rules))
+
+(defun workspace-ignored-p (rules name full directory-p)
+  (loop for (glob base dir-only keep) in rules
+        when (and (or (not dir-only) directory-p)
+                  ;; FNM_PATHNAME keeps '*' within a path component.
+                  (zerop (%workspace-fnmatch glob (if base (subseq full base) name) 1)))
+          return (not keep)))
+
+(defun scan-workspace-files (root limit)
+  "Build a private breadth-first index. Bound visits even on empty or ignored trees.
+Skip links and non-regular files. Never expand a whole directory into a Lisp list."
+  (let* ((prefix (sb-ext:native-namestring (truename root)))
+         (queue (list (list prefix nil)))
+         (tail queue) (visits 0) (count 0) (results nil))
+    (loop while (and queue (< count limit) (< visits 24000))
+          for (dir inherited) = (pop queue)
+          for rules = (workspace-ignore-rules dir inherited)
+          for handle = (ignore-errors (sb-posix:opendir dir))
+          do (unless queue (setf tail nil))
+             (when handle
+               (unwind-protect
+                    (loop while (and (< count limit) (< visits 24000))
+                          for entry = (sb-posix:readdir handle)
+                          until (sb-alien:null-alien entry)
+                          do (incf visits)
+                             (let ((name (sb-posix:dirent-name entry)))
+                               (unless (or (member name '("." "..") :test #'equal)
+                                           (member name *workspace-skip-dirs* :test #'equal))
+                                 (let* ((full (concatenate 'string dir name))
+                                        (stat (ignore-errors (sb-posix:lstat full)))
+                                        (mode (and stat (sb-posix:stat-mode stat)))
+                                        (subdir (and mode (sb-posix:s-isdir mode))))
+                                   (when (and mode (not (workspace-ignored-p rules name full subdir)))
+                                     (cond
+                                       (subdir
+                                        (let ((cell (list (list (concatenate 'string full "/") rules))))
+                                          (if tail (setf (cdr tail) cell) (setf queue cell))
+                                          (setf tail cell)))
+                                       ((and (sb-posix:s-isreg mode)
+                                             (not (%workspace-skip-file-p
+                                                   (sb-ext:parse-native-namestring full))))
+                                        (push (cons (subseq full (length prefix)) full) results)
+                                        (incf count))))))))
+                 (sb-posix:closedir handle))))
+    (values (sort results #'string< :key #'car) prefix)))
+
 (defun refresh-workspace-file-index ()
-  "Scan WORKBENCH-WORKSPACE-ROOT breadth-first (up to *WORKSPACE-FILE-INDEX-LIMIT* files)
-skipping VCS/build/binary artifacts, and cache the resulting (REL . FULL) alist."
-  (let* ((raw-root (workbench-workspace-root))
-         (root (or (ignore-errors (truename raw-root)) raw-root))
-         (root-ns (namestring root))
-         (root-len (length root-ns))
-         (seen (make-hash-table :test #'equal))
-         (head (list root))
-         (tail head)
-         (results nil)
-         (count 0))
-    (setf (gethash root-ns seen) t)
-    (loop while (and head (< count *workspace-file-index-limit*))
-          for dir = (pop head)
-          do (when (null head) (setf tail nil))
-             (dolist (file (ignore-errors (uiop:directory-files dir)))
-               (when (>= count *workspace-file-index-limit*) (return))
-               (unless (%workspace-skip-file-p file)
-                 (let* ((full (namestring file))
-                        (rel (if (and (> (length full) root-len)
-                                      (uiop:string-prefix-p root-ns full))
-                                 (subseq full root-len)
-                                 (or (file-namestring file) full))))
-                   (push (cons rel full) results)
-                   (incf count))))
-             (when (< count *workspace-file-index-limit*)
-               (dolist (sub (ignore-errors (uiop:subdirectories dir)))
-                 (unless (%workspace-skip-dir-p sub)
-                   (let* ((true-sub (or (ignore-errors (truename sub)) sub))
-                          (key (namestring true-sub)))
-                     (unless (gethash key seen)
-                       (setf (gethash key seen) t)
-                       (let ((cell (list sub)))
-                         (if tail
-                             (setf (cdr tail) cell
-                                   tail cell)
-                             (setf head cell
-                                   tail cell)))))))))
-    (setf *workspace-file-index* (nreverse results)
-          *workspace-file-index-root* root-ns)
-    *workspace-file-index*))
+  "Rebuild the bounded Workbench index, skipping VCS, ignored and binary artifacts."
+  (multiple-value-bind (files prefix)
+      (scan-workspace-files (workbench-workspace-root) *workspace-file-index-limit*)
+    (setf *workspace-file-index-root* prefix *workspace-file-index* files)))
 
 (defun %ensure-workspace-file-index ()
   "Lazily return the cached workspace file index; NEVER called during idle sync."
@@ -141,14 +162,16 @@ skipping VCS/build/binary artifacts, and cache the resulting (REL . FULL) alist.
       (let ((ns (namestring p)))
         (when (plusp (length ns)) ns)))))
 
+(defun remember-recent-path (norm)
+  (when norm
+    (let ((updated (cons norm (remove norm *workbench-recent-files* :test #'string=))))
+      (when (> (length updated) *workbench-recent-files-limit*)
+        (setf updated (subseq updated 0 *workbench-recent-files-limit*)))
+      (setf *workbench-recent-files* updated))
+    norm))
+
 (defun %record-recent-path (path)
-  (let ((norm (%normalize-recent-path path)))
-    (when norm
-      (let ((updated (cons norm (remove norm *workbench-recent-files* :test #'string=))))
-        (when (> (length updated) *workbench-recent-files-limit*)
-          (setf updated (subseq updated 0 *workbench-recent-files-limit*)))
-        (setf *workbench-recent-files* updated))
-      norm)))
+  (remember-recent-path (%normalize-recent-path path)))
 
 (defmethod record-recent-file ((app workbench-app) path)
   (declare (ignore app))

@@ -392,6 +392,11 @@ test-workbench-settings: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-settings.lisp
 	$(TEST_PREP) && GENERIX_SETTINGS_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-settings.lisp
 
+.PHONY: test-workbench-meta-run
+test-all: test-workbench-meta-run
+test-workbench-meta-run: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-workbench-meta-run.lisp
+
 test-workbench-palette: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-palette.lisp
 
