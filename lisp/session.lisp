@@ -419,6 +419,51 @@ leaving unrelated windows across all Activities untouched."
                 (%mark-focus-transition-dirty *active-session* old-foc +hal-handle-null+))))
         dest))))
 
+(defun transfer-to-display (engine sid oid)
+  ;; Handles, not recycled registry slots or current focus, identify both
+  ;; endpoints across dismissal of Meta-Run and possible output hotplug.
+  (when (and *active-session* (eq engine (session-engine *active-session*)))
+    (let ((entry (generix.tier1::%find-surface-entry engine sid))
+          (dest (engine-find-output engine oid)))
+      (when (and entry dest (eq (surface-entry-activity entry) (engine-active-activity engine)))
+        (unless (= oid (surface-entry-output-id entry))
+          (engine-move-to-output engine entry dest)
+          (%mark-all-native-dirty *active-session*))
+        (invoke-command 'focus-window entry)))))
+
+(defun display-command-items (engine &key editor-app)
+  (declare (ignore editor-app))
+  (let* ((focus (and engine (focused-entry engine)))
+         (sid (and focus (getf (surface-entry-ext focus) :meta-run-return-focus
+                              (surface-entry-id focus)))))
+    (when (and sid (generix.tier1::%find-surface-entry engine sid))
+      (loop for output in (engine-list-outputs engine) for n from 1
+            collect (let ((oid (output-entry-id output)))
+                      (make-instance 'palette-item :kind :cmd
+                        :label (format nil "Send window to display ~D" n)
+                        :detail (format nil "~Dx~D at ~D, ~D" (output-entry-width output)
+                                        (output-entry-height output) (output-entry-x output)
+                                        (output-entry-y output))
+                        :object (find-command 'send-window-to-display)
+                        :action-fn (lambda () (transfer-to-display engine sid oid))))))))
+
+(define-meta-run-provider :display-commands
+  :category :cmds :priority 49 :collector 'display-command-items
+  :documentation "Send the focused window to a connected display by number.")
+
+(define-command send-window-to-display ((number presentation-object))
+    (:keybinding "Super-Ctrl-1..9")
+  "Send the focused window to a one-based display number, or choose a display in Meta-Run."
+  (when *active-session*
+    (let* ((eng (session-engine *active-session*)) (entry (focused-entry eng)))
+      (when entry
+        (cond ((null number)
+               (open-meta-run-picker "Send window to display" (display-command-items eng)))
+              ((typep number '(integer 1 *))
+               (let ((dest (nth (1- number) (engine-list-outputs eng))))
+                 (when dest
+                   (transfer-to-display eng (surface-entry-id entry) (output-entry-id dest))))))))))
+
 (define-command move-window-to-next-output ((win desktop-window)) ()
   "Transfer WIN (or the focused window) to the next connected output."
   (when *active-session*
@@ -1740,6 +1785,15 @@ presentation pills into scrollback."
     (#x00 #x1008FF15 media-stop nil)
     (#x00 #x1008FF17 media-next nil)
     (#x00 #x1008FF16 media-prev nil)
+    (#x44 #x31   send-window-to-display 1)
+    (#x44 #x32   send-window-to-display 2)
+    (#x44 #x33   send-window-to-display 3)
+    (#x44 #x34   send-window-to-display 4)
+    (#x44 #x35   send-window-to-display 5)
+    (#x44 #x36   send-window-to-display 6)
+    (#x44 #x37   send-window-to-display 7)
+    (#x44 #x38   send-window-to-display 8)
+    (#x44 #x39   send-window-to-display 9)
     (#x40 #x31   switch-activity 1)
     (#x40 #x32   switch-activity 2)
     (#x40 #x33   switch-activity 3)

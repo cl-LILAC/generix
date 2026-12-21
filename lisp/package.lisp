@@ -1403,7 +1403,7 @@
         #:generix.front-panel #:generix.notifications)
   (:export
    #:*inspection-mode-p* #:toggle-inspection-mode #:open-window-menu #:focus-next-output
-   #:move-window-to-next-output #:activity-descriptor #:activity-name #:activity-layout
+   #:move-window-to-next-output #:send-window-to-display #:activity-descriptor #:activity-name #:activity-layout
    #:list-activities #:create-activity #:rename-activity #:delete-activity #:define-window-rule
    #:list-window-rules #:remove-window-rule #:match-window-rules #:save-workspace-session
    #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up

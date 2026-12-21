@@ -553,6 +553,11 @@ test-nyxt-bridge: mock wlroots font
 test-displays: mock wlroots font
 	$(TEST_SBCL) --load tests/test-displays.lisp
 
+.PHONY: test-send-display
+test-all: test-send-display
+test-send-display: mock font pty term
+	$(TEST_SBCL) --load tests/test-send-display.lisp
+
 test-multimon: mock wlroots font
 	$(TEST_SBCL) --load tests/test-multimon.lisp
 

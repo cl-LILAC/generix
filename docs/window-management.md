@@ -24,6 +24,14 @@ automatic parking. Generix matches whole IDs without regard to case. A matching 
 has no effect. The rule applies to new external application windows and to Generix Close. Dialogs
 marked transient are exempt. Manually parking any other app leaves its ordinary Close behavior intact.
 
+## Send a window to a display
+
+Press **Super+Ctrl+2** to send the focused window to display 2. Digits 1 through 9 follow the
+connected output list. For all destinations type `>send window to display` in Meta-Run. Check
+the size and position beside each number. The same window stays focused in its Activity.
+Choose the original number to move back. To bind a different chord, give
+`generix.session:send-window-to-display` the one-based number as its command argument.
+
 ## Use different layouts on two monitors
 
 1. Open **Display Arranger** from Meta-Run and select the main monitor. Use **Set Primary** if needed.
