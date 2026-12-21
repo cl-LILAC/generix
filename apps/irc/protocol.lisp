@@ -4,6 +4,7 @@
   (:local-nicknames (#:async #:generix.async) (#:net #:sb-bsd-sockets)
                     (#:win #:generix.windows) (#:session #:generix.session))
   (:export #:irc #:irc-app #:open-irc #:poll-irc
+           #:irc-package-version #:irc-package-self-check
            #:parse-irc-line #:format-irc-line #:irc-message
            #:message-tags #:message-prefix #:message-nick #:message-user #:message-host
            #:message-command #:message-params #:message-trailing
@@ -85,6 +86,11 @@
                           :host (and host (subseq prefix (1+ host)))
                           :params (nreverse params) :trailing trailing)))))
 
+(defconstant +line-limit+ 510) ; 512 octets including CRLF
+
+(defun utf8-length (text)
+  (length (sb-ext:string-to-octets text :external-format :utf-8)))
+
 (defun format-irc-line (command &key params trailing prefix tags)
   "Encode an IRC line without CRLF. Reject injection and oversized UTF-8 payloads."
   (unless (and (command-p command) (every #'token-p params)
@@ -94,7 +100,7 @@
     (error "Invalid IRC parameters."))
   (let ((body (format nil "~@[:~A ~]~A~{ ~A~}~@[ :~A~]"
                       prefix (string-upcase command) params trailing)))
-    (when (> (length (sb-ext:string-to-octets body :external-format :utf-8)) 510)
+    (when (> (utf8-length body) +line-limit+)
       (error "IRC line exceeds 510 bytes."))
     (if (null tags) body
         (with-output-to-string (out)
@@ -139,7 +145,7 @@
    (sasl :initarg :sasl-p :reader profile-sasl-p)
    (nick :initarg :nick :reader profile-nick)
    (user :initarg :username :reader profile-username)
-   (channels :initarg :channels :reader profile-channels))
+   (channels :initarg :channels :reader profile-channels :writer set-profile-channels))
   (:documentation "Non-secret connection settings for one network."))
 
 (setf (documentation 'profile-host 'function) "Server DNS name or IPv4 address."
@@ -165,7 +171,8 @@
                (every (lambda (c) (and (valid-target-p c) (channel-p c))) channels))
     (error "Check server, port, nickname, username and #channels."))
   (make-instance 'irc-profile :host host :port port :tls-p tls-p :sasl-p sasl-p :nick nick
-                              :username username :channels channels))
+                              :username username
+                              :channels (remove-duplicates channels :test #'same-name-p :from-end t)))
 
 (defgeneric backend-open (backend profile password)
   (:documentation "Start registration without blocking. Take ownership of the mutable PASSWORD."))
@@ -174,7 +181,8 @@
 (defgeneric backend-close (backend)
   (:documentation "Request shutdown after pending writes. Do not join a worker on the desktop."))
 (defclass irc-backend ()
-  ((inbox :initform (async:make-async-channel) :reader inbox))
+  ((userhost :initform nil :accessor relay-userhost)
+   (inbox :initform (async:make-async-channel) :reader inbox))
   (:documentation "Per-connection transport with a FIFO of lines and disconnect events."))
 
 (defun backend-post (backend event)
