@@ -1076,39 +1076,43 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
   (declare (ignore ignored-show-splits-p))
   (when (and detach-scope (fboundp 'scoped-tree-rows))
     (return-from tree-rows (funcall 'scoped-tree-rows detach-scope compact-p)))
-  (append
-   (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
-   (loop for endpoint in (side2-endpoints)
-         for daemon = (endpoint-daemon endpoint)
-         for text = (if compact-p
-                        (multiple-value-bind (word _led) (host-state endpoint)
-                          (declare (ignore _led))
-                          (display-text (format nil "~A  ~A" (endpoint-label endpoint) word) 48))
-                        (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))
-         collect
-         (if daemon
-             (list* daemon (%question-label daemon text)
-                    (loop for space in (side2-daemon-spaces daemon)
-                          collect
-                          (list* space
-                                 (%question-label
-                                  space
-                                  (display-text
-                                   (format nil (if compact-p "~A~:[~;  ★~]" "~A~:[~;  (active)~]")
-                                           (side2-space-name space)
-                                           (= (side2-object-id space)
-                                              (side2-daemon-active-space-id daemon)))
-                                   48))
-                                 (loop for tab in (side2-space-tabs space)
-                                       collect
-                                       (list* tab
-                                              (%question-label
-                                               tab (display-text
-                                                    (format nil "~A~:[~;  [pinned]~]"
-                                                            (side2-tab-title tab) (side2-tab-pinned-p tab))
-                                                    48))
-                                              (layout-rows tab compact-p))))))
-             (list endpoint text)))))
+  (let ((seen-daemons nil))
+    (append
+     (when (fboundp 'side2-unread-tree-rows) (funcall 'side2-unread-tree-rows))
+     (loop for endpoint in (side2-endpoints)
+           for daemon = (endpoint-daemon endpoint)
+           unless (and daemon (member daemon seen-daemons :test #'eq))
+             collect
+             (let ((text (if compact-p
+                             (multiple-value-bind (word _led) (host-state endpoint)
+                               (declare (ignore _led))
+                               (display-text (format nil "~A  ~A" (endpoint-label endpoint) word) 48))
+                             (display-text (format nil "~A  ~A" (endpoint-label endpoint) (link-text endpoint)) 60))))
+               (if daemon
+                   (progn
+                     (push daemon seen-daemons)
+                     (list* daemon (%question-label daemon text)
+                            (loop for space in (side2-daemon-spaces daemon)
+                                  collect
+                                  (list* space
+                                         (%question-label
+                                          space
+                                          (display-text
+                                           (format nil (if compact-p "~A~:[~;  ★~]" "~A~:[~;  (active)~]")
+                                                   (side2-space-name space)
+                                                   (= (side2-object-id space)
+                                                      (side2-daemon-active-space-id daemon)))
+                                           48))
+                                         (loop for tab in (side2-space-tabs space)
+                                               collect
+                                               (list* tab
+                                                      (%question-label
+                                                       tab (display-text
+                                                            (format nil "~A~:[~;  [pinned]~]"
+                                                                    (side2-tab-title tab) (side2-tab-pinned-p tab))
+                                                            48))
+                                                      (layout-rows tab compact-p)))))))
+                   (list endpoint text)))))))
 
 ;;; Scope helpers: filter main-pane views by the Space, Tab, or Daemon picked on the left.
 
@@ -5065,12 +5069,14 @@ collapses are theirs to keep."
 
 (defun refresh-chips (app)
   "One retained chip per live object of interest: daemons, busy agents, prompts."
-  (let* ((objects (append (loop for endpoint in (side2-endpoints)
-                                collect (or (endpoint-daemon endpoint) endpoint))
-                          (remove-if-not (lambda (agent)
-                                           (member (side2-agent-state agent) '(:blocked :working)))
-                                         (stable-sort (side2-all-agents) #'< :key #'agent-rank))
-                          (side2-open-prompts)))
+  (let* ((objects (remove-duplicates
+                   (append (loop for endpoint in (side2-endpoints)
+                                 collect (or (endpoint-daemon endpoint) endpoint))
+                           (remove-if-not (lambda (agent)
+                                            (member (side2-agent-state agent) '(:blocked :working)))
+                                          (stable-sort (side2-all-agents) #'< :key #'agent-rank))
+                           (side2-open-prompts))
+                   :test #'eq :from-end t))
          (shown (subseq objects 0 (min 6 (length objects))))
          (table (chip-table app)))
     (maphash (lambda (object chip) (declare (ignore chip))

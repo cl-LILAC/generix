@@ -987,7 +987,29 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (reply (request "workspace.get") nil)
                (check "Lost readback reports the accepted close and pending refresh"
                  (and (eq :committed (caar answers)) (search "Refresh pending" (second (first answers)))
-                      (= 4 (length answers)) (quiet)))))
+                      (= 4 (length answers)) (quiet)))
+               ;; Regression: two endpoints resolving to the same daemon_id (e.g. a
+               ;; self-loop fleet peer) must never pass duplicate widgets to
+               ;; ui-rebuild-children in refresh-chips or duplicate daemon rows in tree-rows.
+               (let* ((tr2 (cl-side2:make-mock-transport :auto-open-p t))
+                      (ep2 (side2-connect :name "delete-dup" :transport tr2)))
+                 (unwind-protect
+                      (progn
+                        (cl-side2:mock-transport-inject-text
+                         tr2 (cl-side2:json-stringify
+                              (cl-side2:jhash "type" "welcome" "protocol" "side2.v2"
+                                              "peer_id" "delete-dup" "epoch" "1"
+                                              "daemon_id" "915" "workspace" (workspace nil)
+                                              "terminals" #())))
+                        (side2-poll)
+                        (mc::refresh-chips app)
+                        (let ((chips (ui-children (mc::widget app :chips)))
+                              (rows (mc::tree-rows)))
+                          (check "Duplicate daemon endpoints deduplicate chips and tree rows cleanly"
+                            (and (eq daemon (endpoint-daemon ep2))
+                                 (= 1 (count daemon chips :key #'ui-object :test #'eq))
+                                 (= 1 (count daemon rows :key #'first :test #'eq))))))
+                   (side2-disconnect ep2)))))
         (when app (mc::close-terminal app) (mc::close-reviewer app))
         (side2-disconnect ep)))))
 
