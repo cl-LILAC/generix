@@ -328,13 +328,19 @@ open(sys.argv[2], 'wb').write(png)"
     (check "Listener tab accessor updates the retained tab and restores filter focus"
            (and (zerop (ui-selected-index tabs)) (eq (named-widget :filter) (ui-focused-node *root*))))))
 
-(defun persistence-tests (app)
+(defun saved-key-edits (path)
+  (let ((*package* (find-package :generix.session)))
+    (remove-if-not (lambda (form) (and (consp form) (member (car form) '(bind-key unbind-key))))
+                   (uiop:read-file-forms path))))
+
+(defun persistence-tests (app initial-edits)
   (let* ((path (settings-default-config-path)) (gap (setting-value :window-gap))
-         (forms (let ((*package* (find-package :generix.session))) (uiop:read-file-forms path)))
-         (binds (remove-if-not (lambda (form) (and (consp form) (eq 'bind-key (car form)))) forms)))
-    (check "UI autosave writes the global keymap delta to the default config"
-           (and (= 1 (length binds)) (equal (subseq (first binds) 1 4) '(:global-wm 64 121))
-                (find 'unbind-key forms :key (lambda (f) (when (consp f) (first f))))))
+         (edits (saved-key-edits path)))
+    (check "UI autosave adds exactly the rebind and unbind to the existing global keymap delta"
+           (and (= (+ 2 (length initial-edits)) (length edits))
+                (subsetp initial-edits edits :test #'equal)
+                (member '(bind-key :global-wm #x40 #x79 'toggle-floating nil) edits :test #'equal)
+                (member '(unbind-key :global-wm #x41 #x20) edits :test #'equal)))
     (let ((*auto-save-config-p* nil))
       (setf (setting-value :window-gap) 0 (setting-value :xkb-options) "")
       (unbind-key :global-wm #x40 #x79)
@@ -467,9 +473,12 @@ open(sys.argv[2], 'wb').write(png)"
                             (surface-entry-id (window-entry *win*)))))
              (invoke-command 'promote-master (window-entry *win*))
              (pump)
-             (keybinding-tests app)
-             (setting-tests app)
-             (persistence-tests app)
+             ;; Bundled apps can register shortcuts before Settings opens.
+             (let ((initial-edits (saved-key-edits (export-user-config
+                                  (make-pathname :name "before" :defaults (settings-default-config-path))))))
+               (keybinding-tests app)
+               (setting-tests app)
+               (persistence-tests app initial-edits))
              (incomplete-load-tests app)
              (setf (settings-app-tab app) :settings)
              (pump)

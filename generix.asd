@@ -118,6 +118,7 @@
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))
      (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))
+     (:file "key-actions"        :pathname "lisp/key-actions"       :depends-on ("session-input" "user-facade"))
      (:file "workspace-blueprints" :pathname "lisp/workspace-blueprints" :depends-on ("user-facade"))))))
 
 (asdf:defsystem "generix/workbench"

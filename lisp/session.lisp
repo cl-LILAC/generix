@@ -119,7 +119,10 @@
    (pending-drag-surf  :initform nil :accessor %session-pending-drag-surf)
    (pending-drag-px    :initform 0.0f0 :accessor %session-pending-drag-px)
    (pending-drag-py    :initform 0.0f0 :accessor %session-pending-drag-py)
-   ;; Native Lisp window key repeat (zero GC when idle)
+   ;; Physical triggers still down. A rebind or modifier release must not
+   ;; change which logical key gets released.
+   (mapped-keys :initform (make-hash-table :test #'eql) :reader session-mapped-keys)
+   ;; Native keys and foreign navigation taps share one repeat clock.
    (repeat-active-p    :initform nil :accessor %session-repeat-active-p)
    (capture-window :initform nil :accessor capture-window)
    (capture-target :initform nil :accessor capture-target)
@@ -1754,6 +1757,11 @@ presentation pills into scrollback."
     (#x41 #xFE20 bsp-rotate-window nil)
     (#x00 #x1008ff02 brightness-up nil)
     (#x00 #x1008ff03 brightness-down nil)
+    ;; Compact keyboards. Keep the unmodified Super+arrows for snapping.
+    (#x48 #xFF51 send-mapped-key "Home")
+    (#x48 #xFF52 send-mapped-key "PageUp")
+    (#x48 #xFF53 send-mapped-key "End")
+    (#x48 #xFF54 send-mapped-key "PageDown")
     (#x48 #x68 move-window-left nil)
     (#x48 #x6a move-window-down nil)
     (#x48 #x6b move-window-up nil)
@@ -1826,17 +1834,21 @@ presentation pills into scrollback."
     (#x41 #x58   toggle-xray-mode nil)))
 
 (defun %install-global-keymap ()
-  ;; DEFINE-KEYMAP replaces both tables' entries for every default chord.
-  ;; Upgrade the old Super+e default but keep live rebinds and explicit unbinds.
+  ;; Preserve live overrides (including explicit unbinds) on reload.
+  ;; A newly introduced default may already be somebody's custom binding.
   (let* ((old (find-keymap :global-wm))
-         (chord '(#x40 . #x65))
-         (default (and old (gethash chord (keymap-default-bindings old))))
-         (binding (and old (gethash chord (keymap-bindings old))))
+         (overrides
+           (when old
+             (loop for chord in '((#x40 . #x65) (#x48 . #xff51) (#x48 . #xff52)
+                                  (#x48 . #xff53) (#x48 . #xff54))
+                   for binding = (gethash chord (keymap-bindings old))
+                   unless (equal binding (gethash chord (keymap-default-bindings old)))
+                     collect (cons chord binding))))
          (km (%define-global-keymap)))
-    (unless (equal binding default)
-      (if binding
-          (bind-key km #x40 #x65 (car binding) (cdr binding))
-          (unbind-key km #x40 #x65)))
+    (loop for ((mods . key) . binding) in overrides
+          do (if binding
+                 (bind-key km mods key (car binding) (cdr binding))
+                 (unbind-key km mods key)))
     km))
 
 (defparameter *global-keymap* (%install-global-keymap))

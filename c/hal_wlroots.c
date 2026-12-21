@@ -174,6 +174,7 @@ static int on_ctrl_readable(int fd, uint32_t mask, void *data) {
 
         switch (msg.kind) {
         case CTRL_SURFACE_CONFIGURE:
+        case CTRL_TAP_NAVIGATION_KEY:
         case CTRL_SURFACE_FOCUS:
         case CTRL_SURFACE_CLOSE:
             hal_priv_surface_command(ctx, msg);

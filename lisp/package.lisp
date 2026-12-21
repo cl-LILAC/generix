@@ -256,7 +256,7 @@
    #:backend-begin-frame
    #:backend-commit-frame
    #:backend-configure-surface
-   #:backend-focus-surface
+   #:backend-focus-surface #:backend-tap-navigation-key
    #:backend-close-surface
    #:backend-create-texture
    #:backend-upload-texture
@@ -1562,6 +1562,7 @@
    #:present-to-agent
    ;; Customization & Blueprints
    #:bind-key
+   #:remap-key #:define-keyboard-macro
    #:set-setting
    #:get-setting
    #:define-activity-blueprint

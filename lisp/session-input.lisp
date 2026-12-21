@@ -21,17 +21,21 @@
         when (and (surface-entry-active-p e) (eq (engine-active-activity eng) (surface-entry-activity e))
                   (= (engine-focused-surface-id eng) (surface-entry-id e))) return e))
 
+(defun %modal-input-p (session)
+  (or (engine-locked-p (session-engine session))
+      (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
+      (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session))
+      (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay session))
+      (generix.palette:meta-run-target-pick-active-p)
+      (quit-confirmation-p session) (menu-target session) (switcher-ids session)
+      (generix.overview:overview-active-p (session-overview session))
+      (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
+      (generix.palette:meta-run-window)))
+
 (defun sync-input-grab (session)
   (let* ((eng (session-engine session)) (entry (focused-entry eng))
-         (win (and entry (surface-entry-peer entry))) (locked (engine-locked-p eng))
-         (modal (or locked (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
-                    (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session))
-                    (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay session))
-                    (generix.palette:meta-run-target-pick-active-p)
-                    (quit-confirmation-p session) (menu-target session) (switcher-ids session)
-                    (generix.overview:overview-active-p (session-overview session))
-                    (generix.screenshot-overlay:screenshot-overlay-active-p (session-screenshot-overlay session))
-                    (generix.palette:meta-run-window)))
+         (win (and entry (surface-entry-peer entry)))
+         (modal (%modal-input-p session))
          (inspect (and (session-hud session) (hud-probe-mode-p (session-hud session))))
          (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
                        (and (typep win 'native-lisp-window)
@@ -60,9 +64,12 @@
                      (generix.ui::eligible-p (capture-target session) root))
           (cancel-ui-capture session))))
     (when (%session-repeat-active-p session)
-      (let ((win (repeat-window session)))
-        (unless (and (native-window-live-p win) (eq (window-entry win) (focused-entry eng))
-                     (eq (repeat-target session) (app-repeat-target (native-window-app win))))
+      (let ((win (repeat-window session))
+            (mapped (gethash (%session-repeat-kc session) (session-mapped-keys session))))
+        (unless (if mapped
+                    (%mapped-repeat-current-p session mapped)
+                    (and (native-window-live-p win) (eq (window-entry win) (focused-entry eng))
+                         (eq (repeat-target session) (app-repeat-target (native-window-app win)))))
           (%disarm-key-repeat session))))))
 
 (defmethod generix.ui::host-repair-input ((session desktop-session) root)
@@ -239,7 +246,12 @@ and post a crisp status/HUD cue when active. Clean no-op returning NIL when unbo
             (%mark-bar-dirty s)))
         (values result t)))))
 
-(defun %handle-global-chord (session keysym mods)
+;; Only ordinary workspace presses supply a physical trigger. Meta-Run,
+;; the lock screen, command palettes and programmatic invocation do not.
+(defvar *trigger-keycode* nil)
+(defvar *trigger-mods* 0)
+
+(defun %handle-global-chord (session keysym mods &optional keycode)
   "Dispatch a key chord through *GLOBAL-KEYMAP*. Returns T if consumed."
   (let* ((*active-session* session)
          (clean-mods (logand mods #x4D)))
@@ -249,7 +261,8 @@ and post a crisp status/HUD cue when active. Clean no-op returning NIL when unbo
         (multiple-value-setq (cmd arg found-p)
           (lookup-key *global-keymap* clean-mods (+ keysym 32))))
       (when found-p
-        (invoke-command cmd arg)
+        (let ((*trigger-keycode* keycode) (*trigger-mods* clean-mods))
+          (invoke-command cmd arg))
         (let ((fp (session-front-panel session)))
           (when fp
             (front-panel-set-mouse-doc
@@ -299,6 +312,14 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 (defun %disarm-key-repeat (session)
   (setf (%session-repeat-active-p session) nil (repeat-window session) nil (repeat-target session) nil))
 
+(defun %arm-key-repeat (session win target kc ks mods)
+  (setf (%session-repeat-active-p session) t (repeat-window session) win (repeat-target session) target
+        (%session-repeat-kc session) kc (%session-repeat-ks session) ks (%session-repeat-mods session) mods
+        (%session-repeat-next-ts session)
+        (+ (get-internal-real-time)
+           (truncate (* (setting-value :keyboard-repeat-delay) internal-time-units-per-second)
+                     1000))))
+
 (defun %dispatch-native-key-press (session win kc ks mods)
   ;; A handler can replace its subtree, enter another mode or move focus.
   ;; Only the original target and an originally repeatable key may arm repeat.
@@ -307,12 +328,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
     (when (window-handle-key win (session-engine session) kc ks mods +hal-key-pressed+)
       (when (and repeatable (native-window-live-p win) (eq target (app-repeat-target app))
                  (eq (window-entry win) (focused-entry (session-engine session))))
-        (setf (%session-repeat-active-p session) t (repeat-window session) win (repeat-target session) target
-              (%session-repeat-kc session) kc (%session-repeat-ks session) ks (%session-repeat-mods session) mods
-              (%session-repeat-next-ts session)
-              (+ (get-internal-real-time)
-                 (truncate (* (setting-value :keyboard-repeat-delay) internal-time-units-per-second)
-                           1000))))
+        (%arm-key-repeat session win target kc ks mods))
       t)))
 
 (defun %tick-key-repeat (session)
@@ -326,9 +342,13 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
               (+ now (max 1 (truncate internal-time-units-per-second
                                      (setting-value :keyboard-repeat-rate)))))
         (let ((*active-session* session) (generix.ui::*input-host* session))
-          (window-handle-key (repeat-window session) (session-engine session)
-                             (%session-repeat-kc session) (%session-repeat-ks session)
-                             (%session-repeat-mods session) +hal-key-pressed+))))))
+          (if (repeat-window session)
+              (window-handle-key (repeat-window session) (session-engine session)
+                                 (%session-repeat-kc session) (%session-repeat-ks session)
+                                 (%session-repeat-mods session) +hal-key-pressed+)
+              (unless (backend-tap-navigation-key (session-backend session) (repeat-target session)
+                                                  (%session-repeat-ks session))
+                (%disarm-key-repeat session))))))))
 
 (defun double-title-click-p (session entry x y)
   (let* ((old (title-click session)) (now (get-internal-real-time))
@@ -1312,16 +1332,20 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                 (when (window-handle-key foc-nw eng a b c d)
                   (%mark-single-window-dirty session foc-nw :preserve-damage-p t)
                   (%mark-bar-dirty session))
-                (or (progn
-                      (let ((handled (%handle-global-chord session b c)))
-                        (when handled (%disarm-key-repeat session))
-                        handled))
+                (or (%handle-global-chord session b c a)
                     (when (and foc-nw (%dispatch-native-key-press session foc-nw a b c))
                       (unless (typep (native-window-app foc-nw) 'generix.ui:ui-window-app)
                         (%mark-single-window-dirty session foc-nw :preserve-damage-p t))
                       t))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
+  ;; Pair by physical key before routing a release to a new modal or window.
+  (when (and (eq kind :key) (gethash a (session-mapped-keys session)))
+    (cond ((= d +hal-key-released+)
+           (%release-mapped-key session a)
+           (return-from %handle-session-input t))
+          ;; Recover after a lost release (e.g. keyboard unplugged).
+          ((= d +hal-key-pressed+) (remhash a (session-mapped-keys session)))))
   (when (and (quit-confirmation-p session)
              (member kind '(:key :pointer-button :pointer-motion :pointer-axis :gesture-swipe)))
     (let ((*active-session* session))

@@ -322,6 +322,8 @@ void                hal_commit_frame(hal_ctx_t *ctx, hal_frame_buffer_t *buf);
 /* Surface, Cursor, Texture & Emergency Control */
 void         hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
                                    uint32_t width, uint32_t height, uint32_t state_flags);
+/* Optional. Queue one unmodified PageUp/PageDown/Home/End tap, rechecking focus on delivery. */
+int          hal_tap_navigation_key(hal_ctx_t *ctx, hal_handle_t surface_id, uint32_t keysym);
 void         hal_surface_focus(hal_ctx_t *ctx, hal_handle_t seat_id, hal_handle_t surface_id);
 void         hal_surface_close(hal_ctx_t *ctx, hal_handle_t surface_id);
 void         hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape);

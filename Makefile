@@ -318,6 +318,16 @@ test-shell-palette: wlroots font pty
 test-settings: wlroots font
 	$(TEST_SBCL) --load tests/test-settings.lisp
 
+.PHONY: test-navigation-taps test-key-actions
+test-all: test-key-actions
+
+test-navigation-taps: $(WLROOTS_OBJ)
+	$(CC) $(CFLAGS) $(WLR_CFLAGS) -Ic -Wl,--wrap=wlr_seat_keyboard_notify_key,--wrap=wlr_seat_keyboard_notify_modifiers -o $(BUILD_DIR)/test-navigation-taps tests/test-navigation-taps.c $(WLROOTS_OBJ) $(WLR_LIBS) $(EGL_LIBS) -lm
+	$(BUILD_DIR)/test-navigation-taps
+
+test-key-actions: test-navigation-taps mock font term
+	$(TEST_SBCL) --load tests/test-key-actions.lisp
+
 .PHONY: test-clipboard-selection
 test-clipboard-selection: $(WLROOTS_OBJ)
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) -Ic -o $(BUILD_DIR)/test-clipboard-selection tests/test-clipboard-selection.c $(WLROOTS_OBJ) $(WLR_LIBS) $(EGL_LIBS) -lm

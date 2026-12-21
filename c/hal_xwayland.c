@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <xkbcommon/xkbcommon-keysyms.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
@@ -935,6 +936,46 @@ void hal_priv_init_xwayland(hal_ctx_t *ctx) {
     }
 }
 
+int hal_tap_navigation_key(hal_ctx_t *ctx, hal_handle_t surface_id, uint32_t keysym) {
+    uint32_t code;
+    switch (keysym) {
+    case XKB_KEY_Home: code = KEY_HOME; break;
+    case XKB_KEY_End: code = KEY_END; break;
+    case XKB_KEY_Page_Up: code = KEY_PAGEUP; break;
+    case XKB_KEY_Page_Down: code = KEY_PAGEDOWN; break;
+    default: return 0;
+    }
+    return ctx && surface_id && hal_priv_push_ctrl(ctx, (ctrl_msg_t){
+        .kind = CTRL_TAP_NAVIGATION_KEY, .handle = surface_id, .a = code });
+}
+
+/* The modifier change, press, release and restoration stay in one display
+ * thread operation. No fake state enters the physical keyboard or Lisp ring. */
+static void tap_navigation_key(hal_ctx_t *ctx, ctrl_msg_t msg) {
+    struct hal_surface_slot *slot = hal_priv_find_surface(ctx, msg.handle);
+    if (!slot || !slot->mapped || !ctx->seat ||
+        (atomic_load(&ctx->input_grab_flags) & HAL_GRAB_KEYBOARD) ||
+        wlr_seat_keyboard_has_grab(ctx->seat)) return;
+    struct wlr_surface *surface = slot->is_xwayland
+        ? (slot->xsurface ? slot->xsurface->surface : NULL)
+        : (slot->toplevel ? slot->toplevel->base->surface : NULL);
+    if (!surface || surface != ctx->seat->keyboard_state.focused_surface) return;
+    struct wlr_keyboard *kb = wlr_seat_get_keyboard(ctx->seat);
+    if (!kb) return;
+    /* Avoid releasing an actual key already held by a client. */
+    struct hal_keyboard *device;
+    wl_list_for_each(device, &ctx->keyboards, link) {
+        if (device->delivery[msg.a] == KEY_CLIENT_DOWN) return;
+    }
+    struct wlr_keyboard_modifiers saved = kb->modifiers;
+    struct wlr_keyboard_modifiers plain = { .locked = saved.locked, .group = saved.group };
+    uint32_t now = (uint32_t)(monotonic_ns() / 1000000u);
+    wlr_seat_keyboard_notify_modifiers(ctx->seat, &plain);
+    wlr_seat_keyboard_notify_key(ctx->seat, now, msg.a, WL_KEYBOARD_KEY_STATE_PRESSED);
+    wlr_seat_keyboard_notify_key(ctx->seat, now, msg.a, WL_KEYBOARD_KEY_STATE_RELEASED);
+    wlr_seat_keyboard_notify_modifiers(ctx->seat, &saved);
+}
+
 void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
     switch (msg.kind) {
     case CTRL_SURFACE_CONFIGURE: {
@@ -970,6 +1011,9 @@ void hal_priv_surface_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
         }
         break;
     }
+    case CTRL_TAP_NAVIGATION_KEY:
+        tap_navigation_key(ctx, msg);
+        break;
     case CTRL_SURFACE_FOCUS: {
         if (!msg.handle) {
             ctx->offered_xw_focus = HAL_HANDLE_NULL;

@@ -260,7 +260,8 @@ Legacy config.lisp files stay in place. Return true if any file was loaded."
                   (cmd (string-downcase (symbol-name (cadr pair))))
                   (cdesc (find-command (cadr pair)))
                   (doc (if cdesc (string-downcase (command-documentation cdesc)) "")))
-             (or (search q chord) (search q cmd) (search q doc))))
+             (or (search q chord) (search q cmd) (search q doc)
+                 (and (stringp (cddr pair)) (search q (cddr pair) :test #'char-equal)))))
          entries))))
 
 (defun %complete-rebind-capture (app new-mods new-ks)

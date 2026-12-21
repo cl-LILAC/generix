@@ -113,6 +113,8 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
    "Notify a foreign surface of its new geometry and activation flags.")
   (:generic backend-focus-surface (backend seat-id surface-id)
    "Give keyboard focus to a foreign surface.")
+  (:generic backend-tap-navigation-key (backend surface-id keysym)
+   "Queue one unmodified navigation tap for the focused foreign surface, or return NIL.")
   (:generic backend-close-surface (backend surface-id)
    "Request a foreign surface to close cleanly.")
   (:generic backend-create-texture (backend width height)
@@ -267,6 +269,12 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (ctx sb-sys:system-area-pointer)
   (seat-id (sb-alien:unsigned 64))
   (surface-id (sb-alien:unsigned 64)))
+
+(sb-alien:define-alien-routine ("hal_tap_navigation_key" %hal-tap-navigation-key)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (surface-id (sb-alien:unsigned 64))
+  (keysym (sb-alien:unsigned 32)))
 
 (sb-alien:define-alien-routine ("hal_surface_close" %hal-surface-close)
     sb-alien:void
@@ -814,6 +822,13 @@ consume the event. This does not compose dead keys or run an input method."
 
 (defmethod backend-focus-surface ((backend c-hal-backend) seat-id surface-id)
   (%hal-surface-focus (c-hal-backend-ctx backend) seat-id surface-id))
+
+(defmethod backend-tap-navigation-key (backend surface-id keysym)
+  (declare (ignore backend surface-id keysym)) nil)
+
+(defmethod backend-tap-navigation-key ((backend c-hal-backend) surface-id keysym)
+  (and (sb-sys:find-foreign-symbol-address "hal_tap_navigation_key")
+       (plusp (%hal-tap-navigation-key (c-hal-backend-ctx backend) surface-id keysym))))
 
 (defmethod backend-close-surface ((backend c-hal-backend) surface-id)
   (%hal-surface-close (c-hal-backend-ctx backend) surface-id))
