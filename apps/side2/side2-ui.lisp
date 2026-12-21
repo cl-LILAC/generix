@@ -2417,8 +2417,11 @@ Shift+PageUp/PageDown move through scrollback, and typing returns to the live ta
           (term-click-streak node) 0)))
 
 (defmethod ui-measure ((node ui-side2-terminal) width height) (values 160 80))
-(defmethod ui-layout :after ((node ui-side2-terminal) x y w h)
+(defun note-terminal-layout (node)
   (setf (term-layouts node) (logand (1+ (term-layouts node)) most-positive-fixnum)))
+
+(defmethod ui-layout :after ((node ui-side2-terminal) x y w h)
+  (note-terminal-layout node))
 
 (defun terminal-view-sap (node)
   (or (term-view node)
@@ -2476,40 +2479,62 @@ cell width, height, ascent and the native glyph drawing function."
           do (setf left (max left (ui-x parent)) top (max top (ui-y parent))
                    right (min right (+ (ui-x parent) (ui-w parent)))
                    bottom (min bottom (+ (ui-y parent) (ui-h parent)))))
-    (let ((ox (- (ui-draw-x node root) (ui-x node)))
-          (oy (- (ui-draw-y node root) (ui-y node))))
+    (let ((ox (if root (- (ui-draw-x node root) (ui-x node)) 0))
+          (oy (if root (- (ui-draw-y node root) (ui-y node)) 0)))
       (values (+ left ox) (+ top oy) (+ right ox) (+ bottom oy)))))
+
+(defun terminal-viewport (node root canvas)
+  "Return inset logical edges and usable physical pixels. A damage clip covers
+only the current repaint and must never affect a terminal's size claim."
+  (multiple-value-bind (left top right bottom) (visible-rect node root)
+    (let* ((sfp (if canvas (canvas-scale-fp canvas) +canvas-scale-fp-one+))
+           (x0 (max 0 (+ left +term-inset+)))
+           (y0 (max 0 (+ top +term-inset+)))
+           (x1 (- right +term-inset+))
+           (y1 (- bottom +term-inset+)))
+      (when canvas
+        (setf x1 (min x1 (canvas-width canvas))
+              y1 (min y1 (canvas-height canvas))))
+      ;; The native painter rounds each edge and each cell separately.
+      (values x0 y0 x1 y1 (- (canvas-scale-px x1 sfp) (canvas-scale-px x0 sfp))
+                          (- (canvas-scale-px y1 sfp) (canvas-scale-px y0 sfp)) sfp))))
 
 (defun terminal-grid-size (node)
   "Columns, rows and cell size NODE has room for in its largest face."
-  (destructuring-bind (&optional font bold (cell-w 8) (cell-h 16) ascent draw)
-      (first (terminal-fonts))
-    (declare (ignore font bold ascent draw))
-    (let ((cols (max 2 (min 512 (floor (- (ui-w node) (* 2 +term-inset+)) cell-w)))))
-      (values cols (max 1 (min 512 (floor 32768 cols)
-                               (floor (- (ui-h node) (* 2 +term-inset+)) cell-h)))
-              cell-w cell-h))))
+  (let* ((root (ui-root-of node))
+         (win (and root (generix.ui::root-window root)))
+         (canvas (if win (native-window-canvas win) (term-canvas node))))
+    (multiple-value-bind (x0 y0 x1 y1 width height sfp) (terminal-viewport node root canvas)
+      (declare (ignore x0 y0 x1 y1))
+      (let* ((face (first (terminal-fonts)))
+             (cw (canvas-scale-px (or (third face) 8) sfp))
+             (ch (canvas-scale-px (or (fourth face) 16) sfp))
+             (cols (min 512 (floor width cw)))
+             (rows (min 512 (floor height ch))))
+        ;; Skip temporarily hidden or collapsed panes, including mid-split.
+        (when (and (>= cols 2) (plusp rows))
+          (values cols (min rows (floor 32768 cols)) cw ch))))))
 
 (defun lay-out-terminal (node canvas theme root)
   "Describe NODE's place in CANVAS to the painter. Returns true when the
 terminal has a grid to paint."
   (multiple-value-bind (cols rows state) (side2-terminal-geometry (term-terminal node))
-    (multiple-value-bind (left top right bottom) (visible-rect node root)
+    (multiple-value-bind (x0 y0 x1 y1 width height sfp) (terminal-viewport node root canvas)
       (let* ((sap (terminal-view-sap node)) (key (term-key node))
-             (x0 (max 0 (+ left +term-inset+))) (y0 (max 0 (+ top +term-inset+)))
-             (x1 (min (canvas-width canvas) (- right +term-inset+)))
-             (y1 (min (canvas-height canvas) (- bottom +term-inset+)))
              (fonts (terminal-fonts))
              ;; The largest face that shows the whole grid, else the smallest.
              (face (or (loop for f in fonts
-                             when (and (<= (* cols (third f)) (- x1 x0))
-                                       (<= (* rows (fourth f)) (- y1 y0)))
+                             when (and (<= (* cols (canvas-scale-px (third f) sfp)) width)
+                                       (<= (* rows (canvas-scale-px (fourth f) sfp)) height))
                                return f)
                        (car (last fonts))
                        '(nil nil 8 16 12)))
              (cell-w (third face)) (cell-h (fourth face))
              ;; A grid taller than the view keeps its last rows, where the prompt is.
-             (grid-y (if (> (* rows cell-h) (- y1 y0)) (- y1 (* rows cell-h)) y0))
+             (grid-h (* rows (canvas-scale-px cell-h sfp)))
+             (grid-y (if (> grid-h height)
+                         (floor (* (- (canvas-scale-px y1 sfp) grid-h) +canvas-scale-fp-one+) sfp)
+                         y0))
              (ansi (theme-ansi-palette theme))
              (fields (list x0 grid-y x0 y0 x1 y1 x0 y0 x1 y1 cell-w cell-h (fifth face)))
              (layout (list cols rows state (ui-draw-x node root) (ui-draw-y node root)
@@ -2530,6 +2555,9 @@ terminal has a grid to paint."
           (setf (sb-sys:sap-ref-32 sap (+ 92 (* 4 i))) (ash (svref ansi i) -8)))
         (unless (and (eq canvas (term-canvas node))
                      (loop for value in layout for i from 0 always (= value (aref key i))))
+          ;; A new canvas can change display scale with no logical resize.
+          ;; Schedule a size check in TERMINAL-STEP, never an RPC in paint.
+          (unless (eq canvas (term-canvas node)) (note-terminal-layout node))
           (loop for value in layout for i from 0 do (setf (aref key i) value))
           (setf (term-canvas node) canvas
                 (term-row-saps node)
@@ -3358,6 +3386,7 @@ Returns (VALUES target line col suffix) or NIL."
   (let* ((node (widget app :terminal-view)) (terminal (term-terminal node)))
     (when (and terminal (plusp (ui-w node)))
       (multiple-value-bind (cols rows cell-w cell-h) (terminal-grid-size node)
+        (unless cols (return-from claim-terminal-size nil))
         (multiple-value-bind (now-cols now-rows) (side2-terminal-geometry terminal)
           (let ((size (cons cols rows)))
             (unless (equal size (or (term-pending-size app) (term-claimed-size app)))
