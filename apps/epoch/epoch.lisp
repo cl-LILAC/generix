@@ -177,3 +177,27 @@
   "Open Generix Epoch to manage desktops, OS recovery and transfers."
   (declare (ignore object))
   (open-epoch))
+
+(defun epoch-package-version ()
+  "Return the semantic version string of the Generix Epoch live package."
+  "0.1.0")
+
+(defun epoch-package-self-check ()
+  "Verify Epoch app instantiation and HiDPI vector icon rendering in an isolated worker."
+  (let* ((app (make-instance 'epoch-app :auto-load nil :snapshot '(:provider :offline)))
+         (canvas (make-rgba-canvas 64 64)))
+    (unwind-protect
+         (progn
+           (draw-epoch-icon canvas (active-theme) :desktop 32 32 :size 48 :surface :well)
+           (draw-epoch-icon canvas (active-theme) :package 32 32 :size 38 :surface :chrome)
+           (assert (typep app 'epoch-app))
+           (assert (not (null (ui-app-root app))))
+           (list :ok t :app :epoch :version (epoch-package-version)))
+      (destroy-rgba-canvas canvas)
+      (win:app-window-closing app nil))))
+
+;; When hot-loaded live over a running desktop, refresh any open Epoch window
+;; so updated vector graphics and layout appear immediately without reopening.
+(dolist (app *apps*)
+  (unless (closed-p app)
+    (ignore-errors (rebuild app))))
