@@ -426,7 +426,7 @@
         (generix.packages:hot-load-live-package dst :notify-p nil :preload-system "generix/smallweb")
       (record-check "Folio precompiles and hot-loads with its own HN source" ok detail)
       (when ok
-        (run-check "The Folio package self-check exercises RSS and saved HN replies"
+        (run-check "The Folio package self-check exercises RSS, Mastodon and saved HN replies"
           (let ((result (f:smallweb-package-self-check)))
             (and (getf result :ok) (eq :smallweb (getf result :app))
                  (equal version (getf result :version))
@@ -577,6 +577,7 @@
 
 (load (merge-pathnames "folio-lobsters.lisp" *load-truename*))
 (load (merge-pathnames "folio-lemmy.lisp" *load-truename*))
+(load (merge-pathnames "folio-mastodon.lisp" *load-truename*))
 
 (defun exercise-reader ()
   (run-check "Folio owns the launcher, window and storage" (folio-only-p))
@@ -588,6 +589,7 @@
   (provider-checks)
   (exercise-lobsters)
   (exercise-lemmy)
+  (exercise-mastodon)
   (with-temp-dir (dir "import-" :in "build/") (migration dir))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 1380 :litho-stone "hn"))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 410 :litho-charcoal "hn-narrow")))

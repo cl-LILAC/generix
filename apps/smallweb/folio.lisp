@@ -162,6 +162,7 @@
   (stop-request app)
   (prompt app "Shortcuts"
     (list (text-block "Reading in Folio" :title)
+          (text-block "Mastodon    / Account or hashtag    1 Local    2 Federated    3 Account    4 Tag")
           (text-block "Lemmy    / Community    1 Community    2 Local    3 All    4 Saved    5 Replies")
           (text-block "Lobsters    / Tag    1 Hottest    2 Newest    3 Active    h List    l Discussion    z Fold")
           (text-block "Hacker News    / Search    h List    l Discussion    z Fold    Z Fold all    n/p Top-level    f Boosted in list    a Agent    o Article    O Thread")
@@ -470,7 +471,7 @@
   (unless *readers* (session:unregister-session-poller :folio)))
 
 (define-application folio (:title "Folio" :default-activity :dev)
-  "Browse feeds, small-web pages, Hacker News, Lobsters and Lemmy discussions."
+  "Browse feeds, small-web pages, Hacker News, Lobsters, Lemmy and Mastodon discussions."
   (make-instance 'folio-app))
 
 (define-command open-smallweb ((target presentation-object)) ()

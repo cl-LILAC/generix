@@ -6,10 +6,10 @@
 
 (defun smallweb-package-version ()
   "Return the version of the Folio reader package."
-  "0.4.0")
+  "0.5.0")
 
 (defun smallweb-package-self-check ()
-  "Check RSS, Hacker News, Lobsters, Lemmy and article matching without opening a window or a library."
+  "Check RSS, Hacker News, Lobsters, Lemmy, Mastodon and article matching without opening a window or a library."
   (let* ((url "https://example.org/news")
          (batch (sw-decode (make-instance 'feed) (make-request :url url)
                            (make-result :data "<rss><channel><title>Feed</title><item><title>Entry</title><guid>1</guid></item></channel></rss>"))))

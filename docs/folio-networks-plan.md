@@ -1,6 +1,6 @@
 # Folio Networks
 
-**Hacker News, Lobsters and Lemmy now open in Folio.** The [native reader guide](../apps/smallweb/README.md#lobsters-and-matching-articles) covers matching, offline saves and switching discussions. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data. Mastodon remains a proposal.
+**Hacker News, Lobsters, Lemmy and Mastodon now open in Folio.** The [native reader guide](../apps/smallweb/README.md#lobsters-and-matching-articles) covers matching, offline saves and switching discussions. The [interactive prototype](../concepts/folio-networks.html) uses fictional, session-only data.
 
 ## Try the reading loop
 
@@ -50,11 +50,11 @@ The [public Lemmy 0.19 provider](../apps/smallweb/hn/lemmy.lisp) uses [API v3](h
 
 ### 4 · Mastodon timelines and replies
 
-Begin with public accounts, tags, Local and Federated timelines. Render the original author, boost attribution, content warnings, optional alt text and replies. Collapse sensitive content by default, including in snippets and clip previews. Keep attached media opt-in.
+Implemented in the [public v1 reader](../apps/smallweb/hn/mastodon.lisp) and [timeline controls](../apps/smallweb/hn/timelines.lisp). Use [Mastodon in Folio](../apps/smallweb/README.md#mastodon-timelines-and-replies) to try a public account, hashtag, Local or Federated timeline. Only explicitly included accounts update the local inbox.
 
-Some instances restrict [public timelines](https://docs.joinmastodon.org/methods/timelines/). Show an unavailable or login-required state. Label incomplete [conversation context](https://docs.joinmastodon.org/methods/statuses/) honestly. Test deleted posts, duplicate boosts, unavailable parents and warning state across navigation.
+The [offline checks](../tests/folio-mastodon.lisp) exercise restricted [public timelines](https://docs.joinmastodon.org/methods/timelines/), incomplete [conversation context](https://docs.joinmastodon.org/methods/statuses/), duplicate boosts, deleted posts, unavailable parents and content warnings across navigation and saved copies. Media opens on request.
 
-**Ready when** a public account can be added locally without logging in, restricted servers fail visibly, and browsing the fediverse never floods Unread. Evaluate other compatible services individually. [ActivityPub](https://www.w3.org/TR/activitypub/#conformance) permits federation and client APIs to be implemented independently.
+Evaluate other compatible services individually. [ActivityPub](https://www.w3.org/TR/activitypub/#conformance) permits federation and client APIs to be implemented independently.
 
 ## Release checks for every stage
 

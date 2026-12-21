@@ -1,0 +1,117 @@
+{
+  "ancestors": [
+    {
+      "id": "38",
+      "account": {
+        "acct": "alex"
+      },
+      "url": "https://north.example.org/@alex/38",
+      "visibility": "public",
+      "content": "<p>Heading out to try the kite again.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": null
+    }
+  ],
+  "descendants": [
+    {
+      "id": "44",
+      "account": {
+        "acct": "noor"
+      },
+      "url": "https://north.example.org/@noor/44",
+      "visibility": "public",
+      "content": "<p>Yes, with a six metre wire. I kept the reel on a wooden stake and used a small matching box at the base.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "42"
+    },
+    {
+      "id": "45",
+      "account": {
+        "acct": "mira@coast.example.org"
+      },
+      "url": "https://coast.example.org/@mira/45",
+      "visibility": "public",
+      "content": "<p>Did you record the signal at low tide too?</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "44"
+    },
+    {
+      "id": "46",
+      "account": {
+        "acct": "noor"
+      },
+      "url": "https://north.example.org/@noor/46",
+      "visibility": "public",
+      "content": "<p>Just before sunrise. The beacon was easier to hear on the falling tide.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "45"
+    },
+    {
+      "id": "47",
+      "account": {
+        "acct": "ben"
+      },
+      "url": "https://north.example.org/@ben/47",
+      "visibility": "public",
+      "content": "<p>The secret test audio.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "42",
+      "spoiler_text": "Loud audio",
+      "media_attachments": [
+        {
+          "description": "Broken timbers",
+          "url": "https://media.example.org/storm.jpg"
+        }
+      ]
+    },
+    {
+      "id": "48",
+      "account": {
+        "acct": "lee"
+      },
+      "url": "https://north.example.org/@lee/48",
+      "visibility": "public",
+      "content": "<p>That west wind should hold until tomorrow morning.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "47"
+    },
+    {
+      "id": "49",
+      "account": {
+        "acct": "kai"
+      },
+      "url": "https://north.example.org/@kai/49",
+      "visibility": "private",
+      "content": "<p>Private annotation</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "42"
+    },
+    {
+      "id": "50",
+      "account": {
+        "acct": "jules"
+      },
+      "url": "https://north.example.org/@jules/50",
+      "visibility": "public",
+      "content": "<p>I can bring a spare reel on Saturday.</p>",
+      "created_at": "2026-12-21T20:30:00Z",
+      "favourites_count": 8,
+      "replies_count": 0,
+      "in_reply_to_id": "49"
+    }
+  ]
+}

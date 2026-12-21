@@ -225,8 +225,33 @@
                 (unless (= port (cdr (assoc scheme f::+ports+ :test #'equal))) port)
                 (subseq url (length origin)))))))
 
-(defclass lemmy-item ()
-  ((origin :initarg :origin :reader lemmy-origin)))
+(defclass federated-item ()
+  ((origin :initarg :origin :reader federated-origin)))
+
+(defclass lemmy-item (federated-item) ())
+(defun lemmy-origin (item) (federated-origin item))
+
+(defclass mastodon-item (federated-item)
+  ((warning :initarg :warning :initform nil :reader content-warning)
+   (media :initarg :media :initform #() :reader status-media)))
+
+(defclass mastodon-story (hn-story mastodon-item)
+  ((boost :initarg :boost :initform nil :reader boosted-by)
+   (parent :initarg :parent :initform nil :reader status-parent)
+   (ancestors :initform nil :accessor earlier-posts)))
+
+(defclass mastodon-comment (hn-comment mastodon-item)
+  ((revealed :initform nil :accessor reply-revealed-p)))
+
+(defun reply-warning (c)
+  (when (typep c 'mastodon-comment) (content-warning c)))
+
+(defun reply-preview (c)
+  (if (reply-warning c) (f::cat "CW: " (reply-warning c)) (comment-text c)))
+
+(defun reply-display-text (c)
+  (if (and (reply-warning c) (not (reply-revealed-p c)))
+      (reply-preview c) (comment-text c)))
 
 (defclass lemmy-story (hn-story lemmy-item)
   ((community :initarg :community :reader lemmy-community)
@@ -244,6 +269,15 @@
       (and (= 4 (length parts)) (instance-p (second parts)) (equal kind (third parts))
            (<= 1 (length n) 10) (not (char= (char n 0) #\0)) (every #'digit-char-p n)))))
 
+(defun status-number-p (id)
+  (and (stringp id) (<= 1 (length id) 24) (char/= (char id 0) #\0)
+       (every (lambda (c) (char<= #\0 c #\9)) id)))
+
+(defun mastodon-id-p (id)
+  (when (and (stringp id) (<= (length id) 300) (f::prefix "mastodon/" id))
+    (let ((parts (f::split id #\/)))
+      (and (= 3 (length parts)) (instance-p (second parts)) (status-number-p (third parts))))))
+
 (defun item-server (id) (second (f::split id #\/)))
 (defun local-number (id) (subseq id (1+ (position #\/ id :from-end t))))
 
@@ -251,7 +285,7 @@
   (f::cat "https://" (item-server (story-id s)) "/post/" (local-number (story-id s))))
 
 (defun sensitive-p (s)
-  (and (typep s 'lemmy-story) (lemmy-sensitive-p s)))
+  (typecase s (mastodon-story (content-warning s)) (lemmy-story (lemmy-sensitive-p s))))
 
 (defun community-name-p (s)
   (and (stringp s) (<= 1 (length s) 64)
@@ -264,7 +298,7 @@
 
 (defun permalink (item)
   (let ((id (etypecase item (hn-story (story-id item)) (hn-comment (comment-id item)))))
-    (cond ((typep item 'lemmy-item) (lemmy-origin item))
+    (cond ((typep item 'federated-item) (federated-origin item))
           ((lobster-item-p id) (f::cat "https://lobste.rs/" id))
           (t (hn-story-hn-url id)))))
 
@@ -295,6 +329,12 @@
 (define-presentation-type hn-comment (presentation-object)
   "A Hacker News comment in a nested thread.")
 
+(define-presentation-type mastodon-story (presentation-object)
+  "A public Mastodon post, with the original author and optional boost attribution.")
+
+(define-presentation-type mastodon-comment (presentation-object)
+  "A public reply in a Mastodon conversation.")
+
 (define-presentation-type lemmy-story (presentation-object)
   "A Lemmy post with a browsing server, community and original federated link.")
 
@@ -315,10 +355,10 @@
           (format nil "[~D] ~A (~A)" (story-score s) (story-title s) (story-domain s))))
 
 (defmethod present-object ((c hn-comment))
-  (let* ((txt (comment-text c))
+  (let* ((txt (reply-preview c))
          (nl (position #\Newline txt))
          (head (subseq txt 0 (min (or nl (length txt)) 72))))
-    (values (typecase c (lemmy-comment 'lemmy-comment) (lobster-comment 'lobster-comment) (t 'hn-comment))
+    (values (typecase c (mastodon-comment 'mastodon-comment) (lemmy-comment 'lemmy-comment) (lobster-comment 'lobster-comment) (t 'hn-comment))
             (format nil "~A~:[~; [OP]~]: ~A" (comment-by c) (comment-op-p c) head))))
 
 (defmethod present-object ((u hn-user))
@@ -343,7 +383,7 @@
             (format nil "Boost       ~A" (or (story-boost-tag s) "none"))
             (format nil "Status      ~A~:[~;, saved~]"
                     (if (story-read-p s) "read" "unread") (story-saved-p s))
-            (when (plusp (length (story-text s)))
+            (when (and (not (sensitive-p s)) (plusp (length (story-text s))))
               (format nil "Text        ~A" (subseq (story-text s) 0 (min 200 (length (story-text s))))))))))
 
 (defmethod inspect-object ((c hn-comment) (body generix.apps::item-list))
@@ -355,7 +395,7 @@
           (format nil "Depth       ~D" (comment-depth c))
           (format nil "Age         ~A" (hn-format-age (comment-time c)))
           (format nil "Collapsed   ~A" (if (comment-collapsed-p c) "yes" "no"))
-          (format nil "Text        ~A" (subseq (comment-text c) 0 (min 300 (length (comment-text c))))))))
+          (format nil "Text        ~A" (subseq (reply-preview c) 0 (min 300 (length (reply-preview c))))))))
 
 (defmethod inspect-object ((u hn-user) (body generix.apps::item-list))
   (generix.apps::show-rows body
@@ -366,14 +406,15 @@
 
 (defmethod agent:serialize-for-agent ((s hn-story) &key (detail-level :standard))
   (let* ((brief (eq detail-level :brief))
-         (body (when (and (not brief) (plusp (length (story-text s))))
+         (body (when (and (not (sensitive-p s)) (not brief) (plusp (length (story-text s))))
                  (story-text s))))
-    (agent:make-context-packet (typecase s (lemmy-story :lemmy-story) (lobster-story :lobster-story) (t :hn-story)) (story-title s)
+    (agent:make-context-packet (typecase s (mastodon-story :mastodon-story) (lemmy-story :lemmy-story) (lobster-story :lobster-story) (t :hn-story)) (story-title s)
       :fields (agent:context-fields
                "ID" (story-id s)
                "URL" (or (story-url s) (permalink s))
                "Thread" (permalink s)
                "Community" (when (typep s 'lemmy-story) (lemmy-community s))
+               "Boosted by" (when (typep s 'mastodon-story) (boosted-by s))
                "Domain" (story-domain s)
                "Author" (story-by s)
                "Score" (story-score s)
@@ -387,10 +428,10 @@
 
 (defmethod agent:serialize-for-agent ((c hn-comment) &key (detail-level :standard))
   (let* ((limit (ecase detail-level (:brief 320) (:standard 1800) (:full 6000)))
-         (txt (comment-text c))
+         (txt (reply-preview c))
          (clipped (if (> (length txt) limit) (subseq txt 0 limit) txt)))
-    (agent:make-context-packet (typecase c (lemmy-comment :lemmy-comment) (lobster-comment :lobster-comment) (t :hn-comment))
-      (format nil "~A comment by ~A~:[~; [OP]~]" (typecase c (lemmy-comment "Lemmy") (lobster-comment "Lobsters") (t "HN")) (comment-by c) (comment-op-p c))
+    (agent:make-context-packet (typecase c (mastodon-comment :mastodon-comment) (lemmy-comment :lemmy-comment) (lobster-comment :lobster-comment) (t :hn-comment))
+      (format nil "~A comment by ~A~:[~; [OP]~]" (typecase c (mastodon-comment "Mastodon") (lemmy-comment "Lemmy") (lobster-comment "Lobsters") (t "HN")) (comment-by c) (comment-op-p c))
       :fields (agent:context-fields
                "Comment ID" (comment-id c)
                "Story ID" (comment-story-id c)

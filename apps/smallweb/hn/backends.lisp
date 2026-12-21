@@ -727,6 +727,8 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
    :descendants (story-descendants s) :text (story-text s)
    :kids (copy-list (story-kids s)) :kind (story-kind s) :feed (story-feed s)
    (typecase s
+     (mastodon-story (list :origin (federated-origin s) :boost (boosted-by s)
+                           :warning (content-warning s) :media (status-media s) :parent (status-parent s)))
      (lobster-story (list :tags (story-tags s)))
      (lemmy-story (list :origin (lemmy-origin s) :community (lemmy-community s)
                         :sensitive (lemmy-sensitive-p s))))))
@@ -738,7 +740,9 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
    :kids (copy-list (comment-kids c)) :depth (comment-depth c)
    :collapsed-p (comment-collapsed-p c) :op-p (comment-op-p c)
    :deleted-p (comment-deleted-p c) :children-loaded-p (comment-children-loaded-p c)
-   (when (typep c 'lemmy-comment) (list :origin (lemmy-origin c)))))
+   (typecase c
+     (mastodon-comment (list :origin (federated-origin c) :warning (content-warning c) :media (status-media c)))
+     (lemmy-comment (list :origin (lemmy-origin c))))))
 
 (defmethod hn-fetch-feed ((b mock-hn-backend) feed &key (limit 30))
   (let* ((all (mock-stories b))

@@ -1,16 +1,18 @@
 (in-package #:generix.folio-hn)
 
 (defun network-id (v)
-  (cond ((lemmy-view-p v) :lemmy) ((lobsters-p v) :lobsters) (t :hn)))
+  (cond ((mastodon-view-p v) :mastodon) ((lemmy-view-p v) :lemmy) ((lobsters-p v) :lobsters) (t :hn)))
 
 (defun network-name (v)
-  (ecase (network-id v) (:lemmy "Lemmy") (:lobsters "Lobsters") (:hn "Hacker News")))
+  (ecase (network-id v) (:mastodon "Mastodon") (:lemmy "Lemmy") (:lobsters "Lobsters") (:hn "Hacker News")))
 
 (defun last-key (network)
-  (ecase network (:lemmy :last-lemmy) (:lobsters :last-lobsters) (:hn :last-hn)))
+  (ecase network (:mastodon :last-mastodon) (:lemmy :last-lemmy) (:lobsters :last-lobsters) (:hn :last-hn)))
 
 (defun listing-subject (v)
-  (cond ((lemmy-view-p v)
+  (cond ((mastodon-view-p v)
+         (list (mastodon-view-instance v) (view-feed v) (view-query v) (mastodon-view-cursors v)))
+        ((lemmy-view-p v)
          (list (lemmy-view-instance v) (view-feed v) (view-query v) (lemmy-view-sort v) (lemmy-view-page v)))
         ((lobsters-p v) (list (view-feed v) (view-query v) (lobsters-view-page v)))
         ((eq (view-feed v) :search) (view-query v))
@@ -52,6 +54,7 @@
     (let ((answer
             (catch 'stop-fetch
               (typecase backend
+                (mastodon-backend (fetch-mastodon backend op req result))
                 (lemmy-backend (fetch-lemmy backend op req result))
                 (lobsters-backend (fetch-lobsters backend op req result))
                 (t (fetch-hn backend op subject))))))

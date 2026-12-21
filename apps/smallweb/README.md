@@ -93,7 +93,7 @@ in `lobsters.json` beside the HN store. **Clip** previews a file under
 `Clippings/Lobsters/`.
 
 When a feed entry and a submission, or multiple submissions, link to the
-same public article, choose **Feed**, **HN**, **Lobsters** or **Lemmy** above the
+same public article, choose **Feed**, **HN**, **Lobsters**, **Lemmy** or **Mastodon** above the
 reader. A number gives the reply count. A parenthesized number opens a
 choice of several submissions on that network. Each thread keeps its own
 selection, folds, scroll position, score, read flag and saves. Opening
@@ -134,10 +134,39 @@ a community leaves read flags, **Saved** (`4`) and **Replies** (`5`) in
 `lemmy.json`. Clips go to `Clippings/Lemmy/`. No action subscribes you on
 a server or schedules automatic refreshes.
 
+## Mastodon timelines and replies
+
+Choose **Sources → Mastodon**. Enter a public server such as `mastodon.social`
+and a name such as `@mastodon`, `@user@server` or `#opensource`. Press **Go**.
+The [account lookup](https://docs.joinmastodon.org/methods/accounts/) and
+all other API requests go to the chosen server. It may require login for
+[public timelines](https://docs.joinmastodon.org/methods/timelines/).
+Folio reads public posts anonymously. Try another server or a public account
+if a timeline is restricted.
+
+Use `1` for **Local**, `2` for **Federated**, `3` for **Account** and `4` for
+**Tag**. **Next** requests older posts, up to 100 pages of 20 results.
+Boosts credit the person who shared the post. Open the original author's
+posts with **Browse account**. **Earlier posts** and replies show the
+[conversation](https://docs.joinmastodon.org/methods/statuses/) known to
+the browsing server. Missing parents and incomplete replies are possible.
+
+**Show content** and **Show reply** reveal individual warnings for this visit.
+Snippets, agent handoffs and clips keep the warning in place of the body.
+**Media** and **Reply media** show descriptions and links. Only **Open in
+browser** hands an attachment to your browser. Folio never downloads it.
+
+**Add to Inbox** keeps up to 100 public posts by that account in
+`mastodon-inbox.json`. Only account pages you load or refresh with `r`
+update this copy. Boosts, sensitive posts and display-only results stay out.
+**Accounts** lets you open or remove a local copy offline. No server follow
+or polling is involved. **Saved** (`5`), **Replies** (`6`) and reading history
+remain in `mastodon.json`. Clips go to `Clippings/Mastodon/`.
+
 ## Network reader checks
 
 Run `make test-folio-hn` for offline integration, migration, cancellation,
-navigation and paint checks. The fixture captures are under `build/folio-hn*.png`, `build/folio-lobsters*.png` and `build/folio-matched-*.png`.
+navigation and paint checks. The fixture captures are under `build/folio-*.png`.
 Set `GENERIX_FOLIO_THEMES=1` for wide and narrow captures of every bundled theme.
 Run `make test-folio-packages` to precompile, hot-load and roll back a private
 copy of the complete `smallweb` package. Install a desktop generation built

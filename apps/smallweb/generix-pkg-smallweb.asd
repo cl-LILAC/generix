@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-smallweb"
-  :description "Folio feed, small-web, Hacker News, Lobsters and Lemmy reader"
-  :version "0.4.0"
+  :description "Folio feed, small-web, Hacker News, Lobsters, Lemmy and Mastodon reader"
+  :version "0.5.0"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :serial t
   :components ((:file "protocol")
@@ -17,9 +17,11 @@
                               (:file "store")
                               (:file "lobsters")
                               (:file "lemmy")
+                              (:file "mastodon")
                               (:file "provider")
                               (:file "matches")
                               (:file "widgets")
                               (:file "communities")
+                              (:file "timelines")
                               (:file "reader")))
                (:file "package")))

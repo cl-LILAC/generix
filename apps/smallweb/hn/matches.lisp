@@ -31,7 +31,7 @@
     ;; Do not keep entire lists or trees alive after the window evicts them.
     (let ((keep (make-hash-table)))
       (setf (gethash loc keep) t)
-      (dolist (key '(:last-hn :last-lobsters :last-lemmy))
+      (dolist (key '(:last-hn :last-lobsters :last-lemmy :last-mastodon))
         (setf (gethash (gethash key (f::source-data app)) keep) t))
       (dolist (entry (f::past app)) (setf (gethash entry keep) t))
       (dolist (entry (f::future app)) (setf (gethash entry keep) t))
@@ -107,7 +107,7 @@
                (request app :thread s)))))))
 
 (defun discussion-choice (app refs network)
-  (let* ((name (ecase network (:hn "HN") (:lobsters "Lobsters") (:lemmy "Lemmy")))
+  (let* ((name (ecase network (:hn "HN") (:lobsters "Lobsters") (:lemmy "Lemmy") (:mastodon "Mastodon")))
          (s (reference-story (first refs)))
          (v (f::source app)))
     (ui-btn (if (rest refs) (format nil "~A (~D)" name (length refs))
@@ -123,19 +123,19 @@
                                     (story-title post) (story-descendants post))
                             (lambda () (f::safely app (open-reference app ref)))))))
               (open-reference app (first refs)))))
-      :weight 1 :id (ecase network (:lemmy :match-lemmy) (:lobsters :match-lobsters) (:hn :match-hn))
+      :weight 1 :id (ecase network (:mastodon :match-mastodon) (:lemmy :match-lemmy) (:lobsters :match-lobsters) (:hn :match-hn))
       :tooltip (format nil "~A · ~A" name (story-title s))
       :active-fn (lambda () (and (view-p v) (eq :discussion (view-mode v)) (eq network (network-id v)))))))
 
 (defun choices (app url &optional entry)
   (when (and url (plusp (hash-table-count (f::article-index app))))
-    (let ((feed (or entry (local-entry app url))) (hn nil) (lobsters nil) (lemmy nil))
+    (let ((feed (or entry (local-entry app url))) (hn nil) (lobsters nil) (lemmy nil) (mastodon nil))
       (loop for ref being the hash-values of (f::article-index app)
             for s = (reference-story ref)
             when (and (equal url (reference-url ref)) (not (separated-p app s)))
-              do (typecase s (lemmy-story (push ref lemmy)) (lobster-story (push ref lobsters))
+              do (typecase s (mastodon-story (push ref mastodon)) (lemmy-story (push ref lemmy)) (lobster-story (push ref lobsters))
                           (t (push ref hn))))
-      (when (> (+ (if feed 1 0) (length hn) (length lobsters) (length lemmy)) 1)
+      (when (> (+ (if feed 1 0) (length hn) (length lobsters) (length lemmy) (length mastodon)) 1)
         (remove nil
           (list (when feed
                   (ui-btn "Feed" (lambda () (f::safely app (f::visit app feed)))
@@ -143,7 +143,8 @@
                           :active-fn (lambda () (eq feed (f::shown app)))))
                 (when hn (discussion-choice app hn :hn))
                 (when lobsters (discussion-choice app lobsters :lobsters))
-                (when lemmy (discussion-choice app lemmy :lemmy))))))))
+                (when lemmy (discussion-choice app lemmy :lemmy))
+                (when mastodon (discussion-choice app mastodon :mastodon))))))))
 
 (defmethod f::related-actions (app (v view))
   (choices app (matched-url app v)))
