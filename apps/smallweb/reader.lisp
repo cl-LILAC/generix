@@ -47,7 +47,8 @@
 (defun register-source (id label open &key saved)
   (setf *sources* (acons id (list label open saved) (remove id *sources* :key #'first))))
 (defgeneric source-install (view app))
-(defgeneric source-body (view app hinting))
+(defgeneric source-body (view app hinting)
+  (:documentation "Return the widget to lay out in the reader viewport."))
 (defgeneric source-sync (view app))
 (defgeneric source-key (view app key))
 (defgeneric source-refresh (view app))
@@ -103,6 +104,10 @@
 (defmethod ui-layout ((n reading-column) x y w h)
   (let ((width (column-width w)))
     (ui-layout (first (ui-children n)) (+ x (floor (- w width) 2)) y width h)))
+
+(defun article-column (nodes)
+  (make-instance 'reading-column :children
+                 (list (ui-col :id :article :gap 10 :padding 24 :children nodes))))
 
 (defclass reading-scroll (ui-scroll-view)
   ((jump :initform nil :accessor jump)))
@@ -345,12 +350,14 @@
   (let* ((d (shown app)) (input (widget app :address)))
     (setf (ui-value input) (if (and d (not (private-p d))) (document-url d) ""))
     (ui-text-set-caret input 0)
-    (ui-rebuild-children (widget app :article)
-      (cond ((source app) (source-body (source app) app hinting))
-            (d (article-nodes app d hinting))
-            (t (list (text-block "Your library" :title)
-                     (text-block "Enter a Gopher or Gemini address, or a NomadNet destination. Use Subscribe with the address of an RSS or Atom feed.")
-                     (ui-btn "Open gopher://chate.io/1" (lambda () (follow-link app "gopher://chate.io/1")))))))
+    (ui-rebuild-children (widget app :scroll)
+      (list
+       (cond ((source app) (source-body (source app) app hinting))
+             (d (article-column (article-nodes app d hinting)))
+             (t (article-column
+                 (list (text-block "Your library" :title)
+                       (text-block "Enter a Gopher or Gemini address, or a NomadNet destination. Use Subscribe with the address of an RSS or Atom feed.")
+                       (ui-btn "Open gopher://chate.io/1" (lambda () (follow-link app "gopher://chate.io/1")))))))))
     (setf (jump (widget app :scroll)) position)
     (sync-controls app)
     (reveal-article app)))
@@ -401,9 +408,7 @@
                     (ui-btn "Inspect" (lambda () (inspect-current app)) :id :inspect :hint "i"))
                   (ui-col :id :prompt :padding 0 :visible-p nil)
                   (make-instance 'reading-scroll :id :scroll :well-p t :weight 1 :auto-hide-p t
-                      :shrink-p t :focusable-p t :children
-                      (list (make-instance 'reading-column :children
-                                           (list (ui-col :id :article :gap 10 :padding 24))))))))
+                      :shrink-p t :focusable-p t))))
     (make-instance 'reader-panel :id :panel :padding 6 :gap 6
       :children (list nav (ui-row :weight 1 :gap 7 :padding 0 (sources-pane app)
                                   (ui-row :id :panes :weight 1 :gap 7 :padding 0 left right))

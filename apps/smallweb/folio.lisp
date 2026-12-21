@@ -154,7 +154,7 @@
               input (when accept (ui-btn accept action :id :confirm))
               (ui-btn (if accept "Cancel" "Close") (lambda () (cancel-load app)) :id :dismiss))))
     (setf (ui-visible-p bar) t (jump (widget app :scroll)) 0)
-    (ui-rebuild-children (widget app :article) body)
+    (ui-rebuild-children (widget app :scroll) (list (article-column body)))
     (sync-controls app) (reveal-article app)
     (when input (ui-focus (ui-app-root app) input))))
 

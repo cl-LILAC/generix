@@ -425,7 +425,7 @@
 
 (asdf:defsystem "generix/smallweb"
   :description "Folio feed, small-web and Hacker News reader"
-  :version "0.2.0"
+  :version "0.2.1"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :components
   ((:module "apps/smallweb"

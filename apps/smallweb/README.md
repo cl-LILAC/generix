@@ -42,7 +42,7 @@ Public lists never subscribe you to a feed or add to Unread. Highlighting
 another story leaves the open discussion in place until you click or press Enter.
 
 - **Story** shows the submitted text or an explicit link to the publisher.
-- **Discussion** shows up to 120 loaded replies, through depth eight. **Submitter** looks up the poster. **Profile** looks up the selected commenter.
+- **Discussion** uses the full reader width for up to 120 loaded replies, through depth eight. Hide **List** or **Sources** to give replies more room. **Submitter** looks up the poster. **Profile** looks up the selected commenter.
 - **Source** offers the HN permalink, the default browser, and Folio’s Firefox / Nyxt handoff.
 - **Save** keeps the submission, including available self-text. **Save reply** keeps the chosen comment with its ancestor chain. Open either through **Saved → Stories** or **Saved → Replies**, even offline. A save does not archive a linked website or the whole thread.
 - **Clip** previews exactly what goes into a new file in `Clippings/HN/`. **Agent** explicitly sends the selected typed object to Agent Desk.

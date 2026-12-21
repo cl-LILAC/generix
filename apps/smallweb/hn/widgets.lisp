@@ -346,8 +346,13 @@
             (ctree-cached-width widget) w
             (ctree-cached-gen widget) gen
             (ctree-line-h widget) line-h
-            (ctree-total-h widget) (max 80 (+ y 12)))
-      (ui-invalidate widget :layout t))))
+            (ctree-total-h widget) (max 80 (+ y 12))))))
+
+(defun refresh-folds (tree comment)
+  ;; Only a user edit needs another layout. Measuring both possible scrollbar
+  ;; widths must not keep scheduling a new layout on every idle frame.
+  (hn-comment-tree-rebuild tree :keep-comment-id (comment-id comment))
+  (ui-invalidate tree :layout t))
 
 (defun hn-comment-tree-select-index (widget idx &key notify)
   (let* ((blocks (ctree-blocks widget))
@@ -484,7 +489,7 @@
              (when (and (< (- rel-y (cblk-y-offset blk)) 24)
                         (<= indent rel-x (+ indent 44)))
                (setf (comment-collapsed-p comment) (not (comment-collapsed-p comment)))
-               (hn-comment-tree-rebuild w :keep-comment-id (comment-id comment))
+               (refresh-folds w comment)
                (ui-play-sound :click))
              t)
             ((= button 274)

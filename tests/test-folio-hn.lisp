@@ -259,6 +259,11 @@
       (generix.theme::ui-font-size-changed nil old))))
 
 
+(defun discussion-fills-pane-p (app)
+  (let ((tree (f::widget app :tree)) (scroll (f::widget app :scroll)))
+    (and tree (= (ui-x tree) (ui-x scroll))
+         (= (ui-w tree) (generix.ui::viewport-width scroll) (hn::ctree-cached-width tree)))))
+
 (defun screen (dir width theme name)
   (let* ((f::*storage-root* dir) (hn:*hn-state-path* (merge-pathnames "state" dir))
          (hn:*hn-notes-directory* dir) (generix.settings:*auto-save-config-p* nil)
@@ -285,6 +290,8 @@
                    (and (= 1 n) (= 2 (calls backend)) (= 7 (length (hn::view-comments (v))))
                         (null (f::shelf-sources (f::library-of app))))))
                (capture s name)
+               (run-check "Discussion wraps at the reader's full viewport width"
+                 (discussion-fills-pane-p app))
                (when (uiop:getenvp "GENERIX_FOLIO_THEMES")
                  (dolist (preset '(:motif-crimson :motif-indigo :motif-obsidian :motif-broica
                                    :motif-parchment :genera-beos :amiga-wb3 :litho-botanical))
@@ -301,6 +308,27 @@
                       (= 42002001 (hn:comment-id (hn::hn-comment-tree-selected (node :tree))))))
                (when (> width 1000)
                  (idle-check s win)
+                 (let ((split-width (ui-w (node :tree)))
+                       (split-height (hn::ctree-total-h (node :tree))))
+                   (f::toggle-list app)
+                   (capture s "hn-expanded")
+                   (run-check "Hiding the list gives its space to the discussion"
+                     (and (> (ui-w (node :tree)) split-width)
+                          (discussion-fills-pane-p app)))
+                   (generix.ui::activate (node :source-toggle))
+                   (capture s "hn-full")
+                   (run-check "Hiding both navigation panes rewraps the discussion into fewer lines"
+                     (and (discussion-fills-pane-p app)
+                          (< (hn::ctree-total-h (node :tree)) split-height)))
+                   (generix.ui::activate (node :source-toggle)) (pump s)
+                   (hn::show-mode app :story) (pump s)
+                   (run-check "Story retains its reading column"
+                     (< (ui-w (node :article)) (generix.ui::viewport-width (node :scroll))))
+                   (hn::show-mode app :discussion) (pump s)
+                   (f::toggle-list app) (pump s)
+                   (run-check "Restoring the list reflows the same selected reply"
+                     (and (discussion-fills-pane-p app) (= split-width (ui-w (node :tree)))
+                          (= 42002001 (hn::view-selected (v))) (= 2 (calls backend)))))
                  (run-check "Reader controls target the displayed story while browsing another row"
                    (let ((opened nil) (post (hn::view-story (v))))
                      (let ((f::*open-browser* (lambda (url) (setf opened url))))
@@ -334,6 +362,8 @@
                    (and (= 2 (calls backend)) (not (f::active app)) (= 42002006 (hn::view-selected (v)))
                         (equal '(42002005 42002006) (mapcar #'hn:comment-id (hn::view-comments (v))))))
                  (capture s "hn-reply")
+                 (run-check "Offline reply context also fills the reader"
+                   (discussion-fills-pane-p app))
                  (run-check "Saved reply title fits in the list with its right padding"
                    (let* ((list (node :hn-list)) (row (aref (hn::s-list-rows list) 0)))
                      (<= (generix.canvas:measure-text (hn::srow-footer row) :font :mono-small)

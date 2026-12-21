@@ -6,7 +6,7 @@
 
 (defun smallweb-package-version ()
   "Return the version of the Folio reader package."
-  "0.2.0")
+  "0.2.1")
 
 (defun smallweb-package-self-check ()
   "Check an RSS item and an HN reply without opening a window or a library."

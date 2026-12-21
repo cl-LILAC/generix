@@ -228,25 +228,30 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                                (funcall fn))) :id id :weight 1)))
       (cond
         ((not s)
-         (list (f::text-block "Hacker News" :title)
-               (f::text-block (case (view-feed v)
-                                (:saved "Saved submissions are available offline. Save individual replies separately.")
-                                (:replies "Each saved reply includes the chain of comments leading to it.")
-                                (t "Select a story to open its discussion. Use j and k to browse the list and Enter to read.")))))
+         (f::article-column
+          (list (f::text-block "Hacker News" :title)
+                (f::text-block (case (view-feed v)
+                                 (:saved "Saved submissions are available offline. Save individual replies separately.")
+                                 (:replies "Each saved reply includes the chain of comments leading to it.")
+                                 (t "Select a story to open its discussion. Use j and k to browse the list and Enter to read."))))))
         ((eq (view-mode v) :story)
-         (append (article app s hinting)
-                 (list (button "Open in default browser" (lambda () (browser app)) :default-browser))))
+         (f::article-column
+          (append (article app s hinting)
+                  (list (button "Open in default browser" (lambda () (browser app)) :default-browser)))))
         ((eq (view-mode v) :source)
-         (list (f::text-block "SUBMISSION" :section)
-               (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
-               (f::text-block (hn-story-hn-url s))
-               (button "Open HN discussion" (lambda () (browser app t)) :thread-browser)
-               (f::text-block "ARTICLE" :section)
-               (f::text-block (or (story-url s) "Self-post on Hacker News"))
-               (button "Default browser" (lambda () (browser app)) :default-browser)
-               (button "Firefox / Nyxt / copy" (lambda () (browser app nil t)) :bridge)))
+         (f::article-column
+          (list (f::text-block "SUBMISSION" :section)
+                (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
+                (f::text-block (hn-story-hn-url s))
+                (button "Open HN discussion" (lambda () (browser app t)) :thread-browser)
+                (f::text-block "ARTICLE" :section)
+                (f::text-block (or (story-url s) "Self-post on Hacker News"))
+                (button "Default browser" (lambda () (browser app)) :default-browser)
+                (button "Firefox / Nyxt / copy" (lambda () (browser app nil t)) :bridge))))
         (t
-         (list
+         ;; The tree already draws its own inset and indentation guides.
+         (ui-col :id :article :padding 0 :gap 0
+          (ui-col :padding 10 :gap 10
            (f::text-block (format nil "HACKER NEWS    /    ~A" (or (f::nonempty (story-domain s)) "Self-post")) :section)
            (f::text-block (story-title s) (if (f::narrow-p (node app :panel)) :heading :title))
            (f::text-block (format nil "~A   ·   ~A   ·   ~D points   ·   ~D comments"
@@ -264,7 +269,8 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                     (format nil "~D of ~D comments loaded" (length comments) (story-descendants s)))
                    ((null comments) "No replies yet")
                    (t "Discussion")) :caption)
-           (if comments (tree app v) (f::text-block (story-text s)))))))))
+           (unless comments (f::text-block (story-text s))))
+          (when comments (tree app v))))))))
 
 (defun show-mode (app mode)
   (let ((v (f::source app)))
@@ -461,7 +467,7 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
           (let ((collapse (some (lambda (item) (not (comment-collapsed-p item))) (view-comments v))))
             (dolist (item (view-comments v)) (setf (comment-collapsed-p item) collapse)))
           (setf (comment-collapsed-p c) (not (comment-collapsed-p c))))
-      (hn-comment-tree-rebuild tree :keep-comment-id (comment-id c))
+      (refresh-folds tree c)
       (setf (view-selected v) (comment-id (hn-comment-tree-selected tree)))
       (f::source-sync v app)
       (focus-reader app))))
