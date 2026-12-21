@@ -405,6 +405,18 @@
                  (:file "widget")
                  (:file "weather")))))
 
+(asdf:defsystem "generix/signal"
+  :description "Generix Signal, local Reticulum station and path diagnostics"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/signal"
+    :serial t
+    :components ((:file "model")
+                 (:static-file "snapshot.py")
+                 (:file "telemetry")
+                 (:file "signal")))))
+
 (asdf:defsystem "generix/smallweb"
   :description "Folio, a native feed and small-web reader"
   :version "0.1.0"
@@ -629,6 +641,7 @@
                "generix/weather"
                "generix/relay"
                "generix/handbook"
+               "generix/signal"
                "generix/smallweb"
                "generix/folio-hn"
                "generix/irc"
