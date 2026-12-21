@@ -253,7 +253,11 @@
               (term:terminal-on-open-path view)
               (lambda (v path line)
                 (declare (ignore v))
-                (open-file-at-line (term-host-app host) path line)))
+                (open-file-at-line (term-host-app host) path line))
+              (term::%term-on-resize view)
+              (lambda (v cols rows)
+                (declare (ignore v cols rows))
+                (%refresh-term-info host)))
         (when (and (eq kind :lisp-shell) (not found-preferred-p) (null argv))
           (term:terminal-feed
            view
@@ -261,9 +265,20 @@
                    (first use-argv) #\Return)))
         (setf (term-host-tabs host) (append (term-host-tabs host) (list tab))
               (term-host-active-index host) (1- (length (term-host-tabs host))))
+        ;; Attach and lay out the view before spawning so the PTY starts at the
+        ;; real viewport geometry rather than default 80x24.
+        (%rebuild-term-strip host)
+        (let* ((app (term-host-app host))
+               (root (ui-app-root app))
+               (deck (term-host-deck host)))
+          (cond
+            ((and deck (> (ui-w deck) 16) (> (ui-h deck) 16))
+             (ui-layout view (ui-x deck) (ui-y deck) (ui-w deck) (ui-h deck)))
+            ((and root (plusp (ui-w root)) (plusp (ui-h root)))
+             (generix.ui::ensure-layout root (ui-w root) (ui-h root)))))
         (when spawn-p
           (%spawn-tab-process host tab))
-        (%rebuild-term-strip host)
+        (%refresh-term-info host)
         (ui-focus (ui-app-root (term-host-app host)) view)
         tab))))
 

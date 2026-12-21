@@ -1199,16 +1199,19 @@ int generix_term_write(gx_term_t *t, const uint8_t *data, int len) {
 }
 
 static gx_cell_t *resize_grid_buf(const gx_cell_t *old, int old_c, int old_r,
-                                  int new_c, int new_r) {
+                                  int new_c, int new_r, int src_row_offset) {
     gx_cell_t *ng = (gx_cell_t *)calloc((size_t)new_c * (size_t)new_r, sizeof(gx_cell_t));
     if (!ng) return NULL;
     gx_cell_t blank = blank_cell(COL_DEFAULT, COL_DEFAULT);
     for (int i = 0; i < new_c * new_r; ++i) ng[i] = blank;
-    int copy_r = old_r < new_r ? old_r : new_r;
+    if (src_row_offset < 0) src_row_offset = 0;
+    if (src_row_offset > old_r) src_row_offset = old_r;
+    int avail_r = old_r - src_row_offset;
+    int copy_r = avail_r < new_r ? avail_r : new_r;
     int copy_c = old_c < new_c ? old_c : new_c;
     for (int r = 0; r < copy_r; ++r) {
         memcpy(&ng[(size_t)r * (size_t)new_c],
-               &old[(size_t)r * (size_t)old_c],
+               &old[(size_t)(r + src_row_offset) * (size_t)old_c],
                (size_t)copy_c * sizeof(gx_cell_t));
     }
     return ng;
@@ -1222,14 +1225,28 @@ void generix_term_resize(gx_term_t *t, int cols, int rows) {
     if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
     if (cols == t->cols && rows == t->rows) return;
 
-    gx_cell_t *ng = resize_grid_buf(t->grid, t->cols, t->rows, cols, rows);
-    gx_cell_t *na = resize_grid_buf(t->alt_grid, t->cols, t->rows, cols, rows);
+    /* When shrinking vertically on the main screen with cursor below the new
+     * bottom row, scroll excess top rows into scrollback so the active prompt
+     * line stays visible instead of being clipped off the bottom. */
+    int drop = (!t->alt_screen && rows < t->rows && t->cur_row >= rows)
+               ? (t->cur_row - (rows - 1)) : 0;
+
+    gx_cell_t *ng = resize_grid_buf(t->grid, t->cols, t->rows, cols, rows, drop);
+    gx_cell_t *na = resize_grid_buf(t->alt_grid, t->cols, t->rows, cols, rows, 0);
     uint8_t *nrd = (uint8_t *)calloc((size_t)rows, 1);
     if (!ng || !na || !nrd) {
         free(ng);
         free(na);
         free(nrd);
         return;
+    }
+    if (drop > 0) {
+        for (int r = 0; r < drop; ++r) {
+            sb_push_row(t, &t->grid[(size_t)r * (size_t)t->cols], t->cols);
+        }
+        t->cur_row -= drop;
+        if (t->saved_main.row >= drop) t->saved_main.row -= drop;
+        else t->saved_main.row = 0;
     }
     free(t->grid);
     free(t->alt_grid);
@@ -1241,6 +1258,12 @@ void generix_term_resize(gx_term_t *t, int cols, int rows) {
     t->rows = rows;
     if (t->cur_col >= cols) t->cur_col = cols - 1;
     if (t->cur_row >= rows) t->cur_row = rows - 1;
+    if (t->saved_main.col >= cols) t->saved_main.col = cols - 1;
+    if (t->saved_main.row >= rows) t->saved_main.row = rows - 1;
+    if (t->saved_alt.col >= cols) t->saved_alt.col = cols - 1;
+    if (t->saved_alt.row >= rows) t->saved_alt.row = rows - 1;
+    if (t->alt_screen) t->scroll_offset = 0;
+    else if (t->scroll_offset > t->sb_count) t->scroll_offset = t->sb_count;
     t->wrap_pending = 0;
     t->scroll_top = 0;
     t->scroll_bottom = rows - 1;
