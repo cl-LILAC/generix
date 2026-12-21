@@ -28,7 +28,7 @@
     (check (format nil "All exported symbols in GENERIX.AKIBA carry docstrings (missing: ~S)" missing)
       (null missing)))
   (let ((sc (ak:akiba-package-self-check)))
-    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.1"
+    (check "Tier 2 akiba-package-self-check succeeds with version 0.1.2"
       (and (getf sc :ok)
            (eq (getf sc :app) :akiba)
            (string= (getf sc :version) (ak:akiba-package-version)))))
@@ -191,6 +191,11 @@
              (pump s 6)
 
              ;; Capture 1: Motif Crimson — Browse view with gallery, OCR, and specs
+             (let* ((btn (ak::%w-basket-btn app))
+                    (ocr (ak::%w-ocr-card app)))
+               (check "Action bar buttons stay unclipped above the OCR/Highlights cards"
+                 (and (>= (ui-h btn) 20)
+                      (<= (+ (ui-y btn) (ui-h btn)) (ui-y ocr)))))
              (multiple-value-bind (bytes bw bh)
                  (backend-capture-rgba (session-backend s) (engine-output-id eng))
                (check "Capture Motif Crimson Akiba Browse PNG"

@@ -131,6 +131,23 @@
                                        (theme:theme-semantic-fg th :fg :surface :well)
                                        :font :mono-small))))))))
 
+(defclass akiba-hero-row (ui:ui-hstack)
+  ((hero-gap :initarg :gap :initform 10 :reader %hero-gap))
+  (:default-initargs :gap 10 :padding 0)
+  (:documentation "Two-column hero row that measures the right wrapped-text column using the remaining width after the fixed gallery column."))
+
+(defmethod ui:ui-measure ((n akiba-hero-row) w h)
+  (let* ((kids (ui:ui-active-children n))
+         (left (first kids))
+         (right (second kids))
+         (gap (%hero-gap n)))
+    (if (and left right)
+        (multiple-value-bind (lw lh) (ui:ui-measure left w h)
+          (let ((rw-avail (max 120 (- w lw gap))))
+            (multiple-value-bind (rw rh) (ui:ui-measure right rw-avail h)
+              (values (+ lw gap rw) (max lh rh)))))
+        (call-next-method))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Akiba Desktop Application (Master-Detail Split + Browse/Watchlist/Basket)
 ;;; ---------------------------------------------------------------------------
@@ -159,6 +176,10 @@
    (gallery-index :initform 0 :accessor %ak-gallery-index)
    (status-text :initform "Ready - type an English or Japanese query" :accessor %ak-status-text)
    (busy-p :initform nil :accessor %ak-busy-p)
+   (busy-label :initform "" :accessor %ak-busy-label)
+   (busy-started-rt :initform 0 :accessor %ak-busy-started-rt)
+   (spinner-idx :initform 0 :accessor %ak-spinner-idx)
+   (spinner-next-rt :initform 0 :accessor %ak-spinner-next-rt)
    (sync-p :initarg :sync-p :initform nil :accessor %ak-sync-p)
    ;; Widget refs
    (mode-bar :initform nil :accessor %w-mode-bar)
@@ -193,6 +214,7 @@
    (bullets-lbl :initform nil :accessor %w-bullets-lbl)
    (specs-lbl :initform nil :accessor %w-specs-lbl)
    ;; Bottom readout badges (pre-formatted strings for 0 B steady-state render)
+   (status-led :initform nil :accessor %w-status-led)
    (fx-badge :initform nil :accessor %w-fx-badge)
    (avalon-badge :initform nil :accessor %w-avalon-badge)
    (canopy-badge :initform nil :accessor %w-canopy-badge)
@@ -200,12 +222,44 @@
   (:default-initargs :title "Akiba - Amazon Japan Browser")
   (:documentation "Native Generix Motif desktop browser for Amazon Japan with English translation, USD conversion, and Japan Rabbit basket estimator."))
 
+(defparameter +%ak-spinner-frames+ #("|" "/" "-" "\\")
+  "Pre-allocated ASCII spinner frames for busy status animation.")
+
 (defun %ak-set-status (app fmt &rest args)
   (let ((msg (if args (apply #'format nil fmt args) fmt)))
     (setf (%ak-status-text app) msg)
     (when (%w-status-lbl app)
       (setf (ui:ui-label-text (%w-status-lbl app)) msg))
+    (when (%w-status-led app)
+      (setf (ui:led-state (%w-status-led app))
+            (if (%ak-busy-p app) :accent :ok)))
     msg))
+
+(defun %ak-start-busy (app label)
+  (let ((now (get-internal-real-time)))
+    (setf (%ak-busy-p app) t
+          (%ak-busy-label app) label
+          (%ak-busy-started-rt app) now
+          (%ak-spinner-idx app) 0
+          (%ak-spinner-next-rt app) (+ now (floor internal-time-units-per-second 6)))
+    (%ak-set-status app "[| 0.0s] ~A" label)))
+
+(defun %ak-elapsed-sec (app)
+  (/ (float (max 0 (- (get-internal-real-time) (%ak-busy-started-rt app))) 1.0f0)
+     (float internal-time-units-per-second 1.0f0)))
+
+(defun %ak-tick-spinner (app)
+  "Advance ASCII spinner and elapsed seconds ONLY while BUSY-P is T (strictly 0 B when idle)."
+  (when (%ak-busy-p app)
+    (let ((now (get-internal-real-time)))
+      (when (>= now (%ak-spinner-next-rt app))
+        (setf (%ak-spinner-idx app) (mod (1+ (%ak-spinner-idx app)) 4)
+              (%ak-spinner-next-rt app) (+ now (floor internal-time-units-per-second 6)))
+        (%ak-set-status app "[~A ~,1Fs] ~A"
+                        (svref +%ak-spinner-frames+ (%ak-spinner-idx app))
+                        (%ak-elapsed-sec app)
+                        (%ak-busy-label app))
+        t))))
 
 (defun %ak-find-item-by-asin (app asin)
   (when (and (stringp asin) (plusp (length asin)))
@@ -483,7 +537,11 @@
       (when (%w-en-title-lbl app)
         (setf (ui:ui-label-text (%w-en-title-lbl app)) (item-display-title item)))
       (when (%w-jp-title-lbl app)
-        (setf (ui:ui-label-text (%w-jp-title-lbl app)) (item-jp-title item)))
+        (let* ((disp (item-display-title item))
+               (jp (item-jp-title item))
+               (show-jp (and (stringp jp) (plusp (length jp)) (not (string= disp jp)))))
+          (setf (ui:ui-visible-p (%w-jp-title-lbl app)) show-jp
+                (ui:ui-label-text (%w-jp-title-lbl app)) (if show-jp jp ""))))
       (when (%w-price-badge app)
         (setf (ui:ui-badge-caption (%w-price-badge app))
               (format nil "Card ~A (pay JPY)" (format-usd card-usd))))
@@ -579,18 +637,28 @@
       (return-from akiba-app-submit-search nil))
     (when (and (%w-search-input app) (not raw-jp-p))
       (setf (ui:ui-value (%w-search-input app)) q))
-    (setf (%ak-busy-p app) t
-          (akiba-app-mode app) :browse)
-    (%ak-set-status app "Searching Amazon JP for ~S..." q)
+    (setf (akiba-app-mode app) :browse)
+    (%ak-start-busy app (format nil "Expanding ~S -> JP via Avalon..." q))
     (%ak-dispatch-async
      app
      (lambda ()
-       (let ((res (akiba-run-search (akiba-app-store app) q
-                                    :backend (%ak-backend app)
-                                    :modifiers mods
-                                    :force force
-                                    :raw-jp-p raw-jp-p)))
-         (async:channel-post (%ak-channel app) (list :search res))
+       (let* ((ch (%ak-channel app))
+              (res (akiba-run-search
+                    (akiba-app-store app) q
+                    :backend (%ak-backend app)
+                    :modifiers mods
+                    :force force
+                    :raw-jp-p raw-jp-p
+                    :on-progress (lambda (msg)
+                                   (async:channel-post ch (list :progress msg))
+                                   (%ak-wake-session))
+                    :on-raw-results (lambda (sr)
+                                      (async:channel-post ch (list :search-raw sr))
+                                      (%ak-wake-session))
+                    :on-chunk (lambda (sr done total)
+                                (async:channel-post ch (list :search-chunk sr done total))
+                                (%ak-wake-session)))))
+         (async:channel-post ch (list :search res))
          (%ak-wake-session))))
     (when (or (%ak-sync-p app) (typep (%ak-backend app) 'mock-akiba-backend))
       (%ak-drain-channel app))
@@ -603,15 +671,19 @@
   (let ((item (%ak-find-item-by-asin app asin)))
     (when (and fetch-detail (stringp asin) (plusp (length asin))
                (or force (not (and item (item-detail-loaded-p item)))))
-      (setf (%ak-busy-p app) t)
-      (%ak-set-status app "Fetching product detail for ~A..." asin)
+      (%ak-start-busy app (format nil "Fetching detail for ~A..." asin))
       (%ak-dispatch-async
        app
        (lambda ()
-         (let ((det (akiba-ensure-product (akiba-app-store app) asin
-                                          :backend (%ak-backend app)
-                                          :force force)))
-           (async:channel-post (%ak-channel app) (list :product det))
+         (let* ((ch (%ak-channel app))
+                (det (akiba-ensure-product
+                      (akiba-app-store app) asin
+                      :backend (%ak-backend app)
+                      :force force
+                      :on-progress (lambda (msg)
+                                     (async:channel-post ch (list :progress msg))
+                                     (%ak-wake-session)))))
+           (async:channel-post ch (list :product det))
            (%ak-wake-session))))
       (when (or (%ak-sync-p app) (typep (%ak-backend app) 'mock-akiba-backend))
         (%ak-drain-channel app))))
@@ -653,8 +725,7 @@
     (unless it
       (%ak-set-status app "Select an item before running Vision OCR")
       (return-from akiba-app-run-ocr nil))
-    (setf (%ak-busy-p app) t)
-    (%ak-set-status app "Running Qwen4 Vision OCR on image ~D of ~A..." (1+ idx) (item-asin it))
+    (%ak-start-busy app (format nil "Running Vision OCR on ~A image ~D..." (item-asin it) (1+ idx)))
     (%ak-dispatch-async
      app
      (lambda ()
@@ -674,19 +745,52 @@
       (return-from %ak-drain-channel nil))
     (dolist (msg msgs)
       (case (first msg)
-        (:search
+        (:progress
+         (let ((lbl (second msg)))
+           (setf (%ak-busy-label app) lbl)
+           (%ak-set-status app "[~A ~,1Fs] ~A"
+                           (svref +%ak-spinner-frames+ (%ak-spinner-idx app))
+                           (%ak-elapsed-sec app) lbl)))
+        (:search-raw
          (let ((res (second msg)))
+           (setf (%ak-last-search app) res
+                 (%ak-gallery-index app) 0)
+           (let ((vis (akiba-app-visible-items app)))
+             (setf (%ak-selected-asin app) (and vis (item-asin (first vis)))))
+           (let ((lbl (format nil "Loaded ~D items for ~A - translating titles via Avalon..."
+                              (length (akiba-app-visible-items app))
+                              (search-query-jp res))))
+             (setf (%ak-busy-label app) lbl)
+             (%ak-set-status app "[~A ~,1Fs] ~A"
+                             (svref +%ak-spinner-frames+ (%ak-spinner-idx app))
+                             (%ak-elapsed-sec app) lbl))))
+        (:search-chunk
+         (destructuring-bind (_tag res done total) msg
+           (declare (ignore _tag))
+           (setf (%ak-last-search app) res)
+           (let ((lbl (format nil "Translated ~D/~D titles via Avalon..." done total)))
+             (setf (%ak-busy-label app) lbl)
+             (%ak-set-status app "[~A ~,1Fs] ~A"
+                             (svref +%ak-spinner-frames+ (%ak-spinner-idx app))
+                             (%ak-elapsed-sec app) lbl))))
+        (:search
+         (let ((res (second msg))
+               (elapsed (%ak-elapsed-sec app)))
            (setf (%ak-last-search app) res
                  (%ak-busy-p app) nil
                  (%ak-gallery-index app) 0)
            (let ((vis (akiba-app-visible-items app)))
-             (setf (%ak-selected-asin app) (and vis (item-asin (first vis)))))
-           (%ak-set-status app "~D results for ~A (~A)"
+             (unless (and (%ak-selected-asin app)
+                          (find (%ak-selected-asin app) vis :key #'item-asin :test #'string-equal))
+               (setf (%ak-selected-asin app) (and vis (item-asin (first vis))))))
+           (%ak-set-status app "~D results for ~A (~A, ~,1Fs)"
                            (length (akiba-app-visible-items app))
                            (search-query-jp res)
-                           (if (search-from-cache-p res) "cache" "live Canopy"))))
+                           (if (search-from-cache-p res) "cache" "live Canopy")
+                           elapsed)))
         (:product
-         (let ((det (second msg)))
+         (let ((det (second msg))
+               (elapsed (%ak-elapsed-sec app)))
            (setf (%ak-busy-p app) nil)
            (when (%ak-last-search app)
              (let ((slot (find (item-asin det) (search-items (%ak-last-search app))
@@ -705,15 +809,17 @@
                        (item-en-specs slot) (item-en-specs det)
                        (item-seller slot) (item-seller det)
                        (item-ocr-notes slot) (item-ocr-notes det)))))
-           (%ak-set-status app "Loaded detail for ~A (~A)"
+           (%ak-set-status app "Loaded detail for ~A (~A, ~,1Fs)"
                            (item-asin det)
-                           (if (item-from-cache-p det) "cache" "live Canopy"))))
+                           (if (item-from-cache-p det) "cache" "live Canopy")
+                           elapsed)))
         (:ocr
          (destructuring-bind (_tag asin idx _text ok-p) msg
            (declare (ignore _tag _text))
-           (setf (%ak-busy-p app) nil)
-           (%ak-set-status app "~A Vision OCR for ~A image ~D"
-                           (if ok-p "Completed" "Fallback") asin (1+ idx))))
+           (let ((elapsed (%ak-elapsed-sec app)))
+             (setf (%ak-busy-p app) nil)
+             (%ak-set-status app "~A Vision OCR for ~A image ~D (~,1Fs)"
+                             (if ok-p "Completed" "Fallback") asin (1+ idx) elapsed))))
         (:image nil)
         (:error
          (setf (%ak-busy-p app) nil)
@@ -722,30 +828,25 @@
     t))
 
 (defun poll-akiba (&optional session)
-  "Zero-allocation session poller draining async Akiba worker channels."
+  "Zero-allocation session poller draining async Akiba worker channels and animating the busy spinner."
   (let ((any nil))
     (dolist (app *active-akiba-apps* any)
-      (when (%ak-drain-channel app)
-        (setf any t)
-        (when session
-          (dolist (w (sess:session-native-windows session))
-            (when (eq app (win:native-window-app w))
-              (setf (win:native-window-dirty-p w) t)
-              (return))))))))
+      (let ((changed (or (%ak-drain-channel app)
+                         (%ak-tick-spinner app))))
+        (when changed
+          (setf any t)
+          (when session
+            (dolist (w (sess:session-native-windows session))
+              (when (eq app (win:native-window-app w))
+                (setf (win:native-window-dirty-p w) t)
+                (return)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. UI Tree Construction & Keyboard Grammar
 ;;; ---------------------------------------------------------------------------
 
-(defmethod initialize-instance :after ((app akiba-app) &key)
-  (akiba-ensure-cjk-font-fallback)
-  (unless (%ak-backend app)
-    (setf (%ak-backend app) (or *initial-akiba-backend* (%akiba-active-backend))))
-  (unless (akiba-app-store app)
-    (setf (akiba-app-store app) (or *initial-akiba-store* (akiba-ensure-store))))
-  (pushnew app *active-akiba-apps*)
-  (sess:register-session-poller :akiba 'poll-akiba)
-
+(defun %ak-build-ui-tree (app &key (initial-query "Game Boy Color boxed blue"))
+  "Construct and attach the Akiba Motif UI tree onto APP (used on initial open and live hot-reload)."
   (let* ((mode-bar (make-instance 'ui:ui-segmented-bar
                                   :options '((:browse . "Browse")
                                              (:watchlist . "Watch (0)")
@@ -755,7 +856,7 @@
                                                (declare (ignore bar))
                                                (akiba-app-set-mode app val))))
          (search-input (make-instance 'ui:ui-text-input
-                                      :value "Game Boy Color boxed blue"
+                                      :value initial-query
                                       :weight 1))
          (search-btn (make-instance 'ui:ui-button
                                     :label "Search"
@@ -991,8 +1092,11 @@
                                 jp-title-lbl
                                 (ui:ui-row :gap 6 price-badge jpy-badge)
                                 (ui:ui-row :gap 6 jr-badge amz-badge)
-                                meta-lbl
-                                (ui:ui-row :gap 5 basket-btn watch-btn copy-dp-btn open-amz-btn retry-tr-btn)))
+                                meta-lbl))
+         (hero-row (make-instance 'akiba-hero-row :gap 10 :padding 0
+                                  :children (list hero-left hero-right)))
+         (action-bar (ui:ui-row :gap 6 :padding 2
+                                basket-btn watch-btn copy-dp-btn open-amz-btn retry-tr-btn))
          (ocr-lbl (make-instance 'ui:ui-wrapped-label :text "" :color-role :kw :font :mono-small))
          (ocr-card (make-instance 'ui:ui-section-card
                                   :title "Qwen4 Vision Infographic OCR"
@@ -1009,9 +1113,10 @@
                                     :title "Specifications & Japan Rabbit Breakdown"
                                     :well-body-p t
                                     :children (list specs-lbl)))
-         (detail-body (ui:ui-col :gap 8 :padding 8
+         (detail-body (ui:ui-col :gap 8 :padding 12
                                  basket-card
-                                 (ui:ui-row :gap 10 hero-left hero-right)
+                                 hero-row
+                                 action-bar
                                  ocr-card
                                  bullets-card
                                  specs-card))
@@ -1023,13 +1128,15 @@
                                :weight 1
                                :children (list master-deck detail-scroll)))
          ;; Bottom Readout Strip
+         (status-led (make-instance 'ui:ui-status-led :state :ok :size 8))
          (fx-badge (make-instance 'ui:ui-badge :caption "FX --" :color-role :ok :surface :sunken-well))
          (avalon-badge (make-instance 'ui:ui-badge :caption "Avalon: OK" :color-role :ok :surface :sunken-well))
          (canopy-badge (make-instance 'ui:ui-badge :caption "Canopy: 0/100 mo" :color-role :accent :surface :sunken-well))
-         (status-lbl (ui:ui-lbl (%ak-status-text app) :color-role :muted :font :mono-small :weight 1 :shrink-p t))
+         (status-lbl (ui:ui-lbl (%ak-status-text app) :color-role :well :font :mono-small :weight 1 :shrink-p t))
          (readout (make-instance 'ui:ui-readout-strip
-                                 :children (list fx-badge avalon-badge canopy-badge status-lbl))))
+                                 :children (list status-led fx-badge avalon-badge canopy-badge status-lbl))))
     (setf (%w-mode-bar app) mode-bar
+          (%w-status-led app) status-led
           (%w-search-input app) search-input
           (%w-hide-ads-btn app) hide-ads-btn
           (%w-chip-bar app) chip-bar
@@ -1066,6 +1173,16 @@
     (ui:ui-attach (ui:ui-app-root app)
                   (ui:ui-col :gap 0 :padding 0 toolbar chip-bar split readout))
     (%ak-sync-all app)))
+
+(defmethod initialize-instance :after ((app akiba-app) &key)
+  (akiba-ensure-cjk-font-fallback)
+  (unless (%ak-backend app)
+    (setf (%ak-backend app) (or *initial-akiba-backend* (%akiba-active-backend))))
+  (unless (akiba-app-store app)
+    (setf (akiba-app-store app) (or *initial-akiba-store* (akiba-ensure-store))))
+  (pushnew app *active-akiba-apps*)
+  (sess:register-session-poller :akiba 'poll-akiba)
+  (%ak-build-ui-tree app))
 
 (defmethod win:app-window-closing :after ((app akiba-app) win)
   (setf *active-akiba-apps* (remove app *active-akiba-apps*))
@@ -1338,44 +1455,16 @@
 (akiba-ensure-cjk-font-fallback)
 
 (defun %ak-upgrade-live-apps ()
-  "Rebind table callbacks and refresh open Akiba windows on Tier 2 live hot-reload."
+  "Rebuild open Akiba window widget trees cleanly on Tier 2 live hot-reload while preserving session state."
   (dolist (app *active-akiba-apps*)
-    (let ((a app))
-      (when (%w-browse-table a)
-        (setf (ui:ui-action (%w-browse-table a))
-              (lambda (tbl)
-                (let ((obj (ui:ui-value tbl)))
-                  (when (typep obj 'akiba-item)
-                    (akiba-app-select-asin a (item-asin obj) :fetch-detail nil))))
-              (generix.ui::table-on-row-activate (%w-browse-table a))
-              (lambda (tbl obj &optional col)
-                (declare (ignore tbl col))
-                (when (typep obj 'akiba-item)
-                  (akiba-app-select-asin a (item-asin obj) :fetch-detail t)))))
-      (when (%w-watch-table a)
-        (setf (ui:ui-action (%w-watch-table a))
-              (lambda (tbl)
-                (let ((obj (ui:ui-value tbl)))
-                  (when (typep obj 'akiba-item)
-                    (akiba-app-select-asin a (item-asin obj) :fetch-detail nil))))
-              (generix.ui::table-on-row-activate (%w-watch-table a))
-              (lambda (tbl obj &optional col)
-                (declare (ignore tbl col))
-                (when (typep obj 'akiba-item)
-                  (akiba-app-select-asin a (item-asin obj) :fetch-detail t)))))
-      (when (%w-saved-table a)
-        (setf (generix.ui::table-on-row-activate (%w-saved-table a))
-              (lambda (tbl obj &optional col)
-                (declare (ignore tbl col))
-                (when (typep obj 'akiba-saved-search)
-                  (akiba-app-submit-search a :query (saved-search-query-jp obj) :raw-jp-p t)))))
-      (when (%w-basket-table a)
-        (setf (ui:ui-action (%w-basket-table a))
-              (lambda (tbl)
-                (let ((obj (ui:ui-value tbl)))
-                  (when (typep obj 'akiba-basket-entry)
-                    (akiba-app-select-asin a (basket-entry-asin obj) :fetch-detail nil))))))
-      (ignore-errors (%ak-sync-all a)))))
+    (ignore-errors
+      (let ((cur-q (or (and (%w-search-input app) (ui:ui-value (%w-search-input app)))
+                       "Game Boy Color boxed blue")))
+        (%ak-build-ui-tree app :initial-query cur-q)
+        (when (and sess:*active-session* (ui:ui-app-root app))
+          (dolist (w (sess:session-native-windows sess:*active-session*))
+            (when (eq app (win:native-window-app w))
+              (setf (win:native-window-dirty-p w) t))))))))
 
 (%ak-upgrade-live-apps)
 
