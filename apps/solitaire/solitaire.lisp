@@ -197,5 +197,5 @@
   "Check a draw and the bundled deck before activating this package."
   (let ((d (new-deal 42 1)))
     (assert (= 23 (length (pile (advance d 0 0 1) 0))))
-    (assert (plusp (length (deck-pixels)))))
+    (assert (deck-pixels)))
   (list :ok t :app :solitaire :version (solitaire-package-version)))

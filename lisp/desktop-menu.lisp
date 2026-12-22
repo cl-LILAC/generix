@@ -201,7 +201,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :docs-examiner :document-examiner :lisp-editor :bar-customizer
     :meta-run :command-palette :run-launcher :process-inspector :activity-monitor
     :ai-quota :nyxt-bridge :firefox-bridge :browser-desk :gbc-studio :image-viewer
-    :screenshot-studio :chroma-visual :chroma-visual-studio :calendar :solitaire
+    :screenshot-studio :chroma-visual :chroma-visual-studio :calendar :solitaire :mahjong
     :hardware-rack :lispcalc :lispamp :irc :agent-bus
     :llm-chat :llm-studio :diffusion-studio :darkroom
     :epoch :service-manager :services :passwords
@@ -338,6 +338,7 @@ names, or a list of those of which the first registered one is used.")
     (:side2             . :side2)
     (:calendar          . :calendar)
     (:solitaire         . :solitaire)
+    (:mahjong           . :mahjong)
     (:screensaver       . :sun)
     (:weather           . :sun)
     (:relay             . :relay)
@@ -575,6 +576,7 @@ Returns true when there was something to run."
                                  :command "OPEN-DISPLAY-ARRANGER")
                            (item :screensaver "Screensaver" :command "OPEN-SCREENSAVER")
                            (item :solitaire "Solitaire" :command "OPEN-SOLITAIRE")
+                           (item :mahjong "Mahjong Solitaire" :command "OPEN-MAHJONG")
                            (item :lispcalc "LispCalc" :command "OPEN-LISPCALC")
                            (item :lispamp "LispAmp" :command "OPEN-LISPAMP")
                            (item :hardware-rack "Hardware Rack" :command "OPEN-HARDWARE-RACK")

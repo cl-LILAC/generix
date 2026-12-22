@@ -1,28 +1,7 @@
 (in-package #:generix.solitaire)
 
-;; The history owns snapshots and navigation only. All Klondike decisions
-;; (including turning over the newly exposed card) belong in ADVANCE.
-(defstruct history current past future)
-(defun record-step (history state)
-  (when state
-    (push (history-current history) (history-past history))
-    (setf (history-future history) nil
-          (history-current history) state)))
-(defun step-back (history)
-  (when (history-past history)
-    (push (history-current history) (history-future history))
-    (setf (history-current history) (pop (history-past history)))))
-(defun step-forward (history)
-  (when (history-future history)
-    (push (history-current history) (history-past history))
-    (setf (history-current history) (pop (history-future history)))))
-
 (defun deal-file ()
-  (let ((dir (uiop:getenv "XDG_STATE_HOME")))
-    (merge-pathnames "generix/solitaire/last-deal.bin"
-                     (if (and dir (uiop:absolute-pathname-p dir))
-                         (uiop:ensure-directory-pathname dir)
-                         (merge-pathnames ".local/state/" (user-homedir-pathname))))))
+  (state-file "generix/solitaire/last-deal.bin"))
 
 ;; Store the initial permutation, not implementation-specific random state or
 ;; writable Lisp forms. Validate it and replay legal moves on resume.

@@ -1,7 +1,7 @@
 ;;;; Piles have the playable end first. A move changes just the pile vector
 ;;;; and the two affected lists, so previous deals are safe to keep for undo.
 (uiop:define-package #:generix.solitaire
-  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
+  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme #:generix.games)
   (:export #:solitaire-app #:solitaire-package-version #:solitaire-package-self-check
            #:open-solitaire #:tableau-fit-p))
 (in-package #:generix.solitaire)

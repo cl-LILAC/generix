@@ -76,6 +76,7 @@
      ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings
      (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
      (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
+     (:file "games"             :pathname "lisp/games"             :depends-on ("image-codec"))
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))
      (:file "ui-rich-text"       :pathname "lisp/ui-rich-text"       :depends-on ("ui-widgets"))
      (:file "ui-secret"          :pathname "lisp/ui-secret"          :depends-on ("ui-widgets"))
@@ -389,6 +390,17 @@
     :components ((:file "scenes")
                  (:file "screensaver")))))
 
+(asdf:defsystem "generix/mahjong"
+  :description "Mahjong Solitaire with the Lisp in Bloom tile set"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :serial t
+  :components ((:module "apps/mahjong"
+                :serial t
+                :components ((:file "package") (:file "bloom") (:file "turtle") (:file "save")
+                             (:static-file "bloom.png") (:static-file "silk.png")
+                             (:file "table") (:file "mahjong")))))
+
 (asdf:defsystem "generix/solitaire"
   :description "Klondike with the LILAC deck"
   :version "0.1.0"
@@ -672,6 +684,7 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/solitaire"
+               "generix/mahjong"
                "generix/calendar"
                "generix/screensaver"
                "generix/weather"

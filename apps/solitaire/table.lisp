@@ -85,7 +85,7 @@
 
 (defun draw-stack (b c stack n x y gap)
   (loop for j downfrom (1- n) to 0 for off from 0 by gap do
-    (paint-card c (artwork b) (nth j stack) x (+ y off) (cw b) (ch b))))
+    (paint-sprite c (artwork b) (nth j stack) x (+ y off) (cw b) (ch b))))
 
 (defun paint-pile (b c i ox oy active moving)
   (let* ((d (current b)) (cards (pile d i))
@@ -97,7 +97,7 @@
     (flet ((outline (top height colour)
              (canvas-stroke-rect c (- x 3) (- top 3) (+ w 6) (+ height 6) 3 colour))
            (paint (index top)
-             (paint-card c (artwork b) index x top w h)))
+             (paint-sprite c (artwork b) index x top w h)))
       (unless cards (canvas-stroke-rect c x y w h 1 #x74ac8fff))
       (cond ((null cards)
              (cond ((zerop i)
@@ -142,7 +142,7 @@
          (g (drag b)) (moving (and g (grab-moving g)))
          (active (if moving (grab-choice g) (selection b))))
     (canvas-fill-stipple-rect c x y (ui-w b) (ui-h b) #x155e47ff #x175f48ff :step 3 :stripe-w 1)
-    (paint-card c (artwork b) 53 (+ x (inset b) (* 2 (step-x b))) (+ y (margin b)) (cw b) (ch b))
+    (paint-sprite c (artwork b) 53 (+ x (inset b) (* 2 (step-x b))) (+ y (margin b)) (cw b) (ch b))
     (dotimes (i +piles+) (paint-pile b c i x y active moving))
     (when moving
       (let* ((n (choice-count active)) (gap (floor (cw b) 4))

@@ -444,6 +444,10 @@ test-screenshot-overlay: mock wlroots font
 test-screensaver: mock wlroots font
 	$(TEST_SBCL) --load tests/test-screensaver.lisp
 
+.PHONY: test-mahjong
+test-mahjong: wlroots font
+	$(TEST_SBCL) --load tests/test-mahjong.lisp
+
 .PHONY: test-solitaire
 test-solitaire: wlroots font
 	$(TEST_SBCL) --load tests/test-solitaire.lisp
@@ -819,7 +823,7 @@ test-perf: mock wlroots font pty term side2-grid
 test-akiba: mock wlroots font
 	$(TEST_SBCL) --load tests/test-akiba.lisp
 
-test-all: test-solitaire test-akiba test-clipboard-selection test-epoch test-herbarium test-world test-world-workbench test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-ergonomics-phase1 test-ergonomics-phase2 test-ergonomics-phase3 test-ergonomics-phase4 test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-microbench-gui test-image-studio test-screenshot-overlay test-calendar test-screensaver test-weather test-handbook test-signal test-smallweb test-folio-hn test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-merge-train test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
+test-all: test-mahjong test-solitaire test-akiba test-clipboard-selection test-epoch test-herbarium test-world test-world-workbench test-wave-k1 test-wave-k2 test-wave-k3 test-wave-k4 test-wave-j1 test-wave-j2 test-wave-j3 test-wave-j4 test-gbc-studio test-chroma test-plugins test-ergonomics-phase1 test-ergonomics-phase2 test-ergonomics-phase3 test-ergonomics-phase4 test-wave-g1a test-wave-g1b test-wave-g2 test-wave-g3 test-wave-g4a test-wave-g4b test-fb-backend test-activities-rules test-shadow-realm test-desktop-tools test-activity-monitor test-hardware-rack test-microbench-gui test-image-studio test-screenshot-overlay test-calendar test-screensaver test-weather test-handbook test-signal test-smallweb test-folio-hn test-irc test-llm-chat test-diffusion-studio test-service-manager test-passwords test-input-power test-lispcalc test-lispamp test-file-browser-v2 test-wave-a-wm test-wave-b-apps test-extensible-bar test-media-controls test-wave-c1 test-wave-f1 test-wave-f2 test-nyxt-bridge test-displays test-multimon test-display-policies test-agentic test-agent-bus test-agent-bus-ui test-merge-train test-switchyard-cli-stub test-workbench-core test-workbench test-ui-toolkit test-side2 test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-dogfood-a test-dogfood-b-protocols test-dogfood-b-desktop test-dogfood-c-qol test-dogfood-fixes
 
 run-nested: wlroots font pty side2
 	sbcl --noinform --disable-debugger --load scripts/run-nested.lisp

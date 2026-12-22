@@ -572,6 +572,7 @@
     (:chroma-visual         . "assets/icons/apps/chroma-visual.png")
     (:chroma-visual-studio  . "assets/icons/apps/chroma-visual.png")
     (:solitaire             . "assets/icons/apps/solitaire.png")
+    (:mahjong               . "assets/icons/apps/mahjong.png")
     (:calendar              . "assets/icons/apps/calendar.png")
     (:hardware-rack         . "assets/icons/apps/hardware-rack.png")
     (:lispcalc              . "assets/icons/apps/lispcalc.png")
