@@ -9,7 +9,7 @@
   (:use #:cl #:generix.protocol #:generix.session #:generix.windows #:generix.ui
         #:generix.test-helpers)
   (:local-nicknames (#:a #:generix.atlas) (#:p #:generix.palette)
-                    (#:wb #:generix.workbench) (#:ed #:generix.editor)
+                    (#:pm #:generix.presentation-menu) (#:wb #:generix.workbench) (#:ed #:generix.editor)
                     (#:s2 #:generix.side2) (#:mc #:generix.side2-ui) (#:c #:cl-side2)))
 (in-package #:generix.atlas-live-tests)
 
@@ -59,9 +59,26 @@
       (and (eq first (wb:code-buffer (wb:workbench-code wb))) (ed:buffer-modified-p first)
            (= 1 (ed:buffer-cursor-line first)) (= 33 (ed:buffer-cursor-col first))))
     (query s "#brass bell")
+    (press s #xffbf)
+    (press s #xffc1)
+    (run-check "Unsaved buffer actions target the exact live object, without a pin"
+      (let ((menu (session-presentation-menu s)))
+        (and (eq first (pm:presentation-menu-object menu))
+             (not (pm:presentation-menu-item-rect menu :pin)))))
+    (capture-session-png s "build/atlas-action-live.png")
+    (press s #xff54)
+    (press s #xff0d)
+    (run-check "View whole document goes to the top of the modified buffer"
+      (and (not (p:meta-run-window)) (zerop (ed:buffer-cursor-line first))
+           (zerop (ed:buffer-cursor-col first)) (ed:buffer-modified-p first)))
+    (query s "#brass bell")
     (let ((old (selected)))
+      (press s #xffc1)
+      (setf (ed:buffer-cursor-line first) 1 (ed:buffer-cursor-col first) 33)
       (ed:buffer-insert-text first "silver ")
       (pump s)
+      (run-check "A live edit dismisses actions for the obsolete revision"
+        (not (pm:presentation-menu-open-p (session-presentation-menu s))))
       (run-check "A live edit updates the preview without another keystroke"
         (search "silver brass bell" (p:palette-item-detail (selected))))
       (wb::select-buffer wb other)
@@ -164,6 +181,16 @@
       (not (or a::*due* a::*building*)))
     (check-idle s)
     (capture-session-png s "build/atlas-conversation.png")
+    (press s #xffc1)
+    (let* ((menu (session-presentation-menu s)) (target (pm:presentation-menu-object menu)))
+      (run-check "Chat offers shell, Chat and inspection of public metadata only"
+        (and (typep target 'a::result-info) (eq :side2 (a::result-info-source target))
+             (not (search "blue pennant" (a::result-info-title target)))
+             (equal '(:atlas :atlas-open :show-chat nil :inspect :cancel)
+                    (map 'list #'pm:presentation-menu-item-id (pm:presentation-menu-items menu))))))
+    (press s #xff54)
+    (capture-session-png s "build/atlas-action-chat.png")
+    (press s #xff1b)
     (press s #xff0d)
     (run-check "Return focuses the verified Workbench SIDE2 shell and releases the Atlas watch"
       (and (eq (wb:workbench-mode (wb::picker-workbench)) :side2) (control)
@@ -192,6 +219,22 @@
              (null a::*chat-jump*) card (plusp (ui-h card))
              (<= (ui-y scroll) (ui-y card) (+ (ui-y scroll) 16)))))
     (capture-session-png s "build/atlas-in-chat.png")
+    (query s "?blue pennant")
+    (press s #xffc1)
+    (press s #xff0d #x04)
+    (pump s 6)
+    (run-check "Ctrl+Return in compact actions invokes Show in Chat"
+      (and (not (p:meta-run-window)) (eq :chat (mc::term-view-mode (control)))
+           (eq terminal (mc::chat-watch-terminal (control))) (not a::*chat-jump*)))
+    (query s "?blue pennant")
+    (press s #xffc1)
+    (press s #xff57)
+    (press s #xff52)
+    (press s #xff0d)
+    (run-check "Inspect result presents the message location without retaining its text"
+      (let ((info (generix.apps:inspector-app-target (native-window-app (session-inspector-win s)))))
+        (and (typep info 'a::result-info) (equal "Line 2 in the message" (a::result-info-location info))
+             (not (search "blue pennant" (prin1-to-string info))))))
     (query s "?blue pennant")
     (press s #xff1b)
     (run-check "Dismissing search retains Chat's independent subscription"
@@ -237,8 +280,14 @@
       (run-check "Collapsing the preview drops its message widgets"
         (null (ui-children (preview))))
       (press s #xffbf)
+      (press s #xffc1)
+      (run-check "The current conversation has an open menu"
+        (pm:presentation-menu-open-p (session-presentation-menu s)))
       (s2:side2-disconnect ep)
       (pump s)
+      (run-check "Disconnect releases the menu and its closures"
+        (let ((menu (session-presentation-menu s)))
+          (and (null (pm:presentation-menu-object menu)) (zerop (length (pm:presentation-menu-items menu))))))
       (run-check "Disconnect clears matches, preview action and watched shells"
         (and old (null (passages)) (not (ui-visible-p (ui-find-node (ui-app-root (dialog)) :atlas-chat)))
              (null (a::live-search-shells a::*live*))))

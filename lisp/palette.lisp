@@ -1533,6 +1533,7 @@ starting with ~/."
    (atlas-pending :initform nil :accessor atlas-pending-p)
    (atlas-split :initform nil :accessor atlas-split)
    (atlas-toggle :initform nil :accessor atlas-toggle)
+   (atlas-actions :initform nil :accessor atlas-actions)
    (atlas-compact-rect :initform nil :accessor atlas-compact-rect)
    (explicit-category :initform nil :accessor %meta-run-explicit-category)
    (header           :initform nil :accessor %meta-run-header)
@@ -1590,8 +1591,13 @@ presentation Target Lighting."))
 (defvar *atlas-search-function* nil
   "Optional Generix/Atlas lookup. Return fresh passage rows and a pending flag.")
 
+(defvar *atlas-actions-function* nil
+  "Optional action menu for the selected Meta-Run result.")
+
 (defclass passage-item (palette-item)
   ((key :initarg :key :reader passage-key)
+   (whole-fn :initarg :whole-fn :initform nil :reader passage-whole-fn)
+   (current-p :initarg :current-p :initform nil :reader passage-current-p)
    (before :initarg :before :initform nil :reader passage-before)
    (after :initarg :after :initform nil :reader passage-after)))
 
@@ -1698,10 +1704,23 @@ presentation Target Lighting."))
   ;; nor silently run the whole query when the user opens a preview.
   (and item (eq :bin (palette-item-kind item)) (position #\Space term)))
 
+(defun atlas-actionable-p (app item)
+  (and *atlas-actions-function* item (not (eq :picker (meta-run-category app)))
+       (not (vault-candidate-p item))
+       (or (not (eq :bin (palette-item-kind item)))
+           (not (program-with-arguments-p item (chooser-search-term app))))))
+
+(defun show-atlas-actions (app)
+  (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+    (when (atlas-actionable-p app item)
+      (funcall *atlas-actions-function* app item))))
+
 (defun sync-atlas-preview (app)
-  (when (atlas-expanded-p app)
-    (let* ((item (nth (meta-run-selected-index app) (meta-run-results app)))
-           (args (program-with-arguments-p item (chooser-search-term app)))
+  (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+    (when (atlas-actions app)
+      (setf (ui-enabled-p (atlas-actions app)) (atlas-actionable-p app item)))
+    (unless (atlas-expanded-p app) (return-from sync-atlas-preview nil))
+    (let* ((args (program-with-arguments-p item (chooser-search-term app)))
            (split (atlas-split app))
            (preview (ui-find-node split :atlas-preview))
            (open (ui-find-node split :atlas-open))
@@ -1780,6 +1799,11 @@ presentation Target Lighting."))
           (%meta-run-slot-badge app) slot-badge)
     (make-instance 'meta-run-input-strip :padding 0 :children
       (list prompt field ctx-badge slot-badge (chooser-count-label app)
+            (setf (atlas-actions app)
+                  (make-instance 'ui-button :id :atlas-actions :label "Actions F4"
+                                 :visible-p (not (null *atlas-actions-function*))
+                                 :hint "Actions for the selected result"
+                                 :on-click (lambda () (show-atlas-actions app))))
             (setf (atlas-toggle app)
                   (make-instance 'ui-button :id :atlas-toggle :label "Expand F2"
                                  :hint "Preview the selected result in Atlas"
@@ -2791,9 +2815,10 @@ Each provider runs under error isolation; collectors must read cached in-memory 
                      :key #'native-window-app)))
       (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*)))))
 
-(defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p)
+(defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p selected-only-p)
   "Run the highlighted candidate and close the dialog. In Atlas, ordinary
-Return activates only the previewed item. A PATH match with arguments
+Return activates only the previewed item. SELECTED-ONLY-P requests the same
+behavior in compact mode. A PATH match with arguments
 requires Shift+Return to run as typed. In compact All and Apps, a query
 with arguments that matched only a program name, a completed search with no
 matches, or FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
@@ -2820,7 +2845,7 @@ nothing to run and the dialog stays open."
            (kind (and item (palette-item-kind item)))
            (window-p (window-candidate-p item))
            (vault-p (vault-candidate-p item))
-           (preview-p (and (atlas-expanded-p app) (not force-raw-p)))
+           (preview-p (or selected-only-p (and (atlas-expanded-p app) (not force-raw-p))))
            (chosen (and item
                         (or window-p vault-p (not (and force-raw-p runnable)))
                         (if preview-p
@@ -2897,7 +2922,9 @@ nothing to run and the dialog stays open."
                (when (plusp count)
                  (select-candidate app (if wrap (mod to count) (max 0 (min (1- count) to)))))
                t))
-        (cond ((and plain (not shift) (= ks #xffbf) (not (eq :picker (meta-run-category app))))
+        (cond ((and plain (not shift) (= ks #xffc1) *atlas-actions-function*)
+               (show-atlas-actions app) t)
+              ((and plain (not shift) (= ks #xffbf) (not (eq :picker (meta-run-category app))))
                (toggle-atlas app) t)
               ((= ks #xff1b)
                (if (atlas-expanded-p app) (toggle-atlas app) (dismiss-meta-run win eng)) t)
@@ -3024,6 +3051,7 @@ session."
                      (setf (chooser-engine app) eng
                            (slot-value app 'category) :picker
                            (ui-visible-p (atlas-toggle app)) nil
+                           (ui-visible-p (atlas-actions app)) nil
                            (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
                      (ui-rebuild-children (%meta-run-header app)
                                           (list (make-instance 'ui-label :text picker-title :weight 1)))

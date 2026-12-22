@@ -126,7 +126,15 @@
          (place (hb::current (hb::app-panel (native-window-app window)))))
     (run-check "Return opens the chapter at the matched depth and line"
       (and (null (p:meta-run-window)) (equal "start" (hb::place-value place))
-           (= 2 (hb::place-depth place)) (= 9 (hb::place-line place)))))
+           (= 2 (hb::place-depth place)) (= 9 (hb::place-line place))))
+    (search-for s "?owns the registry")
+    (press s #xffc1)
+    (press s #xff54)
+    (press s #xff0d)
+    (let ((whole (hb::current (hb::app-panel (native-window-app window)))))
+      (run-check "View whole document opens the same Handbook chapter from the beginning"
+        (and (null (p:meta-run-window)) (equal "start" (hb::place-value whole))
+             (not (hb::place-line whole))))))
   (p:meta-run-open-with-prefix "needle and thread" s)
   (a::rebuild)
   (p:open-meta-run-picker "Private picker" nil "Empty")
@@ -191,6 +199,12 @@
       (dotimes (i 4096) (session-step s :timeout-ms 0))
       (let ((n (- (settled-heap-bytes) before)))
         (run-check (format nil "4096 idle ticks with real passages allocate ~D B" n) (zerop n)))))
+  (press s #xffc1)
+  (run-check "A note offers typed file actions tied to its saved path"
+    (let ((object (generix.presentation-menu:presentation-menu-object (session-presentation-menu s))))
+      (and (typep object 'generix.file-browser:fs-entry)
+           (equal (p:palette-item-object (selected)) (generix.file-browser:entry-path object)))))
+  (capture-session-png s "build/atlas-action-note.png")
   (press s #xff0d)
   (settle s)
   (let* ((wb (wb::picker-workbench)) (buffer (wb:code-buffer (wb::widget wb :note-view))))
@@ -206,11 +220,23 @@
     (run-check "A moved line opens at its new position in the Workbench Editor"
       (and (eq (wb:workbench-mode wb) :code) (equal (ed:buffer-pathname buffer) path)
            (= 1 (ed:buffer-cursor-line buffer)) (= 9 (ed:buffer-cursor-col buffer))))
+    (setf (setting-value :atlas-buffers-p) nil)
+    (search-for s "@café at dusk")
+    (press s #xffc1)
+    (press s #xff54)
+    (press s #xff0d)
+    (settle s)
+    (run-check "Whole document reuses the file buffer and resets both coordinates"
+      (and (null (p:meta-run-window)) (eq buffer (wb:code-buffer (wb:workbench-code wb)))
+           (zerop (ed:buffer-cursor-line buffer)) (zerop (ed:buffer-cursor-col buffer))))
     (search-for s "?copper lantern")
     (let ((old (selected)))
+      (press s #xffc1)
       (a::rebuild)
       (setf (setting-value :atlas-notes-p) nil)
-      (run-check "Revoking Notes drops visible matches immediately" (not (results)))
+      (run-check "Revoking Notes drops visible matches and menu immediately"
+        (and (not (results)) (not (generix.presentation-menu:presentation-menu-open-p
+                                    (session-presentation-menu s)))))
       (settle s)
       (funcall (p:palette-item-action-fn old))
       (run-check "Revoked results and old work cannot bring Notes back"

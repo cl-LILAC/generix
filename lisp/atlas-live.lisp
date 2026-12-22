@@ -31,15 +31,18 @@
     (or (null page)
         (and (eq :local (wb::page-kind page)) (setting-value :atlas-notes-p)))))
 
-(defun visit-buffer (owner buffer revision line column)
+(defun current-buffer-p (owner buffer revision)
   ;; Buffer names and paths can collide. Never open a replacement document.
+  (and (setting-value :atlas-buffers-p) (searchable-buffer-p buffer)
+       (= revision (ed:buffer-revision buffer))
+       (if (eq owner (wb::picker-workbench))
+           (member buffer (workbench-buffers))
+           (and (eq owner (editor-window)) (member buffer (editor-buffers))))))
+
+(defun visit-buffer (owner buffer revision line column)
   (let ((workbench-p (eq owner (wb::picker-workbench))))
     (cond
-      ((not (and (setting-value :atlas-buffers-p) (searchable-buffer-p buffer)
-                 (= revision (ed:buffer-revision buffer))
-                 (if workbench-p (member buffer (workbench-buffers))
-                     (and (eq owner (editor-window)) (member buffer (editor-buffers))))))
-       (stale-live-result))
+      ((not (current-buffer-p owner buffer revision)) (stale-live-result))
       (workbench-p
        (setf (ed:buffer-cursor-line buffer) line (ed:buffer-cursor-col buffer) column)
        (wb::show-picked-buffer owner buffer)
@@ -65,6 +68,8 @@
                        (if (or (not path) (ed:buffer-modified-p buffer)) " *" "") (1+ i))
         :detail (excerpt (aref lines i) column length)
         :before (context (1- i)) :after (context (1+ i))
+        :current-p (lambda () (current-buffer-p owner buffer revision))
+        :whole-fn (lambda () (visit-buffer owner buffer revision 0 0))
         :action-fn (lambda () (visit-buffer owner buffer revision i column))))))
 
 (defun buffer-results (category term shadowed)
@@ -236,6 +241,7 @@
       :detail (excerpt (subseq text start end) (- hit start) term-length)
       :before (when (> start 0) (subseq text (max 0 (- start 240)) (1- start)))
       :after (when (< end (length text)) (subseq text (1+ end) (min (length text) (+ end 241))))
+      :current-p (lambda () (current-message shell uid origin))
       :action-fn (lambda () (choose-shell shell uid origin))
       :ctrl-action-fn (lambda () (show-chat shell uid origin)))))
 

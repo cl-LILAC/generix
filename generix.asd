@@ -400,7 +400,8 @@
   :serial t
   :components ((:file "lisp/atlas-index")
                (:file "lisp/atlas")
-               (:file "lisp/atlas-live")))
+               (:file "lisp/atlas-live")
+               (:file "lisp/atlas-actions")))
 
 (asdf:defsystem "generix/screensaver"
   :description "Classic Lisp animations and native screensaver settings"

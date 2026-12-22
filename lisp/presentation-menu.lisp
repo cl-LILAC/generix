@@ -67,6 +67,7 @@
    (label     :initarg :label     :initform ""  :reader presentation-menu-item-label)
    (shortcut  :initarg :shortcut  :initform nil :reader presentation-menu-item-shortcut)
    (command   :initarg :command   :initform nil :reader presentation-menu-item-command)
+   (key       :initarg :key       :initform nil :reader %item-key)
    (action    :initarg :action    :initform nil :reader presentation-menu-item-action)
    (enabled-p :initarg :enabled-p :initform t   :reader presentation-menu-item-enabled-p))
   (:documentation "One row inside the Presentation Action Menu (:HEADER, :COMMAND, :SEPARATOR, or :UNIVERSAL)."))
@@ -98,7 +99,7 @@
                 (presentation-menu-item-label . "Return the display label string of a PRESENTATION-MENU-ITEM.")
                 (presentation-menu-item-shortcut . "Return the optional keybinding hint string of a PRESENTATION-MENU-ITEM, or NIL.")
                 (presentation-menu-item-command . "Return the command symbol invoked by a :COMMAND row, or NIL.")
-                (presentation-menu-item-action . "Return the action thunk invoked by a :UNIVERSAL row, or NIL.")
+                (presentation-menu-item-action . "Return the zero-argument action overriding standard dispatch on this row, or NIL.")
                 (presentation-menu-item-enabled-p . "Return true when a PRESENTATION-MENU-ITEM is selectable.")
                 (presentation-menu-open-p . "Return true when the Presentation Action Menu is currently open (0 B GC).")
                 (presentation-menu-dirty-p . "Return or set whether the Presentation Action Menu needs a repaint.")
@@ -312,17 +313,21 @@ live in the universal bottom section)."
 ;;; Lifecycle & Geometry Inspection
 ;;; ---------------------------------------------------------------------------
 
-(defun presentation-menu-open-at (state x y object ptype &key label
+(defun presentation-menu-open-at (state x y object ptype &key label actions
                                         (screen-w 1280) (screen-h 720)
                                         (screen-x 0) (screen-y 0)
                                         on-inspect on-splice on-copy on-stage validate)
   "Open the Presentation Action Menu at screen coordinates (X, Y) for live CLOS OBJECT
-of presentation type PTYPE, clamped within the active output rectangle."
+of presentation type PTYPE, clamped within the active output rectangle.
+A nonempty ACTIONS sequence supplies the complete list of PRESENTATION-MENU-ITEMs.
+Its first enabled action is selected. An item's :KEY (keysym modifiers) binds a
+local shortcut. Its :ACTION thunk runs after the menu closes and VALIDATE succeeds."
   (let* ((resolved-ptype (presentation-menu-resolve-ptype object ptype))
          (resolved-label (or (and (stringp label) (plusp (length label)) label)
                              (nth-value 1 (present-object object))
                              ""))
-         (items (%build-menu-items object resolved-ptype resolved-label)))
+         (items (if actions (coerce actions 'simple-vector)
+                    (%build-menu-items object resolved-ptype resolved-label))))
     (setf (%menu-object state) object
           (%menu-object-bound-p state) t
           (%menu-ptype state) resolved-ptype
@@ -336,6 +341,9 @@ of presentation type PTYPE, clamped within the active output rectangle."
           (%menu-on-stage state) on-stage
           (%menu-open-p state) t
           (presentation-menu-dirty-p state) t)
+    (when actions
+      (setf (%menu-selected state)
+            (or (loop for i below (length items) when (%selectable-p state i) return i) -1)))
     (%layout-menu state x y screen-w screen-h screen-x screen-y)
     (jewel-sound :open)
     state))
@@ -431,6 +439,8 @@ of presentation type PTYPE, clamped within the active output rectangle."
     (presentation-menu-close state)
     (jewel-sound :click)
     (when (and validate (not (funcall validate))) (return-from %invoke-menu-item nil))
+    (when (presentation-menu-item-action item)
+      (return-from %invoke-menu-item (funcall (presentation-menu-item-action item))))
     (case kind
       (:command
        (when (and cmd (find-command cmd))
@@ -491,11 +501,23 @@ any press outside the menu dismisses it. Returns :CONSUMED, :DISMISSED, or NIL w
               (%invoke-menu-item state (aref (%menu-items state) row))))
           :consumed))))))
 
+(defun %bound-item (state keysym mods)
+  (let ((key (if (= keysym #xff8d) #xff0d keysym)))
+    (loop for item across (%menu-items state) for i from 0
+          for binding = (%item-key item)
+          when (and binding (= key (first binding)) (= (logand mods #x4d) (second binding))
+                    (%selectable-p state i))
+            return item)))
+
 (defun presentation-menu-handle-key (state keysym mods)
-  "Handle keyboard navigation (j/k/Up/Down, Home/End, Enter/Space, Esc).
-Returns :CONSUMED, :DISMISSED, or NIL when closed or modified with Ctrl/Alt/Super."
+  "Handle local item shortcuts and keyboard navigation (j/k/Up/Down, Home/End,
+Enter/Space, Esc). Return :CONSUMED, :DISMISSED or NIL for unhandled keys."
+  (unless (%menu-open-p state) (return-from presentation-menu-handle-key nil))
+  (let ((item (%bound-item state keysym mods)))
+    (when item
+      (%invoke-menu-item state item)
+      (return-from presentation-menu-handle-key :consumed)))
   (cond
-    ((not (%menu-open-p state)) nil)
     ((logtest mods #x4c) nil)
     (t
      (let ((sel (%menu-selected state)))

@@ -248,8 +248,9 @@ widget placements use the unified zone ordering, including multi-zone items."
     (sync-input-grab session)
     t))
 
-(defun open-presentation-menu (session x y object ptype &key label validate shelf-entry)
-  "Open the compositor Presentation Action Menu at screen (X, Y) for live CLOS OBJECT of type PTYPE."
+(defun open-presentation-menu (session x y object ptype &key label validate shelf-entry actions)
+  "Open the compositor Presentation Action Menu at screen (X, Y) for live CLOS OBJECT of type PTYPE.
+Pass ACTIONS to supply explicit menu items. VALIDATE runs before dispatch."
   (let* ((engine (session-engine session))
          (output (or (find-if (lambda (o)
                                 (and (<= (output-entry-x o) x)
@@ -266,7 +267,7 @@ widget placements use the unified zone ordering, including multi-zone items."
       (%disarm-key-repeat session)
       (generix.presentation-menu:presentation-menu-open-at
        (session-presentation-menu session) x y object ptype
-       :validate validate
+       :validate validate :actions actions
        :label label
        :screen-w (output-entry-width output)
        :screen-h (output-entry-height output)

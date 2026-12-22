@@ -6,6 +6,7 @@
                     (#:wb #:generix.workbench) (#:ed #:generix.editor)
                     (#:fb #:generix.file-browser) (#:win #:generix.windows)
                     (#:async #:generix.async) (#:s2 #:generix.side2)
+                    (#:pm #:generix.presentation-menu) (#:ui #:generix.ui)
                     (#:mc #:generix.side2-ui) (#:cl2 #:cl-side2)))
 (in-package #:generix.atlas)
 
