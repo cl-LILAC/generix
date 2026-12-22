@@ -2799,6 +2799,50 @@ theme sweep, and exported docstring audit."
       (dismiss-notification :all)
       (pump 2))))
 
+(defun quiet-terminal-pick-tests (tr first second other-tab)
+  "Drive a real embedded view without pumping the daemon between sidebar picks."
+  (let* ((view (mc:make-side2-workbench-view :auto-connect-p nil :auto-claim-p nil))
+         (app (mc::embedded-control view))
+         (node (mc::widget app :terminal-view)))
+    (flet ((sent ()
+             (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
+                   collect (cl-side2:jget (cl-side2:json-parse (cdr frame)) "type")))
+           (pick (term)
+             (mc::pick-tree-row app (side2-terminal-pane term))
+             (and (eq term (mc::term-terminal node))
+                  (eq term (mc::observed-terminal app))
+                  (side2-terminal-attached-p term))))
+      (unwind-protect
+           (progn
+             (mc:set-side2-compact-chrome app nil)
+             (sent)
+             (check "Full chrome attaches the clicked shell before waiting for a workspace edit"
+               (and (pick second)
+                    (equal (sent) '("terminal.detach" "terminal.attach" "tab.select_shell"))))
+             (sent)
+             (check "Returning to an already active shell needs no daemon event or edit"
+               (and (pick first) (not (side2-terminal-attached-p second))
+                    (equal (sent) '("terminal.detach" "terminal.attach"))))
+             (sent)
+             (check "Picking the same shell twice keeps its observer"
+               (and (pick first) (null (sent))))
+             (sent)
+             (check "An active shell in another tab needs only the tab selection"
+               (and (pick other-tab)
+                    (equal (sent) '("terminal.detach" "terminal.attach" "tab.select"))))
+             (mc:set-side2-active-view app :agents)
+             (sent)
+             (mc::pick-tree-row app (side2-terminal-pane first))
+             (check "Full chrome keeps the Agents view and does not attach a hidden PTY"
+               (and (eq :agents (mc:side2-active-view app))
+                    (null (mc::observed-terminal app)) (null (sent))))
+             (mc:set-side2-compact-chrome app t)
+             (check "Compact shell selection still opens and immediately observes the terminal"
+               (and (pick other-tab) (mc::terminal-shown-p app))))
+        (mc::close-terminal app)
+        (mc::close-reviewer app)
+        (sent)))))
+
 (defun tree-ops-and-rename-tests ()
   "Test host-chip target sync, Unread/viewed-terminal resolution, F2 quick-rename,
 terminal shortcut interception, unified Create/Rename/Delete modal with Live ASCII Tree Preview,
@@ -2878,6 +2922,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                     (pane-b1 (side2-terminal-pane term-b1))
                     (tv (mc::widget app :terminal-view))
                     (panel (mc::widget app :side2-tree-ops-dialog)))
+               (quiet-terminal-pick-tests tr-a term-a1 term-a2 term-a3)
                ;; 1. Host-chip sync keeps layout-target coherent with chosen host
                (setf (mc::layout-target app) pane-a1)
                (mc::select-host app ep-b)

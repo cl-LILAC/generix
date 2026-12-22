@@ -5909,6 +5909,19 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
 (defmethod app-handle-scroll :around ((app mission-control-app) win eng dx dy discrete)
   (call-with-terminal-input app win #'call-next-method))
 
+(defun describe-selection (app object)
+  ;; A session picked anywhere is the one the Terminal tab shows.
+  (let ((terminal (typecase object
+                    (side2-terminal object)
+                    (side2-agent (side2-agent-terminal object))
+                    (side2-pane (side2-pane-terminal object)))))
+    (when terminal (setf (term-choice app) terminal))
+    (setf (prompt-target app) (if (typep object 'side2-agent) object terminal))
+    (setf (note app) (nth-value 1 (present-object object)))
+    (setf (card-key app) :unset)
+    (refresh-card app)
+    terminal))
+
 (defun pick-tree-row (app object)
   "A row of the tree was picked: the layout buttons and the Hosts bar follow.
 In compact Master-Detail mode:
@@ -5933,23 +5946,10 @@ In compact Master-Detail mode:
       (setf (selected-host app) endpoint (host-note app) "")
       (refresh-hosts app)))
   (refresh-layout app)
-  (describe-selection app object)
-  ;; Clicking a shell under a tab selects that tab AND sets that shell as active.
-  (when (typep object 'side2-pane)
-    (let* ((tab (side2-pane-tab object))
-           (space (and tab (side2-tab-space tab)))
-           (daemon (and tab (side2-object-daemon tab)))
-           (ep (and daemon (side2-daemon-endpoint daemon))))
-      (when (and tab daemon (side2-daemon-live-p daemon)
-                 (or (side2-cl-endpoint-p ep)
-                     (and (side2-layout-available-p) (side2-tab-editable-p tab)))
-                 (or (not (side2-pane-active-p object))
-                     (and space (not (eql (side2-object-id tab)
-                                          (side2-space-active-tab-id space))))))
-        (side2-select-shell object :select-tab t))))
-  (when (compact-chrome-p app)
-    (typecase object
-      ((or side2-endpoint side2-daemon side2-space side2-tab)
+  (let ((terminal (describe-selection app object)))
+    (cond
+      ((and (compact-chrome-p app)
+            (typep object '(or side2-endpoint side2-daemon side2-space side2-tab)))
        (setf (scope-target app) object)
        (when (member (active-view app) '(:terminal :chat))
          (let ((terms (typecase object
@@ -5965,35 +5965,35 @@ In compact Master-Detail mode:
                        (find-if #'side2-terminal-alive-p terms)
                        (first terms))))))
        (refresh app))
-      (t
-       (let ((terminal (typecase object
-                         (side2-terminal object)
-                         (side2-agent (side2-agent-terminal object))
-                         (side2-pane (side2-pane-terminal object)))))
-         (when terminal
-           (let ((tabs (widget app :tabs))
-                 (want-view (if (eq (term-view-mode app) :chat) :chat :terminal)))
-             (setf (active-view app) want-view)
-             (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
-               (setf (ui-selected-index tabs) *terminal-tab*
-                     (last-tab app) *terminal-tab*)))
-           (refresh-view-selector app)
-           (refresh-terminal app)
-           (if (eq (term-view-mode app) :chat)
-               (focus-chat-input app)
-               (focus-terminal app))))))))
-
-(defun describe-selection (app object)
-  ;; A session picked anywhere is the one the Terminal tab shows.
-  (let ((terminal (typecase object
-                    (side2-terminal object)
-                    (side2-agent (side2-agent-terminal object))
-                    (side2-pane (side2-pane-terminal object)))))
-    (when terminal (setf (term-choice app) terminal))
-    (setf (prompt-target app) (if (typep object 'side2-agent) object terminal)))
-  (setf (note app) (nth-value 1 (present-object object)))
-  (setf (card-key app) :unset)
-  (refresh-card app))
+      ((and terminal (compact-chrome-p app))
+       (let ((tabs (widget app :tabs)))
+         (setf (active-view app) (if (eq (term-view-mode app) :chat) :chat :terminal))
+         (when (and tabs (not (eql (ui-selected-index tabs) *terminal-tab*)))
+           (setf (ui-selected-index tabs) *terminal-tab*
+                 (last-tab app) *terminal-tab*)))
+       (refresh-view-selector app)
+       (refresh-terminal app)
+       (if (eq (term-view-mode app) :chat)
+           (focus-chat-input app)
+           (focus-terminal app)))
+      ;; Full chrome keeps the current tab and keyboard focus. The daemon
+      ;; may have nothing to announce when this shell is already active.
+      ((and terminal (terminal-shown-p app))
+       (refresh-terminal app))))
+  ;; Start observing before sending workspace edits. An already active
+  ;; leaf needs no tab rewrite or the accompanying workspace readback.
+  (when (typep object 'side2-pane)
+    (let* ((tab (side2-pane-tab object))
+           (space (and tab (side2-tab-space tab)))
+           (daemon (and tab (side2-object-daemon tab)))
+           (ep (and daemon (side2-daemon-endpoint daemon))))
+      (when (and tab daemon (side2-object-current-p object) (side2-daemon-live-p daemon)
+                 (or (side2-cl-endpoint-p ep)
+                     (and (side2-layout-available-p) (side2-tab-editable-p tab))))
+        (cond ((not (side2-pane-active-p object))
+               (side2-select-shell object :select-tab t))
+              ((and space (not (eql (side2-object-id tab) (side2-space-active-tab-id space))))
+               (side2-select-tab tab)))))))
 
 (defmethod initialize-instance :after ((app mission-control-app)
                                        &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))
