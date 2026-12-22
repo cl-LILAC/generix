@@ -194,7 +194,43 @@
                          (member "broken" failed-ids :test #'string=)
                          (eq (live-package-status (find-live-package "broken")) :failed)
                          (eq (live-package-status (find-live-package "calendar")) :loaded)
-                         (string= (generix.calendar:calendar-package-version) vtest-ver)))))
+                         (string= (generix.calendar:calendar-package-version) vtest-ver))))
+
+           ;; 9. Nested :module subdirectory FASL routing (e.g. smallweb/hn/*) even when
+           ;;    uiop:*user-cache* is poisoned with a non-writable build-container path.
+           (let* ((nested-dir (format nil "~A/sealed/nestedpkg/0.1.0/" tmp))
+                  (saved-cache uiop:*user-cache*))
+             (%write-text (format nil "~Agenerix-pkg-nestedpkg.asd" nested-dir)
+                          "(asdf:defsystem \"generix-pkg-nestedpkg\"
+  :serial t
+  :components ((:file \"top\")
+               (:module \"sub\" :serial t
+                 :components ((:file \"leaf\")))))")
+             (%write-text (format nil "~Atop.lisp" nested-dir)
+                          "(defpackage #:generix.nestedpkg.test (:use #:cl) (:export #:check))")
+             (%write-text (format nil "~Asub/leaf.lisp" nested-dir)
+                          "(in-package #:generix.nestedpkg.test)
+(defun check () (list :ok t :nested :sub-leaf))")
+             (%write-text (format nil "~Apackage.sexp" nested-dir)
+                          "(:format 1 :slot :pkg :id \"nestedpkg\" :version \"0.1.0\" :arch :any :generix-api 1 :systems (\"generix-pkg-nestedpkg\") :entry-asd \"generix-pkg-nestedpkg.asd\" :reload-mode :hot :check-fn \"generix.nestedpkg.test:check\" :files ())")
+             (sb-ext:run-program "/usr/bin/chmod" (list "-R" "a-w" nested-dir) :wait t)
+             (unwind-protect
+                  (progn
+                    ;; Poison fallback cache with an uncreatable root path like a stale container /work
+                    (setf uiop:*user-cache* #P"/nonexistent-build-root/cache/")
+                    (multiple-value-bind (ok st)
+                        (hot-load-live-package nested-dir :notify-p nil)
+                      (let* ((fdir (and (typep st 'live-package-state) (live-package-fasl-dir st)))
+                             (sub-fasl (and fdir (merge-pathnames "sub/leaf.fasl" fdir))))
+                        (check "nested :module package precompiles and hot-loads into generation-keyed cache without touching :user-cache"
+                               (and ok
+                                    (typep st 'live-package-state)
+                                    (eq (live-package-status st) :loaded)
+                                    sub-fasl (probe-file sub-fasl)
+                                    (null (uiop:directory-files (merge-pathnames "sub/" nested-dir) "*.fasl"))
+                                    (equal (funcall (find-symbol "CHECK" :generix.nestedpkg.test))
+                                           '(:ok t :nested :sub-leaf)))))))
+               (setf uiop:*user-cache* saved-cache))))
       (%rm-rf tmp)))
 
   (format t "~&Generix live packages tests complete: ~D passed, ~D failed.~%" *pass* *fail*)

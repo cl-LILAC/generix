@@ -245,13 +245,19 @@ Changes automatically across desktop generations or SBCL upgrades so FASLs never
                       (%sanitize-cache-token version))))
     (merge-pathnames rel root)))
 
+(defun %recursive-wild-pathname (dir)
+  "Return a recursive `**/*.*` wildcard pathname rooted at DIR for ASDF output translations."
+  (merge-pathnames (make-pathname :directory '(:relative :wild-inferiors)
+                                  :name :wild :type :wild)
+                   (uiop:ensure-directory-pathname dir)))
+
 (defun %output-translation-config-for (src-dir fasl-dir)
-  (let ((rules (list (list (uiop:ensure-directory-pathname src-dir)
-                           (uiop:ensure-directory-pathname fasl-dir)))))
+  (let ((rules (list (list (%recursive-wild-pathname src-dir)
+                           (%recursive-wild-pathname fasl-dir)))))
     (maphash (lambda (s f)
                (unless (equal s (namestring (uiop:ensure-directory-pathname src-dir)))
-                 (push (list (uiop:ensure-directory-pathname s)
-                             (uiop:ensure-directory-pathname f))
+                 (push (list (%recursive-wild-pathname s)
+                             (%recursive-wild-pathname f))
                        rules)))
              *active-output-mappings*)
     (append (list :output-translations)
@@ -274,11 +280,17 @@ Changes automatically across desktop generations or SBCL upgrades so FASLs never
   (let ((form
           `(let* ((pkg-dir (uiop:ensure-directory-pathname ,pkg-dir))
                   (fasl-dir (uiop:ensure-directory-pathname ,fasl-dir))
+                  (wild (make-pathname :directory '(:relative :wild-inferiors)
+                                       :name :wild :type :wild))
                   (asd-path (merge-pathnames ,entry-asd pkg-dir)))
              (ensure-directories-exist fasl-dir)
+             (let ((fn (find-symbol "COMPUTE-USER-CACHE" :uiop/configuration)))
+               (when (and fn (fboundp fn))
+                 (ignore-errors (funcall fn))))
              (asdf:initialize-output-translations
               (list :output-translations
-                    (list pkg-dir fasl-dir)
+                    (list (merge-pathnames wild pkg-dir)
+                          (merge-pathnames wild fasl-dir))
                     :inherit-configuration))
              (handler-bind ((#+sbcl sb-int:package-at-variance #-sbcl warning #'muffle-warning))
                (dolist (sys ',systems)
