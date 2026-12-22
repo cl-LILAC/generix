@@ -284,10 +284,14 @@
 (defun install-workspace ()
   ;; Override the built-in descriptor. The original command, Ctrl+8,
   ;; sidebar pins and saved split configurations still use its stable ID.
-  (generix.workbench:define-workbench-mode :shaders :label "LispAmp" :order 55 :key-chord "Ctrl+8" :icon :shaders
-    :description "LispAmp | Player, visualizer remixes and desktop backdrops"
-    :body-builder #'workspace-body :header-builder #'workspace-tools
-    :on-enter #'enter-workspace :on-leave #'leave-workspace :poll-fn #'poll-workspace)
+  (let ((mode (generix.workbench:find-workbench-mode :shaders)))
+    (generix.workbench:define-workbench-mode (generix.workbench:extension-id mode)
+      :label "LispAmp" :order (generix.workbench:extension-order mode)
+      :key-chord (generix.workbench::extension-key-chord mode)
+      :icon (generix.workbench:workbench-mode-icon mode)
+      :description "LispAmp | Player, visualizer remixes and desktop backdrops"
+      :body-builder #'workspace-body :header-builder #'workspace-tools
+      :on-enter #'enter-workspace :on-leave #'leave-workspace :poll-fn #'poll-workspace))
   (when (generix.workbench:find-workbench-mode :amp-shaders)
     (let ((active (loop for wb being the hash-keys of *music-frames*
                         when (eq :amp-shaders (generix.workbench:workbench-mode wb)) collect wb)))
