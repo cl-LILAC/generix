@@ -370,6 +370,44 @@
     (check "%col-for-pixel-x binary search matches linear reference across every pixel"
       (zerop mismatches))))
 
+(defun paint-row-tests ()
+  (ensure-fonts-loaded)
+  (let* ((ed:*editor-line-wrap* t)
+         (text (format nil "First λ~%~A~%Last" (make-string 200 :initial-element #\x)))
+         (buf (ed:make-editor-buffer :name "preview.md" :text text :syntax :plain))
+         (view (make-instance 'ed:ui-editor-view :buffer buf)))
+    (flet ((matches (n cols)
+             (equal (mapcar (lambda (r) (subseq r 0 3)) (ed::editor-paint-rows view buf n cols))
+                    (ed:buffer-display-rows buf n cols))))
+      (check "Paint rows follow edits, undo, chips, reflow, viewport size and scroll offset"
+        (and (matches 6 20)
+             (progn (ed:buffer-insert-char buf #\A) (matches 6 20))
+             (progn (ed:buffer-undo buf) (matches 6 20))
+             (progn (setf (ed:buffer-extra-row-line buf) 0) (matches 6 20))
+             (matches 6 48) (matches 3 48)
+             (progn (setf (ed:buffer-scroll-line buf) 1) (matches 3 48))
+             (progn (setf (ed:buffer-scroll-row buf) 1) (matches 3 48))
+             (matches 3 nil))))
+    (setf (ed:buffer-scroll-line buf) 0 (ed:buffer-extra-row-line buf) nil
+          (ed:buffer-cursor-line buf) 1 (ed:buffer-cursor-col buf) 137
+          (ed:buffer-mark buf) (cons 0 2))
+    (dolist (node (list view (make-instance 'generix.workbench::ui-code-view
+                                             :buffer buf :app nil :mode :normal)))
+      (let ((root (make-instance 'ui-root :children (list node)))
+            (canvas (make-rgba-canvas 460 210 :scale-fp 81920))
+            (theme (active-theme)))
+        (unwind-protect
+             (progn
+               (ui-layout node 0 0 460 210)
+               (ui-focus root node)
+               (dotimes (i 8) (ui-render node canvas theme root))
+               (let ((before (settled-heap-bytes)))
+                 (dotimes (i 128) (ui-render node canvas theme root))
+                 (let ((bytes (- (settled-heap-bytes) before)))
+                   (check (format nil "~A wrapped selection, 128 steady renders use ~D B" (type-of node) bytes)
+                     (zerop bytes)))))
+          (destroy-rgba-canvas canvas))))))
+
 (defun scaled-view-tests ()
   (ensure-fonts-loaded)
   (let* ((ed:*editor-line-wrap* nil)
@@ -539,4 +577,5 @@
   (form-at-point-tests)
   (search-count-cache-tests)
   (paren-lookup-tests)
+  (paint-row-tests)
   (scaled-view-tests))

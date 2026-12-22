@@ -130,7 +130,7 @@
     (generix.ui:with-widget-clip (c (+ x 1) (+ y 1) (max 0 (- w 2)) (max 0 (- h 2)))
       (canvas-fill-rect c (+ x 1) (+ y 1) (- +ev-gutter+ 5) (max 0 (- h 2)) (theme-gutter-bg theme))
       (multiple-value-bind (sl sc el ec linewise) (editor-selection-range view)
-        (loop for (line start end) in (buffer-display-rows b (+ vis-rows 1) cols)
+        (loop for (line start end label) in (editor-paint-rows view b (+ vis-rows 1) cols)
               for sy from (+ y 3) by +ev-row-h+
               when start do
                 (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
@@ -158,7 +158,7 @@
                                 (canvas-fill-rect c left sy (+ (max 0 (- (px to) left)) brk)
                                                   +ev-row-h+ selected))))))
                     (if (zerop start)
-                        (canvas-draw-text c (format nil "~3D" (1+ line)) (+ x 3) (+ sy 2)
+                        (canvas-draw-text c label (+ x 3) (+ sy 2)
                                           (theme-muted-fg theme) :font :mono-small)
                         (canvas-draw-text c *wrap-marker* (+ x 18) (+ sy 2)
                                           (theme-muted-fg theme) :font :mono-small))
@@ -167,7 +167,8 @@
                         (when (>= a hi) (return))
                         (let ((va (max lo a)) (vz (min z hi)))
                           (when (< va vz)
-                            (canvas-draw-text c (subseq text va vz) (px va) (+ sy 2) color :font :mono-small)))))
+                            (canvas-draw-text c text (px va) (+ sy 2) color
+                                              :start va :end vz :font :mono-small)))))
                     (when (and focused (= line cursor-line) (<= lo cursor-col)
                                (or (< cursor-col end) (and lastp (= cursor-col end))))
                       (if (eq mode :insert)
@@ -176,8 +177,9 @@
                                  (width (if (< cursor-col len) (max 1 (- (px (1+ cursor-col)) left)) step)))
                             (canvas-fill-rect c left (+ sy 2) width 15 (theme-well-fg theme))
                             (when (< cursor-col len)
-                              (canvas-draw-text c (string (char text cursor-col)) left (+ sy 2)
-                                                (theme-well-base theme) :font :mono-small)))))))))
+                              (canvas-draw-text c text left (+ sy 2)
+                                                (theme-well-base theme) :font :mono-small
+                                                :start cursor-col :end (1+ cursor-col))))))))))
       ;; Bottom mode / minibuffer badge
       (if (editor-minibuffer-active-p view)
           (let ((top (- (+ y h) 20)))

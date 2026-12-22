@@ -1140,47 +1140,53 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                   (ch (max 10 (+ px 4))))
              (values cw ch (max 8 (round (* px 11) 13))))))))
 
-(defun %measure-prefix (f text count)
-  ;; The existing cell renderer returns pen advance even for a transparent,
-  ;; empty clip. Pin the same characters as CANVAS-DRAW-TEXT instead of
-  ;; allocating a substring and a UTF-8 foreign buffer per label or caret.
-  (if (%font-cells-available-p)
-      ;; Match CANVAS-DRAW-TEXT even if the cell entry point is present
-      ;; but the loaded font library lacks Unicode fallback support.
-      (sb-kernel:with-array-data ((data (the string (%font-text text))) (start) (end count)
-                                  :force-inline t)
-        (let ((unit (if (typep data 'simple-base-string) 1 4)))
-          (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
-            (sb-sys:with-pinned-objects (data)
-              (%ft-draw-cells f (sb-alien:alien-sap (sb-alien:addr scratch))
-                              0 0 0 0 0 (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                              (- end start) unit 0 0 0 0)))))
-      (%ft-measure f (%font-text (if (= count (length text)) text (subseq text 0 count))))))
+;; Keep the measurement scratch pointer unboxed across this call.
+(declaim (inline %font-cell-range))
+(defun %font-cell-range (f sap w h x y rgba text from to left top right bottom)
+  ;; WITH-ARRAY-DATA also accounts for adjustable and displaced strings. The
+  ;; native renderer accepts character counts and a byte width, never UTF-8.
+  (sb-kernel:with-array-data ((data (the string (%font-text text))) (start from) (end to)
+                              :force-inline t)
+    (let ((unit (if (typep data 'simple-base-string) 1 4)))
+      (sb-sys:with-pinned-objects (data)
+        (%ft-draw-cells f sap w h x y rgba
+                        (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                        (- end start) unit left top right bottom)))))
 
-(defun measure-text (text &key (scale 1) font (end (length text)))
-  "Return the advance in pixels of TEXT up to the exclusive character index END."
-  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
+(defun %legacy-font-range (text start end)
+  (%font-text (if (and (zerop start) (= end (length text))) text (subseq text start end))))
+
+(defun %measure-prefix (f text end &optional (start 0))
+  ;; The cell renderer returns pen advance even for a transparent, empty clip.
+  (if (%font-cells-available-p)
+      (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
+        (%font-cell-range f (sb-alien:alien-sap (sb-alien:addr scratch))
+                          0 0 0 0 0 text start end 0 0 0 0))
+      (%ft-measure f (%legacy-font-range text start end))))
+
+(defun measure-text (text &key (scale 1) font (start 0) (end (length text)))
+  "Return the advance in pixels of characters [START, END) in TEXT."
+  (unless (<= 0 start end (length text)) (error "Text measurement outside the string."))
   (let ((f (%resolve-font scale font)))
     (if f
-        (%measure-prefix f text end)
+        (%measure-prefix f text end start)
         (if (and (consp font) (integerp (cdr font)))
-            (* end (max 6 (round (* (cdr font) 8) 13)))
-            (* end 8 scale)))))
+            (* (- end start) (max 6 (round (* (cdr font) 8) 13)))
+            (* (- end start) 8 scale)))))
 
-(defun measure-text-at-scale (text scale-fp &key (scale 1) font (end (length text)))
-  "Measure TEXT through END in logical pixels matching CANVAS-DRAW-TEXT at 16.16 SCALE-FP."
-  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
-  (if (or (null scale-fp) (<= scale-fp +canvas-scale-fp-one+))
-      (measure-text text :scale scale :font font :end end)
-      (let ((f (scaled-font-handle font scale-fp :scale scale)))
-        (if f
-            (values (round (* (%measure-prefix f text end) +canvas-scale-fp-one+) scale-fp))
-            (measure-text text :scale scale :font font :end end)))))
+(defun measure-text-at-scale (text scale-fp &key (scale 1) font (start 0) (end (length text)))
+  "Measure TEXT over [START, END) in logical pixels at 16.16 SCALE-FP."
+  (unless (<= 0 start end (length text)) (error "Text measurement outside the string."))
+  (let ((f (when (and scale-fp (> scale-fp +canvas-scale-fp-one+))
+             (scaled-font-handle font scale-fp :scale scale))))
+    (if f
+        (values (round (* (%measure-prefix f text end start) +canvas-scale-fp-one+) scale-fp))
+        (measure-text text :scale scale :font font :start start :end end))))
 
-(defun canvas-measure-text (canvas text &key (scale 1) font)
-  "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT on CANVAS (HiDPI-aware)."
+(defun canvas-measure-text (canvas text &key (scale 1) font (start 0) (end (length text)))
+  "Measure TEXT over [START, END) in logical pixels matching CANVAS-DRAW-TEXT on CANVAS."
   (measure-text-at-scale text (if canvas (canvas-scale-fp canvas) +canvas-scale-fp-one+)
-                         :scale scale :font font))
+                         :scale scale :font font :start start :end end))
 
 (defun truncate-text (s max-chars)
   (if (> (length s) max-chars)
@@ -1219,69 +1225,38 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                                (- x left) (- y top) color text))
             (copy-rows t)))))))
 
-(defun canvas-draw-text (canvas text x y rgba &key (scale 1) font)
-  "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
-  (let ((meta (%canvas-hidpi-meta canvas)))
-    (if (null meta)
-        (let ((f (%resolve-font scale font)))
-          (if f
-              (let ((text (%font-text text)))
-                (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-                  (cond ((%font-cells-available-p)
-                         (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
-                                                     :force-inline t)
-                           (let ((unit (if (typep data 'simple-base-string) 1 4)))
-                             (sb-sys:with-pinned-objects (data)
-                               (%ft-draw-cells f (canvas-sap canvas) (canvas-width canvas)
-                                               (canvas-height canvas) x y rgba
-                                               (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                                               (- end start) unit left top right bottom)))))
-                        ((and (zerop left) (zerop top) (= right (canvas-width canvas))
-                              (= bottom (canvas-height canvas)))
-                         (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
-                        ((%clipped-font-available-p)
-                         (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
-                                           (canvas-height canvas) x y rgba text left top right bottom))
-                        (t (%legacy-clipped-text f canvas text x y rgba left top right bottom)))))
-              (let ((cx x)
-                    (step (* 8 scale)))
-                (loop for ch across text do
-                  (%draw-char-bitmap canvas ch cx y scale rgba)
-                  (incf cx step))
-                (- cx x))))
-        (let* ((m (the canvas-hidpi-meta meta))
-               (sfp (chm-scale-fp m))
-               (pw (the fixnum (chm-pixel-width m)))
-               (ph (the fixnum (chm-pixel-height m)))
-               (f (scaled-font-handle font sfp :scale scale)))
-          (if f
-              (let ((text (%font-text text))
-                    (px (canvas-scale-px x sfp))
-                    (py (canvas-scale-px y sfp)))
-                (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
-                  (let ((adv
-                          (cond ((%font-cells-available-p)
-                                 (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
-                                                             :force-inline t)
-                                   (let ((unit (if (typep data 'simple-base-string) 1 4)))
-                                     (sb-sys:with-pinned-objects (data)
-                                       (%ft-draw-cells f (canvas-sap canvas) pw ph px py rgba
-                                                       (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                                                       (- end start) unit left top right bottom)))))
-                                ((and (zerop left) (zerop top) (= right pw) (= bottom ph))
-                                 (%ft-draw-bgra f (canvas-sap canvas) pw ph px py rgba text))
+(defun canvas-draw-text (canvas text x y rgba &key (scale 1) font (start 0) (end (length text)))
+  "Draw characters [START, END) of TEXT at X,Y and return the logical advance.
+On the FreeType cell path, drawing a range never allocates a substring."
+  (unless (<= 0 start end (length text)) (error "Text drawing outside the string."))
+  (let* ((meta (%canvas-hidpi-meta canvas))
+         (sfp (and meta (chm-scale-fp meta)))
+         (f (if meta (scaled-font-handle font sfp :scale scale) (%resolve-font scale font))))
+    (if f
+        (let ((px (if meta (canvas-scale-px x sfp) x))
+              (py (if meta (canvas-scale-px y sfp) y))
+              (w (if meta (chm-pixel-width meta) (canvas-width canvas)))
+              (h (if meta (chm-pixel-height meta) (canvas-height canvas))))
+          (multiple-value-bind (left top right bottom)
+              (if meta (%physical-clip-bounds canvas) (%clip-bounds canvas))
+            (let ((adv
+                    (if (%font-cells-available-p)
+                        (%font-cell-range f (canvas-sap canvas) w h px py rgba text start end
+                                          left top right bottom)
+                        (let ((part (%legacy-font-range text start end)))
+                          (cond ((and (zerop left) (zerop top) (= right w) (= bottom h))
+                                 (%ft-draw-bgra f (canvas-sap canvas) w h px py rgba part))
                                 ((%clipped-font-available-p)
-                                 (%ft-draw-clipped f (canvas-sap canvas) pw ph px py rgba text
+                                 (%ft-draw-clipped f (canvas-sap canvas) w h px py rgba part
                                                    left top right bottom))
-                                (t (%legacy-clipped-text f canvas text px py rgba
-                                                         left top right bottom)))))
-                    (values (round (* adv +canvas-scale-fp-one+) sfp)))))
-              (let ((cx x)
-                    (step (* 8 scale)))
-                (loop for ch across text do
-                  (%draw-char-bitmap canvas ch cx y scale rgba)
-                  (incf cx step))
-                (- cx x)))))))
+                                (t (%legacy-clipped-text f canvas part px py rgba
+                                                         left top right bottom)))))))
+              (if meta (values (round (* adv +canvas-scale-fp-one+) sfp)) adv))))
+        (let ((cx x) (step (* 8 scale)))
+          (loop for i from start below end do
+            (%draw-char-bitmap canvas (char text i) cx y scale rgba)
+            (incf cx step))
+          (- cx x)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Presentation Hit-Box & Listener Entry Data Structures

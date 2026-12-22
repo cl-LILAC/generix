@@ -139,6 +139,35 @@
                  (= before (sb-ext:get-bytes-consed)))))
         (destroy-rgba-canvas c)))))
 
+(defun text-range-tests ()
+  (ensure-fonts-loaded)
+  (dolist (scale '(65536 81920 98304 131072))
+    (let ((a (make-rgba-canvas 128 28 :scale-fp scale))
+          (b (make-rgba-canvas 128 28 :scale-fp scale)))
+      (unwind-protect
+           (flet ((draw (canvas text start end)
+                    (canvas-clear canvas #x102030FF)
+                    (with-canvas-clip (canvas 7 2 100 19)
+                      (canvas-draw-text canvas text 1 0 #xFFFFFFFF :start start :end end :font :mono))))
+             (check (format nil "Clipped character ranges equal substrings and advances at ~D" scale)
+               (loop for text in (list (coerce "abcdeff" 'simple-base-string)
+                                       "abcλéff" (make-array 7 :element-type 'character
+                                                              :displaced-to "xabcλéffy"
+                                                              :displaced-index-offset 1))
+                     always (loop for (start end) in '((0 7) (1 6) (2 4) (3 3) (7 7))
+                                  for part = (subseq text start end)
+                                  always (and (= (draw a text start end) (draw b part 0 (length part))
+                                                 (canvas-measure-text a text :start start :end end :font :mono))
+                                              (loop for i from 0 below (* (canvas-stride a) (canvas-pixel-height a)) by 4
+                                                    always (= (sb-sys:sap-ref-32 (canvas-sap a) i)
+                                                              (sb-sys:sap-ref-32 (canvas-sap b) i)))))))
+             (check "Invalid spans fail before reaching the font renderer"
+               (and (not (ignore-errors (draw a "abc" -1 2)))
+                    (not (ignore-errors (draw a "abc" 0 4)))
+                    (not (ignore-errors (canvas-measure-text b "abc" :start 2 :end 1))))))
+        (destroy-rgba-canvas a)
+        (destroy-rgba-canvas b)))))
+
 (defun canvas-primitive-tests ()
   (ensure-fonts-loaded)
   (icons:ensure-default-icons-loaded)
@@ -482,6 +511,7 @@
 
 (with-checks ("Wave 6C Full HiDPI Backing Support")
   (clipped-fill-tests)
+  (text-range-tests)
   (canvas-primitive-tests)
   (with-temp-dir (dir "perf-hidpi-canvas-")
     (let ((old-home (uiop:getenv "HOME"))

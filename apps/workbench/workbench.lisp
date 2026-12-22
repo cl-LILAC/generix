@@ -1466,7 +1466,7 @@ One column stays free for the cursor after the last character of a row."
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
     (canvas-fill-rect c content-x y (- gutter 5) (ui-h view) (theme-gutter-bg theme))
     (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
-      (loop for (line start end) in (display-rows view 1)
+      (loop for (line start end label) in (ed::editor-paint-rows view b (1+ (visible-rows view)) cols)
             for sy from (+ y 3) by row-h
             when start do
               (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
@@ -1482,7 +1482,7 @@ One column stays free for the cursor after the last character of a row."
                          (let ((c-end (max lo (min col len))))
                            (if (<= c-end lo)
                                text-x
-                               (+ text-x (canvas-measure-text c (subseq text lo c-end) :font font))))))
+                               (+ text-x (canvas-measure-text c text :start lo :end c-end :font font))))))
                   (when (= line cursor-line)
                     (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h
                                       (theme-cur-line-bg theme)))
@@ -1520,7 +1520,7 @@ One column stays free for the cursor after the last character of a row."
                                                 row-h selected))))))
                   ;; The real line number on a line's first row, a marker on its wrapped rows.
                   (if (zerop start)
-                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ content-x 1) (+ sy text-dy)
+                      (canvas-draw-text c label (+ content-x 1) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont)
                       (canvas-draw-text c ed:*wrap-marker* (+ content-x (max 12 (- gutter 23))) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont))
@@ -1535,12 +1535,12 @@ One column stays free for the cursor after the last character of a row."
                                     (mid-z (min z row-sel-hi))
                                     (post-a (max a row-sel-hi)))
                                 (when (< a pre-z)
-                                  (canvas-draw-text c (subseq text a pre-z) (px a) (+ sy text-dy) color :font font))
+                                  (canvas-draw-text c text (px a) (+ sy text-dy) color :font font :start a :end pre-z))
                                 (when (< mid-a mid-z)
-                                  (canvas-draw-text c (subseq text mid-a mid-z) (px mid-a) (+ sy text-dy) sel-fg :font font))
+                                  (canvas-draw-text c text (px mid-a) (+ sy text-dy) sel-fg :font font :start mid-a :end mid-z))
                                 (when (< post-a z)
-                                  (canvas-draw-text c (subseq text post-a z) (px post-a) (+ sy text-dy) color :font font)))
-                              (canvas-draw-text c (subseq text a z) (px a) (+ sy text-dy) color :font font))))))
+                                  (canvas-draw-text c text (px post-a) (+ sy text-dy) color :font font :start post-a :end z)))
+                              (canvas-draw-text c text (px a) (+ sy text-dy) color :font font :start a :end z))))))
                   (when (fboundp 'ide-render-line-decorations)
                     (ide-render-line-decorations view c theme line text lo hi sy text-x content-x step row-h font))
                   (when (and focused (= line cursor-line) (<= lo cursor-col)
@@ -1562,14 +1562,15 @@ One column stays free for the cursor after the last character of a row."
                                             (if caret-in-sel sel-fg (theme-well-fg theme)))
                           ;; Normal and Visual modes: a block, with its character cut out of it.
                           (let ((cw-cur (if (< cursor-col len)
-                                            (max 6 (canvas-measure-text c (string (char text cursor-col)) :font font))
+                                            (max 6 (canvas-measure-text c text :font font
+                                                                        :start cursor-col :end (1+ cursor-col)))
                                             step))
                                 (cur-bg (if cursor-in-sel sel-fg (theme-well-fg theme)))
                                 (cur-fg (if cursor-in-sel selected (theme-well-base theme))))
                             (canvas-fill-rect c cx-pos (+ sy cursor-dy) cw-cur cursor-h cur-bg)
                             (when (< cursor-col len)
-                              (canvas-draw-text c (string (char text cursor-col)) cx-pos (+ sy text-dy)
-                                                cur-fg :font font))))))))))
+                              (canvas-draw-text c text cx-pos (+ sy text-dy)
+                                                cur-fg :font font :start cursor-col :end (1+ cursor-col)))))))))))
     (call-next-method)
     (paint-code-overlay view c theme x y)))
 
