@@ -86,7 +86,7 @@
              (strip () (find-if (lambda (w) (typep w 'f::gopher-strip)) (ui-children (node :article))))
              (grid () (if (strip) (first (ui-children (strip)))
                           (find-if (lambda (w) (typep w 'f::gopher-grid)) (ui-children (node :article))))))
-      (f::visit app doc) (pump s)
+      (f::open-row app doc) (pump s)
       (run-check "Sample Gopher art fits the reader without a network request"
         (and (grid) (not (f::active app)) (node :gopher-display)
              (<= (* 80 (f::grid-cw (grid))) (generix.ui::viewport-width (node :scroll)))))
