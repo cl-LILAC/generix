@@ -610,7 +610,7 @@
                            (session:session-backend session:*active-session*)))
              (text (second event)))
          (when backend
-           (ignore-errors (generix.hal:copy-clipboard-text backend text)))))
+           (ignore-errors (generix.hal:copy-clipboard-text backend text :history :external)))))
       ((equal tag "cycle-theme")
        (let* ((pkg (find-package :generix.theme))
               (cmd (and pkg (find-symbol "SWITCH-THEME" pkg))))

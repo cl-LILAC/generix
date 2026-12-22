@@ -400,6 +400,13 @@ int          hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
 int          hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
                                     uint8_t *out_buf, uint32_t cap);
 
+/* Optional external text history. Watch starts a fresh consent interval,
+ * dropping queued and in-flight history without changing paste. Returns 0
+ * on success. Take consumes one complete offer (raw byte count, no NUL),
+ * 0 for none. Both return -1 on error or when unsupported. */
+int          hal_clipboard_watch_external(hal_ctx_t *ctx, int enabled);
+int          hal_clipboard_take_external(hal_ctx_t *ctx, char *out_buf, uint32_t cap);
+
 /* Live XKB keyboard config (layout, variant, options) and repeat policy */
 int          hal_set_xkb_options(hal_ctx_t *ctx, const char *options);
 int          hal_set_xkb_config(hal_ctx_t *ctx, const char *layout,

@@ -659,6 +659,16 @@ uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
     return atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
 }
 
+int hal_clipboard_watch_external(hal_ctx_t *ctx, int enabled) {
+    (void)ctx; (void)enabled;
+    return -1;
+}
+
+int hal_clipboard_take_external(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
+    (void)ctx; (void)out_buf; (void)cap;
+    return -1;
+}
+
 int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
     if (!ctx || !utf8 || len >= sizeof(ctx->clip_text)) return -1;
     pthread_mutex_lock(&ctx->producer_lock);

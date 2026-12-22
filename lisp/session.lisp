@@ -38,7 +38,8 @@
   (gpu-target-p nil :type boolean))
 
 (defclass desktop-session ()
-  ((backend            :initarg :backend            :initform nil :accessor session-backend)
+  ((shelf :initform (generix.shelf:make-shelf) :reader generix.shelf:session-shelf)
+   (backend            :initarg :backend            :initform nil :accessor session-backend)
    (engine             :initarg :engine             :initform nil :accessor session-engine)
    (canvas             :initarg :canvas             :initform nil :accessor session-canvas)
    (hud                :initarg :hud                :initform nil :accessor session-hud)
@@ -398,6 +399,7 @@ leaving unrelated windows across all Activities untouched."
     (engine-mark-dirty (session-engine session))))
 
 (defun %session-inspect (session obj &optional ptype)
+  (generix.shelf:record-use obj session)
   (let ((resolved-type
           (or ptype
               (multiple-value-bind (pt lbl) (present-object obj)
@@ -415,6 +417,73 @@ leaving unrelated windows across all Activities untouched."
               (native-window-dirty-p (session-inspector-win session)) t)))
     (when (session-engine session)
       (engine-mark-dirty (session-engine session)))))
+
+(defun shelf-picker-window ()
+  (let ((win (meta-run-window)))
+    (when (and win (getf (surface-entry-ext (window-entry win)) :object-shelf)) win)))
+
+(defun shelf-candidates (session)
+  ;; A private picker, deliberately absent from the ordinary provider catalog.
+  (mapcar (lambda (entry)
+            (make-instance 'palette-item :kind :shelf :object entry
+                           :label (generix.shelf:item-label entry)
+                           :badge (format nil "[~A]" (generix.shelf:item-kind entry))
+                           :detail (format nil "~A~@[  /  ~A~]"
+                                           (if (generix.shelf:item-pinned-p entry) "Pinned" "Recent")
+                                           (generix.shelf:item-detail entry))
+                           :action-fn (lambda () (generix.shelf:show-actions session entry))))
+          (generix.shelf:shelf-items (generix.shelf:session-shelf session))))
+
+(defparameter *shelf-empty-text* "No matches. Pin an object or pick a color in Image Studio.")
+
+(define-command open-object-shelf ((object presentation-object))
+    (:keybinding "Super-Shift-v")
+  "Find pins and recent objects in a private Meta-Run picker. Enter opens actions."
+  (declare (ignore object))
+  (when (generix.shelf:available-p *active-session*)
+    (let ((win (open-meta-run-picker "Object Shelf  /  This session"
+                                     (shelf-candidates *active-session*) *shelf-empty-text*)))
+      (when win (setf (getf (surface-entry-ext (window-entry win)) :object-shelf) t))
+      win)))
+
+(defmethod generix.shelf:shelf-changed ((session desktop-session))
+  (dolist (win (session-native-windows session))
+    (when (typep (native-window-app win) 'object-inspector-app)
+      (%mark-single-window-dirty session win)))
+  (let ((win (shelf-picker-window)))
+    (when win
+      (let* ((app (native-window-app win))
+             (old (nth (meta-run-selected-index app) (meta-run-results app))))
+        (update-meta-run-picker win (shelf-candidates session) *shelf-empty-text*)
+        (when old
+          (let ((index (position (palette-item-object old) (meta-run-results app)
+                                 :key #'palette-item-object)))
+            (when index (setf (meta-run-selected-index app) index))))))))
+
+(define-command toggle-shelf-history ((object presentation-object)) ()
+  "Pause or resume automatic Object Shelf history. Manual pins stay available."
+  (declare (ignore object))
+  (when (generix.shelf:available-p *active-session*)
+    (push-notification :app-name "Object Shelf"
+                       :summary (if (generix.shelf:toggle-history *active-session*)
+                                    "Recent paused" "Recent resumed"))))
+
+(defun clear-shelf-history (session)
+  (when (generix.shelf:external-p session)
+    (generix.shelf:set-external-history session nil))
+  (let ((picker (shelf-picker-window)))
+    (when picker (meta-run-close-if-open (native-window-app picker))))
+  (generix.shelf:clear-recent session)
+  (dolist (win (session-native-windows session))
+    (let ((app (native-window-app win)))
+      (when (and (typep app 'object-inspector-app) (generix.apps::inspector-layout app))
+        (let ((warning (generix.ui:ui-find-node (generix.apps::inspector-layout app) :shelf-warning)))
+          (when warning (setf (generix.ui:ui-visible-p warning) nil)))
+        (setf (generix.apps::shelf-expanded app) nil)
+        (generix.apps::forget-shelf-selection app)
+        (generix.apps::refresh-shelf app (generix.shelf:session-shelf session))))))
+
+(pushnew 'clear-shelf-history *privacy-hooks*)
 
 (defun next-output (engine current)
   (let* ((outputs (engine-list-outputs engine))
@@ -1876,6 +1945,8 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
     (#x40 #x77   toggle-mission-control nil)
     (#x40 #x78   bsp-flip-split nil)
     (#x48 #x78   bsp-flip-parent-split nil)
+    (#x41 #x76   open-object-shelf nil)
+    (#x41 #x56   open-object-shelf nil)
     (#x40 #x76   bsp-toggle-split-axis nil)
     (#x48 #x72   bsp-rotate-tree nil)
     (#x40 #x5D   bsp-resize-split-grow nil)
@@ -2947,6 +3018,7 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (engine-drain-events eng)
     (%session-drain-eval-queue session)
     (%tick-key-repeat session)
+    (generix.shelf:drain-external-history session)
     (%step-session-motions session)
     (unless (session-screensaver session) (%step-overview session))
     (%step-screensaver session)

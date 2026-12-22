@@ -144,12 +144,69 @@ static void import_limit(hal_ctx_t *ctx, size_t count) {
     assert(hal_clipboard_get_text(ctx, buf, sizeof(buf)) == (count == 65535 ? 65535 : 0));
 }
 
+static void history(hal_ctx_t *ctx) {
+    char buf[64];
+    select_source(ctx, offer("text/plain"));
+    finish_text(ctx, "off");
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    select_source(ctx, offer("text/plain"));
+    assert(!hal_clipboard_watch_external(ctx, 1));
+    finish_text(ctx, "before consent");
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+
+    struct wlr_data_source *private = offer("text/plain");
+    char **hint = wl_array_add(&private->mime_types, sizeof(*hint));
+    assert(hint);
+    *hint = strdup("x-kde-passwordManagerHint");
+    select_source(ctx, private);
+    finish_text(ctx, "private");
+    expect(ctx, "private", false);
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    assert(hal_clipboard_set_text(ctx, "vault", 5) == 5);
+    dispatch_copy(ctx);
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+
+    select_source(ctx, offer("text/plain"));
+    finish_text(ctx, "first");
+    select_source(ctx, offer("text/plain"));
+    finish_text(ctx, "second");
+    assert(hal_clipboard_take_external(ctx, buf, 1) < 0);
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 5 && !memcmp(buf, "first", 5));
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 6 && !memcmp(buf, "second", 6));
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    expect(ctx, "second", false);
+
+    select_source(ctx, offer("text/plain"));
+    finish_text(ctx, "queued");
+    select_source(ctx, offer("text/plain"));
+    assert(!hal_clipboard_watch_external(ctx, 0));
+    assert(!hal_clipboard_watch_external(ctx, 1));
+    finish_text(ctx, "during pause");
+    expect(ctx, "during pause", false);
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    select_source(ctx, offer("text/plain"));
+    assert(hal_clipboard_set_text(ctx, "new", 3) == 3);
+    finish_text(ctx, "late");
+    dispatch_copy(ctx);
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    for (unsigned i = 0; i <= MAX_CLIP_HISTORY; ++i) {
+        select_source(ctx, offer("text/plain"));
+        finish_text(ctx, i == 0 ? "old" : "new");
+    }
+    for (unsigned i = 0; i < MAX_CLIP_HISTORY; ++i)
+        assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 3 && !memcmp(buf, "new", 3));
+    assert(hal_clipboard_take_external(ctx, buf, sizeof(buf)) == 0);
+    assert(!hal_clipboard_watch_external(ctx, 0));
+}
+
 int main(void) {
     hal_ctx_t *ctx = calloc(1, sizeof(*ctx));
     assert(ctx);
     ctx->clip_read_fd = -1;
     ctx->ctrl_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(ctx->ctrl_fd >= 0);
+    ctx->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(ctx->wake_fd >= 0);
     assert(!pthread_mutex_init(&ctx->ctrl_lock, NULL));
     assert(!pthread_mutex_init(&ctx->clip_lock, NULL));
     ctx->wl_display = wl_display_create();
@@ -211,6 +268,7 @@ int main(void) {
     expect(ctx, "new", false);
     import_limit(ctx, 65535);
     import_limit(ctx, 65536);
+    history(ctx);
     slow_reader(ctx);
     assert(wl_list_empty(&ctx->clip_writes));
     hal_priv_stop_watching_clip(ctx);
@@ -218,6 +276,7 @@ int main(void) {
     wl_list_remove(&ctx->request_set_selection.link);
     wl_display_destroy(ctx->wl_display);
     close(ctx->ctrl_fd);
+    close(ctx->wake_fd);
     pthread_mutex_lock(&ctx->clip_lock);
     hal_priv_clear_clip_locked(ctx);
     pthread_mutex_unlock(&ctx->clip_lock);

@@ -434,6 +434,19 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (out-buf sb-sys:system-area-pointer)
   (cap (sb-alien:unsigned 32)))
 
+(sb-alien:define-alien-routine ("hal_clipboard_watch_external" %hal-clipboard-watch-external)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (enabled sb-alien:int))
+
+;; Keep VECTOR-SAP unboxed in the idle poll (otherwise 16 B per session step).
+(declaim (inline %hal-clipboard-take-external))
+(sb-alien:define-alien-routine ("hal_clipboard_take_external" %hal-clipboard-take-external)
+    sb-alien:int
+  (ctx sb-sys:system-area-pointer)
+  (out-buf sb-sys:system-area-pointer)
+  (cap (sb-alien:unsigned 32)))
+
 (sb-alien:define-alien-routine ("hal_clipboard_set_data" %hal-clipboard-set-data)
     sb-alien:int
   (ctx sb-sys:system-area-pointer)
@@ -1041,18 +1054,46 @@ consume the event. This does not compose dead keys or run an input method."
                                (sb-sys:vector-sap octets)
                                len))))
 
-(defun copy-clipboard-text (backend text)
+(defvar *clipboard-copy-hook* nil
+  "Optional observer of accepted high-level text copies. Raw backend writes stay private.")
+
+(defun copy-clipboard-text (backend text &key (history :native))
   "Return T only if BACKEND accepts all of nonempty TEXT, otherwise NIL.
-C backends report UTF-8 bytes accepted. The Lisp framebuffer returns the
-stored string. Acceptance does not guarantee a subsequent paste.
-Use BACKEND-CLIPBOARD-SET directly to clear the clipboard."
+Use :HISTORY NIL for sensitive or separately recorded typed copies and
+:EXTERNAL for browser-originated text. Use BACKEND-CLIPBOARD-SET directly
+for private writes and clears. Acceptance does not guarantee later paste."
   (when (and backend (stringp text) (plusp (length text)))
     (handler-case
         (let ((accepted (backend-clipboard-set backend text)))
-          (typecase accepted
-            (integer (= accepted (length (sb-ext:string-to-octets text :external-format :utf-8))))
-            (string (string= accepted text))))
+          (when (typecase accepted
+                  (integer (= accepted (length (sb-ext:string-to-octets text :external-format :utf-8))))
+                  (string (string= accepted text)))
+            ;; A history error cannot undo a completed copy or cause a retry.
+            (when (and *clipboard-copy-hook* (member history '(:native :external)))
+              (ignore-errors (funcall *clipboard-copy-hook* backend text history)))
+            t))
       (error () nil))))
+
+(defgeneric backend-watch-external-clipboard (backend enabled)
+  (:documentation "Start a new external text capture interval, discarding pending history.
+Return true on success. Disabling capture leaves the ordinary clipboard alone.")
+  (:method (backend enabled) nil))
+
+(defgeneric backend-take-external-clipboard (backend buffer)
+  (:documentation "Consume one completed external offer into octet BUFFER. Return its byte count or zero.")
+  (:method (backend buffer) 0))
+
+(defmethod backend-watch-external-clipboard ((backend c-hal-backend) enabled)
+  (and (sb-sys:find-foreign-symbol-address "hal_clipboard_watch_external")
+       (sb-sys:find-foreign-symbol-address "hal_clipboard_take_external")
+       (zerop (%hal-clipboard-watch-external (c-hal-backend-ctx backend) (if enabled 1 0)))))
+
+(defmethod backend-take-external-clipboard ((backend c-hal-backend) buffer)
+  ;; This method runs only after a successful opt-in on a supporting backend.
+  (check-type buffer (simple-array (unsigned-byte 8) (*)))
+  (sb-sys:with-pinned-objects (buffer)
+    (max 0 (%hal-clipboard-take-external (c-hal-backend-ctx backend)
+                                         (sb-sys:vector-sap buffer) (length buffer)))))
 
 (defmethod backend-clipboard-get ((backend c-hal-backend))
   (let* ((cap 65536)

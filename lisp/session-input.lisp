@@ -94,11 +94,25 @@
                    (listener-app-splice-object (native-window-app win) object label)
                    (setf (native-window-dirty-p win) t)))))))
 
+(defun shelf-row-p (node)
+  (let ((parent (generix.ui:ui-parent node)))
+    (and parent (eq (generix.ui:ui-id parent) :shelf-table))))
+
 (defmethod generix.ui::host-presentation-action ((session desktop-session) node action)
+  (when (shelf-row-p node)
+    (let ((entry (generix.ui:ui-object node)))
+      (when (generix.shelf:item-p entry)
+        (generix.shelf:show-actions session entry)))
+    (return-from generix.ui::host-presentation-action t))
   (%presentation-action session (generix.ui:ui-object node) (generix.ui:ui-ptype node)
                         (nth-value 0 (generix.ui:ui-mouse-doc node)) action))
 
 (defmethod generix.ui::host-open-presentation-menu ((session desktop-session) node sx sy)
+  (when (shelf-row-p node)
+    (let ((entry (generix.ui:ui-object node)))
+      (when (generix.shelf:item-p entry)
+        (generix.shelf:show-actions session entry sx sy)))
+    (return-from generix.ui::host-open-presentation-menu t))
   (open-presentation-menu session sx sy
                           (generix.ui:ui-object node)
                           (generix.ui:ui-ptype node)
@@ -722,7 +736,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
       (when (and (not found-p) (<= #x41 keysym #x5A))
         (multiple-value-setq (cmd arg found-p)
           (lookup-key *global-keymap* clean-mods (+ keysym 32))))
-      (and found-p (member cmd '(open-meta-run quit-session
+      (and found-p (member cmd '(open-meta-run open-object-shelf quit-session
                                  generix.workbench:switch-workbench-buffer
                                  generix.workbench:find-workbench-file
                                  media-play-pause media-pause media-stop
