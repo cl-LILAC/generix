@@ -107,6 +107,13 @@ Retain the chosen handle through release. Never save it or search by name alone.
   "On the UI thread return T if HANDLE still names the same exposed control in this session."
   (not (null (resolve-live-target handle))))
 
+(defun live-target-level (handle)
+  "On the UI thread read HANDLE's current normalized drive level (0 to 1).
+Return NIL unless HANDLE owns the knob. Reading never advances a glide."
+  (let ((app (resolve-live-target handle)))
+    (when (and app (rassoc handle (live-drivers (preview app))))
+      (live-handle-level handle))))
+
 (defun invalidate-driven-knobs (app)
   (shader-view-mark-dirty (preview app))
   (ui-invalidate (controls app))
@@ -122,8 +129,11 @@ Retain the chosen handle through release. Never save it or search by name alone.
                (let* ((f (/ (float (max 0 elapsed) 1f0) duration))
                       (x (+ (live-handle-from handle)
                             (* (live-handle-delta handle) f f (- 3f0 (* 2f0 f))))))
-                 (cond ((minusp x) (+ x 1f0)) ((> x 1f0) (- x 1f0)) (t x))))))
-    (setf (live-handle-value handle)
+                 (if (live-port-hue-p port)
+                     (cond ((minusp x) (+ x 1f0)) ((> x 1f0) (- x 1f0)) (t x))
+                     (clamp-to x 0f0 1f0))))))
+    (setf (live-handle-level handle) position
+          (live-handle-value handle)
           (cond ((>= position 1f0) hi) ((<= position 0f0) lo)
                 (t (+ lo (* position (- hi lo))))))))
 
@@ -149,12 +159,14 @@ Return T on success or NIL and an explanation for stale, busy or invalid input."
       (when (and driver (plusp (live-handle-duration driver))) (glide-value driver now))
       (let* ((m (find id (links view) :key #'mapping-id))
              (value (current-value view m)) (lo (mapping-lo m))
-             (from (/ (- value lo) (- (mapping-hi m) lo)))
+             (from (if driver (live-handle-level driver)
+                       (clamp-to (/ (- value lo) (- (mapping-hi m) lo)) 0f0 1f0)))
              (to (float normalized 1f0)) (delta (- to from)))
         (when (live-port-hue-p port)
           (cond ((> delta .5f0) (decf delta 1f0)) ((< delta -.5f0) (incf delta 1f0))))
         (unless driver (push (cons id handle) (live-drivers view)))
-        (setf (live-handle-value handle) value (live-handle-started handle) now
+        (setf (live-handle-value handle) value (live-handle-level handle) from
+              (live-handle-started handle) now
               (live-handle-from handle) from (live-handle-to handle) to
               (live-handle-delta handle) delta
               (live-handle-duration handle)

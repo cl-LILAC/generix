@@ -780,6 +780,8 @@
              (zerop (getf d :min)) (near hi +tau+) (not (eq rival h))
              (live-target-valid-p h) (live-target-valid-p rival)
              (/= (getf d :window-id) (getf (editor-target other :hue) :window-id))))
+      (generix.test-helpers:run-check "A meter stays empty for unclaimed or unknown handles"
+        (and (null (live-target-level h)) (null (live-target-level :unknown))))
       (generix.test-helpers:run-check "Invalid drives and foreign sessions cannot acquire a knob"
         (and (not (live-target-valid-p :stale)) (not (release-live-target nil))
              (let ((session:*active-session* nil))
@@ -795,12 +797,26 @@
         (multiple-value-bind (ok why) (drive-live-target rival .25)
           (and (not ok) (stringp why) (not (release-live-target rival)) (near (hue) .9))))
       (drive-live-target h .1 :glide-ms 1000)
+      (generix.test-helpers:run-check "Only the owner can read the starting level of a glide"
+        (and (eql .9f0 (live-target-level h)) (null (live-target-level rival))
+             (let ((session:*active-session* nil)) (null (live-target-level h)))))
+      (advance 1/4)
+      (generix.test-helpers:run-check "The normalized meter follows the actual Hue uniform during a glide"
+        (and (near (live-target-level h) .93125) (near (live-target-level h) (hue))))
+      ;; Even if the next frame is overdue, reading the meter must not drive it.
+      (decf (live-handle-started h) (* 2 internal-time-units-per-second))
+      (let* ((level (live-target-level h)) (before (sb-ext:get-bytes-consed))
+             (stable (loop repeat 4096 always (and (eql level (live-target-level h))
+                                                    (null (live-target-level rival)))))
+             (bytes (- (sb-ext:get-bytes-consed) before)))
+        (generix.test-helpers:run-check "4096 pairs of meter reads allocate 0 B and never advance the glide"
+          (and (zerop bytes) stable (near (hue) .93125) (gliding-p view))))
       (advance 1/2)
       (generix.test-helpers:run-check "Hue glides through red across the wrap even with the patch paused"
         (and (paused-p app) (active-p s) (gliding-p view) (or (near (hue) 0) (near (hue) 1))))
       (advance 1)
       (generix.test-helpers:run-check "A held knob stops polling at its endpoint"
-        (and (near (hue) .1) (not (gliding-p view)) (not (active-p s))))
+        (and (near (hue) .1) (eql .1f0 (live-target-level h)) (not (gliding-p view)) (not (active-p s))))
       (drive-live-target h .9 :glide-ms 1000)
       (advance 1/4)
       (generix.test-helpers:run-check "The reverse glide also takes the short path" (near (hue) .06875))
@@ -817,10 +833,14 @@
       (generix.test-helpers:run-check "Driving changes neither the draft nor the undo stack"
         (and (= hi (value :hue)) (not (gliding-p view))
              (equal state (draft-state app)) (eq edits (past (board app)))))
+      (generix.test-helpers:run-check "Zero and one are valid levels, independent of a second drive"
+        (and (drive-live-target radius 0 :glide-ms 0) (eql 0f0 (live-target-level radius))
+             (eql 1f0 (live-target-level h))))
       (drive-live-target radius .5 :glide-ms 0)
       (setf (cdr (assoc :punch (signals view))) .5f0 (cdr (assoc :radius (biases view))) .012f0)
       (generix.test-helpers:run-check "Releasing one drive restores current cable and score motion independently"
-        (and (near (value :radius) .24) (release-live-target radius)
+        (and (near (value :radius) .24) (= .5 (live-target-level radius))
+             (release-live-target radius) (null (live-target-level radius))
              (near (value :radius) (+ .255 (* .085 .5) .012)) (= hi (value :hue))))
       (set-patch-name app "LiveTest")
       (request-save app)
@@ -843,9 +863,8 @@
       (generix.test-helpers:run-check "Reloading the same patch retires all old handles and stops their glides"
         (multiple-value-bind (ok why) (drive-live-target h .2)
           (and (not ok) (stringp why) (not (live-target-valid-p rival))
-               (not (reveal-live-target h)) (not (release-live-target h))
+               (not (reveal-live-target h)) (not (release-live-target h)) (null (live-target-level h))
                (not (gliding-p view)) (zerop (value :hue)) (editor-target window :hue)))))))
-
 
 (defun test-instrument-targets (window)
   (let* ((app (win:native-window-app window)) (root (ui-app-root app)) (view (preview app))
@@ -921,7 +940,7 @@
         (when (win:native-window-live-p w) (invoke-command 'close-window (win:window-entry w)))))
     (generix.test-helpers:run-check "Closing a driven editor invalidates the handle immediately"
       (and (not (live-target-valid-p held)) (not (drive-live-target held .3))
-           (not (release-live-target held)) (not (reveal-live-target held))))))
+           (not (release-live-target held)) (not (reveal-live-target held)) (null (live-target-level held))))))
 
 (defun test-event-inputs (app)
   (let ((dump "[{\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.name\":\"ThorTracker\",\"object.serial\":30}}},
