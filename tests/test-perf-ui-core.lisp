@@ -398,9 +398,35 @@
   (allocation-gate "chrome-finish cached lookup"
                    (lambda () (generix.ui::chrome-finish))))
 
+(defun band-damage-tests ()
+  (let* ((child (make-instance 'ui-node))
+         (root (make-instance 'ui-root :children (list child)))
+         (win (make-instance 'generix.windows:native-lisp-window)))
+    (ui-layout root 0 0 100 90)
+    (ui-layout child 3 5 110 70)
+    (setf (generix.ui::root-window root) win
+          (generix.ui::root-layout-dirty-p root) nil
+          (generix.windows:native-window-dirty-p win) nil)
+    (ui-invalidate child :top 76 :bottom 78)
+    (check "Damage below the widget does not request a repaint"
+      (not (generix.windows:native-window-dirty-p win)))
+    (ui-invalidate child :top 8 :bottom 20)
+    (check "Band damage uses widget-relative coordinates and clips to the host"
+      (equal '(3 13 100 25) (generix.windows::window-damage win)))
+    (ui-invalidate child :top -3 :bottom 6)
+    (ui-invalidate child :top 60 :bottom 82)
+    (check "Bands merge and stay inside the widget"
+      (equal '(3 5 100 75) (generix.windows::window-damage win)))
+    (ui-invalidate child :top 8 :bottom 20 :layout t)
+    (check "A pending layout supersedes partial damage"
+      (and (generix.windows:native-window-dirty-p win)
+           (null (generix.windows::window-damage win))
+           (generix.ui::root-layout-dirty-p root)))))
+
 (with-checks ("Perf UI Core")
   (let ((generix.sound:*sound-player-command* nil))
     (ensure-fonts-loaded)
+    (band-damage-tests)
     (measure-memoization-tests)
     (rebuild-and-attach-tests)
     (scroll-view-tests)

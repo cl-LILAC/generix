@@ -333,6 +333,8 @@ belongs to the editor the user is actually typing in."
   ((name :initform "" :accessor side2-space-name)
    (cwd :initform "" :accessor side2-space-cwd)
    (active-tab-id :initform 0 :accessor side2-space-active-tab-id)
+   ;; The most recent local choice while a view selection is in flight.
+   (pending-pane-selection :initform nil :accessor %pending-pane-selection)
    (tabs :initform nil :accessor side2-space-tabs)
    (labels :initform nil :accessor side2-space-labels)))
 
@@ -1263,12 +1265,22 @@ via targeted WebSocket requests. A self alias reuses the parent connection."
                                       :backoff-max-ms backoff-max-ms)
           ep))))
 
+(defun %fleet-self-route-p (parent daemon-id)
+  "Match the hub by daemon identity, independent of peer names and addresses."
+  (let ((hub (and parent (endpoint-daemon parent))))
+    (and hub (eql daemon-id (side2-daemon-id hub)) (plusp daemon-id))))
+
 (defun %sync-fleet-peer-endpoints (endpoint)
   "Keep SIDE2-FLEET-ENDPOINT children synchronized with ENDPOINT-FLEET-PEERS."
   (when (and *side2-auto-bind-fleet-peers-p*
              (not (typep endpoint 'side2-fleet-endpoint))
              (side2-fleet-mesh-available-p))
-    (let ((peers (endpoint-fleet-peers endpoint)))
+    ;; Keep the complete list for fleet administration. Connecting back
+    ;; to the hub would duplicate events and redirect its interned daemon
+    ;; (including terminal subscriptions) away from the direct socket.
+    (let ((peers (remove-if (lambda (peer)
+                              (%fleet-self-route-p endpoint (fleet-peer-daemon-id peer)))
+                            (endpoint-fleet-peers endpoint))))
       (dolist (peer peers)
         (let ((ep (%find-fleet-endpoint endpoint (fleet-peer-id peer))))
           (cond
@@ -1289,10 +1301,30 @@ via targeted WebSocket requests. A self alias reuses the parent connection."
             (when (member ep *endpoints*) (side2-disconnect ep))
             (setf *remote-hosts* (remove ep *remote-hosts*))))))))
 
+(defun %same-fleet-peer-p (peer item)
+  (and (equal (fleet-peer-id peer) (getf item :id))
+       (equal (fleet-peer-label peer) (getf item :label))
+       (equal (fleet-peer-ssh peer) (getf item :ssh))
+       (eq (fleet-peer-state peer) (getf item :state))
+       (equal (fleet-peer-error peer) (getf item :error))
+       (equal (fleet-peer-active-target peer) (getf item :active-target))
+       (equal (fleet-peer-transport peer) (getf item :transport))
+       (eql (fleet-peer-rtt-ms peer) (getf item :rtt-ms))
+       (eql (fleet-peer-daemon-id peer) (getf item :daemon-id))
+       (eql (fleet-peer-protocol-version peer) (getf item :protocol-version))
+       (eql (fleet-peer-capabilities peer) (getf item :capabilities))))
+
 (defun %apply-fleet-peers (endpoint event)
+  "Project a fleet reply, returning NIL for an unchanged full list."
   (let* ((items (getf event :peers))
          (full (getf event :full))
          (existing (endpoint-fleet-peers endpoint)))
+    (when (and full (= (length items) (length existing))
+               (every #'%same-fleet-peer-p existing items))
+      ;; An explicit refresh can still need to restore a closed child or
+      ;; retire a redundant tunnel even if the hub's snapshot is identical.
+      (%sync-fleet-peer-endpoints endpoint)
+      (return-from %apply-fleet-peers nil))
     (flet ((upsert-one (item)
              (let* ((id (getf item :id))
                     (peer (or (find id existing :key #'fleet-peer-id :test #'string=)
@@ -1321,7 +1353,8 @@ via targeted WebSocket requests. A self alias reuses the parent connection."
                     (unless (member peer existing)
                       (setf existing (append existing (list peer))
                             (endpoint-fleet-peers endpoint) existing))))))))
-    (%sync-fleet-peer-endpoints endpoint)))
+    (%sync-fleet-peer-endpoints endpoint)
+    t))
 
 (defun side2-poll ()
   "Drive nonblocking cl-side2 clients on the compositor thread."

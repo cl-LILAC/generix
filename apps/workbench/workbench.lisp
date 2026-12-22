@@ -175,6 +175,10 @@
   (:documentation "Retained desktop studio hosting editing, evaluation, notebook and documentation workspaces.")
   (:default-initargs :title "Generix Super-Workbench"))
 
+(defmethod generix.windows::%app-covers-pane-p ((app workbench-app) theme)
+  ;; UI-WINDOW-APP calls PANE-HEADER before any Workbench widgets paint.
+  (generix.theme::opaque-window-frame-p theme))
+
 (dolist (pair '((workbench-split-mode      . "Return the mode keyword mounted in APP's secondary workspace split, or NIL.")
                 (workbench-split-direction . "Return APP's secondary split direction (:RIGHT or :BELOW).")
                 (workbench-focused-split   . "Return which workspace split pane currently holds focus (:PRIMARY or :SECONDARY).")))
@@ -1466,7 +1470,7 @@ One column stays free for the cursor after the last character of a row."
     (canvas-fill-rect c x y (ui-w view) (ui-h view) (theme-well-base theme))
     (canvas-fill-rect c content-x y (- gutter 5) (ui-h view) (theme-gutter-bg theme))
     (multiple-value-bind (sl sc el ec linewise) (ed:editor-selection-range view)
-      (loop for (line start end) in (display-rows view 1)
+      (loop for (line start end label) in (ed::editor-paint-rows view b (1+ (visible-rows view)) cols)
             for sy from (+ y 3) by row-h
             when start do
               (let* ((text (aref lines line)) (len (length text)) (lastp (= end len))
@@ -1482,7 +1486,7 @@ One column stays free for the cursor after the last character of a row."
                          (let ((c-end (max lo (min col len))))
                            (if (<= c-end lo)
                                text-x
-                               (+ text-x (canvas-measure-text c (subseq text lo c-end) :font font))))))
+                               (+ text-x (canvas-measure-text c text :start lo :end c-end :font font))))))
                   (when (= line cursor-line)
                     (canvas-fill-rect c (- text-x 3) sy (max 0 (- content-w gutter)) row-h
                                       (theme-cur-line-bg theme)))
@@ -1520,7 +1524,7 @@ One column stays free for the cursor after the last character of a row."
                                                 row-h selected))))))
                   ;; The real line number on a line's first row, a marker on its wrapped rows.
                   (if (zerop start)
-                      (canvas-draw-text c (format nil "~3D" (1+ line)) (+ content-x 1) (+ sy text-dy)
+                      (canvas-draw-text c label (+ content-x 1) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont)
                       (canvas-draw-text c ed:*wrap-marker* (+ content-x (max 12 (- gutter 23))) (+ sy text-dy)
                                         (theme-muted-fg theme) :font gfont))
@@ -1535,12 +1539,12 @@ One column stays free for the cursor after the last character of a row."
                                     (mid-z (min z row-sel-hi))
                                     (post-a (max a row-sel-hi)))
                                 (when (< a pre-z)
-                                  (canvas-draw-text c (subseq text a pre-z) (px a) (+ sy text-dy) color :font font))
+                                  (canvas-draw-text c text (px a) (+ sy text-dy) color :font font :start a :end pre-z))
                                 (when (< mid-a mid-z)
-                                  (canvas-draw-text c (subseq text mid-a mid-z) (px mid-a) (+ sy text-dy) sel-fg :font font))
+                                  (canvas-draw-text c text (px mid-a) (+ sy text-dy) sel-fg :font font :start mid-a :end mid-z))
                                 (when (< post-a z)
-                                  (canvas-draw-text c (subseq text post-a z) (px post-a) (+ sy text-dy) color :font font)))
-                              (canvas-draw-text c (subseq text a z) (px a) (+ sy text-dy) color :font font))))))
+                                  (canvas-draw-text c text (px post-a) (+ sy text-dy) color :font font :start post-a :end z)))
+                              (canvas-draw-text c text (px a) (+ sy text-dy) color :font font :start a :end z))))))
                   (when (fboundp 'ide-render-line-decorations)
                     (ide-render-line-decorations view c theme line text lo hi sy text-x content-x step row-h font))
                   (when (and focused (= line cursor-line) (<= lo cursor-col)
@@ -1562,14 +1566,15 @@ One column stays free for the cursor after the last character of a row."
                                             (if caret-in-sel sel-fg (theme-well-fg theme)))
                           ;; Normal and Visual modes: a block, with its character cut out of it.
                           (let ((cw-cur (if (< cursor-col len)
-                                            (max 6 (canvas-measure-text c (string (char text cursor-col)) :font font))
+                                            (max 6 (canvas-measure-text c text :font font
+                                                                        :start cursor-col :end (1+ cursor-col)))
                                             step))
                                 (cur-bg (if cursor-in-sel sel-fg (theme-well-fg theme)))
                                 (cur-fg (if cursor-in-sel selected (theme-well-base theme))))
                             (canvas-fill-rect c cx-pos (+ sy cursor-dy) cw-cur cursor-h cur-bg)
                             (when (< cursor-col len)
-                              (canvas-draw-text c (string (char text cursor-col)) cx-pos (+ sy text-dy)
-                                                cur-fg :font font))))))))))
+                              (canvas-draw-text c text cx-pos (+ sy text-dy)
+                                                cur-fg :font font :start cursor-col :end (1+ cursor-col)))))))))))
     (call-next-method)
     (paint-code-overlay view c theme x y)))
 
@@ -2723,8 +2728,8 @@ docking and drawer state. The default drop-down stows only when focused."
       (inspect-value (native-window-app win) object))
     win))
 
-(defun open-file-at-line (app path &optional line)
-  "Open PATH in its owning view and optionally jump to 1-based LINE.
+(defun open-file-at-line (app path &optional line column)
+  "Open PATH in its owning view and optionally jump to 1-based LINE and COLUMN.
 Return T and the displayed buffer. An existing local note stays in Notes."
   (let* ((b (nth-value 1 (open-document app path)))
          (view (ecase (workbench-mode app)
@@ -2733,8 +2738,12 @@ Return T and the displayed buffer. An existing local note stays in Notes."
     (unless (eq b (code-buffer view))
       (error "Document selection changed while opening ~A" path))
     (when (and (integerp line) (plusp line))
-      (setf (ed:buffer-cursor-line b) (max 0 (min (1- (length (ed:buffer-lines b))) (1- line)))
-            (ed:buffer-cursor-col b) 0))
+      (let* ((lines (ed:buffer-lines b))
+             (row (min (1- (length lines)) (1- line))))
+        (setf (ed:buffer-cursor-line b) row
+              (ed:buffer-cursor-col b) (if (and (integerp column) (plusp column))
+                                           (min (length (aref lines row)) (1- column))
+                                           0))))
     (reveal-cursor view)
     (ui-focus (ui-app-root app) view)
     (status app (if line (format nil "Opened ~A:~D" (file-namestring path) (1+ (ed:buffer-cursor-line b)))

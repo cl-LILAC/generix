@@ -2459,8 +2459,11 @@ unified foreign Wayland SSD frames, and native Lisp windows."
       (when (and (native-window-live-p nw) (not (surface-shaded-p (window-entry nw)))
                  (eq (surface-entry-activity (window-entry nw))
                      (engine-active-activity eng)))
-        (when (native-window-sync nw eng :force force)
-          (setf changed t))))
+        (unless (and (not force) (eq nw (session-workbench-win session))
+                     (native-window-dirty-p nw)
+                     (generix.side2-ui::defer-workbench-terminal-paint-p nw))
+          (when (native-window-sync nw eng :force force)
+            (setf changed t)))))
     changed))
 
 (defun session-sync-hud (session &key force)

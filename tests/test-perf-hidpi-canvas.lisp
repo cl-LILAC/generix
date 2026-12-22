@@ -102,6 +102,101 @@
 ;;; 1. 1x & HiDPI Canvas Core Primitives, Fonts, Icons, Blits, and Shadows
 ;;; ---------------------------------------------------------------------------
 
+(defun clipped-fill-tests ()
+  ;; Alternating aligned/unaligned rows and spans on both sides of a
+  ;; wide store. Inspect every physical pixel, including the untouched rim.
+  (dolist (scale '(65536 81920 98304 131072))
+    (let* ((c (make-rgba-canvas 25 9 :scale-fp scale))
+           (pw (canvas-pixel-width c))
+           (ph (canvas-pixel-height c)))
+      (unwind-protect
+           (flet ((edge (v) (round (* v scale) 65536)))
+             (check (format nil "Clipped fills match scalar pixels at scale ~D" scale)
+               (loop for x from -3 to 25 always
+                 (loop for w from -1 to 30 always
+                   (progn
+                     (canvas-clear c #x123456ff)
+                     (with-canvas-clip (c 1 2 21 9)
+                       (with-canvas-clip (c 2 0 25 7)
+                         (canvas-fill-rect c x -1 w 12 #xff804080)))
+                     (loop for py below ph always
+                       (loop for px below pw always
+                         (= (phys-pixel c px py)
+                            (if (and (<= (edge (max x 2)) px)
+                                     (< px (edge (min 22 (+ x w))))
+                                     (<= (edge 2) py) (< py (edge 7)))
+                                #x80804020 #xff123456))))))))
+             (canvas-clear c #x123456ff)
+             (canvas-fill-bevel-rect c 1 1 23 7 nil #xffffffff #x000000ff :bevel 2)
+             (check (format nil "Unfilled frame bevel preserves the interior at scale ~D" scale)
+               (and (= #xffffffff (phys-pixel c (edge 10) (edge 1)))
+                    (= #xff123456 (phys-pixel c (edge 10) (edge 4)))
+                    (= #xff000000 (phys-pixel c (edge 10) (edge 7)))))
+             (check (format nil "Packed rectangle fills allocate 0 B at scale ~D" scale)
+               (let ((before (sb-ext:get-bytes-consed)))
+                 (dotimes (i 4096)
+                   (canvas-fill-rect c (logand 1 i) 0 23 9 #xff8040ff))
+                 (= before (sb-ext:get-bytes-consed)))))
+        (destroy-rgba-canvas c)))))
+
+(defun text-range-tests ()
+  (ensure-fonts-loaded)
+  (dolist (scale '(65536 81920 98304 131072))
+    (let ((a (make-rgba-canvas 128 28 :scale-fp scale))
+          (b (make-rgba-canvas 128 28 :scale-fp scale)))
+      (unwind-protect
+           (flet ((draw (canvas text start end)
+                    (canvas-clear canvas #x102030FF)
+                    (with-canvas-clip (canvas 7 2 100 19)
+                      (canvas-draw-text canvas text 1 0 #xFFFFFFFF :start start :end end :font :mono))))
+             (check (format nil "Clipped character ranges equal substrings and advances at ~D" scale)
+               (loop for text in (list (coerce "abcdeff" 'simple-base-string)
+                                       "abcλéff" (make-array 7 :element-type 'character
+                                                              :displaced-to "xabcλéffy"
+                                                              :displaced-index-offset 1))
+                     always (loop for (start end) in '((0 7) (1 6) (2 4) (3 3) (7 7))
+                                  for part = (subseq text start end)
+                                  always (and (= (draw a text start end) (draw b part 0 (length part))
+                                                 (canvas-measure-text a text :start start :end end :font :mono))
+                                              (loop for i from 0 below (* (canvas-stride a) (canvas-pixel-height a)) by 4
+                                                    always (= (sb-sys:sap-ref-32 (canvas-sap a) i)
+                                                              (sb-sys:sap-ref-32 (canvas-sap b) i)))))))
+             (check "Invalid spans fail before reaching the font renderer"
+               (and (not (ignore-errors (draw a "abc" -1 2)))
+                    (not (ignore-errors (draw a "abc" 0 4)))
+                    (not (ignore-errors (canvas-measure-text b "abc" :start 2 :end 1))))))
+        (destroy-rgba-canvas a)
+        (destroy-rgba-canvas b)))))
+
+(defclass custom-frame-theme (generix.theme::motif-theme) ())
+
+(defun frame-coverage-tests ()
+  (let ((app (allocate-instance (find-class 'generix.workbench::workbench-app))))
+    (check "A custom painter or another app gets the ordinary pane clear"
+      (and (not (generix.windows::%app-covers-pane-p app (allocate-instance (find-class 'custom-frame-theme))))
+           (not (generix.windows::%app-covers-pane-p (make-instance 'ui-window-app) (active-theme)))))
+    (check "Workbench frames replace every pixel in the clip, with and without titlebars"
+      (loop for theme in (list-themes) always
+        (and (generix.windows::%app-covers-pane-p app theme)
+             (loop for scale in '(65536 81920 98304 114688 131072) always
+               (let ((a (make-rgba-canvas 139 91 :scale-fp scale))
+                     (b (make-rgba-canvas 139 91 :scale-fp scale)))
+                 (unwind-protect
+                      (loop for generix.theme::*show-window-titlebars* in '(nil t) always
+                        (progn
+                          (canvas-clear a #x131941ff)
+                          (canvas-clear b #x131941ff)
+                          (with-canvas-clip (a 0 1 136 90)
+                            (canvas-clear a #xff6a55ff)
+                            (draw-window-frame theme a 139 91 "A" :focused-p t))
+                          (with-canvas-clip (b 0 1 136 90)
+                            (draw-window-frame theme b 139 91 "A" :focused-p t))
+                          (loop for y below (canvas-pixel-height a) always
+                            (loop for x below (canvas-pixel-width a) always
+                              (= (phys-pixel a x y) (phys-pixel b x y))))))
+                   (destroy-rgba-canvas a)
+                   (destroy-rgba-canvas b)))))))))
+
 (defun canvas-primitive-tests ()
   (ensure-fonts-loaded)
   (icons:ensure-default-icons-loaded)
@@ -444,7 +539,10 @@
 ;;; ---------------------------------------------------------------------------
 
 (with-checks ("Wave 6C Full HiDPI Backing Support")
+  (clipped-fill-tests)
+  (text-range-tests)
   (canvas-primitive-tests)
+  (frame-coverage-tests)
   (with-temp-dir (dir "perf-hidpi-canvas-")
     (let ((old-home (uiop:getenv "HOME"))
           (old-xdg (uiop:getenv "XDG_CONFIG_HOME"))

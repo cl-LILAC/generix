@@ -305,11 +305,11 @@
     (values buf sap)))
 
 (defun %canvases-pixel-equal-p (c1 c2)
-  (and (= (canvas-width c1) (canvas-width c2))
-       (= (canvas-height c1) (canvas-height c2))
+  (and (= (canvas-pixel-width c1) (canvas-pixel-width c2))
+       (= (canvas-pixel-height c1) (canvas-pixel-height c2))
        (let ((s1 (canvas-sap c1))
              (s2 (canvas-sap c2))
-             (n (* (canvas-width c1) (canvas-height c1))))
+             (n (* (canvas-pixel-width c1) (canvas-pixel-height c1))))
          (loop for i below n
                always (= (sb-sys:sap-ref-32 s1 (* i 4))
                          (sb-sys:sap-ref-32 s2 (* i 4)))))))
@@ -543,9 +543,138 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                    (and (eq :code (wb:workbench-mode app))
                         (equal (truename md) (generix.editor:buffer-pathname buffer))
                         (= 1 (generix.editor:buffer-cursor-line buffer))
-                        (eq (wb:workbench-code app) (ui-focused-node (ui-app-root app)))))))
+                        (eq (wb:workbench-code app) (ui-focused-node (ui-app-root app)))))
+                 (mc::%chat-open-url-or-file (concatenate 'string uri ":2:3"))
+                 (check "Local Markdown line and column are one-based and reuse the open buffer"
+                   (and (eq buffer (wb:code-buffer (wb:workbench-code app)))
+                        (= 1 (generix.editor:buffer-cursor-line buffer))
+                        (= 2 (generix.editor:buffer-cursor-col buffer))))
+                 (mc::%chat-open-url-or-file (concatenate 'string uri ":1:999"))
+                 (check "An oversized Markdown column clamps at the end of its line"
+                   (and (zerop (generix.editor:buffer-cursor-line buffer))
+                        (= 5 (generix.editor:buffer-cursor-col buffer))))))
           (window-close-request win (session-engine *session*))
           (pump 2))))))
+
+(defun markdown-grid-tests (dir endpoint daemon)
+  (let* ((grid (side2-grid-create 80 3))
+         (term (make-instance 'side2-terminal :daemon daemon :id 42))
+         (frame (cl-side2:encode-s2f2-frame
+                 :snapshot t :cols 80 :rows 3 :session-id 42 :generation 1
+                 :dirty-rows (list (cons 0 (list (list :text "See [the guide](<guide page.md#L2> \"Title\") or `notes.MARKDOWN:9:4`")))
+                                   (cons 1 (list (list :text "README.md:3 https://example.org/api.md")))
+                                   (cons 2 (list (list :text "file://other/tmp/unsafe.md bad%0apath.md")))))))
+    (unwind-protect
+         (progn
+           (setf (gethash 42 (generix.side2::cl-endpoint-grids endpoint)) grid
+                 (side2-terminal-attached-p term) t)
+           (assert (zerop (side2-grid-apply-s2f2 grid frame)))
+           (flet ((cell (row col)
+                    (multiple-value-list (mc:side2-terminal-path-at-cell term row col dir))))
+             (check "Remote terminal link labels, destinations and code paths resolve on their source"
+               (let ((label (cell 0 7)) (dest (cell 0 25)) (code (cell 0 50)))
+                 (and (equal (subseq label 0 3) '("guide page.md" 2 nil))
+                      (equal (subseq dest 0 3) (subseq label 0 3))
+                      (equal (subseq code 0 3) '("notes.MARKDOWN" 9 4))
+                      (equal "fixture.invalid" (mc::markdown-origin-host (fifth label)))
+                      (equal dir (mc::markdown-origin-directory (fifth dest))))))
+             (check "A remote README never resolves to the Generix checkout and HTTP stays a URL"
+               (and (equal (first (cell 1 3)) "README.md") (fifth (cell 1 3))
+                    (equal (first (cell 1 20)) "https://example.org/api.md")
+                    (not (fifth (cell 1 20)))))
+             (check "Foreign file authorities and percent-escaped line breaks are inert"
+               (and (null (first (cell 2 15))) (null (first (cell 2 32)))))))
+      (remhash 42 (generix.side2::cl-endpoint-grids endpoint))
+      (side2-grid-destroy grid))))
+
+(defun remote-markdown-tests ()
+  (with-temp-dir (dir "md-" :in *directory*)
+    (let* ((*active-session* *session*)
+           (ssh (namestring (merge-pathnames "ssh" dir)))
+           (mc::*markdown-ssh* ssh)
+           (peer (make-instance 'side2-fleet-endpoint :name "peer" :peer-id "fixture"
+                                :ssh "fixture.invalid" :parent nil))
+           (daemon (make-instance 'side2-daemon :id 45 :endpoint peer))
+           (origin (mc::%markdown-origin daemon (namestring dir)))
+           (file "guide λ.md")
+           (odd "-$(touch unexpected) 'file'.md")
+           (local nil)
+           (mc:*side2-open-file-fn* (lambda (&rest args) (push args local))))
+      ;; Exercise the real command and stdin framing without making any network connections.
+      (with-open-file (out ssh :direction :output)
+        (write-string "#!/bin/sh
+set -eu
+cd \"$(dirname \"$0\")\"
+export HOME=\"$PWD\"
+while [ \"$1\" != -- ]; do shift; done
+[ \"$#\" = 3 ] && [ \"$2\" = fixture.invalid ] || exit 4
+exec sh -c \"$3\"
+" out))
+      (sb-posix:chmod ssh #o700)
+      (sb-posix:mkdir (merge-pathnames "directory.md" dir) #o700)
+      (dolist (name (list file odd))
+        (with-open-file (out (merge-pathnames name dir) :direction :output :external-format :utf-8)
+          (format out "# Heading~%Remote λ~%")))
+      (with-open-file (out (merge-pathnames "huge.md" dir) :direction :output
+                           :element-type '(unsigned-byte 8))
+        (file-position out mc::+markdown-byte-limit+)
+        (write-byte 65 out))
+      (markdown-grid-tests (namestring dir) peer daemon)
+      (flet ((fetch (path)
+               (mc::%fetch-markdown ssh "fixture.invalid" (mc::%markdown-input origin path)
+                                    path nil nil))
+             (settle ()
+               (loop repeat 200 while mc::*markdown-fetches* do (pump 1 10))
+               (assert (null mc::*markdown-fetches*))))
+        (check "The fixed command reads absolute, home and relative paths as data"
+          (and (equal (generix.editor:buffer-text (fetch (namestring (merge-pathnames file dir))))
+                      (generix.editor:buffer-text (fetch (concatenate 'string "~/" file))))
+               (search "Remote λ" (generix.editor:buffer-text (fetch odd)))
+               (not (probe-file (merge-pathnames "unexpected" dir)))))
+        (check "Missing files, directories, oversized, binary and malformed UTF-8 copies fail closed"
+          (and (not (ignore-errors (fetch "missing.md")))
+               (not (ignore-errors (fetch "directory.md")))
+               (not (ignore-errors (fetch "huge.md")))
+               (not (ignore-errors (mc::%read-markdown-copy
+                                    (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(65 0 66)))))
+               (not (ignore-errors (mc::%read-markdown-copy
+                                    (make-array 1 :element-type '(unsigned-byte 8) :initial-element 255))))))
+        (check "No SSH destination or cwd never falls back to a local Markdown file"
+          (and (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "" dir) file)))
+               (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "-bad" dir) file)))
+               (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "fixture.invalid" "") file)))
+               (not (ignore-errors (mc::%markdown-input origin "notes.txt")))))
+        (let* ((mc::*chat-source-daemon* daemon)
+               (mc::*chat-base-dir* (namestring dir))
+               (node (mc::%make-rich-widget "[guide](guide%20λ.md#L2) and peer-only.md"))
+               (ref (first (mc::extract-file-refs "guide%20λ.md:2:3" mc::*chat-base-dir*)))
+               (mc::*chat-source-daemon* nil)
+               (mc::*chat-base-dir* "")
+               (original (copy-list (session-native-windows *session*))))
+          (setf (endpoint-fleet-ssh peer) "changed.invalid")
+          (ui-layout node 0 0 380 120)
+          (check "Remote Markdown in Chat stays linked after switching away, with no eager SSH"
+            (and (= 2 (length (mc::rich-link-rects node))) (null mc::*markdown-fetches*)
+                 (ui-handle-key node 0 #xff0d 0 1)
+                 (null local) (= 1 (length mc::*markdown-fetches*))))
+          (let* ((win (first (session-native-windows *session*)))
+                 (view (first (ui-children (ui-app-root (native-window-app win))))))
+            (unwind-protect
+                 (progn
+                   (settle)
+                   (let ((buffer (generix.editor:editor-view-buffer view)))
+                     (check "The preview is read-only, has no save path and reveals the requested line"
+                       (and (search "Remote λ" (generix.editor:buffer-text buffer))
+                            (= 1 (generix.editor:buffer-cursor-line buffer))
+                            (generix.editor:editor-view-read-only-p view)
+                            (null (generix.editor:buffer-pathname buffer))
+                            (not (ignore-errors (generix.editor:buffer-save buffer)))))))
+              (window-close-request win (session-engine *session*))))
+          (let ((win (apply #'mc::%open-side2-target (rest ref))))
+            (window-close-request win (session-engine *session*))
+            (settle)
+            (check "A late file-chip result cannot reopen a closed preview or visit a local file"
+              (and (null local) (equal original (session-native-windows *session*))))))))))
 
 (defun sidebar-render-test ()
   (let* ((root (make-instance 'ui-root))
@@ -859,6 +988,60 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                     (= 74 (third (first (generix.side2::saved-edits ep)))))))
         (side2-disconnect ep)))))
 
+(defun selection-update-tests ()
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "switch" :transport tr))
+         (answers nil))
+    (labels ((deliver (message)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify message))
+               (side2-poll))
+             (workspace (rev active)
+               (cl-side2:jhash
+                "workspace_rev" rev "active_space_id" "2"
+                "spaces" (vector (cl-side2:jhash "space_id" "2" "name" "demo"
+                                                 "active_tab_id" active "tab_order" #("3" "4")))
+                "tabs" (map 'vector (lambda (id)
+                                      (cl-side2:jhash "tab_id" id "space_id" "2" "title" id
+                                                      "shells" (vector (cl-side2:jhash "kind" "terminal"
+                                                                                      "session_id" id))))
+                            '("3" "4"))))
+             (project (rev active)
+               (deliver (cl-side2:jhash "type" "event" "event" "workspace.updated"
+                                        "host" "switch" "payload" (workspace rev active))))
+             (request (method)
+               (let ((req (cl-side2:json-parse (cdr (cl-side2:mock-transport-pop-sent tr)))))
+                 (assert (equal method (cl-side2:jget req "type")))
+                 (cl-side2:jget req "id")))
+             (reply (id &optional (result (cl-side2:jhash)))
+               (deliver (cl-side2:jhash "type" "response" "id" id "ok" :true "payload" result)))
+             (record-answer (value problem) (push (list value problem) answers)))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "switch"
+                                      "epoch" "1" "daemon_id" "910" "workspace" (workspace "1" "3")))
+             (cl-side2:mock-transport-clear-sent tr)
+             (let* ((d (endpoint-daemon ep)) (a (side2-find-tab d 3)) (b (side2-find-tab d 4)))
+               (side2-select-tab b #'record-answer)
+               (project "2" "4")
+               (check "A workspace update alone cannot confirm the mutation" (not answers))
+               (reply (request "tab.select"))
+               (check "A matching update plus ack confirms a selection without fetching the same workspace"
+                 (and (equal answers (list (list b nil))) (null (cl-side2:mock-transport-pop-sent tr))))
+               (side2-select-tab b #'record-answer)
+               (reply (request "tab.select"))
+               (check "An unchanged revision still needs a readback even if the tab already matched"
+                 (= 1 (length answers)))
+               (reply (request "workspace.get") (workspace "2" "4"))
+               (setf answers nil)
+               (side2-select-tab a #'record-answer)
+               (project "3" "4")
+               (reply (request "tab.select"))
+               (check "A newer unrelated workspace cannot confirm the selection" (not answers))
+               (reply (request "workspace.get") (workspace "4" "3"))
+               (check "A fallback readback returns the intended tab once"
+                 (equal answers (list (list a nil))))))
+        (side2-disconnect ep)))))
+
 (defun delete-shell-tests ()
   ;; Real projection, dialog and continuations. The transport is entirely local.
   (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
@@ -1007,6 +1190,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                               (rows (mc::tree-rows)))
                           (check "Duplicate daemon endpoints deduplicate chips and tree rows cleanly"
                             (and (eq daemon (endpoint-daemon ep2))
+                                 (= 1 (count daemon (side2-daemons)))
                                  (= 1 (count daemon chips :key #'ui-object :test #'eq))
                                  (= 1 (count daemon rows :key #'first :test #'eq))))))
                    (side2-disconnect ep2)))))
@@ -1391,6 +1575,103 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
         (side2-disconnect ep)
         (dismiss-notification :all)))))
 
+(defun fleet-loopback-tests ()
+  "A renamed host can appear as its own non-local peer in fleet.status."
+  (let* ((*side2-auto-bind-fleet-peers-p* t)
+         (tr (cl-side2:make-mock-transport))
+         (ep (side2-connect :name "hub" :transport tr))
+         (child (make-instance 'side2-fleet-endpoint :name "alias" :peer-id "alias"
+                               :parent ep :socket-path (socket-path "hub"))))
+    (labels ((welcome (transport)
+               (cl-side2:mock-transport-inject-text
+                transport
+                (cl-side2:json-stringify
+                 (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "hub"
+                                 "epoch" "1" "daemon_id" "175"
+                                 "hosts" (vector (cl-side2:jhash "id" "hub" "state" "connected"
+                                                                 "daemon_id" "175")
+                                                 (cl-side2:jhash "id" "alias" "state" "connected"
+                                                                 "daemon_id" "175")))))
+               (side2-poll))
+             (status (id)
+               (generix.side2::%apply-fleet-peers
+                ep (list :full t :peers (list (list :id "alias" :label "Hub" :state :connected
+                                                  :ssh "" :daemon-id id))))))
+      (unwind-protect
+           (progn
+             (welcome tr)
+             ;; The child socket may learn its effective identity before
+             ;; the parent receives the next fleet list.
+             (let ((other (cl-side2:make-mock-transport)))
+               (side2-connect :endpoint child :transport other)
+               (welcome other)
+               (check "A peer welcome cannot redirect the hub's terminal subscriptions to itself"
+                 (and (eq ep (side2-daemon-endpoint (endpoint-daemon ep)))
+                      (null (endpoint-daemon child))
+                      (null (cl-side2:mock-transport-pop-sent other)))))
+             (status 175)
+             (check "A self route stays in fleet settings without an automatic child socket"
+               (and (equal '("alias") (mapcar #'fleet-peer-id (side2-fleet-peers ep)))
+                    (null (generix.side2::%find-fleet-endpoint ep "alias"))
+                    (not (member child (side2-endpoints)))))
+             (status 176)
+             (check "A different daemon under the same name is still bound"
+               (generix.side2::%find-fleet-endpoint ep "alias"))
+             (status 175)
+             (check "A peer now pointing back to the parent retires its redundant connection"
+               (null (generix.side2::%find-fleet-endpoint ep "alias"))))
+        (side2-disconnect ep)))))
+
+(defun fleet-heartbeat-tests ()
+  "Exercise both the hub notice and its separate, authoritative status reply."
+  (let* ((*side2-auto-bind-fleet-peers-p* nil)
+         (tr (cl-side2:make-mock-transport))
+         (ep (side2-connect :name "heartbeat" :transport tr)))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (peer (id rtt)
+               (cl-side2:jhash "id" id "label" id "state" "connected" "rtt_ms" rtt))
+             (notice ()
+               (deliver (cl-side2:jhash "type" "event" "event" "fleet.updated"
+                                       "host" "hub" "payload" (peer "A" 8))))
+             (reply (hosts)
+               (let ((req (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
+                                for msg = (cl-side2:json-parse (cdr frame))
+                                when (equal (cl-side2:jget msg "type") "fleet.status") return msg)))
+                 (assert req)
+                 (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id")
+                                          "ok" :true "payload" (cl-side2:jhash "hosts" hosts))))))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "desktop" :true
+                                      "peer_id" "hub" "epoch" "1" "daemon_id" "459"))
+             (reply (vector (peer "A" 8) (peer "B" 2)))
+             (let ((a (first (side2-fleet-peers ep))) (gen (side2-model-generation)) (calls 0))
+               (notice)
+               (reply (vector (peer "A" 8) (peer "B" 2)))
+               (check "A hub heartbeat and identical list leave retained Workbench views alone"
+                 (and (= gen (side2-model-generation)) (eq a (first (side2-fleet-peers ep)))))
+               (side2-list-fleet-peers ep (lambda (ev)
+                                            (when (eq :fleet-peers (getf ev :kind)) (incf calls))))
+               (reply (vector (peer "A" 8) (peer "B" 2)))
+               (check "An explicit unchanged listing still completes once"
+                 (and (= calls 1) (= gen (side2-model-generation))))
+               (notice)
+               (reply (vector (peer "A" 9) (peer "B" 2)))
+               (check "Changed latency updates the badge once and preserves peer identity"
+                 (and (= (1+ gen) (side2-model-generation)) (eq a (first (side2-fleet-peers ep)))
+                      (= 9 (fleet-peer-rtt-ms a))))
+               (notice)
+               (reply (vector (peer "B" 2) (peer "A" 9)))
+               (check "A change to the order alone still refreshes the fleet"
+                 (and (= (+ 2 gen) (side2-model-generation)) (eq a (second (side2-fleet-peers ep)))))
+               (notice)
+               (reply (vector (peer "A" 9)))
+               (check "A shorter list removes the missing peer"
+                 (and (= (+ 3 gen) (side2-model-generation)) (equal (list a) (side2-fleet-peers ep))))))
+        (side2-disconnect ep)))))
+
 (defun late-fleet-welcome-tests ()
   "The local socket can reconnect before the hub's outgoing SSH route."
   (let* ((tr (cl-side2:make-mock-transport))
@@ -1442,8 +1723,11 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                (check "A later hub listing preserves the peer's in-flight refresh"
                  (and (hub-sees-peer) (generix.side2::refreshing ep)))
                (mapc #'reply requests))
-             (update "late" "connected" "179")
-             (update "other" "reconnecting" "178")
+             (let ((gen (side2-model-generation)))
+               (update "late" "connected" "179")
+               (update "other" "reconnecting" "178")
+               (check "A bound child ignores repeated and unrelated peer notifications"
+                 (= gen (side2-model-generation))))
              (let* ((daemon (endpoint-daemon ep))
                     (agent (side2-find-agent daemon 53)))
                (check "Duplicate route notices keep the same peer, working agent and question without more reads"
@@ -2387,6 +2671,76 @@ theme sweep, and exported docstring audit."
       (mc::release-terminal-view node)
       (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))))
 
+(defun embedded-damage-tests (term original-frame)
+  "Compare clipped Workbench damage with a fresh full paint of the same tall PTY."
+  (let* ((grid (generix.side2::%cl-terminal-grid term))
+         (row-query generix.side2::*grid-dirty-rows-available-p*)
+         (theme (generix.theme:active-theme))
+         (mc:*side2-terminal-font-size* 15)
+         (root (make-instance 'ui-root))
+         (win (make-instance 'native-lisp-window))
+         (node (make-instance 'mc::ui-side2-terminal))
+         (id (mc::term-view-id node)))
+    (flet ((frame (snapshot)
+             (let ((bytes (cl-side2:encode-s2f2-frame
+                           :session-id (side2-object-id term) :generation (if snapshot 1 2)
+                           :cols 20 :rows 80 :snapshot snapshot :cursor-visible nil
+                           :dirty-rows (unless snapshot
+                                         '((63 (:text "last in word"))
+                                           (65 (:text "next word")))))))
+               (assert (zerop (side2-grid-apply-s2f2 grid bytes)))))
+           (damage ()
+             (setf (native-window-dirty-p win) nil)
+             (mc::invalidate-embedded-terminal node root term 20 80 2)
+             (generix.windows::window-damage win)))
+      (ui-attach root node)
+      (setf (mc::term-terminal node) term
+            (generix.ui::root-origin-x root) 9 (generix.ui::root-origin-y root) 23)
+      (ui-layout root 0 0 340 480)
+      (ui-layout node 27 31 260 425)
+      (setf (generix.ui::root-window root) win (generix.ui::root-layout-dirty-p root) nil)
+      (unwind-protect
+           (dolist (percent '(100 125 150 175 200))
+             (let* ((scale (round (* percent +canvas-scale-fp-one+) 100))
+                    (canvas (make-rgba-canvas 360 510 :scale-fp scale))
+                    (expected (make-rgba-canvas 360 510 :scale-fp scale)))
+               (unwind-protect
+                    (progn
+                      (setf (native-window-canvas win) canvas)
+                      (canvas-clear canvas #x123456ff)
+                      (canvas-clear expected #x123456ff)
+                      (frame t)
+                      (ui-render root canvas theme root)
+                      (if row-query
+                          (check (format nil "Clean embedded PTY skips unrelated grid updates at ~D%" percent)
+                            (and (null (damage)) (not (native-window-dirty-p win))))
+                          (check (format nil "Without a row query even a clean PTY is repainted at ~D%" percent)
+                            (equal '(27 31 287 456) (damage))))
+                      (when (= 100 percent)
+                        (let ((generix.side2::*grid-dirty-rows-available-p* nil))
+                          (check "Old grid libraries repaint the complete widget"
+                            (equal '(27 31 287 456) (damage)))))
+                      (frame nil)
+                      (check (format nil "Checking dirty bounds preserves rows in both mask words at ~D%" percent)
+                        (and (if row-query
+                                 (equal '(63 66) (multiple-value-list (side2-terminal-dirty-rows term id)))
+                                 (null (side2-terminal-dirty-rows term id)))
+                             (= 2 (side2-grid-dirty-count grid id))))
+                      (check (format nil "Embedded row repaint matches full PTY at ~D%" percent)
+                        (destructuring-bind (left top right bottom) (damage)
+                          (with-canvas-clip (canvas (+ 9 left) (+ 23 top) (- right left) (- bottom top))
+                            (ui-render root canvas theme root))
+                          (and (if row-query (< 0 (- bottom top) 100) (= (- bottom top) (ui-h node)))
+                               (zerop (side2-grid-dirty-count grid id))
+                               (progn (ui-render root expected theme root)
+                                      (%canvases-pixel-equal-p canvas expected))))))
+                 (destroy-rgba-canvas canvas)
+                 (destroy-rgba-canvas expected))))
+        (mc::release-terminal-view node)
+        (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))
+      (check "A released view needs a full paint"
+        (null (side2-terminal-dirty-rows term id))))))
+
 (defun selection-tests-at-scale (term percent)
   ;; Locate the colored word in the C painter's pixels, independently of
   ;; the Lisp view key. The tall grid is bottom-aligned and partly clipped.
@@ -2436,7 +2790,10 @@ theme sweep, and exported docstring audit."
                    (equal (pop opened) (list (namestring (truename "README.md")) 4 2)))
                  (ui-handle-pointer node :press (+ x (* 25 cw)) y 272 4)
                  (check "Ctrl+click on a terminal URL retains its query and fragment"
-                   (equal (pop opened) "https://example.org/a?q=1&b=2#part"))))
+                   (equal (pop opened) "https://example.org/a?q=1&b=2#part"))
+                 (drag node (+ x (* 53 cw)) y (+ x (* 53 cw)) y)
+                 (check "A terminal Markdown label opens its local destination at the anchor"
+                   (equal (pop opened) (list (namestring (truename "README.md")) 5 nil)))))
              (let ((left (canvas-pixel-width canvas)) (right 0)
                    (top (canvas-pixel-height canvas)) (bottom 0))
                (dotimes (y (canvas-pixel-height canvas))
@@ -2489,7 +2846,7 @@ theme sweep, and exported docstring audit."
                                  :scrollback-rows #("one" "two" "three")))
          (frame (cl-side2:encode-s2f2-frame
                  :snapshot nil :session-id (side2-object-id term) :generation 6
-                 :dirty-rows (list (cons 16 (list (list :text "README.md:4:2 https://example.org/a?q=1&b=2#part.")))
+                 :dirty-rows (list (cons 16 (list (list :text "README.md:4:2 https://example.org/a?q=1&b=2#part. [guide](README.md#L5)")))
                                    (cons 17 (list (list :text (format nil "~47A" "Look for the highlighted word"))
                                                   (list :text "TARGET" :bg-tag 2 :bg-r 39 :bg-g 82 :bg-b 96)
                                                   (list :text " here.")))))))
@@ -2726,7 +3083,8 @@ theme sweep, and exported docstring audit."
                      (and (= gc 80) (= gr 24) (= gstate 2)
                           (= 1 (side2-terminal-frames cterm))
                           (string= "cl-side2 live!" (side2-terminal-row-text cterm 0)))))
-                 (terminal-fit-tests cterm bin-frame tr))
+                 (terminal-fit-tests cterm bin-frame tr)
+                 (embedded-damage-tests cterm bin-frame))
                (selection-tests cterm)
                ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
                (setf mc-win (invoke-command 'open-side2-mission-control nil))
@@ -2822,6 +3180,116 @@ theme sweep, and exported docstring audit."
       (dismiss-notification :all)
       (pump 2))))
 
+(defun switch-paint-tests (view app term)
+  "Drive the coalescing deadline without relying on how fast the test machine is."
+  (let* ((peer (make-instance 'side2-fleet-endpoint :name "fixture" :peer-id "test" :parent nil))
+         (host (make-instance 'side2-daemon :id 4242 :endpoint peer))
+         (remote (make-instance 'side2-terminal :daemon host :id 42))
+         (compact (mc::compact-chrome-p app))
+         (claim (mc::auto-claim-p app)))
+    (unwind-protect
+         (progn
+           (setf (mc::compact-chrome-p app) t (mc::auto-claim-p app) t)
+           (check "Only compact auto-claim of a local PTY gets the longer repaint window"
+             (and (= 16 (mc::terminal-switch-budget-ms app term))
+                  (= 12 (mc::terminal-switch-budget-ms app remote))
+                  (progn (setf (mc::compact-chrome-p app) nil)
+                         (= 12 (mc::terminal-switch-budget-ms app term)))
+                  (progn (setf (mc::compact-chrome-p app) t (mc::auto-claim-p app) nil)
+                         (= 12 (mc::terminal-switch-budget-ms app term))))))
+      (setf (mc::compact-chrome-p app) compact (mc::auto-claim-p app) claim)))
+  (let ((grid (generix.side2::%cl-terminal-grid term))
+        (mc::*mounted-controls* (list view))
+        (limit (generix.session::session-wait-limit *session*)))
+    (unwind-protect
+         (progn
+           (let ((deadline (mc::term-switch-until app)))
+             (check "A switch can coalesce the attaching frame but never extend its deadline"
+               (and deadline (mc::terminal-switch-pending-p app (1- deadline))
+                    (not (mc::terminal-switch-pending-p app deadline))
+                    (null (mc::term-switch-until app)))))
+           (setf (mc::term-switch-until app) (cl-side2:monotonic-ms)
+                 (generix.session::session-wait-limit *session*) most-positive-fixnum)
+           (mc::prune-controls *session*)
+           (check "A silent endpoint gets one wake at expiry, with no persistent busy poll"
+             (and (zerop (generix.session::session-wait-limit *session*))
+                  (null (mc::term-switch-until app))))
+           (side2-grid-set-state grid :live)
+           (setf (mc::term-switch-until app) 100)
+           (check "The first live observer snapshot is paintable immediately"
+             (not (mc::terminal-switch-pending-p app 1)))
+           (multiple-value-bind (cols rows) (side2-terminal-geometry term)
+             (setf (mc::term-switch-until app) 100
+                   (mc::term-pending-size app) (list (1+ cols) rows))
+             (check "A claimed terminal can coalesce a pending resize until its matching frame"
+               (and (mc::terminal-switch-pending-p app 1)
+                    (progn (setf (mc::term-claimed-size app) (shiftf (mc::term-pending-size app) nil))
+                           (mc::terminal-switch-pending-p app 2))
+                    (progn (setf (mc::term-claimed-size app) (list cols rows))
+                           (not (mc::terminal-switch-pending-p app 3))))))
+           (side2-grid-set-state grid :missing)
+           (setf (mc::term-switch-until app) 100)
+           (check "Attach errors are paintable immediately" (not (mc::terminal-switch-pending-p app 1))))
+      (setf (mc::term-claimed-size app) nil (mc::term-pending-size app) nil
+            (mc::term-switch-until app) nil (generix.session::session-wait-limit *session*) limit))))
+
+(defun quiet-terminal-pick-tests (tr first second other-tab)
+  "Drive a real embedded view without pumping the daemon between sidebar picks."
+  (let* ((view (mc:make-side2-workbench-view :auto-connect-p nil :auto-claim-p nil))
+         (app (mc::embedded-control view))
+         (node (mc::widget app :terminal-view))
+         (shell-request nil))
+    (flet ((sent ()
+             (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
+                   for req = (cl-side2:json-parse (cdr frame))
+                   for type = (cl-side2:jget req "type")
+                   when (equal type "tab.select_shell") do (setf shell-request (cl-side2:jget req "id"))
+                   collect type))
+           (pick (term)
+             (mc::pick-tree-row app (side2-terminal-pane term))
+             (and (eq term (mc::term-terminal node))
+                  (eq term (mc::observed-terminal app))
+                  (side2-terminal-attached-p term))))
+      (unwind-protect
+           (progn
+             (mc:set-side2-compact-chrome app nil)
+             (sent)
+             (check "Full chrome requests the new observer before old cleanup and workspace edits"
+               (and (pick second)
+                    (equal (sent) '("terminal.attach" "terminal.detach" "tab.select_shell"))))
+             (sent)
+             (check "Returning to an already active shell needs no daemon event or edit"
+               (and (pick first) (not (side2-terminal-attached-p second))
+                    (equal (sent) '("terminal.attach" "terminal.detach"))))
+             (sent)
+             (check "Picking the same shell twice keeps its observer"
+               (and (pick first) (null (sent))))
+             (cl-side2:mock-transport-inject-text
+              tr (cl-side2:json-stringify
+                  (cl-side2:jhash "type" "response" "id" shell-request "ok" :false
+                                  "error" (cl-side2:jhash "code" "busy" "message" "refused"))))
+             (side2-poll)
+             (check "A rejected earlier switch leaves the already active choice alone" (null (sent)))
+             (ui-attach (make-instance 'ui-root) view)
+             (setf (aref (mc::term-key node) mc::+tk-state+) 2)
+             (sent)
+             (check "An active shell in another tab needs only the tab selection"
+               (and (pick other-tab)
+                    (equal (sent) '("terminal.attach" "terminal.detach" "tab.select"))))
+             (switch-paint-tests view app other-tab)
+             (mc:set-side2-active-view app :agents)
+             (sent)
+             (mc::pick-tree-row app (side2-terminal-pane first))
+             (check "Full chrome keeps the Agents view and does not attach a hidden PTY"
+               (and (eq :agents (mc:side2-active-view app))
+                    (null (mc::observed-terminal app)) (null (sent))))
+             (mc:set-side2-compact-chrome app t)
+             (check "Compact shell selection still opens and immediately observes the terminal"
+               (and (pick other-tab) (mc::terminal-shown-p app))))
+        (mc::close-terminal app)
+        (mc::close-reviewer app)
+        (sent)))))
+
 (defun tree-ops-and-rename-tests ()
   "Test host-chip target sync, Unread/viewed-terminal resolution, F2 quick-rename,
 terminal shortcut interception, unified Create/Rename/Delete modal with Live ASCII Tree Preview,
@@ -2901,6 +3369,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                     (pane-b1 (side2-terminal-pane term-b1))
                     (tv (mc::widget app :terminal-view))
                     (panel (mc::widget app :side2-tree-ops-dialog)))
+               (quiet-terminal-pick-tests tr-a term-a1 term-a2 term-a3)
                ;; 1. Host-chip sync keeps layout-target coherent with chosen host
                (setf (mc::layout-target app) pane-a1)
                (mc::select-host app ep-b)
@@ -3248,13 +3717,17 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (prompt-v2-rich-qa-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
+                  (fleet-loopback-tests)
+                  (fleet-heartbeat-tests)
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
+                  (selection-update-tests)
                   (delete-shell-tests)
                   (tree-ops-and-rename-tests)
                   (transcript-window-tests)
                   ;; Opening the full Workbench also starts unrelated background jobs.
-                  (link-tests))
+                  (link-tests)
+                  (remote-markdown-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
     (side2-disconnect-all)

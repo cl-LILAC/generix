@@ -117,7 +117,10 @@
     (loop for n = node then (ui-parent n) while n
           do (setf (slot-value n 'measure-pass) 0))))
 
-(defun ui-invalidate (node &key layout)
+(defun ui-invalidate (node &key layout (top 0) bottom)
+  "Schedule a repaint of NODE, optionally limited to the half-open band
+[TOP, BOTTOM) in logical pixels relative to NODE. Layout changes always
+invalidate the whole window."
   (when layout (invalidate-measure-cache node))
   (let ((root (ui-root-of node)))
     (when root
@@ -126,10 +129,11 @@
         (when win
           (if (root-layout-dirty-p root)
               (setf (native-window-dirty-p win) t)
-              (generix.windows::invalidate-content-rect
-               win (max 0 (ui-x node)) (max 0 (ui-y node))
-               (min (ui-w root) (+ (ui-x node) (ui-w node)))
-               (min (ui-h root) (+ (ui-y node) (ui-h node)))))))))
+              (let ((end (if bottom (min bottom (ui-h node)) (ui-h node))))
+                (generix.windows::invalidate-content-rect
+                 win (max 0 (ui-x node)) (max 0 (+ (ui-y node) (max 0 top)))
+                 (min (ui-w root) (+ (ui-x node) (ui-w node)))
+                 (min (ui-h root) (+ (ui-y node) end)))))))))
   node)
 
 (defun repair-root (root)

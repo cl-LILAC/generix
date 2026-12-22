@@ -615,53 +615,57 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   "Paint within the intersection with CANVAS's enclosing half-open clip."
   `(%call-with-clip ,canvas ,x ,y ,width ,height (lambda () ,@body)))
 
+(defun %fill-pixel-rows (sap stride x0 y0 x1 y1 pixel)
+  "Fill a clipped rectangle in physical pixels. STRIDE counts pixels."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum stride x0 y0 x1 y1)
+           (type (unsigned-byte 32) pixel)
+           (optimize (speed 3) (safety 1)))
+  (when (and (< x0 x1) (< y0 y1))
+    (let ((pair (logior pixel (ash pixel 32)))
+          (span (the fixnum (* 4 (- x1 x0)))))
+      (declare (type (unsigned-byte 64) pair))
+      (loop for y fixnum from y0 below y1
+            for off fixnum = (the fixnum (* 4 (the fixnum (+ (the fixnum (* y stride)) x0))))
+            for end fixnum = (+ off span) do
+              ;; Odd strides can change alignment from row to row.
+              (when (logbitp 2 off)
+                (setf (sb-sys:sap-ref-32 sap off) pixel)
+                (incf off 4))
+              ;; Four 64-bit stores per iteration for wide fills. Leave the
+              ;; tail to scalar stores so a clip never leaks into its neighbor.
+              (loop while (<= (+ off 32) end) do
+                (setf (sb-sys:sap-ref-64 sap off) pair
+                      (sb-sys:sap-ref-64 sap (+ off 8)) pair
+                      (sb-sys:sap-ref-64 sap (+ off 16)) pair
+                      (sb-sys:sap-ref-64 sap (+ off 24)) pair)
+                (incf off 32))
+              (loop while (< off end) do
+                (setf (sb-sys:sap-ref-32 sap off) pixel)
+                (incf off 4))))))
+
 (defun canvas-fill-rect (canvas x y w h rgba)
-  "Fill rect using 32-bit packed premultiplied ARGB8888 (little-endian BGRA) stores."
+  "Fill rect using packed premultiplied ARGB8888 (little-endian BGRA) stores."
   (declare (type rgba-canvas canvas)
            (type fixnum x y w h)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
-  (let ((meta (%canvas-hidpi-meta canvas)))
-    (if (null meta)
-        (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-          (let* ((cw (the fixnum (canvas-width canvas)))
-                 (sap (canvas-sap canvas))
-                 (x0 (max left x))
-                 (y0 (max top y))
-                 (x1 (min right (the fixnum (+ x w))))
-                 (y1 (min bottom (the fixnum (+ y h))))
-                 (px32 (%rgba->premul-argb32 rgba)))
-            (declare (type fixnum cw x0 y0 x1 y1)
-                     (type (unsigned-byte 32) px32))
-            (loop for py fixnum from y0 below y1 do
-              (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
-                (declare (type fixnum row-off))
-                (loop for px fixnum from x0 below x1 do
-                  (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
-                        px32))))))
-        (let* ((m (the canvas-hidpi-meta meta))
-               (sfp (chm-scale-fp m))
-               (cw (the fixnum (chm-pixel-width m)))
-               (sap (canvas-sap canvas))
-               (rx0 (canvas-scale-px x sfp))
-               (ry0 (canvas-scale-px y sfp))
-               (rx1 (canvas-scale-px (the fixnum (+ x w)) sfp))
-               (ry1 (canvas-scale-px (the fixnum (+ y h)) sfp))
-               (px32 (%rgba->premul-argb32 rgba)))
-          (declare (type fixnum cw rx0 ry0 rx1 ry1)
-                   (type (unsigned-byte 32) px32))
-          (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
-            (let ((x0 (max left rx0))
-                  (y0 (max top ry0))
-                  (x1 (min right rx1))
-                  (y1 (min bottom ry1)))
-              (declare (type fixnum left top right bottom x0 y0 x1 y1))
-              (loop for py fixnum from y0 below y1 do
-                (let ((row-off (the fixnum (ash (the fixnum (* py cw)) 2))))
-                  (declare (type fixnum row-off))
-                  (loop for px fixnum from x0 below x1 do
-                    (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (ash px 2)))))
-                          px32))))))))))
+  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+    (declare (type fixnum left top right bottom))
+    ;; Scaling is monotonic. Intersect in logical coordinates, then
+    ;; round each shared edge exactly once, including for nested clips.
+    (let ((x0 (max left x)) (y0 (max top y))
+          (x1 (min right (the fixnum (+ x w)))) (y1 (min bottom (the fixnum (+ y h)))))
+      (when (and (< x0 x1) (< y0 y1))
+        (let ((meta (%canvas-hidpi-meta canvas))
+              (sap (canvas-sap canvas))
+              (pixel (%rgba->premul-argb32 rgba)))
+          (if meta
+              (let ((sfp (chm-scale-fp meta)))
+                (%fill-pixel-rows sap (chm-pixel-width meta)
+                                  (canvas-scale-px x0 sfp) (canvas-scale-px y0 sfp)
+                                  (canvas-scale-px x1 sfp) (canvas-scale-px y1 sfp) pixel))
+              (%fill-pixel-rows sap (canvas-width canvas) x0 y0 x1 y1 pixel)))))))
 
 (defun canvas-clear (canvas rgba)
   (canvas-fill-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas) rgba))
@@ -728,12 +732,12 @@ STRIPE-W every STEP px in STRIPE-RGBA clipped cleanly within (X, Y, W, H) (0 B G
 ;;; ---------------------------------------------------------------------------
 
 (defun canvas-fill-bevel-rect (canvas x y w h fill-rgba hi-rgba lo-rgba &key (bevel 2) sunken-p)
-  "Draw a crisp Motif 3D beveled rectangle (raised by default, or sunken when SUNKEN-P is T)."
+  "Draw a raised or SUNKEN-P Motif bevel. NIL for FILL-RGBA paints only the edges."
   (when (and (> w 0) (> h 0))
     (let ((tl (if sunken-p lo-rgba hi-rgba))
           (br (if sunken-p hi-rgba lo-rgba))
           (b (min bevel (truncate w 2) (truncate h 2))))
-      (canvas-fill-rect canvas x y w h fill-rgba)
+      (when fill-rgba (canvas-fill-rect canvas x y w h fill-rgba))
       (when (> b 0)
         ;; Top & left bevels
         (canvas-fill-rect canvas x y w b tl)
@@ -1136,47 +1140,53 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                   (ch (max 10 (+ px 4))))
              (values cw ch (max 8 (round (* px 11) 13))))))))
 
-(defun %measure-prefix (f text count)
-  ;; The existing cell renderer returns pen advance even for a transparent,
-  ;; empty clip. Pin the same characters as CANVAS-DRAW-TEXT instead of
-  ;; allocating a substring and a UTF-8 foreign buffer per label or caret.
-  (if (%font-cells-available-p)
-      ;; Match CANVAS-DRAW-TEXT even if the cell entry point is present
-      ;; but the loaded font library lacks Unicode fallback support.
-      (sb-kernel:with-array-data ((data (the string (%font-text text))) (start) (end count)
-                                  :force-inline t)
-        (let ((unit (if (typep data 'simple-base-string) 1 4)))
-          (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
-            (sb-sys:with-pinned-objects (data)
-              (%ft-draw-cells f (sb-alien:alien-sap (sb-alien:addr scratch))
-                              0 0 0 0 0 (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                              (- end start) unit 0 0 0 0)))))
-      (%ft-measure f (%font-text (if (= count (length text)) text (subseq text 0 count))))))
+;; Keep the measurement scratch pointer unboxed across this call.
+(declaim (inline %font-cell-range))
+(defun %font-cell-range (f sap w h x y rgba text from to left top right bottom)
+  ;; WITH-ARRAY-DATA also accounts for adjustable and displaced strings. The
+  ;; native renderer accepts character counts and a byte width, never UTF-8.
+  (sb-kernel:with-array-data ((data (the string (%font-text text))) (start from) (end to)
+                              :force-inline t)
+    (let ((unit (if (typep data 'simple-base-string) 1 4)))
+      (sb-sys:with-pinned-objects (data)
+        (%ft-draw-cells f sap w h x y rgba
+                        (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
+                        (- end start) unit left top right bottom)))))
 
-(defun measure-text (text &key (scale 1) font (end (length text)))
-  "Return the advance in pixels of TEXT up to the exclusive character index END."
-  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
+(defun %legacy-font-range (text start end)
+  (%font-text (if (and (zerop start) (= end (length text))) text (subseq text start end))))
+
+(defun %measure-prefix (f text end &optional (start 0))
+  ;; The cell renderer returns pen advance even for a transparent, empty clip.
+  (if (%font-cells-available-p)
+      (sb-alien:with-alien ((scratch (sb-alien:unsigned 32) 0))
+        (%font-cell-range f (sb-alien:alien-sap (sb-alien:addr scratch))
+                          0 0 0 0 0 text start end 0 0 0 0))
+      (%ft-measure f (%legacy-font-range text start end))))
+
+(defun measure-text (text &key (scale 1) font (start 0) (end (length text)))
+  "Return the advance in pixels of characters [START, END) in TEXT."
+  (unless (<= 0 start end (length text)) (error "Text measurement outside the string."))
   (let ((f (%resolve-font scale font)))
     (if f
-        (%measure-prefix f text end)
+        (%measure-prefix f text end start)
         (if (and (consp font) (integerp (cdr font)))
-            (* end (max 6 (round (* (cdr font) 8) 13)))
-            (* end 8 scale)))))
+            (* (- end start) (max 6 (round (* (cdr font) 8) 13)))
+            (* (- end start) 8 scale)))))
 
-(defun measure-text-at-scale (text scale-fp &key (scale 1) font (end (length text)))
-  "Measure TEXT through END in logical pixels matching CANVAS-DRAW-TEXT at 16.16 SCALE-FP."
-  (unless (<= 0 end (length text)) (error "Text measurement outside the string."))
-  (if (or (null scale-fp) (<= scale-fp +canvas-scale-fp-one+))
-      (measure-text text :scale scale :font font :end end)
-      (let ((f (scaled-font-handle font scale-fp :scale scale)))
-        (if f
-            (values (round (* (%measure-prefix f text end) +canvas-scale-fp-one+) scale-fp))
-            (measure-text text :scale scale :font font :end end)))))
+(defun measure-text-at-scale (text scale-fp &key (scale 1) font (start 0) (end (length text)))
+  "Measure TEXT over [START, END) in logical pixels at 16.16 SCALE-FP."
+  (unless (<= 0 start end (length text)) (error "Text measurement outside the string."))
+  (let ((f (when (and scale-fp (> scale-fp +canvas-scale-fp-one+))
+             (scaled-font-handle font scale-fp :scale scale))))
+    (if f
+        (values (round (* (%measure-prefix f text end start) +canvas-scale-fp-one+) scale-fp))
+        (measure-text text :scale scale :font font :start start :end end))))
 
-(defun canvas-measure-text (canvas text &key (scale 1) font)
-  "Measure TEXT in logical pixels matching CANVAS-DRAW-TEXT on CANVAS (HiDPI-aware)."
+(defun canvas-measure-text (canvas text &key (scale 1) font (start 0) (end (length text)))
+  "Measure TEXT over [START, END) in logical pixels matching CANVAS-DRAW-TEXT on CANVAS."
   (measure-text-at-scale text (if canvas (canvas-scale-fp canvas) +canvas-scale-fp-one+)
-                         :scale scale :font font))
+                         :scale scale :font font :start start :end end))
 
 (defun truncate-text (s max-chars)
   (if (> (length s) max-chars)
@@ -1215,69 +1225,38 @@ At SCALE-FP <= 65536 (1.0x), returns the exact base handle with zero extra overh
                                (- x left) (- y top) color text))
             (copy-rows t)))))))
 
-(defun canvas-draw-text (canvas text x y rgba &key (scale 1) font)
-  "Draw TEXT using crisp anti-aliased FreeType2 (BGRA fast path) or 8x8 bitmap fallback."
-  (let ((meta (%canvas-hidpi-meta canvas)))
-    (if (null meta)
-        (let ((f (%resolve-font scale font)))
-          (if f
-              (let ((text (%font-text text)))
-                (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-                  (cond ((%font-cells-available-p)
-                         (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
-                                                     :force-inline t)
-                           (let ((unit (if (typep data 'simple-base-string) 1 4)))
-                             (sb-sys:with-pinned-objects (data)
-                               (%ft-draw-cells f (canvas-sap canvas) (canvas-width canvas)
-                                               (canvas-height canvas) x y rgba
-                                               (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                                               (- end start) unit left top right bottom)))))
-                        ((and (zerop left) (zerop top) (= right (canvas-width canvas))
-                              (= bottom (canvas-height canvas)))
-                         (%ft-draw-bgra f (canvas-sap canvas) right bottom x y rgba text))
-                        ((%clipped-font-available-p)
-                         (%ft-draw-clipped f (canvas-sap canvas) (canvas-width canvas)
-                                           (canvas-height canvas) x y rgba text left top right bottom))
-                        (t (%legacy-clipped-text f canvas text x y rgba left top right bottom)))))
-              (let ((cx x)
-                    (step (* 8 scale)))
-                (loop for ch across text do
-                  (%draw-char-bitmap canvas ch cx y scale rgba)
-                  (incf cx step))
-                (- cx x))))
-        (let* ((m (the canvas-hidpi-meta meta))
-               (sfp (chm-scale-fp m))
-               (pw (the fixnum (chm-pixel-width m)))
-               (ph (the fixnum (chm-pixel-height m)))
-               (f (scaled-font-handle font sfp :scale scale)))
-          (if f
-              (let ((text (%font-text text))
-                    (px (canvas-scale-px x sfp))
-                    (py (canvas-scale-px y sfp)))
-                (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
-                  (let ((adv
-                          (cond ((%font-cells-available-p)
-                                 (sb-kernel:with-array-data ((data (the string text)) (start) (end (length text))
-                                                             :force-inline t)
-                                   (let ((unit (if (typep data 'simple-base-string) 1 4)))
-                                     (sb-sys:with-pinned-objects (data)
-                                       (%ft-draw-cells f (canvas-sap canvas) pw ph px py rgba
-                                                       (sb-sys:sap+ (sb-sys:vector-sap data) (* start unit))
-                                                       (- end start) unit left top right bottom)))))
-                                ((and (zerop left) (zerop top) (= right pw) (= bottom ph))
-                                 (%ft-draw-bgra f (canvas-sap canvas) pw ph px py rgba text))
+(defun canvas-draw-text (canvas text x y rgba &key (scale 1) font (start 0) (end (length text)))
+  "Draw characters [START, END) of TEXT at X,Y and return the logical advance.
+On the FreeType cell path, drawing a range never allocates a substring."
+  (unless (<= 0 start end (length text)) (error "Text drawing outside the string."))
+  (let* ((meta (%canvas-hidpi-meta canvas))
+         (sfp (and meta (chm-scale-fp meta)))
+         (f (if meta (scaled-font-handle font sfp :scale scale) (%resolve-font scale font))))
+    (if f
+        (let ((px (if meta (canvas-scale-px x sfp) x))
+              (py (if meta (canvas-scale-px y sfp) y))
+              (w (if meta (chm-pixel-width meta) (canvas-width canvas)))
+              (h (if meta (chm-pixel-height meta) (canvas-height canvas))))
+          (multiple-value-bind (left top right bottom)
+              (if meta (%physical-clip-bounds canvas) (%clip-bounds canvas))
+            (let ((adv
+                    (if (%font-cells-available-p)
+                        (%font-cell-range f (canvas-sap canvas) w h px py rgba text start end
+                                          left top right bottom)
+                        (let ((part (%legacy-font-range text start end)))
+                          (cond ((and (zerop left) (zerop top) (= right w) (= bottom h))
+                                 (%ft-draw-bgra f (canvas-sap canvas) w h px py rgba part))
                                 ((%clipped-font-available-p)
-                                 (%ft-draw-clipped f (canvas-sap canvas) pw ph px py rgba text
+                                 (%ft-draw-clipped f (canvas-sap canvas) w h px py rgba part
                                                    left top right bottom))
-                                (t (%legacy-clipped-text f canvas text px py rgba
-                                                         left top right bottom)))))
-                    (values (round (* adv +canvas-scale-fp-one+) sfp)))))
-              (let ((cx x)
-                    (step (* 8 scale)))
-                (loop for ch across text do
-                  (%draw-char-bitmap canvas ch cx y scale rgba)
-                  (incf cx step))
-                (- cx x)))))))
+                                (t (%legacy-clipped-text f canvas part px py rgba
+                                                         left top right bottom)))))))
+              (if meta (values (round (* adv +canvas-scale-fp-one+) sfp)) adv))))
+        (let ((cx x) (step (* 8 scale)))
+          (loop for i from start below end do
+            (%draw-char-bitmap canvas (char text i) cx y scale rgba)
+            (incf cx step))
+          (- cx x)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Presentation Hit-Box & Listener Entry Data Structures

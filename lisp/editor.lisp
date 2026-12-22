@@ -1494,6 +1494,8 @@ At the start of a line it joins the line above. Returns the text."
 (defgeneric editor-current-buffer (core)
   (:documentation "The buffer that CORE's keys and pointer act on."))
 
+(defstruct paint-rows lines revision count cols first offset extra rows)
+
 (defclass editor-core ()
   ((mode                 :initarg :mode :initform :normal :accessor editor-mode) ;; :normal | :insert | :visual | :visual-line
    (pending-prefix       :initform nil :accessor %editor-pending-prefix)
@@ -1512,6 +1514,7 @@ At the start of a line it joins the line above. Returns the text."
    (cached-font-px       :initform 0   :accessor %editor-cached-font-px)
    (cached-font-spec     :initform nil :accessor %editor-cached-font-spec)
    (cached-gutter-spec   :initform nil :accessor %editor-cached-gutter-spec)
+   (paint-rows           :initform nil :accessor %editor-paint-rows)
    ;; Where button 1 went down, while a drag may still follow.
    (drag-origin          :initform nil :accessor %editor-drag-origin)
    (click-count          :initform 0   :accessor %editor-click-count)
@@ -1519,6 +1522,28 @@ At the start of a line it joins the line above. Returns the text."
    (click-line           :initform -1  :accessor %editor-click-line)
    (click-col            :initform -1  :accessor %editor-click-col))
   (:documentation "Modal editing, selection and input state shared by standalone and embedded document views."))
+
+(defun editor-paint-rows (view buf count cols)
+  "Return visible (line start end gutter-label) rows, shared only by this view.
+Keep BUFFER-DISPLAY-ROWS fresh for callers that own and modify their results."
+  (let ((cache (%editor-paint-rows view)))
+    (unless (and cache
+                 (eq (paint-rows-lines cache) (buffer-lines buf))
+                 (eql (paint-rows-revision cache) (buffer-revision buf))
+                 (eql (paint-rows-count cache) count)
+                 (eql (paint-rows-cols cache) cols)
+                 (eql (paint-rows-first cache) (buffer-scroll-line buf))
+                 (eql (paint-rows-offset cache) (buffer-scroll-row buf))
+                 (eql (paint-rows-extra cache) (buffer-extra-row-line buf)))
+      ;; BUFFER-DISPLAY-ROWS normalizes the scroll position, so capture it last.
+      (let ((rows (loop for (line start end) in (buffer-display-rows buf count cols)
+                        collect (list line start end (when (eql start 0) (format nil "~3D" (1+ line)))))))
+        (setf cache (make-paint-rows :lines (buffer-lines buf) :revision (buffer-revision buf)
+                                     :count count :cols cols :first (buffer-scroll-line buf)
+                                     :offset (buffer-scroll-row buf) :extra (buffer-extra-row-line buf)
+                                     :rows rows)
+              (%editor-paint-rows view) cache)))
+    (paint-rows-rows cache)))
 
 (defun editor-effective-font-size (core)
   "Return CORE's active monospace pixel size (9..28)."
@@ -3385,7 +3410,7 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
   (let ((end (max start (min col (length text)))))
     (cond ((= start end) 0)
           ((zerop start) (measure-text-at-scale text (canvas-scale-fp canvas) :end end :font font))
-          (t (canvas-measure-text canvas (subseq text start end) :font font)))))
+          (t (canvas-measure-text canvas text :start start :end end :font font)))))
 
 (defun %editor-columns (width font scale-fp)
   "Fit monospace cells in WIDTH without rounding each cell to a logical pixel."

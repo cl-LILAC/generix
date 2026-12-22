@@ -535,6 +535,27 @@ GX_GRID_API int side2_grid_dirty_count(void *handle, uint32_t view_id) {
   return int(ng->grid.dirty_count());
 }
 
+GX_GRID_API int side2_grid_dirty_rows(void *handle, uint32_t view_id,
+                                      uint32_t bounds[2]) {
+  if (!handle || !bounds)
+    return -1;
+  auto *ng = static_cast<NativeGrid *>(handle);
+  std::lock_guard lock(ng->mu);
+  const auto *slot = ng->find_view(view_id);
+  if (!slot)
+    return -1;
+  bounds[0] = bounds[1] = 0;
+  for (uint32_t i = 0; i < kDirtyWords; ++i) {
+    const uint64_t word = slot->dirty[i];
+    if (!word)
+      continue;
+    if (!bounds[1])
+      bounds[0] = i * 64 + __builtin_ctzll(word);
+    bounds[1] = (i + 1) * 64 - __builtin_clzll(word);
+  }
+  return bounds[1] ? 1 : 0;
+}
+
 GX_GRID_API int side2_grid_dims(void *handle, uint32_t *out_cols,
                                 uint32_t *out_rows) {
   if (!handle)

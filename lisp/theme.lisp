@@ -689,6 +689,10 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
 (defparameter *hovered-window-bevel-ramp* (compute-bevel-ramp #xC8943EFF)
   "Cached amber bevel ramp used for hovered/probe-highlighted window frames.")
 
+(defun opaque-window-frame-p (theme)
+  "Only the built-in painters guarantee coverage of the entire native window clip."
+  (member (class-name (class-of theme)) '(motif-theme genera-beos-theme amiga-wb3-theme litho-theme)))
+
 (defmethod draw-window-frame ((theme motif-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
   "Render the full 5px chiseled Motif outer frame with 4 corner resize grip notches
@@ -717,9 +721,13 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
          (float-x (- close-x btn-w))
          (title-x (+ menu-x btn-w))
          (title-w (max 20 (- float-x title-x))))
-    ;; 1) Outer 1px crisp dark border + 5px chiseled Motif frame
-    (canvas-fill-rect canvas 0 0 w h dark-line)
-    (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2) f-base f-hi f-lo :bevel 2)
+    ;; The chrome plate below covers the interior. Paint only the outline
+    ;; and frame here instead of overwriting the whole backing store twice.
+    (when (and (plusp w) (plusp h))
+      (canvas-stroke-rect canvas 0 0 w h 1 dark-line))
+    (when (and (> w 2) (> h 2))
+      (canvas-stroke-rect canvas 1 1 (- w 2) (- h 2) (min fw (- w 2) (- h 2)) f-base)
+      (canvas-fill-bevel-rect canvas 1 1 (- w 2) (- h 2) nil f-hi f-lo :bevel 2))
     ;; 1b) Jewel Hybrid crisp 2px luminous top bevel accent on focused windows
     (when (and focused-p (eq (theme-chrome-finish) :jewel-hybrid) (> w 4))
       (canvas-fill-rect canvas 1 1 (- w 2) 2 f-hi))
