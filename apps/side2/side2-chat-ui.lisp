@@ -261,8 +261,6 @@
   "Bounded cache mapping image key -> (%CHAT-CACHED-IMAGE struct).")
 (defvar *chat-image-cache-order* nil
   "FIFO/LRU key list bounding *CHAT-IMAGE-CACHE* to *CHAT-IMAGE-CACHE-MAX* entries.")
-(defvar *chat-image-fetch-daemon* nil
-  "Active SIDE2-DAEMON bound during chat widget construction for remote ImageFetch.")
 (defvar *chat-base-dir* ""
   "Terminal working directory captured when constructing chat widgets.")
 (defvar *chat-remote-image-inflight* (make-hash-table :test #'equal)
@@ -599,7 +597,7 @@ intersected with CANVAS's active physical clip bounds (0 B GC)."
                          (format nil "[Image: ~A — unavailable]" wlbl)))
                (%invalidate-inline-image-widget w)))))))))
 
-(defun make-chat-inline-image (spec &key (daemon *chat-image-fetch-daemon*)
+(defun make-chat-inline-image (spec &key (daemon *chat-source-daemon*)
                                       (cwd *chat-base-dir*))
   "Construct a CHAT-INLINE-IMAGE widget from SPEC (:kind :path|:base64 ...).
 When a :path image is absent locally and DAEMON supports Protocol Rev 6 ImageFetch,
@@ -1187,7 +1185,7 @@ fetches it asynchronously from DAEMON and updates the widget in place."
 
 (defun refresh-moshi-tool-card-for-message (app msg)
   "Update an existing CHAT-TOOL-CARD in APP when a live tool output/error arrives in a later chunk."
-  (multiple-value-bind (*chat-image-fetch-daemon* *chat-base-dir*)
+  (multiple-value-bind (*chat-source-daemon* *chat-base-dir*)
       (%chat-app-context app)
     (let ((box (widget app :chat-messages)))
       (when box
@@ -1283,12 +1281,12 @@ fetches it asynchronously from DAEMON and updates the widget in place."
 
 ;;; Rich Markdown parser & retained rich-text / table / blockquote / hr widgets
 
-(defun %chat-open-url-or-file (target &optional base-dir)
+(defun %chat-open-url-or-file (target &optional base-dir origin)
   "Resolve and activate a transcript link relative to its original terminal."
   (when (and (stringp target) (plusp (length target)))
-    (multiple-value-call #'%open-side2-target (%resolve-side2-link target base-dir))))
+    (multiple-value-call #'%open-side2-target (%resolve-side2-link target base-dir origin))))
 
-(defun %linkify-runs (runs base-dir)
+(defun %linkify-runs (runs base-dir origin)
   "Recognize bare references once when constructing the card, never while rewrapping."
   (let ((result nil))
     (dolist (run runs)
@@ -1296,19 +1294,19 @@ fetches it asynchronously from DAEMON and updates the widget in place."
         (cond
           (target (push run result))
           ((and (eq kind :code) (find #\Space text) (%link-candidate-p text 0 (length text))
-                (%resolve-side2-link text base-dir))
+                (%resolve-side2-link text base-dir origin))
            (push (list :code text text) result))
           (t
             (let ((offset 0))
               (%map-side2-links
-               (lambda (start end destination line col suffix)
-                 (declare (ignore destination line col suffix))
+               (lambda (start end destination line col suffix source)
+                 (declare (ignore destination line col suffix source))
                  (when (< offset start)
                    (push (list kind (subseq text offset start)) result))
                  (let ((label (subseq text start end)))
                    (push (list (if (eq kind :code) :code :link) label label) result))
                  (setf offset end))
-               text base-dir)
+               text base-dir :origin origin)
               (when (< offset (length text))
                 (push (if (zerop offset) run (list kind (subseq text offset))) result)))))))
     (nreverse result)))
@@ -1468,6 +1466,8 @@ Preserves unmatched markers verbatim and never drops characters."
   ((raw-text      :initarg :text          :initform ""  :reader rich-raw-text)
    (runs          :initarg :runs          :initform nil :accessor rich-runs)
    (base-dir      :initform *chat-base-dir* :reader rich-base-dir)
+   (origin        :initform (%markdown-origin *chat-source-daemon* *chat-base-dir*)
+                  :reader rich-origin)
    (active-link   :initform nil :accessor rich-active-link)
    (prefix        :initarg :prefix        :initform nil :reader rich-prefix)
    (prefix-kind   :initarg :prefix-kind   :initform nil :reader rich-prefix-kind)
@@ -1487,7 +1487,7 @@ Preserves unmatched markers verbatim and never drops characters."
 
 (defmethod initialize-instance :after ((node chat-rich-text) &key)
   (let* ((runs (%linkify-runs (or (rich-runs node) (parse-inline-markdown (rich-raw-text node)))
-                              (rich-base-dir node)))
+                              (rich-base-dir node) (rich-origin node)))
          (first-link (some #'third runs)))
     (setf (rich-runs node) runs)
     (when first-link
@@ -1602,7 +1602,7 @@ Preserves unmatched markers verbatim and never drops characters."
             (setf (rich-active-link n) target)
             (ui-invalidate n)
             (play-sound :click)
-            (%chat-open-url-or-file target (rich-base-dir n))
+            (%chat-open-url-or-file target (rich-base-dir n) (rich-origin n))
             (return-from ui-handle-pointer t)))))))
 
 (defmethod ui-handle-key ((n chat-rich-text) kc ks mods state)
@@ -1610,7 +1610,7 @@ Preserves unmatched markers verbatim and never drops characters."
   (when (and (= state 1) (zerop (logand mods #x4d)) (rich-active-link n))
     (case ks
       ((#xff0d #xff8d #x20)
-       (%chat-open-url-or-file (rich-active-link n) (rich-base-dir n))
+       (%chat-open-url-or-file (rich-active-link n) (rich-base-dir n) (rich-origin n))
        t)
       ((#xff51 #xff53)
        (let* ((links (loop for run in (rich-runs n) when (third run) collect (third run)))
@@ -1877,20 +1877,6 @@ Returns (VALUES prefix prefix-kind indent-px body-text) or NIL."
                    :prefix prefix :prefix-kind prefix-kind
                    :indent-px indent-px :heading-level heading-level
                    :error-p error-p :quote-p quote-p)))
-
-(defun %strip-md-link-target (raw-target)
-  "Normalize a Markdown destination, including image links. Unwrap <...> or strip trailing \"title\" / 'title'."
-  (let ((tstr (%trim-ws raw-target)))
-    (cond
-      ((and (>= (length tstr) 2) (char= #\< (char tstr 0)))
-       (let ((gt (position #\> tstr :start 1)))
-         (if gt (%trim-ws (subseq tstr 1 gt)) tstr)))
-      (t
-       (let ((sp (position #\Space tstr)))
-         (if (and sp (< (1+ sp) (length tstr))
-                  (member (char tstr (1+ sp)) '(#\" #\')))
-             (subseq tstr 0 sp)
-             tstr))))))
 
 (defun %split-line-markdown-images (line)
   "Split LINE into (:TEXT . str) and (:IMAGE . spec) segments, ignoring inline backtick code.
@@ -2664,7 +2650,7 @@ Returns the new expanded state (T or NIL)."
 (defun append-moshi-chat-messages (app new-messages &key (follow (%chat-following-p app)) base-dir)
   (when new-messages
     (let ((state (%chat-stream-state app)) (box (widget app :chat-messages)))
-      (multiple-value-bind (*chat-image-fetch-daemon* *chat-base-dir*)
+      (multiple-value-bind (*chat-source-daemon* *chat-base-dir*)
           (%chat-app-context app base-dir)
         (dolist (m new-messages)
           (when (eq (chat-message-role m) :user)
@@ -2794,8 +2780,11 @@ into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE st
 
 (defun apply-transcript-stream-entries (app entries &optional base-dir event)
   "Apply one stream event. Existing UIDs are looked up before any text projection."
-  (let* ((base-dir (or base-dir (nth-value 1 (%chat-app-context app))))
-         (epoch (or (getf event :epoch)
+  (multiple-value-bind (*chat-source-daemon* *chat-base-dir*) (%chat-app-context app base-dir)
+    (%apply-stream-entries app entries event)))
+
+(defun %apply-stream-entries (app entries event)
+  (let* ((epoch (or (getf event :epoch)
                     (when (typep (first entries) 'cl-side2:side2-chat-entry)
                       (cl-side2:chat-entry-epoch (first entries)))))
          (old (chat-stream-index app))
@@ -2825,7 +2814,7 @@ into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE st
                (existing (and uid (gethash uid index)))
                (rev (or (%ts-entry-field entry :rev :rev) 1)))
           (when (or (null existing) (> rev (chat-message-rev existing)))
-            (let ((projected (project-transcript-stream-entry entry base-dir)))
+            (let ((projected (project-transcript-stream-entry entry *chat-base-dir*)))
               (cond
                 ((null existing)
                  (when (chat-message-uid projected) (setf (gethash uid index) projected))
@@ -2845,12 +2834,10 @@ into a CHAT-MESSAGE struct preserving UID, REV, STATUS, and tool RUNNING/DONE st
                  (when (gethash existing widgets)
                    (if (eq (chat-message-role existing) :tool)
                        (refresh-moshi-tool-card-for-message app existing)
-                       (multiple-value-bind (*chat-image-fetch-daemon* *chat-base-dir*)
-                           (%chat-app-context app base-dir)
-                         (setf (gethash existing widgets) (build-moshi-chat-message-widget existing)
-                               reconcile t))))
+                       (setf (gethash existing widgets) (build-moshi-chat-message-widget existing)
+                             reconcile t)))
                  (setf changed t)))))))
-      (when new (append-moshi-chat-messages app (nreverse new) :follow follow :base-dir base-dir))
+      (when new (append-moshi-chat-messages app (nreverse new) :follow follow :base-dir *chat-base-dir*))
       (when (or reconcile reorder)
         (%reconcile-chat-cards app state follow :reorder reorder))
       (when (or changed reconcile reorder (and reset (null new)))

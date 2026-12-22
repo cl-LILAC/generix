@@ -547,6 +547,126 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
           (window-close-request win (session-engine *session*))
           (pump 2))))))
 
+(defun markdown-grid-tests (dir endpoint daemon)
+  (let* ((grid (side2-grid-create 80 3))
+         (term (make-instance 'side2-terminal :daemon daemon :id 42))
+         (frame (cl-side2:encode-s2f2-frame
+                 :snapshot t :cols 80 :rows 3 :session-id 42 :generation 1
+                 :dirty-rows (list (cons 0 (list (list :text "See [the guide](<guide page.md#L2> \"Title\") or `notes.MARKDOWN:9:4`")))
+                                   (cons 1 (list (list :text "README.md:3 https://example.org/api.md")))
+                                   (cons 2 (list (list :text "file://other/tmp/unsafe.md bad%0apath.md")))))))
+    (unwind-protect
+         (progn
+           (setf (gethash 42 (generix.side2::cl-endpoint-grids endpoint)) grid
+                 (side2-terminal-attached-p term) t)
+           (assert (zerop (side2-grid-apply-s2f2 grid frame)))
+           (flet ((cell (row col)
+                    (multiple-value-list (mc:side2-terminal-path-at-cell term row col dir))))
+             (check "Remote terminal link labels, destinations and code paths resolve on their source"
+               (let ((label (cell 0 7)) (dest (cell 0 25)) (code (cell 0 50)))
+                 (and (equal (subseq label 0 3) '("guide page.md" 2 nil))
+                      (equal (subseq dest 0 3) (subseq label 0 3))
+                      (equal (subseq code 0 3) '("notes.MARKDOWN" 9 4))
+                      (equal "fixture.invalid" (mc::markdown-origin-host (fifth label)))
+                      (equal dir (mc::markdown-origin-directory (fifth dest))))))
+             (check "A remote README never resolves to the Generix checkout and HTTP stays a URL"
+               (and (equal (first (cell 1 3)) "README.md") (fifth (cell 1 3))
+                    (equal (first (cell 1 20)) "https://example.org/api.md")
+                    (not (fifth (cell 1 20)))))
+             (check "Foreign file authorities and percent-escaped line breaks are inert"
+               (and (null (first (cell 2 15))) (null (first (cell 2 32)))))))
+      (remhash 42 (generix.side2::cl-endpoint-grids endpoint))
+      (side2-grid-destroy grid))))
+
+(defun remote-markdown-tests ()
+  (with-temp-dir (dir "md-" :in *directory*)
+    (let* ((*active-session* *session*)
+           (ssh (namestring (merge-pathnames "ssh" dir)))
+           (mc::*markdown-ssh* ssh)
+           (peer (make-instance 'side2-fleet-endpoint :name "peer" :peer-id "fixture"
+                                :ssh "fixture.invalid" :parent nil))
+           (daemon (make-instance 'side2-daemon :id 45 :endpoint peer))
+           (origin (mc::%markdown-origin daemon (namestring dir)))
+           (file "guide λ.md")
+           (odd "-$(touch unexpected) 'file'.md")
+           (local nil)
+           (mc:*side2-open-file-fn* (lambda (&rest args) (push args local))))
+      ;; Exercise the real command and stdin framing without making any network connections.
+      (with-open-file (out ssh :direction :output)
+        (write-string "#!/bin/sh
+set -eu
+cd \"$(dirname \"$0\")\"
+export HOME=\"$PWD\"
+while [ \"$1\" != -- ]; do shift; done
+[ \"$#\" = 3 ] && [ \"$2\" = fixture.invalid ] || exit 4
+exec sh -c \"$3\"
+" out))
+      (sb-posix:chmod ssh #o700)
+      (sb-posix:mkdir (merge-pathnames "directory.md" dir) #o700)
+      (dolist (name (list file odd))
+        (with-open-file (out (merge-pathnames name dir) :direction :output :external-format :utf-8)
+          (format out "# Heading~%Remote λ~%")))
+      (with-open-file (out (merge-pathnames "huge.md" dir) :direction :output
+                           :element-type '(unsigned-byte 8))
+        (file-position out mc::+markdown-byte-limit+)
+        (write-byte 65 out))
+      (markdown-grid-tests (namestring dir) peer daemon)
+      (flet ((fetch (path)
+               (mc::%fetch-markdown ssh "fixture.invalid" (mc::%markdown-input origin path)
+                                    path nil nil))
+             (settle ()
+               (loop repeat 200 while mc::*markdown-fetches* do (pump 1 10))
+               (assert (null mc::*markdown-fetches*))))
+        (check "The fixed command reads absolute, home and relative paths as data"
+          (and (equal (generix.editor:buffer-text (fetch (namestring (merge-pathnames file dir))))
+                      (generix.editor:buffer-text (fetch (concatenate 'string "~/" file))))
+               (search "Remote λ" (generix.editor:buffer-text (fetch odd)))
+               (not (probe-file (merge-pathnames "unexpected" dir)))))
+        (check "Missing files, directories, oversized, binary and malformed UTF-8 copies fail closed"
+          (and (not (ignore-errors (fetch "missing.md")))
+               (not (ignore-errors (fetch "directory.md")))
+               (not (ignore-errors (fetch "huge.md")))
+               (not (ignore-errors (mc::%read-markdown-copy
+                                    (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(65 0 66)))))
+               (not (ignore-errors (mc::%read-markdown-copy
+                                    (make-array 1 :element-type '(unsigned-byte 8) :initial-element 255))))))
+        (check "No SSH destination or cwd never falls back to a local Markdown file"
+          (and (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "" dir) file)))
+               (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "-bad" dir) file)))
+               (not (ignore-errors (mc::%markdown-input (mc::%make-markdown-origin "fixture.invalid" "") file)))
+               (not (ignore-errors (mc::%markdown-input origin "notes.txt")))))
+        (let* ((mc::*chat-source-daemon* daemon)
+               (mc::*chat-base-dir* (namestring dir))
+               (node (mc::%make-rich-widget "[guide](guide%20λ.md#L2) and peer-only.md"))
+               (ref (first (mc::extract-file-refs "guide%20λ.md:2:3" mc::*chat-base-dir*)))
+               (mc::*chat-source-daemon* nil)
+               (mc::*chat-base-dir* "")
+               (original (copy-list (session-native-windows *session*))))
+          (setf (endpoint-fleet-ssh peer) "changed.invalid")
+          (ui-layout node 0 0 380 120)
+          (check "Remote Markdown in Chat stays linked after switching away, with no eager SSH"
+            (and (= 2 (length (mc::rich-link-rects node))) (null mc::*markdown-fetches*)
+                 (ui-handle-key node 0 #xff0d 0 1)
+                 (null local) (= 1 (length mc::*markdown-fetches*))))
+          (let* ((win (first (session-native-windows *session*)))
+                 (view (first (ui-children (ui-app-root (native-window-app win))))))
+            (unwind-protect
+                 (progn
+                   (settle)
+                   (let ((buffer (generix.editor:editor-view-buffer view)))
+                     (check "The preview is read-only, has no save path and reveals the requested line"
+                       (and (search "Remote λ" (generix.editor:buffer-text buffer))
+                            (= 1 (generix.editor:buffer-cursor-line buffer))
+                            (generix.editor:editor-view-read-only-p view)
+                            (null (generix.editor:buffer-pathname buffer))
+                            (not (ignore-errors (generix.editor:buffer-save buffer)))))))
+              (window-close-request win (session-engine *session*))))
+          (let ((win (apply #'mc::%open-side2-target (rest ref))))
+            (window-close-request win (session-engine *session*))
+            (settle)
+            (check "A late file-chip result cannot reopen a closed preview or visit a local file"
+              (and (null local) (equal original (session-native-windows *session*))))))))))
+
 (defun sidebar-render-test ()
   (let* ((root (make-instance 'ui-root))
          (text (mc::%make-rich-widget "Read [the guide](README.md) or https://example.org/"))
@@ -2524,7 +2644,10 @@ theme sweep, and exported docstring audit."
                    (equal (pop opened) (list (namestring (truename "README.md")) 4 2)))
                  (ui-handle-pointer node :press (+ x (* 25 cw)) y 272 4)
                  (check "Ctrl+click on a terminal URL retains its query and fragment"
-                   (equal (pop opened) "https://example.org/a?q=1&b=2#part"))))
+                   (equal (pop opened) "https://example.org/a?q=1&b=2#part"))
+                 (drag node (+ x (* 53 cw)) y (+ x (* 53 cw)) y)
+                 (check "A terminal Markdown label opens its local destination at the anchor"
+                   (equal (pop opened) (list (namestring (truename "README.md")) 5 nil)))))
              (let ((left (canvas-pixel-width canvas)) (right 0)
                    (top (canvas-pixel-height canvas)) (bottom 0))
                (dotimes (y (canvas-pixel-height canvas))
@@ -2577,7 +2700,7 @@ theme sweep, and exported docstring audit."
                                  :scrollback-rows #("one" "two" "three")))
          (frame (cl-side2:encode-s2f2-frame
                  :snapshot nil :session-id (side2-object-id term) :generation 6
-                 :dirty-rows (list (cons 16 (list (list :text "README.md:4:2 https://example.org/a?q=1&b=2#part.")))
+                 :dirty-rows (list (cons 16 (list (list :text "README.md:4:2 https://example.org/a?q=1&b=2#part. [guide](README.md#L5)")))
                                    (cons 17 (list (list :text (format nil "~47A" "Look for the highlighted word"))
                                                   (list :text "TARGET" :bg-tag 2 :bg-r 39 :bg-g 82 :bg-b 96)
                                                   (list :text " here.")))))))
@@ -3389,7 +3512,8 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (tree-ops-and-rename-tests)
                   (transcript-window-tests)
                   ;; Opening the full Workbench also starts unrelated background jobs.
-                  (link-tests))
+                  (link-tests)
+                  (remote-markdown-tests))
              (destroy-desktop-session *session*)))
          (builtin-workbench-mode-tests))
     (side2-disconnect-all)

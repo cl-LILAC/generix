@@ -3050,11 +3050,31 @@ steady path allocates nothing."
 (defun %html-path-p (path)
   (member (pathname-type (sb-ext:parse-native-namestring path)) '("html" "htm") :test #'string-equal))
 
-(defun %open-side2-target (target &optional line col suffix)
+(defvar *chat-source-daemon* nil
+  "Daemon owning links and images in the transcript being projected or displayed.")
+
+(defstruct (markdown-origin (:constructor %make-markdown-origin (host directory)))
+  host directory)
+
+(defun %markdown-origin (daemon directory)
+  ;; NIL means local. An unconfigured remote must stay remote even if a file
+  ;; with the same name happens to exist on the desktop.
+  (let ((endpoint (and daemon (side2-daemon-endpoint daemon))))
+    (typecase endpoint
+      (side2-fleet-endpoint (%make-markdown-origin (endpoint-fleet-ssh endpoint) directory))
+      (side2-forwarded-endpoint (%make-markdown-origin (endpoint-ssh-host endpoint) directory)))))
+
+(defun %markdown-path-p (path)
+  (let ((dot (position #\. path :from-end t)))
+    (and dot (or (string-equal path ".md" :start1 dot)
+                 (string-equal path ".markdown" :start1 dot)))))
+
+(defun %open-side2-target (target &optional line col suffix origin)
   "Dispatch a resolved link from a terminal cell, transcript span or file button."
   (when target
     (handler-case
-        (cond ((%web-url target)
+        (cond (origin (%open-remote-markdown origin target line col))
+              ((%web-url target)
                (and *side2-open-url-fn* (funcall *side2-open-url-fn* target)))
               ((%html-path-p target)
                (and *side2-open-url-fn*
@@ -3087,8 +3107,8 @@ steady path allocates nothing."
              (loop for i from start below end always (digit-char-p (char text i))))
     (parse-integer text :start start :end end)))
 
-(defun parse-file-line-token (token &optional base-dir)
-  "Return a local regular file, optional line and column, and any HTML query or fragment."
+(defun parse-file-line-token (token &optional base-dir origin)
+  "Return a file, optional line and column, HTML suffix and remote Markdown origin."
   (let* ((end (or (position-if (lambda (ch) (find ch "?#")) token) (length token)))
          (suffix (when (< end (length token)) (subseq token end)))
          (file-uri (and (>= end 7) (string-equal token "file://" :end1 7)))
@@ -3106,14 +3126,16 @@ steady path allocates nothing."
                        (%path-number suffix 2 (or (position-if-not #'digit-char-p suffix :start 2)
                                                   (length suffix))))))
         ;; A colon before the first slash would be an unsupported URI scheme.
-        (unless (position #\: path :end (position #\/ path))
-          (let ((found (%resolve-local-file path base-dir)))
+        (unless (or (position #\: path :end (position #\/ path))
+                    (some #'%link-control-p path))
+          (let* ((remote (and origin (%markdown-path-p path) origin))
+                 (found (if remote path (%resolve-local-file path base-dir))))
             (when found
               (values found (or anchor line last-number) (when line last-number)
-                      (and suffix (%html-path-p found) suffix)))))))))
+                      (and suffix (not remote) (%html-path-p found) suffix) remote))))))))
 
-(defun %resolve-side2-link (token base-dir)
-  (or (%web-url token) (parse-file-line-token token base-dir)))
+(defun %resolve-side2-link (token base-dir &optional origin)
+  (or (%web-url token) (parse-file-line-token token base-dir origin)))
 
 (defun %side2-path-token-char-p (ch)
   (or (alphanumericp ch) (find ch "/._-~:+%#?=&@!$;,")))
@@ -3134,20 +3156,63 @@ steady path allocates nothing."
       (loop for name in '("Makefile" "Dockerfile" "README" "LICENSE")
             thereis (string-equal name text :start2 start :end2 end))))
 
-(defun %map-side2-links (fn text base-dir &optional at)
+(defun %strip-md-link-target (raw-target)
+  "Normalize a Markdown destination, including image links. Unwrap <...> or strip trailing \"title\" / 'title'."
+  (let ((tstr (string-trim '(#\Space #\Tab #\Return #\Newline) raw-target)))
+    (cond
+      ((and (>= (length tstr) 2) (char= #\< (char tstr 0)))
+       (let ((gt (position #\> tstr :start 1)))
+         (if gt (string-trim '(#\Space #\Tab) (subseq tstr 1 gt)) tstr)))
+      (t
+       (let ((sp (position #\Space tstr)))
+         (if (and sp (< (1+ sp) (length tstr))
+                  (member (char tstr (1+ sp)) '(#\" #\')))
+             (subseq tstr 0 sp)
+             tstr))))))
+
+(defun %literal-link (text start)
+  "Return the end and destination of a displayed Markdown link or inline code path."
+  (case (char text start)
+    (#\[
+     (let* ((rb (position-if (lambda (ch) (or (char= ch #\Newline) (find ch "[]")))
+                             text :start (1+ start)))
+            (lp (and rb (char= #\] (char text rb)) (1+ rb)))
+            (rp (and lp (< lp (length text)) (char= #\( (char text lp))
+                     (%link-token-end text (1+ lp) :markdown t))))
+       (when (and rp (not (position #\Newline text :start start :end rp)))
+         (values (1+ rp) (%strip-md-link-target (subseq text (1+ lp) rp))))))
+    (#\`
+     (let ((end (position #\` text :start (1+ start))))
+       (when (and end (not (position #\Newline text :start start :end end))
+                  (%link-candidate-p text (1+ start) end))
+         (values (1+ end) (subseq text (1+ start) end)))))))
+
+(defun %map-side2-links (fn text base-dir &key at origin markup)
   "Visit recognized tokens, optionally only the token containing terminal column AT."
-  (loop for start = (position-if #'%side2-path-token-char-p text)
-          then (position-if #'%side2-path-token-char-p text :start stop)
-        while start
-        for stop = (%link-token-end text start)
-        for end = (1+ (or (position-if-not (lambda (ch) (find ch ".,;:!?")) text
-                                           :start start :end stop :from-end t)
-                          (1- start)))
-        when (and (< start end) (or (null at) (and (<= start at) (< at end)))
-                  (%link-candidate-p text start end))
-          do (let ((token (subseq text start end)))
-               (multiple-value-bind (target line col suffix) (%resolve-side2-link token base-dir)
-                 (when target (funcall fn start end target line col suffix))))))
+  (flet ((candidate (ch)
+           (or (%side2-path-token-char-p ch) (and markup (find ch "[`"))))
+         (visit (start end token)
+           (multiple-value-bind (target line col suffix source)
+               (%resolve-side2-link token base-dir origin)
+             (when target (funcall fn start end target line col suffix source)))))
+    (loop with next = 0
+          for start = (position-if #'candidate text :start next)
+          while (and start (or (null at) (<= start at)))
+          do (multiple-value-bind (stop literal) (when markup (%literal-link text start))
+               (cond (stop
+                      (setf next stop)
+                      (when (or (null at) (< at stop))
+                        (visit start stop literal)))
+                     ((%side2-path-token-char-p (char text start))
+                      (let* ((stop (%link-token-end text start))
+                             (end (1+ (or (position-if-not (lambda (ch) (find ch ".,;:!?")) text
+                                                           :start start :end stop :from-end t)
+                                          (1- start)))))
+                        (setf next stop)
+                        (when (and (< start end) (or (null at) (< at end))
+                                   (%link-candidate-p text start end))
+                          (visit start end (subseq text start end)))))
+                     (t (setf next (1+ start))))))))
 
 (defun %terminal-base-dir (terminal)
   (let ((pane (and terminal (side2-terminal-pane terminal))))
@@ -3158,22 +3223,23 @@ steady path allocates nothing."
 
 (defun side2-terminal-path-at-cell (terminal row col &optional fallback-dir)
   "Read characters along ROW of attached TERMINAL via SIDE2-TERMINAL-CELL and
-extract a web URL or local file under COL.
-Returns (VALUES target line col suffix) or NIL."
+extract a web URL or file under COL. Returns NIL or (VALUES target line col
+suffix origin). A non-NIL origin identifies remote Markdown, never a local path."
   (when (and terminal (side2-terminal-attached-p terminal))
     (multiple-value-bind (cols rows) (side2-terminal-geometry terminal)
       (when (and (< -1 row rows) (< -1 col cols))
-        (let ((line (make-string cols :initial-element #\Space)))
+        (let ((line (make-string cols :initial-element #\Space))
+              (dir (or fallback-dir (%terminal-base-dir terminal))))
           (dotimes (c cols)
             (let ((cp (side2-terminal-cell terminal row c)))
               (when (and (integerp cp) (>= cp 32))
                 (let ((ch (ignore-errors (code-char cp))))
                   (when ch (setf (char line c) ch))))))
           (%map-side2-links
-           (lambda (start end target ln column suffix)
+           (lambda (start end target ln column suffix origin)
              (declare (ignore start end))
-             (return-from side2-terminal-path-at-cell (values target ln column suffix)))
-           line (or fallback-dir (%terminal-base-dir terminal)) col))))))
+             (return-from side2-terminal-path-at-cell (values target ln column suffix origin)))
+           line dir :at col :markup t :origin (%markdown-origin (side2-object-daemon terminal) dir)))))))
 
 (defmethod ui-handle-key ((node ui-side2-terminal) kc ks mods state)
   (when (= state 1)
@@ -3307,10 +3373,10 @@ Returns (VALUES target line col suffix) or NIL."
                 ;; Keep the immediate Ctrl+click shortcut. Plain clicks are
                 ;; disambiguated from selection drags on release.
                 (when (logbitp 2 mods)
-                  (multiple-value-bind (target line column suffix)
+                  (multiple-value-bind (target line column suffix origin)
                       (side2-terminal-path-at-cell terminal row col)
                     (when target
-                      (%open-side2-target target line column suffix)
+                      (%open-side2-target target line column suffix origin)
                       (return-from ui-handle-pointer t))))
                 (let* ((now (truncate (* 1000 (get-internal-real-time))
                                       internal-time-units-per-second))
@@ -3606,16 +3672,17 @@ is :AUTO or NIL. When currently :AUTO, starts from 13px."
   (status nil))
 
 (defun extract-file-refs (text &optional base-dir)
-  "Return unique (LABEL TARGET LINE COL [HTML-SUFFIX]) references in display order."
+  "Return unique (LABEL TARGET LINE COL [HTML-SUFFIX [ORIGIN]]) references in display order."
   (when (and (stringp text) (plusp (length text)))
     (let ((refs nil) (seen nil))
       (%map-side2-links
-       (lambda (start end target line col suffix)
-         (let ((key (list* target line col (when suffix (list suffix)))))
+       (lambda (start end target line col suffix origin)
+         (let ((key (list* target line col (cond (origin (list nil origin))
+                                                  (suffix (list suffix))))))
            (unless (member key seen :test #'equal)
              (push key seen)
              (push (cons (display-text (subseq text start end) 48) key) refs))))
-       text base-dir)
+       text base-dir :markup t :origin (%markdown-origin *chat-source-daemon* base-dir))
       (nreverse refs))))
 
 (defun %reference-button (ref &optional (label (first ref)))
@@ -3903,7 +3970,8 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
             (let ((complete (subseq combined 0 (1+ last-nl)))
                   (tail (subseq combined (1+ last-nl))))
               (setf (chat-pending-line app) tail)
-              (let ((*chat-pairing-app* app))
+              (let ((*chat-pairing-app* app)
+                    (*chat-source-daemon* (chat-watch-daemon app)))
                 (append-chat-messages app (parse-transcript-jsonl complete base-dir))))
             (setf (chat-pending-line app) combined))))))
 
