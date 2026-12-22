@@ -379,6 +379,16 @@
                  (:file "article")
                  (:file "handbook")))))
 
+(asdf:defsystem "generix/screensaver"
+  :description "Classic Lisp animations and native screensaver settings"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components
+  ((:module "apps/screensaver"
+    :serial t
+    :components ((:file "scenes")
+                 (:file "screensaver")))))
+
 (asdf:defsystem "generix/calendar"
   :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
   :version "0.1.0"
@@ -648,6 +658,7 @@
                "generix/lispamp"
                "generix/chroma"
                "generix/calendar"
+               "generix/screensaver"
                "generix/weather"
                "generix/relay"
                "generix/handbook"

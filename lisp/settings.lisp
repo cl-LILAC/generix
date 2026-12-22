@@ -14,6 +14,8 @@
   "Show the 24px Genera mouse-documentation Wholine under the Litho Plinth (NIL = sleek 40px Plinth).")
 (define-setting :show-window-titlebars boolean t
   "Show window titlebars and decorator bars at the top of windows (NIL hides titlebars globally).")
+(define-setting :screensaver-minutes (member 0 1 5 10 15 30 60) 0
+  "Start the screensaver after this many idle minutes. Zero disables automatic start.")
 (define-setting :backdrop-shader (or null keyword) nil
   "Active CL->GLSL procedural desktop backdrop shader keyword (e.g. :litho-archival, :motif-woven-sheen, :aurora-wave, :cadr-blueprint), or NIL for classic canvas backdrop.")
 (define-setting :backdrop-shader-scale (real 0.25 1.0) 1.0f0

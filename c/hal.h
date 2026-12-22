@@ -247,7 +247,8 @@ typedef enum hal_cursor_shape {
     HAL_CURSOR_POINTER = 1,
     HAL_CURSOR_TEXT    = 2,
     HAL_CURSOR_PROBE   = 3,
-    HAL_CURSOR_RESIZE  = 4
+    HAL_CURSOR_RESIZE  = 4,
+    HAL_CURSOR_HIDDEN  = 5
 } hal_cursor_shape_t;
 
 typedef struct hal_config {

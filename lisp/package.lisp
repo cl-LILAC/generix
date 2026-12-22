@@ -240,6 +240,7 @@
    #:+hal-cursor-text+
    #:+hal-cursor-probe+
    #:+hal-cursor-resize+
+   #:+hal-cursor-hidden+
    #:+hal-op-clear+
    #:+hal-op-push-clip+
    #:+hal-op-pop-clip+
@@ -1429,6 +1430,7 @@
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
    #:session-desktop-menu #:session-presentation-menu #:open-presentation-menu #:close-presentation-menu
    #:session-keymap-overlay #:open-keymap-overlay #:close-keymap-overlay #:toggle-keymap-cheatsheet
+   #:*screensaver-renderer* #:session-screensaver-active-p #:start-screensaver #:limit-session-wait
    #:session-overview #:toggle-mission-control
    #:session-screenshot-overlay #:screenshot-region-overlay
    #:sync-session-xwayland-scaling

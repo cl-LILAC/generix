@@ -848,10 +848,13 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
          (focus (%find-surface-entry engine (engine-focused-surface-id engine)))
          (chosen (make-array +max-managed-outputs+ :element-type 'fixnum :initial-element -1))
          (fs nil) (chooser nil))
-    (when (engine-locked-p engine)
+    ;; A lock always wins. The saver owns separate textures and never
+    ;; participates in authentication, even during a display change.
+    (when (or (engine-locked-p engine) (getf (engine-ext engine) :screensaver-textures))
       (frame-buffer-emit-clear sap off #x0E1218FF)
-      (let ((fallback (engine-lock-texture engine))
-            (ltexs (engine-output-lock-textures engine))
+      (let ((fallback (if (engine-locked-p engine) (engine-lock-texture engine) +hal-handle-null+))
+            (ltexs (if (engine-locked-p engine) (engine-output-lock-textures engine)
+                       (getf (engine-ext engine) :screensaver-textures)))
             (outputs (engine-outputs engine))
             (out-n (engine-output-count engine)))
         (declare (type (unsigned-byte 64) fallback)
