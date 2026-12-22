@@ -183,6 +183,67 @@
       (and (equal "Sprite DMA" (amp:track-title (amp:deck-poll-state mock)))
            (= 2 (length (amp::demo-history mock)))))))
 
+(defparameter *bus-names*
+  "{\"type\":\"as\",\"data\":[[\":1.2\",\"org.example.Reader\",\"org.mpris.MediaPlayer2.gone\",
+      \"org.mpris.MediaPlayer2.radio\",\"org.mpris.MediaPlayer2.firefox.instance_1_42\"]]}")
+
+(defun firefox-properties (&optional (state "Playing") (url "https://music.youtube.com/"))
+  (format nil
+    "{\"type\":\"a{sv}\",\"data\":[{
+       \"PlaybackStatus\":{\"type\":\"s\",\"data\":~S},
+       \"Volume\":{\"type\":\"d\",\"data\":0.625},\"Position\":{\"type\":\"x\",\"data\":4250000},
+       \"Metadata\":{\"type\":\"a{sv}\",\"data\":{
+         \"xesam:url\":{\"type\":\"s\",\"data\":~S},
+         \"xesam:title\":{\"type\":\"s\",\"data\":\"Red Shift\"},
+         \"xesam:artist\":{\"type\":\"as\",\"data\":[\"Trio\",\"Guest\"]},
+         \"xesam:album\":{\"type\":\"s\",\"data\":\"Helix\"},
+         \"mpris:trackid\":{\"type\":\"o\",\"data\":\"/org/mpris/MediaPlayer2/firefox\"},
+         \"mpris:length\":{\"type\":\"x\",\"data\":180000000}}}}]}" state url))
+
+(defun bus-tests ()
+  (let* ((calls nil) (state "Playing") (url "https://music.youtube.com/") (truncated nil)
+         (service "org.mpris.MediaPlayer2.firefox.instance_1_42")
+         (b (make-instance 'amp:mpris-cockpit-backend
+              :runner (lambda (argv &key timeout output-limit)
+                        (push argv calls)
+                        (assert (and (= timeout 1) (= output-limit 65536)))
+                        (cond ((equal "playerctl" (first argv)) (values "" "missing" 127 nil))
+                              ((member "ListNames" argv :test #'equal) (values *bus-names* "" 0 truncated))
+                              ((member "org.mpris.MediaPlayer2.gone" argv :test #'equal) (values "{" "" 0 nil))
+                              ((member "org.mpris.MediaPlayer2.radio" argv :test #'equal)
+                               (values "{\"type\":\"a{sv}\",\"data\":[{\"PlaybackStatus\":{\"data\":\"Paused\"}}]}" "" 0 nil))
+                              ((member "GetAll" argv :test #'equal)
+                               (values (firefox-properties state url) "" 0 nil))
+                              (t (values "" "" 0 nil))))))
+         (track (amp:deck-poll-state b)))
+    (run-check "Without playerctl, Firefox YTM wins over paused and disappeared players"
+      (and (amp:track-playing-p track) (equal (amp:track-title track) "Red Shift")
+           (equal (amp:track-artist track) "Trio, Guest") (equal (amp:track-album track) "Helix")
+           (= 4.25 (amp:track-position-sec track)) (= 180 (amp:track-duration-sec track))
+           (= 0.625 (amp:deck-volume b)) (search "YouTube Music" (amp:deck-status b))
+           (search "firefox.instance_1_42" (amp:deck-status b)) (= 5 (length calls))))
+    (amp:deck-play-pause b)
+    (run-check "PlayPause addresses only the selected service without activating it"
+      (and (member "--auto-start=no" (car calls) :test #'equal)
+           (equal (last (car calls) 5)
+                  (list "call" service "/org/mpris/MediaPlayer2" "org.mpris.MediaPlayer2.Player" "PlayPause"))))
+    (amp:deck-seek b 2.5)
+    (run-check "Absolute seeking carries the Firefox track path and microseconds"
+      (equal (last (car calls) 4) '("SetPosition" "ox" "/org/mpris/MediaPlayer2/firefox" "2500000")))
+    (setf state "Paused" url "https://music.youtube.com.example.invalid/")
+    (run-check "Paused Firefox stays selected and a lookalike origin loses the YTM label"
+      (and (equal "Red Shift" (amp:track-title (amp:deck-poll-state b)))
+           (not (amp:track-playing-p (amp:deck-track b))) (not (search "YouTube Music" (amp:deck-status b)))))
+    (setf truncated t)
+    (amp:deck-poll-state b)
+    (let ((before calls))
+      (amp:deck-next b)
+      (run-check "An incomplete discovery clears the target and sends no stray control"
+        (and (not (amp:deck-track b)) (not (amp::player-instance b)) (eq before calls)))))
+  (run-check "Live package self-check and public docstrings"
+    (and (getf (amp:lispamp-package-self-check) :ok)
+         (null (generix.workbench:audit-exported-docstrings :generix.lispamp)))))
+
 (defun monitor-test (directory)
   ;; Exercise a real blocking binary pipe and process teardown. This fixture
   ;; never connects to PipeWire. It sleeps after delivering one stereo frame.
@@ -321,6 +382,7 @@
 (with-checks ("LispAmp signal and transports")
   (analyzer-tests)
   (transport-tests)
+  (bus-tests)
   (cockpit-tests)
   (with-temp-dir (directory "lispamp-art-" :in "build/") (artwork-tests directory))
   (with-temp-dir (dir "lispamp-monitor-" :in "build/") (monitor-test dir))
@@ -368,6 +430,51 @@
       (check-idle s (ui-app-root app))
       (run-check "Paused Nyxt remains disconnected from audio and is never re-polled"
         (and (= 1 calls) (not (amp::current-tap app)))))
+    (amp:toggle-lispamp)
+    (pump s)))
+
+(defun late-player-tests (s)
+  (let* ((ready nil) (queries 0)
+         (generix.nyxt-bridge:*nyxt-transport* (lambda (&rest args) (declare (ignore args)) "(\"missing\")"))
+         (amp::*player-runner*
+           (lambda (argv &rest args)
+             (declare (ignore args))
+             (cond ((equal "playerctl" (first argv)) (values "" "" 127 nil))
+                   ((member "ListNames" argv :test #'equal)
+                    (incf queries)
+                    (values (if ready
+                                "{\"type\":\"as\",\"data\":[[\"org.mpris.MediaPlayer2.firefox\"]]}"
+                                "{\"type\":\"as\",\"data\":[[]]}") "" 0 nil))
+                   (t (values (firefox-properties "Paused") "" 0 nil)))))
+         (win (amp:open-lispamp)) (app (native-window-app win))
+         (nyxt (amp:lispamp-backend app)))
+    (flet ((settle ()
+             (pump s)
+             (loop repeat 100 while (amp::busy-p app) do (pump s 1))
+             (assert (not (amp::busy-p app)))))
+      (settle)
+      (run-check "An empty deck explains how to retry"
+        (and (= queries 1) (search "refocus" (amp:deck-status nyxt))))
+      (setf ready t (amp::deck-focused-p app) nil)
+      (settle)
+      (run-check "Refocusing the default deck discovers a late Firefox player and updates Now Playing"
+        (and (= queries 2) (typep (amp:lispamp-backend app) 'amp:mpris-cockpit-backend)
+             (equal "Red Shift" (getf (amp:lispamp-now-playing-snapshot) :title))))
+      (capture s "build/lispamp-firefox.png")
+      (check-idle s (ui-app-root app))
+      (let ((root (ui-app-root app)) (canvas (native-window-canvas win))
+            (theme (generix.theme:active-theme)))
+        (dotimes (i 8) (ui-render root canvas theme root))
+        (let ((before (settled-heap-bytes)))
+          (dotimes (i 185) (ui-render root canvas theme root))
+          (let ((bytes (- (settled-heap-bytes) before)))
+            (run-check (format nil "185 paused Firefox paints allocated ~D B" bytes) (zerop bytes)))))
+      (amp::choose-source app nyxt :poll)
+      (settle)
+      (setf (amp::deck-focused-p app) nil)
+      (settle)
+      (run-check "Manual Nyxt selection prevents rediscovery even when the buffer is missing"
+        (and (= queries 2) (eq nyxt (amp:lispamp-backend app)) (null (amp::current-track app)))))
     (amp:toggle-lispamp)
     (pump s)))
 
@@ -607,5 +714,5 @@
   (with-temp-dir (dir "lispamp-ui-" :in "build/")
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1120 :height 760 :launch-listener-p nil :launch-inspector-p nil)))
-      (unwind-protect (progn (menu-tests s) (desktop-tests s dir) (lifecycle-tests))
+      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests))
         (destroy-desktop-session s)))))

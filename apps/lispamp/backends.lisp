@@ -122,7 +122,8 @@
   ((transport :initarg :transport :initform nyxt:*nyxt-transport* :reader ytm-transport)
    (endpoint :initarg :endpoint :initform (nyxt::endpoint) :reader ytm-endpoint)
    (timeout :initarg :timeout :initform nyxt:*nyxt-timeout* :reader ytm-timeout))
-  (:default-initargs :name "NYXT · YTM"))
+  (:default-initargs :name "NYXT · YTM")
+  (:documentation "Control a pinned YouTube Music buffer through the Nyxt socket."))
 
 (defun artwork-area (sizes)
   (or (when (stringp sizes)
@@ -336,70 +337,182 @@
                                                :input nil :output nil :error-output nil)))
           (t (setf (deck-status b) *nyxt-offline*) nil))))
 
-;;; MPRIS. Query all players once and route subsequent commands by player
-;;; instance. Delimit fields with US so punctuation in metadata is harmless.
+;;; Both readers publish the same snapshot. Keep the exact service and track
+;;; path with a busctl result so controls never need to guess their target.
+(defstruct mpris-player instance track volume shuffle repeat ytm-p service track-id)
+
+(defun run-player-command (argv &rest options)
+  (when (find-executable-in-path (first argv))
+    (apply #'async:run-bounded-command argv options)))
+
+(defvar *player-runner* #'run-player-command)
+
 (defclass mpris-cockpit-backend (audio-source)
-  ((player :initform nil :accessor player-instance)
-   (runner :initarg :runner :initform #'async:run-bounded-command :reader player-runner))
-  (:default-initargs :name "MPRIS"))
+  ((selected :initform nil :accessor selected-player)
+   (runner :initarg :runner :initform *player-runner* :reader player-runner))
+  (:default-initargs :name "MPRIS")
+  (:documentation "Follow and control a session MPRIS player via playerctl or busctl."))
+
+(defun player-instance (b)
+  (when (selected-player b) (mpris-player-instance (selected-player b))))
 
 (defmethod deck-toggle-like ((b mpris-cockpit-backend)) nil)
 
-(defparameter *player-format*
-      (with-output-to-string (out)
-        (loop for key in '("playerInstance" "status" "artist" "title" "album" "position"
-                           "mpris:length" "volume" "mpris:artUrl" "shuffle" "loop")
-              for i from 0 do (unless (zerop i) (write-char (code-char 31) out))
-                              (format out "{{~A}}" key))))
-
-(defun playerctl (b &rest args)
+(defun player-command (b argv)
   (ignore-errors
     (multiple-value-bind (stdout stderr code truncated)
-        (funcall (player-runner b) (cons "playerctl" args) :timeout 1 :output-limit 65536)
+        (funcall (player-runner b) argv :timeout 1 :output-limit 65536)
       (declare (ignore stderr))
       (when (and (eql 0 code) (not truncated)) stdout))))
 
+(defun mpris-seconds (microseconds)
+  (if (realp microseconds) (float (seconds-value (/ microseconds 1000000)) 1f0) 0f0))
+
+(defun mpris-snapshot (instance status &key artist title album position duration volume
+                                          art shuffle repeat url service track-id)
+  (when (and (plusp (length instance))
+             (member status '("Playing" "Paused" "Stopped") :test #'equal))
+    (make-mpris-player
+     :instance instance :service service :track-id track-id :ytm-p (ytm-url-p url)
+     :volume (when (and (realp volume) (>= volume 0)) (fraction volume))
+     :shuffle shuffle :repeat repeat
+     :track (make-audio-track :source-name "MPRIS" :artist (clean-text artist)
+                              :title (clean-text title) :album (clean-text album)
+                              :art-url (when (stringp art) (clean-text art 4096))
+                              :playing-p (equal status "Playing")
+                              :position-sec (mpris-seconds position)
+                              :duration-sec (mpris-seconds duration)))))
+
+;;; playerctl queries all players in one process. Delimit fields with US.
+(defparameter *player-format*
+  (with-output-to-string (out)
+    (loop for key in '("playerInstance" "status" "artist" "title" "album" "position"
+                       "mpris:length" "volume" "mpris:artUrl" "shuffle" "loop" "xesam:url")
+          for i from 0 do (unless (zerop i) (write-char (code-char 31) out))
+                          (format out "{{~A}}" key))))
+
 (defun player-number (s)
-  (ignore-errors (let ((n (generix.json:parse-json s))) (when (realp n) n))))
+  (ignore-errors (let ((n (json:parse-json s))) (when (realp n) n))))
+
+(defun playerctl-players (b)
+  (let ((text (player-command b (list "playerctl" "--all-players" "metadata" "--format" *player-format*))))
+    (when text
+      (loop for line in (uiop:split-string text :separator '(#\Newline))
+            for row = (uiop:split-string line :separator (list (code-char 31)))
+            for player = (when (<= 11 (length row) 12)
+                           (destructuring-bind (name status artist title album pos len vol art shuffle repeat &optional url) row
+                             (mpris-snapshot name status :artist artist :title title :album album
+                               :position (player-number pos) :duration (player-number len)
+                               :volume (player-number vol) :art art :url url
+                               :shuffle (not (null (member shuffle '("true" "On") :test #'string-equal)))
+                               :repeat (not (null (member repeat '("Playlist" "Track") :test #'string-equal))))))
+            when player collect player))))
+
+;;; Firefox advertises its active media session even on desktops without
+;;; playerctl. Read typed D-Bus replies, without activating absent players.
+(defparameter *mpris-prefix* "org.mpris.MediaPlayer2.")
+(defparameter *mpris-interface* "org.mpris.MediaPlayer2.Player")
+(defparameter *mpris-path* "/org/mpris/MediaPlayer2")
+
+(defun busctl (b &rest args)
+  (player-command b (append '("busctl" "--user" "--json=short" "--auto-start=no" "--timeout=500ms")
+                            args)))
+
+(defun bus-reply (b signature &rest call)
+  (let* ((text (apply #'busctl b "call" call))
+         (reply (and text (ignore-errors (json:parse-json text))))
+         (data (json:json-field reply "data")))
+    (when (and (equal signature (json:json-field reply "type"))
+               (typep data 'simple-vector) (= (length data) 1))
+      (aref data 0))))
+
+(defun bus-value (object key)
+  (json:json-field (json:json-field object key) "data"))
+
+(defun bus-player (b service)
+  (let* ((props (bus-reply b "a{sv}" service *mpris-path*
+                           "org.freedesktop.DBus.Properties" "GetAll" "s" *mpris-interface*))
+         (metadata (bus-value props "Metadata"))
+         (artists (bus-value metadata "xesam:artist"))
+         (id (bus-value metadata "mpris:trackid")))
+    (mpris-snapshot (subseq service (length *mpris-prefix*)) (bus-value props "PlaybackStatus")
+      :service service :track-id (when (and (stringp id) (uiop:string-prefix-p "/" id)) id)
+      :artist (when (typep artists 'simple-vector)
+                (format nil "~{~A~^, ~}" (loop for a across artists repeat 16 when (stringp a) collect a)))
+      :title (bus-value metadata "xesam:title") :album (bus-value metadata "xesam:album")
+      :url (bus-value metadata "xesam:url") :art (bus-value metadata "mpris:artUrl")
+      :duration (bus-value metadata "mpris:length") :position (bus-value props "Position")
+      :volume (bus-value props "Volume") :shuffle (eq t (bus-value props "Shuffle"))
+      :repeat (not (null (member (bus-value props "LoopStatus") '("Track" "Playlist") :test #'equal))))))
+
+(defun bus-players (b)
+  (let ((names (bus-reply b "as" "org.freedesktop.DBus" "/org/freedesktop/DBus"
+                          "org.freedesktop.DBus" "ListNames"))
+        (deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
+    (when (typep names 'simple-vector)
+      (loop for name across names
+            for player = (and (stringp name) (uiop:string-prefix-p *mpris-prefix* name)
+                              (bus-player b name))
+            when player collect player
+            until (or (and player (playing-p (mpris-player-track player)))
+                      (>= (get-internal-real-time) deadline))))))
 
 (defmethod deck-poll-state ((b mpris-cockpit-backend))
   (let* ((prev-track (deck-track b))
          (start-gen (deck-volume-generation b))
-         (text (playerctl b "--all-players" "metadata" "--format" *player-format*))
-         (rows (when text
-                 (loop for line in (uiop:split-string text :separator '(#\Newline))
-                       for row = (uiop:split-string line :separator (list (code-char 31)))
-                       when (and (= 11 (length row)) (plusp (length (first row)))) collect row)))
-         (row (or (find "Playing" rows :key #'second :test #'equal)
-                  (find (player-instance b) rows :key #'first :test #'equal) (first rows))))
-    (if (not row)
-        (setf (deck-status b) "No MPRIS player available" (deck-track b) nil)
-        (destructuring-bind (name status artist title album position length volume art shuffle repeat) row
-          (let* ((raw-vol (player-number volume))
-                 (parsed-vol (when (and raw-vol (>= raw-vol 0)) (fraction raw-vol)))
-                 (new-track (make-audio-track :source-name "MPRIS" :artist (clean-text artist)
-                                              :title (clean-text title) :album (clean-text album)
-                                              :art-url art :playing-p (equal status "Playing")
-                                              :position-sec (/ (seconds-value (/ (or (player-number position) 0) 1000000)) 1f0)
-                                              :duration-sec (/ (seconds-value (/ (or (player-number length) 0) 1000000)) 1f0))))
-            (setf (player-instance b) name
-                  (deck-status b) (format nil "MPRIS · ~A" (clean-text name))
-                  (deck-shuffle-p b) (not (null (member shuffle '("true" "On") :test #'string-equal)))
-                  (deck-repeat-p b) (not (null (member repeat '("Playlist" "Track") :test #'string-equal))))
-            (sync-polled-volume b parsed-vol start-gen (track-transition-p prev-track new-track)
-                                :reapply-fn (lambda (v) (send-control b :volume v)))
-            (setf (deck-track b) new-track))))))
+         (players (or (playerctl-players b) (bus-players b)))
+         (player (or (find-if #'playing-p players :key #'mpris-player-track)
+                     (find (player-instance b) players :key #'mpris-player-instance :test #'equal)
+                     (first players)))
+         (track (when player (mpris-player-track player))))
+    (setf (selected-player b) player
+          (deck-status b) (if player
+                              (format nil "MPRIS | ~:[~;YouTube Music | ~]~A" (mpris-player-ytm-p player)
+                                      (clean-text (player-instance b)))
+                              "No MPRIS player available")
+          (deck-shuffle-p b) (and player (mpris-player-shuffle player))
+          (deck-repeat-p b) (and player (mpris-player-repeat player)))
+    (when player
+      (sync-polled-volume b (mpris-player-volume player) start-gen (track-transition-p prev-track track)
+                          :reapply-fn (lambda (v) (send-control b :volume v))))
+    (setf (deck-track b) track)))
+
+(defun bus-control (b player op arg)
+  (let ((service (mpris-player-service player)))
+    (flet ((call (interface method &rest args)
+             (apply #'busctl b "call" service *mpris-path* interface method args))
+           (property (name type value)
+             (busctl b "set-property" service *mpris-path* *mpris-interface* name type value)))
+      (case op
+        (:focus (call "org.mpris.MediaPlayer2" "Raise"))
+        (:open (call *mpris-interface* "OpenUri" "s" arg))
+        (:seek (when (mpris-player-track-id player)
+                 (call *mpris-interface* "SetPosition" "ox" (mpris-player-track-id player)
+                       (princ-to-string (round (* 1000000 arg))))))
+        (:volume (property "Volume" "d" (format nil "~,3F" arg)))
+        (:shuffle (property "Shuffle" "b" (if (deck-shuffle-p b) "false" "true")))
+        (:repeat (property "LoopStatus" "s" (if (deck-repeat-p b) "None" "Playlist")))
+        (otherwise
+         (call *mpris-interface*
+               (ecase op
+                 (:play-pause "PlayPause") (:play "Play") (:pause "Pause") (:stop "Stop")
+                 (:next "Next") (:prev "Previous"))))))))
 
 (defmethod send-control ((b mpris-cockpit-backend) op arg)
-  (let ((args (ecase op
-                (:play-pause '("play-pause")) (:play '("play")) (:pause '("pause")) (:stop '("stop"))
-                (:next '("next")) (:prev '("previous")) (:focus '("raise"))
-                (:open (list "open" arg))
-                (:seek (list "position" (format nil "~,3F" arg)))
-                (:volume (list "volume" (format nil "~,3F" arg)))
-                (:shuffle (list "shuffle" (if (deck-shuffle-p b) "Off" "On")))
-                (:repeat (list "loop" (if (deck-repeat-p b) "None" "Playlist"))))))
-    (apply #'playerctl b (if (player-instance b) (list* "--player" (player-instance b) args) args))))
+  (let ((player (selected-player b)))
+    (when player
+      (if (mpris-player-service player)
+          (bus-control b player op arg)
+          (player-command b
+            (list* "playerctl" "--player" (player-instance b)
+                   (ecase op
+                     (:play-pause '("play-pause")) (:play '("play")) (:pause '("pause")) (:stop '("stop"))
+                     (:next '("next")) (:prev '("previous")) (:focus '("raise"))
+                     (:open (list "open" arg))
+                     (:seek (list "position" (format nil "~,3F" arg)))
+                     (:volume (list "volume" (format nil "~,3F" arg)))
+                     (:shuffle (list "shuffle" (if (deck-shuffle-p b) "Off" "On")))
+                     (:repeat (list "loop" (if (deck-repeat-p b) "None" "Playlist"))))))))))
 
 ;;; Demo clock is injectable for deterministic tests. No timer thread.
 (defclass mock-audio-deck-backend (audio-source)
@@ -409,7 +522,8 @@
    (stamp :initform 0 :accessor demo-stamp)
    (history :initform nil :accessor demo-history)
    (url :initform nil :accessor demo-url))
-  (:default-initargs :name "MOCK"))
+  (:default-initargs :name "MOCK")
+  (:documentation "Silent playlist with an injectable clock for demos and tests."))
 
 (defparameter *demo-tracks*
   #(("Glass Meridian" "Midnight on the Ring Road" "Neon Cartography" 240)
@@ -477,7 +591,7 @@
 
 ;;; User-initiated logging. Use Calendar's template when available, preserving
 ;;; its directory override. Serialize additions and replace beside the note.
-(defvar *daily-notes-directory* nil)
+(defvar *daily-notes-directory* nil "Override the daily note directory for explicit track logging.")
 (defvar *log-lock* (sb-thread:make-mutex :name "LispAmp Daily Note"))
 
 (defun ensure-track-note (date)

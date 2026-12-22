@@ -5,6 +5,7 @@
 (defclass lispamp-app (ui-window-app)
   ((backend :initarg :backend :initform (make-instance 'nyxt-ytm-backend) :accessor lispamp-backend)
    (sources :accessor sources)
+   (fallback :initform nil :accessor discovery-fallback)
    (track :initform nil :accessor current-track)
    (history :initform nil :accessor lispamp-history)
    (bookmarks :initform (default-bookmarks) :accessor lispamp-bookmarks)
@@ -33,7 +34,15 @@
    (pending :initform nil :accessor pending)
    (shade-geometry :initform nil :accessor shade-geometry)
    (full-height :initform nil :accessor full-height))
-  (:default-initargs :title "LispAmp"))
+  (:default-initargs :title "LispAmp")
+  (:documentation "Audio deck window with transport controls and a stereo analyzer."))
+
+(dolist (entry '((lispamp-backend . "Return the audio source selected in the deck.")
+                 (lispamp-history . "Return tracks seen by this deck, newest first.")
+                 (lispamp-bookmarks . "Return this deck's pinned YouTube Music destinations.")
+                 (visualizer-mode . "Return the active visualization mode or :OFF.")
+                 (visualizer-palette . "Return the color palette used by the visualizer.")))
+  (setf (documentation (car entry) 'function) (cdr entry)))
 
 (defun widget (app id) (ui-widget app id))
 (defun register-widget (app id node) (ui-register-widget app id node))
@@ -77,7 +86,7 @@
   (let* ((font (lcd-font n)) (left (+ 7 (ui-draw-x n root))) (x (- left (ticker-offset n)))
          (y (+ (ui-draw-y n root) (max 1 (floor (- (ui-h n) (if (consp font) (+ (cdr font) 3) 15)) 2))))
          (color (theme-role-color theme (lcd-role n))))
-    (with-canvas-clip (c left (ui-draw-y n root) (max 0 (- (ui-w n) 14)) (ui-h n))
+    (with-widget-clip (c left (ui-draw-y n root) (max 0 (- (ui-w n) 14)) (ui-h n))
       (canvas-draw-text c (ui-label-text n) x y color :font font)
       (when (and (plusp (ticker-offset n)) (< (+ x (ticker-span n)) (+ left (ui-w n))))
         (canvas-draw-text c (ui-label-text n) (+ x (ticker-span n)) y color :font font)))))
@@ -125,6 +134,7 @@
 ;;; Album-art publication is independent of transport polling. At most one
 ;;; worker per deck, and only a result for the most recent key may be shown.
 (defun album-art (app)
+  "Return the decoded cover currently displayed by APP, or NIL."
   (when (current-cover app) (cover-image (current-cover app))))
 
 (defun set-cover (app cover)
@@ -319,7 +329,8 @@
 
 (defclass ui-spectrum-scope (ui-button)
   ((app :initarg :app :reader scope-app))
-  (:default-initargs :min-w 148 :min-h 44 :weight 0))
+  (:default-initargs :min-w 148 :min-h 44 :weight 0)
+  (:documentation "Clickable LispAmp visualization that cycles between analyzer views."))
 (defmethod ui-measure ((n ui-spectrum-scope) w h) (declare (ignore w h)) (values 160 52))
 (defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 272)))
   (values :cycle "Spectrum / scope / VU / off"))
@@ -579,13 +590,16 @@
 
 (defun run-operation (b op arg)
   (ecase op
-    ;; On a default open, probe MPRIS once if Nyxt has no media. Explicit
-    ;; selections always stay on their chosen transport, including when paused.
+    ;; A paused Nyxt player is still a player. Only fall back when absent.
     (:discover
      (return-from run-operation
        (or (deck-poll-state b)
            (let ((fallback (deck-poll-state arg)))
-             (when fallback (values fallback arg))))))
+             (if fallback
+                 (values fallback arg)
+                 (progn
+                   (setf (deck-status b) "No player found | Start playback and refocus LispAmp")
+                   nil))))))
     (:poll nil) (:play-pause (deck-play-pause b)) (:play (deck-play b))
     (:pause (deck-pause b)) (:stop (deck-stop b)) (:next (deck-next b)) (:prev (deck-prev b))
     (:seek (deck-seek b arg))
@@ -617,7 +631,15 @@
                                :name "LispAmp transport" :channel (replies app) :timeout 8))))
   t)
 
+(defun refresh-player (app)
+  ;; An empty default deck may have opened before a browser started playing.
+  ;; Retry on focus, with no timer or change to explicit source selections.
+  (if (and (discovery-fallback app) (null (current-track app)))
+      (request-deck app :discover (discovery-fallback app))
+      (request-deck app :poll)))
+
 (defun choose-source (app source op &optional arg)
+  (setf (discovery-fallback app) nil)
   (unless (eq source (lispamp-backend app))
     (detach-tap app)
     (setf (lispamp-backend app) source (current-track app) nil (pending app) nil)
@@ -641,7 +663,8 @@
                  (setf (deck-status b) "Player request failed")
                  (publish-state app nil))
                 ((not (and fallback (pending app)))
-                 (when fallback (setf (lispamp-backend app) fallback))
+                 (when fallback
+                   (setf (lispamp-backend app) fallback (discovery-fallback app) nil))
                  (publish-state app (second reply)))))
         (when (pending app) (apply #'request-deck app (pop (pending app))))))))
 
@@ -683,7 +706,7 @@
                             (wm:engine-focused-surface-id (session:session-engine session)))))
             (when (and focused (not (deck-focused-p app)) (not (busy-p app))
                        (not (playing-p (current-track app))))
-              (request-deck app :poll))
+              (refresh-player app))
             (setf (deck-focused-p app) focused)))
         (when (or (busy-p app) (await-player app) (playing-p (current-track app)))
           (let ((now (get-internal-real-time)))
@@ -844,9 +867,10 @@
   (ui-attach (ui-app-root app) (build-mini app))
   (rebuild-pins app)
   (message-line app "Connecting to player...")
-  (if (and auto-select-p (typep (lispamp-backend app) 'nyxt-ytm-backend))
-      (request-deck app :discover (find-if (lambda (s) (typep s 'mpris-cockpit-backend)) (sources app)))
-      (request-deck app :poll)))
+  (when (and auto-select-p (typep (lispamp-backend app) 'nyxt-ytm-backend))
+    (setf (discovery-fallback app)
+          (find-if (lambda (s) (typep s 'mpris-cockpit-backend)) (sources app))))
+  (refresh-player app))
 
 (defun volume-step (app delta)
   (request-deck app :volume (fraction (+ delta (deck-volume (lispamp-backend app))))))
@@ -882,7 +906,7 @@
           (return (values app win)))))))
 
 (defun open-lispamp (&key backend)
-  "Open a floating audio deck. The default backend is Nyxt YouTube Music."
+  "Open a floating audio deck. By default, try Nyxt YouTube Music, then MPRIS."
   (let* ((*initial-backend* backend) (win (session:open-session-tool 'lispamp)))
     (when win
       (let* ((engine (session:session-engine session:*active-session*))
@@ -931,3 +955,24 @@ No transport is queried. Returns NIL without an open deck."
   (setf generix.bar-widgets:*now-playing-provider* 'lispamp-now-playing-snapshot))
 (unless generix.bar-widgets:*now-playing-open-fn*
   (setf generix.bar-widgets:*now-playing-open-fn* 'focus-or-open-lispamp))
+
+(pushnew '("lispamp" . "generix/lispamp") generix.packages:*builtin-package-systems*
+         :key #'car :test #'string=)
+
+(defun lispamp-package-version ()
+  "Return the version of the LispAmp live package."
+  "0.1.0")
+
+(defun lispamp-package-self-check ()
+  "Exercise MPRIS discovery without contacting a browser or starting audio."
+  (let* ((deck (make-instance 'mpris-cockpit-backend
+                 :runner (lambda (argv &rest options)
+                           (declare (ignore options))
+                           (values (cond ((equal "playerctl" (first argv)) "")
+                                         ((equal "ListNames" (car (last argv)))
+                                          "{\"type\":\"as\",\"data\":[[\"org.mpris.MediaPlayer2.firefox\"]]}")
+                                         (t "{\"type\":\"a{sv}\",\"data\":[{\"PlaybackStatus\":{\"type\":\"s\",\"data\":\"Playing\"}}]}"))
+                                   "" 0 nil)))))
+    (assert (playing-p (deck-poll-state deck)))
+    (assert (equal "firefox" (player-instance deck))))
+  (list :ok t :app :lispamp :version (lispamp-package-version)))

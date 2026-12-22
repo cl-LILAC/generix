@@ -2,7 +2,7 @@
 ;;;; is constructed in the frame path.
 (in-package #:generix.lispamp)
 
-(defconstant +fft-size+ 512)
+(defconstant +fft-size+ 512 "Number of stereo sample pairs per analysis frame.")
 (defconstant +stereo-size+ 1024)
 (deftype floats () '(simple-array single-float (*)))
 (defun zeros (size) (make-array size :element-type 'single-float :initial-element 0f0))
@@ -24,7 +24,15 @@
   ;; L peak, R peak, L RMS, R RMS, bass, treble.
   (levels (zeros 6) :type floats))
 
+(dolist (entry '((analyzer-bins . "Return the most recent FFT magnitudes.")
+                 (analyzer-bands . "Return the twenty spectrum bar heights.")
+                 (analyzer-caps . "Return the falling peak markers for the spectrum.")
+                 (analyzer-wave . "Return the downsampled oscilloscope trace.")
+                 (analyzer-levels . "Return stereo peaks, stereo RMS, bass and treble.")))
+  (setf (documentation (car entry) 'function) (cdr entry)))
+
 (defun make-analyzer ()
+  "Allocate a reusable analyzer with a Hann window and FFT tables."
   (let ((a (%make-analyzer)))
     (dotimes (i 512 a)
       (let ((phase (/ (* 2 pi i) 512)))
@@ -127,6 +135,7 @@
     (dotimes (i 2048 table) (setf (aref table i) (float (sin (* i (/ pi 1024))) 1f0)))))
 
 (defun mock-excitation (stereo frame &optional (volume 0.75f0))
+  "Fill STEREO with a synthetic frame for the silent demo meters."
   (declare (type floats stereo) (type fixnum frame) (single-float volume)
            (optimize (speed 3) (safety 1)))
   (let ((sine *sine-table*) (edges *band-edges*) (beat (logand frame 2047)))
@@ -214,7 +223,8 @@
    (thread :initform nil :accessor tap-thread)
    (process :initform nil :accessor tap-process)
    (cancel :initform nil :accessor tap-cancel-p)
-   (problem :initform nil :accessor tap-problem)))
+   (problem :initform nil :accessor tap-problem))
+  (:documentation "PipeWire monitor that samples audio on a reader thread."))
 
 (defun tap-argv (tap &optional (target (unless (eq (tap-target tap) :auto) (tap-target tap))))
   (append '("--record" "--raw" "--format" "f32" "--rate" "48000" "--channels" "2" "--properties")
