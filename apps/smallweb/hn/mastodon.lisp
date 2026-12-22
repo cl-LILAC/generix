@@ -2,7 +2,7 @@
 (in-package #:generix.folio-hn)
 
 (defstruct (mastodon-view (:include view))
-  (instance "") (cursors '(nil)) more verified revealed message incomplete)
+  (instance "") (cursors '(nil)) more verified revealed message incomplete media-reply)
 (defstruct (mastodon-listing (:include listing)) more)
 (defstruct (mastodon-discussion (:include discussion)) unavailable)
 (defclass mastodon-backend ()
@@ -41,7 +41,7 @@
       (when (eq t (json:json-field row "sensitive")) "Sensitive content")))
 
 (defun status-attachments (row)
-  ;; Never fetch previews or remote_url. Retain only the explicit browser
+  ;; Ignore remote_url. Retain only the explicit browser
   ;; destination and plain alt text, which inherit the status warning.
   (let ((media (or (json:json-field row "media_attachments") #())))
     (f::required (and (typep media '(vector t)) (<= (length media) 16)) "Invalid attachments.")
@@ -72,6 +72,9 @@
                 :id id :feed feed :origin origin :title (status-snippet text warning)
                 :url (when (article-key link) link) :domain host :by (status-author post host)
                 :boost (if original (status-author row host) boost)
+                :preview (when (article-key link)
+                           (f::supplied-card (json:json-field card "title") (json:json-field card "description")
+                                             (json:json-field card "image")))
                 :parent (json:json-field post "in_reply_to_id")
                 :warning warning :media (status-attachments post)
                 :text text :time (lobsters-time (json:json-field post "created_at"))

@@ -2,7 +2,7 @@
 
 (defvar *readers* nil)
 (defvar *open-browser* nil)
-(declaim (ftype function start-request handle-result))
+(declaim (ftype function start-request handle-result masked-row))
 
 (defun copy-text (app text)
   (let ((s session:*active-session*))
@@ -86,6 +86,7 @@
 
 (defun visit (app d &key history position source restore initial)
   (stop-request app)
+  (setf (expanded app) nil)
   (unless history
     (let ((old (leave-page app)))
       (when (and old (or source (source app) (not (eq (location-doc old) d))))
@@ -148,13 +149,14 @@
   (clear-prompt app)
   (status app caption)
   (setf (modal-p app) t (hints app) nil)
+  (dolist (key '(:related :source-actions :local-actions)) (setf (ui-visible-p (widget app key)) nil))
   (let ((bar (widget app :prompt)))
     (ui-rebuild-children bar
       (list (ui-toolbar :padding 0 (ui-lbl caption :weight 1 :shrink-p t :font :ui-bold)
               input (when accept (ui-btn accept action :id :confirm))
               (ui-btn (if accept "Cancel" "Close") (lambda () (cancel-load app)) :id :dismiss))))
     (setf (ui-visible-p bar) t (jump (widget app :scroll)) 0)
-    (ui-rebuild-children (widget app :scroll) (list (article-column body)))
+    (ui-rebuild-children (widget app :scroll) (list (article-column (remove nil body))))
     (sync-controls app) (reveal-article app)
     (when input (ui-focus (ui-app-root app) input))))
 
@@ -252,8 +254,13 @@
              (if (eq lane :detail) (push pair (pending app))
                  (setf (pending app) (append (pending app) (list pair))))))))
 
-(defun start-request (app url &key private)
-  (let* ((s (library-of app)) (cached (cached s url))
+(defun reader-task (app lane work deliver)
+  (required (not (offline-p app)) "Offline. No request sent.")
+  (enqueue app (cons (make-instance 'reader-task :work work :deliver deliver)
+                     (make-request :private t :lane lane))))
+
+(defun start-request (app url &key private identity)
+  (let* ((s (library-of app)) (cached (unless private (cached s url)))
          (backend (or (override-backend app) (backend-for url))))
     (when (offline-p app)
       (let ((d (or (and cached (first (revision-docs cached)))
@@ -264,7 +271,7 @@
         (return-from start-request)))
     (when (and (active app) (not (car (request-cancelled (cdr (active app)))))
                (equal url (request-url (cdr (active app))))) (return-from start-request))
-    (let* ((req (make-request :url url :private private :validators (when cached (revision-validators cached))
+    (let* ((req (make-request :url url :private private :identity identity :validators (when cached (revision-validators cached))
                               :pin (when (typep backend 'gemini) (lookup-pin s url))))
            (pair (cons backend req)))
       (stop-request app)
@@ -272,11 +279,33 @@
       (status app (if (typep backend 'nomadnet) "Waiting for Reticulum…" "Loading…"))
       (enqueue app pair))))
 
+(defun certificate-prompt (app url message)
+  (required (and (prefix "gemini://" url) (pin-p (lookup-pin (library-of app) url)))
+            "Approve the server key before identifying yourself.")
+  (let ((field (make-instance 'ui-secret-input :id :credential :capacity 4096 :weight 1)))
+    (prompt app "Gemini identity"
+      (list (text-block (authority url) :heading)
+            (text-block url :code)
+            (text-block message)
+            (text-block "Send a client certificate for this request only. No redirects or automatic reuse." :warning)
+            (text-block "Enter an absolute path to an owner-only PEM file containing the certificate followed by its unencrypted private key." :caption)
+            (masked-row app field))
+      "Use once"
+      (lambda ()
+        (safely app
+          (let ((path (ui-take-secret field)))
+            (required (and (prefix "/" path) (equal path (safe-label path))) "Enter an absolute path.")
+            (start-request app url :private t :identity path)))))
+    (ui-focus (ui-app-root app) field)))
+
 (defun handle-result (app req response)
   (let* ((url (request-url req)) (s (library-of app)) (private (request-private req)))
     (case (result-status response)
       (:error (status app (result-meta response) :warn))
       ((:input :secret) (required (not private) "Repeated prompt blocked.") (input-prompt app (or (result-data response) url) response))
+      (:certificate
+       (required (not private) "Certificate rejected. Retry from the public page.")
+       (certificate-prompt app (result-data response) (result-meta response)))
       (:trust (required (not private) "Key changed. Reopen the public page to review it.")
               (trust-prompt app url response))
       ((:ok :unchanged)
@@ -304,17 +333,19 @@
         (let ((req (cdr pair)))
           (unless (or (offline-p app) (car (request-cancelled req)))
             (safely app
-              (if (request-lane req)
-                  (when (source app)
-                    (source-deliver (source app) app (request-kind req) (cdr message)))
-                  (handle-result app req (cdr message))))))
+              (cond ((typep (car pair) 'reader-task)
+                     (funcall (task-deliver (car pair)) app (cdr message)))
+                    ((request-lane req)
+                     (when (source app)
+                       (source-deliver (source app) app (request-kind req) (cdr message))))
+                    (t (handle-result app req (cdr message)))))))
         (unless (active app)
           (if (pending app) (launch-job app (pop (pending app)))
               (setf (ui-visible-p (widget app :cancel)) nil)))))))
 
 (defun poll-folio (session)
   (dolist (app *readers*)
-    (when (symbol-value (inbox app))
+    (when (or (expire-accounts app) (symbol-value (inbox app)))
       (drain app)
       (dolist (w (session:session-native-windows session))
         (when (eq app (win:native-window-app w)) (setf (win:native-window-dirty-p w) t))))))
@@ -379,6 +410,7 @@
   (cancel-load app)
   (let ((s (library-of app)))
     (setf (shelf-offline s) (not (shelf-offline s)))
+    (sync-preview-buttons app)
     (sync-controls app)
     (status app (if (offline-p app) "Offline · local copies only" "Online · manual refresh"))
     (safely app (persist s))))
@@ -467,6 +499,8 @@
   (declare (ignore win))
   (stop-request app)
   (clear-prompt app)
+  (disconnect-all app)
+  (setf (previews app) nil (expanded app) nil)
   (setf (closed-p app) t (active app) nil *readers* (remove app *readers*))
   (unless *readers* (session:unregister-session-poller :folio)))
 

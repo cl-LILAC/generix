@@ -28,7 +28,7 @@
 (defmethod f::source-install :before ((v mastodon-view) app)
   ;; Back, Forward and source switching restore position, never consent.
   (declare (ignore app))
-  (setf (mastodon-view-revealed v) nil)
+  (setf (mastodon-view-revealed v) nil (mastodon-view-media-reply v) nil)
   (dolist (c (view-comments v)) (setf (reply-revealed-p c) nil)))
 
 (defun mastodon-controls (app v)
@@ -68,13 +68,34 @@
   (and (typep c 'mastodon-comment) (or (not (reply-warning c)) (reply-revealed-p c))
        (plusp (length (status-media c)))))
 
+(defun attachment-nodes (app post)
+  (loop for item across (status-media post)
+        for node = (f::preview-nodes app (aref item 1) :alt (aref item 0) :image t)
+        when node collect node))
+
+(defun hide-sensitive (app v)
+  (f::stop-request app)
+  (setf (f::expanded app) nil)
+  (etypecase v
+    (mastodon-view
+     (setf (mastodon-view-revealed v) nil (mastodon-view-media-reply v) nil)
+     (dolist (c (view-comments v)) (setf (reply-revealed-p c) nil)))
+    (lemmy-view (setf (lemmy-view-revealed v) nil)))
+  (f::draw-page app))
+
 (defun sync-mastodon-controls (app c)
   (when (node app :reveal-reply)
     (setf (ui-enabled-p (node app :reveal-reply)) (not (null (reply-warning c)))
           (ui-label-text (node app :reveal-reply))
           (if (and (reply-warning c) (reply-revealed-p c)) "Hide reply" "Show reply")))
   (when (node app :reply-media)
-    (setf (ui-enabled-p (node app :reply-media)) (reply-media-p c))))
+    (let* ((v (f::source app)) (tray (node app :reply-previews))
+           (visible (and (reply-media-p c) (eql c (mastodon-view-media-reply v)))))
+      (unless visible (setf (mastodon-view-media-reply v) nil))
+      (setf (ui-enabled-p (node app :reply-media)) (reply-media-p c)
+            (ui-label-text (node app :reply-media)) (if visible "Hide media" "Reply media"))
+      (when (and tray (not visible) (ui-children tray))
+        (ui-rebuild-children tray nil)))))
 
 (defun show-attachments (app post)
   (f::prompt app "Media descriptions"
@@ -150,8 +171,12 @@
              (f::text-block (format nil "MASTODON   /   via ~A~@[   ·   Boosted by @~A~]"
                                     (item-server (story-id s)) (boosted-by s)) :section)
              (f::text-block (f::cat "@" (story-by s)) :heading)
-             (when (sensitive-p s) (f::text-block (story-title s) :caption))
+             (when (sensitive-p s)
+               (button "Hide content" (lambda () (hide-sensitive app v)) :hide-post))
              (f::text-block (story-text s))
+             (when (story-url s) (f::preview-nodes app (story-url s) :supplied (story-preview s)))
+             (when (plusp (length (status-media s)))
+               (ui-col :padding 0 :gap 6 :children (attachment-nodes app s)))
              (ui-toolbar :padding 0
                (button "Browse account"
                  (lambda () (open-mastodon app (view-backend v) :account
@@ -178,6 +203,16 @@
                            (f::draw-page app nil (f::offset app))
                            (focus-reader app)))) :reveal-reply))
                  (when (some (lambda (c) (plusp (length (status-media c)))) comments)
-                   (button "Reply media" (lambda () (when (reply-media-p (selected v))
-                                                      (show-attachments app (selected v)))) :reply-media)))
+                   (button "Reply media"
+                     (lambda ()
+                       (let ((c (selected v)))
+                         (when (reply-media-p c)
+                           (setf (mastodon-view-media-reply v)
+                                 (unless (eq c (mastodon-view-media-reply v)) c))
+                           (f::draw-page app nil (f::offset app))))) :reply-media)))
+               (let ((c (mastodon-view-media-reply v)))
+                 (ui-col :id :reply-previews :padding 0 :gap 5 :children
+                   (when (and c (eq c (selected v)) (reply-media-p c))
+                     (append (attachment-nodes app c)
+                             (list (button "Open media links" (lambda () (show-attachments app c))))))))
                (tree app v)))))))))

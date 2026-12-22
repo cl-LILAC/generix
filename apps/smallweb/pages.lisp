@@ -96,7 +96,8 @@
         (3 (make-result :status :redirect :meta meta))
         (4 (error "Temporary Gemini failure (~D). ~A" code meta))
         (5 (error "Gemini request refused (~D). ~A" code meta))
-        (6 (error "Client certificates are unsupported."))))))
+        (6 (if (= code 60) (make-result :status :certificate :meta meta)
+               (error "Capsule rejected this client identity.")))))))
 
 (defun gemtext (backend url lines)
   (let (literal buffer blocks)

@@ -723,6 +723,7 @@ inline `code`, *italic* emphasis, and full decoded link URLs."
 (defun %copy-story (s)
   (apply #'make-instance (type-of s)
    :id (story-id s) :title (story-title s) :url (story-url s) :domain (story-domain s)
+   :preview (story-preview s)
    :by (story-by s) :score (story-score s) :time (story-time s)
    :descendants (story-descendants s) :text (story-text s)
    :kids (copy-list (story-kids s)) :kind (story-kind s) :feed (story-feed s)

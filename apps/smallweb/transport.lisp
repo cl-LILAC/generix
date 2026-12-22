@@ -91,7 +91,7 @@
                                      (string-equal (or (header "content-encoding") "identity") "identity"))
                                 "Excessive or compressed feed.")
                       (make-result :status (if (= status 304) :unchanged :ok)
-                        :data (subseq bytes start) :meta url :lifetime (when no-store 0)
+                        :data (subseq bytes start) :meta url :mime (header "content-type") :lifetime (when no-store 0)
                         :no-store (loop for (k . v) in headers
                                         thereis (and (string-equal k "cache-control")
                                                      (search "no-store" v :test #'char-equal)))
@@ -135,8 +135,16 @@
       (let* ((address (address-string (funcall *resolve-address* host)))
              (bytes (progn
                       (checkpoint req)
-                      (bounded (list (tls-helper) address host (princ-to-string port) (or (request-pin req) "-"))
-                               20 (+ 1048576 1032) (crlf url))))
+                      (let ((identity (request-identity req)))
+                        (when identity
+                          (required (and (request-private req) (pin-p (request-pin req))
+                                         (equal identity (safe-label identity)) (prefix "/" identity))
+                                    "An approved key and an absolute PEM path are required."))
+                        (bounded (append (list (tls-helper) address host (princ-to-string port)
+                                               (or (request-pin req) "-"))
+                                         (when identity (list "--identity")))
+                                 20 (+ 1048576 1032)
+                                 (if identity (cat identity (string #\Newline) (crlf url)) (crlf url))))))
              (end (required (position 10 bytes) "Incomplete TLS response."))
              (message (decode bytes 0 end)))
         (cond ((equal message "OK") (gemini-result (subseq bytes (1+ end))))
@@ -191,7 +199,7 @@
            (setf (result-data response)
                  (sw-decode backend (if (typep backend 'feed) request next) response))
            (return response))
-          ((:input :secret)
+          ((:input :secret :certificate)
            ;; An input prompt applies to the effective path after redirects.
            (setf (result-data response) url)
            (return response))

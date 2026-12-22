@@ -237,6 +237,12 @@
        (values nil "Browser unavailable — URL copied to clipboard"))
       (t (values nil "Browser unavailable — URL copy failed")))))
 
+(defun open-account-browser (app url)
+  (if f::*open-browser* (f::open-browser app url)
+      (multiple-value-bind (ok message) (%open-url-in-browser url :target :account)
+        (f::status app message (unless ok :warn)))))
+(setf f::*account-browser* #'open-account-browser)
+
 (defvar *hn-notes-directory* nil
   "Optional override for Hacker News SilverBullet clippings directory.
 When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/SilverBulletAiMemory/Clippings/HN/.")
@@ -331,6 +337,12 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
                     (format nil "~D of ~D comments loaded" (reply-count comments) (story-descendants s)))
                    ((null comments) "No replies yet")
                    (t "Discussion")) :caption)
+           (when (sensitive-p s)
+             (button "Hide content" (lambda () (hide-sensitive app v)) :hide-post))
+           (when (member (network-id v) '(:hn :lobsters))
+             (button "Reply in browser" (lambda () (browser app t)) :reply-browser))
+           (when (and (story-url s) (f::preview-url-p (story-url s)))
+             (f::preview-nodes app (story-url s) :supplied (story-preview s)))
            (unless comments (f::text-block (story-text s))))
           (when comments (tree app v))))))))
 

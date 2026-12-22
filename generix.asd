@@ -435,7 +435,7 @@
 
 (asdf:defsystem "generix/smallweb"
   :description "Folio feed, small-web, Hacker News, Lobsters, Lemmy and Mastodon reader"
-  :version "0.6.0"
+  :version "0.7.0"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :components
   ((:module "apps/smallweb"
@@ -450,6 +450,8 @@
                  (:file "gopher-view")
                  (:file "reader")
                  (:file "folio")
+                 (:file "previews")
+                 (:file "accounts")
                  (:module "hn" :serial t
                    :components ((:file "protocol")
                                 (:file "backends")

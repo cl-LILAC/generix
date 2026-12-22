@@ -97,6 +97,7 @@
 (defclass hn-story ()
   ((id :initarg :id :initform 0 :accessor story-id)
    (title :initarg :title :initform "" :accessor story-title)
+   (preview :initarg :preview :initform nil :reader story-preview)
    (url :initarg :url :initform nil :accessor story-url)
    (domain :initarg :domain :initform nil :accessor story-domain)
    (by :initarg :by :initform "" :accessor story-by)

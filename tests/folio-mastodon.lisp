@@ -150,6 +150,11 @@
               (run-check "Only the selected reply reveals sensitive text and media"
                 (and (search "secret" (hn::reply-display-text (hn::selected (v))))
                      (ui-enabled-p (node :reply-media))))
+              (click :reply-media)
+              (run-check "Revealed reply media opens inline with a separate request button"
+                (let ((url (aref (aref (hn::status-media (hn::selected (v))) 0) 1)))
+                  (and (node (list :load-preview url)) (not (f::modal-p app)))))
+              (click :reply-media)
               (hn::save-comment app) (hn::save-post app)
               (click :browse-account)
               (run-check "Browse account stays on the chosen server and excludes boosts by others"

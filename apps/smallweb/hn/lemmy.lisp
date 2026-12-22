@@ -49,6 +49,9 @@
           :origin (json:json-field post "ap_id") :community (string-downcase (actor-address community))
           :sensitive (or (eq t (json:json-field community "nsfw")) (eq t (json:json-field post "nsfw")))
           :title (json:json-field post "name") :url url
+          :preview (when url (f::supplied-card (json:json-field post "embed_title")
+                                              (json:json-field post "embed_description")
+                                              (json:json-field post "thumbnail_url")))
           :domain (if url (hn-extract-domain url) host)
           :text (or (json:json-field post "body") "") :by (lemmy-by row)
           :time (lobsters-time (json:json-field post "published")) :feed feed

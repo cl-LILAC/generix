@@ -68,6 +68,46 @@ class Transports(unittest.TestCase):
             self.assertEqual(seen, [b"", b"gemini://localhost/private\r\n", b"", b"",
                                     b"gemini://localhost/private\r\n"])
 
+            # Only a per-request opt-in may present a client identity. The
+            # approved server key must be checked during the handshake.
+            certificate("client")
+            combined = Path(d, "identity.pem")
+            combined.write_bytes(Path(d, "client.pem").read_bytes() + Path(d, "client.key").read_bytes())
+            combined.chmod(0o600)
+
+            def identify(context, expected):
+                context.load_verify_locations(cafile=str(Path(d, "client.pem")))
+                context.verify_mode = ssl.CERT_OPTIONAL
+                received = []
+
+                def serve():
+                    sock, _ = server.accept()
+                    try:
+                        with context.wrap_socket(sock, server_side=True) as peer:
+                            peer.settimeout(3)
+                            received.append(bool(peer.getpeercert()))
+                            if peer.recv(2048):
+                                peer.sendall(b"20 text/gemini\r\nPrivate log")
+                                peer.unwrap().close()
+                    except (ssl.SSLError, ConnectionResetError):
+                        received.append(False)
+
+                worker = threading.Thread(target=serve)
+                worker.start()
+                result = subprocess.run([helper, "127.0.0.1", "localhost", port, pin, "--identity"],
+                                        input=f"{combined}\ngemini://localhost/private\r\n".encode(),
+                                        stdout=subprocess.PIPE, timeout=5)
+                worker.join()
+                self.assertEqual(received, [expected])
+                self.assertEqual(result.returncode == 0, expected)
+                if expected:
+                    self.assertIn(b"Private log", result.stdout)
+
+            identify(first, True)
+            identify(certificate("different"), False)
+            combined.chmod(0o644)
+            identify(first, False)
+
     def test_anonymous_pages(self):
         class Fake:
             class Transport:

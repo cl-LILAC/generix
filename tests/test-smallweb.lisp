@@ -295,6 +295,8 @@
 
 (load (merge-pathnames "folio-gopher-art.lisp" *load-truename*))
 
+(load (merge-pathnames "folio-reading.lisp" *load-truename*))
+
 (defun screen-check (dir &optional (width 1280) (theme :litho-stone) (name "native"))
   (let* ((f::*storage-root* dir) (f::*notes-root* dir)
          (generix.settings:*auto-save-config-p* nil)
@@ -310,11 +312,13 @@
              (capture s name)
              (run-check "Samples available offline" (and (f::demo-p app) (= 8 (length (f::rows app)))))
              (when (= width 1280) (idle-check s win) (interactions s win app) (subscription-checks app))
-             (art-screen s win app (< width 500))))
+             (art-screen s win app (< width 500))
+             (reading-screen s win app (< width 500))))
       (s:destroy-desktop-session s))))
 
 (with-checks ("Folio")
   (parser-checks)
+  (reading-checks)
   (with-temp-dir (dir "gopher-art-" :in "build/") (art-checks dir))
   (transport-checks)
   (with-temp-dir (store "shelf-" :in "build/") (library-checks store))

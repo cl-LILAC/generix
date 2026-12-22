@@ -84,9 +84,17 @@
       (dolist (run (runs block)) (write-string (if (stringp run) run (first run)) out))
       (terpri out))))
 
-(defstruct request url kind lane validators pin (cancelled (list nil)) private)
-(defstruct result (status :ok) data meta validators lifetime no-store)
+(defstruct request url kind lane validators pin identity (cancelled (list nil)) private)
+(defstruct result (status :ok) data meta validators lifetime no-store mime)
 (defclass backend () ())
+;; Deliver on the UI thread only after the request passes cancellation.
+(defclass reader-task (backend)
+  ((work :initarg :work :reader task-work)
+   (deliver :initarg :deliver :reader task-deliver)))
+(defmethod print-object ((r request) stream)
+  (print-unreadable-object (r stream :type t) (princ (if (request-private r) "private" (request-lane r)) stream)))
+(defmethod print-object ((r result) stream)
+  (print-unreadable-object (r stream :type t) (princ (result-status r) stream)))
 (defclass gopher (backend) ())
 (defclass feed (backend) ())
 (defclass gemini (backend) ())
@@ -103,6 +111,11 @@
   (:generic sw-fetch (backend request) "Fetch one transaction on a worker. Return a result or signal an error.")
   (:generic sw-decode (backend request response) "Decode a successful response into a page or batch of entries.")
   (:generic sw-cancel (backend request) "Invalidate a request and signal cooperative cancellation."))
+
+(defmethod sw-fetch ((b reader-task) req)
+  (make-result :data (funcall (task-work b) req)))
+(defmethod sw-decode ((b reader-task) req response)
+  (declare (ignore req)) (result-data response))
 
 (defmethod sw-cancel ((b backend) req) (setf (car (request-cancelled req)) t))
 (defmethod sw-capabilities ((b gopher)) '(:gopher))

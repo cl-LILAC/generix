@@ -8,7 +8,7 @@ Choose **My library** to leave the samples. Opening Folio never starts a fetch.
 ## Reading
 
 - Press **Ctrl+L** to select the address. Open `gopher://chate.io/1` for the live site. A type 7 search prompts for terms.
-- Paste a public HTTP(S) feed URL and choose **Subscribe**. **Open** on a web URL hands it to a connected Firefox or Nyxt bridge, falling back to the clipboard. Folio displays the publisher’s feed text and never downloads embedded media.
+- Paste a public HTTP(S) feed URL and choose **Subscribe**. **Open** on a web URL hands it to a connected Firefox or Nyxt bridge, falling back to the clipboard. Folio shows the publisher’s text and offers [previews](#images-and-links) where available.
 - Choose a subscription under **All** to refresh or remove it. Feed entries have read flags. **Bookmark** keeps an address. **Save** keeps the displayed revision, even after a refresh or unsubscribe.
 - Click **Online** to work offline. New requests and browser launches are blocked. A cancelled subprocess can run to its deadline, but its reply is discarded.
 - **Clip** previews the Markdown that **Write to Notes** publishes under `Clippings/Smallweb/` in the configured Workbench Notes directory. The default is `~/Documents/SilverBulletAiMemory/`. Each clip has a new filename.
@@ -23,6 +23,34 @@ Choose **My library** to leave the samples. Opening Folio never starts a fetch.
 | `u` / `b` | Toggle read / saved |
 | `c` / `i` | Preview a clip / inspect |
 | `?` / Escape | Help / dismiss or cancel |
+
+## Images and links
+
+Use **Previews** at the bottom of the window. Try the Pine Ridge sample offline.
+
+- **Inline** displays local images, already loaded previews and link summaries supplied with public posts.
+- **Ask first** folds these details. Choose **Show image details** or **Show link details** to reveal one.
+- **Text only** keeps the links and available image descriptions. **Clear downloaded previews** drops this window’s six most recent downloads.
+
+A feed image, an image enclosure or a public link can offer **Load image** or **Preview link**. Review the destination in **Load once?** before connecting. The site sees your network address. Plain HTTP is unencrypted. Folio sends no account credentials, cookies or referrer. A linked thumbnail needs separate approval. A reveal behind a content warning also leaves downloads up to you.
+
+Folio accepts up to 4 MiB per response and 4,194,304 decoded pixels. It reads PNG locally. JPEG, WebP and the first frame of a GIF need `ffmpeg` on the desktop. Link previews read the first 128 KiB for a title, description and optional image address. Folio runs no page scripts. Cross-origin redirects, unsupported files and oversize responses leave the original link available. Offline mode keeps loaded previews available until cleared or evicted.
+
+## Reading accounts
+
+Select **Accounts** at the bottom. Public browsing works without a login. Each service has its own connection in this window. Personal lists are separate from Inbox, search, history, public saves, Notes, Inspector and Agent Desk. They show plain text and available descriptions. They never load remote previews.
+
+| Service | How to read |
+| --- | --- |
+| Mastodon | Check the server and choose **Continue**. Approve read access in your browser and paste the code within ten minutes. **Home** shows up to 20 posts. Folio uses OAuth with S256 PKCE, `read:statuses` and `profile` (or `read:accounts` on older servers). |
+| Lemmy | Verify the v3 server first. Supply your username or email, password and optional one-time code. **Subscribed** shows up to 20 recent posts. The server can issue a write-capable token. Folio only reads with it. |
+| Lobsters | Sign in to Lobsters in the browser. Copy the personal RSS address with your tag filters. Use **Connect** and paste it in the masked field. Confirm the server name. |
+| RSS / Atom | Use **Connect** for a private HTTPS subscription URL. Keep it out of the address bar. The latest 30 entries are available. Both private feed options reject redirects. |
+| Hacker News | Sign in on the website. **Reply in browser** takes you to the thread for voting or replying, keeping your reading position in Folio. Browser cookies stay there. Lobsters discussions also offer this shortcut. |
+| Gemini | Visit as a guest and verify the server key. If the capsule requests a certificate, check the precise address and enter the absolute path to an owner-only regular PEM file (for example mode 0600, no symlink). Put the certificate first, then its matching unencrypted private key. **Use once** identifies you for that request only. The response stays private and cannot redirect. |
+| Gopher and NomadNet | Browse as a guest. |
+
+**Paste** leaves your system clipboard unchanged. Use **Refresh** to check for new entries. **Public** returns to your previous document. **Switch** replaces a connection after the new list loads. **Disconnect** clears that service locally. Revoke grants separately on the service website. Closing Folio ends all connections. They also expire after eight hours or earlier if the server expires or rejects a token. A failed login may mean the server lacks the required API, scopes or browser approval flow. You can still read public sources.
 
 ## Hacker News
 
@@ -81,7 +109,7 @@ Choose **Sources → Lobsters**. Use **Hottest**, **Newest** or **Active**, or
 press `/`, enter one tag such as `lisp` or `c++` and press Enter. **Prev**
 and **Next** keep the same feed or tag. Folio limits browsing to 100 pages
 per list. Press `r` to retry a failed request after any rate limit clears.
-The reader never polls or signs in. Highlighting a row does no network I/O.
+This list stays public. Use [Accounts](#reading-accounts) for personal RSS. Highlighting a row does no network I/O.
 
 Open a submission to read its full-width discussion. The list and discussion
 share the HN navigation keys above. In Lobsters, `1`, `2` and `3` select
@@ -115,13 +143,13 @@ Folio supports public HTTPS servers running [Lemmy 0.19 (API v3)](https://join-l
 In the **!** field, enter `technology` for a local community or
 `!technology@lemmy.world` for a specific community. Press **Go**. The
 browsing server must know the community. If access is restricted, try a
-different public community. Folio does not sign in.
+different public community. Use [Accounts](#reading-accounts) for Subscribed.
 
 Use `1` for **Community**, `2` for **Local** or `3` for **All**. Choose
 **Hot**, **New**, **Active** or **Top day**. **Prev** and **Next** browse up
 to 100 pages of 25 posts. Highlighting sends no request. **Discussion**
 names the browsing server. **Source** shows its local post address and the
-original federated link. Only the browsing server receives reader requests.
+original federated link. Public API requests go to the browsing server. Preview requests go to the destination you approve.
 Up to 120 reply rows are displayed, through depth eight. Missing parents
 appear as placeholders. Posts marked NSFW stay hidden until **Show content**.
 
@@ -153,13 +181,12 @@ the browsing server. Missing parents and incomplete replies are possible.
 
 **Show content** and **Show reply** reveal individual warnings for this visit.
 Snippets, agent handoffs and clips keep the warning in place of the body.
-**Media** and **Reply media** show descriptions and links. Only **Open in
-browser** hands an attachment to your browser. Folio never downloads it.
+**Media** shows descriptions and browser links. **Reply media** expands the selected reply’s attachments inline. **Load image** asks before contacting a media host. **Hide content** closes a sensitive post in Discussion.
 
 **Add to Inbox** keeps up to 100 public posts by that account in
 `mastodon-inbox.json`. Only account pages you load or refresh with `r`
 update this copy. Boosts, sensitive posts and display-only results stay out.
-**Accounts** lets you open or remove a local copy offline. No server follow
+**Inbox list** lets you open or remove a local copy offline. No server follow
 or polling is involved. **Saved** (`5`), **Replies** (`6`) and reading history
 remain in `mastodon.json`. Clips go to `Clippings/Mastodon/`.
 
@@ -199,7 +226,7 @@ cannot remove an application already registered in an older desktop image.
 
 The `generix/smallweb` ASDF system is included in `generix`. Gopher uses SBCL TCP sockets. Feed retrieval requires `curl`. These clients and Gemini accept public IPv4 endpoints with ASCII hostnames. Use public addresses without credentials or secret query strings. Feed URLs and links can appear in history and state. Gopher traffic is plaintext.
 
-**Gemini** uses the optional `build/folio-tls` program. `make all` includes it when `pkg-config` detects OpenSSL 3 or newer. Build it separately with `make folio-tls`. On first contact Folio compares certificate dates and identity and displays the SHA-256 public-key fingerprint. Verify it independently before trusting it. A changed key requires explicit replacement. The helper sends the request only on a connection with an approved key. Status 11 uses masked input. Prompt replies are excluded from stored history, clips and saved copies. Client certificates and cross-capsule redirects are unsupported.
+**Gemini** uses the optional `build/folio-tls` program. `make all` includes it when `pkg-config` detects OpenSSL 3 or newer. Build it separately with `make folio-tls`. On first contact Folio compares certificate dates and identity and displays the SHA-256 public-key fingerprint. Verify it independently before trusting it. A changed key requires explicit replacement. The helper sends the request only on a connection with an approved key. Status 11 uses masked input. Prompt replies are excluded from stored history, clips and saved copies. For status 60, see [Reading accounts](#reading-accounts). Cross-capsule redirects are blocked.
 
 **NomadNet** requires a running local shared Reticulum instance. Set `GENERIX_FOLIO_PYTHON` to the absolute Python interpreter with RNS installed before starting Generix. `GENERIX_FOLIO_INSTANCE` selects a local instance name (default `default`). If the instance has a configured RPC key, `GENERIX_FOLIO_RPC_KEY_FILE` can point to a private file containing its 64 hex digits. The one-shot helper creates an interface-free temporary configuration. It never reads the daemon’s identity or configures a radio. Enter a 32-hex-digit destination hash or `hash:/page/name.mu`. Micron support covers headings, anchors, emphasis, literals and page links. Contact links copy an address. Forms, attachments and sending messages are disabled.
 

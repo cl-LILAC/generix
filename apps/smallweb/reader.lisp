@@ -64,6 +64,10 @@
    (current :initform nil :accessor current)
    (article-index :initform (make-hash-table :test 'equal) :reader article-index)
    (source-data :initform (make-hash-table) :reader source-data)
+   (preview-mode :initform :inline :accessor preview-mode)
+   (previews :initform nil :accessor previews)
+   (expanded :initform nil :accessor expanded)
+   (accounts :initform nil :accessor accounts)
    (past :initform nil :accessor past)
    (future :initform nil :accessor future)
    (rows :initform nil :accessor rows)
@@ -82,7 +86,8 @@
 
 (declaim (ftype function follow-link visit refresh-list draw-page open-row cancel-load change-address
                 show-clip show-help toggle-saved toggle-bookmark toggle-read move-history reload-page
-                toggle-offline toggle-demo inspect-current))
+                toggle-offline toggle-demo inspect-current preview-nodes preview-controls show-accounts preview-url-p
+                wipe-account-inputs expire-accounts disconnect-all))
 
 (defun widget (app id) (ui-find-node (ui-app-root app) id))
 (defun focus (app id) (ui-focus (ui-app-root app) (widget app id)))
@@ -123,7 +128,15 @@
 (defmethod ui-layout :after ((n reading-scroll) x y w h)
   (declare (ignore x w h))
   (let ((to (shiftf (jump n) nil)))
-    (when to (ui-scroll-to n :y (if (numberp to) to (+ (ui-scroll-y n) (- (ui-y to) y)))))))
+    (when to
+      (ui-scroll-to n :y
+        (cond ((numberp to) to)
+              ((consp to)
+               ;; Preserve the line below an image that finished above the viewport.
+               (destructuring-bind (id bottom fallback) to
+                 (let ((item (ui-find-node n id)))
+                   (if item (+ (ui-scroll-y n) (- (+ (ui-y item) (ui-h item)) y bottom)) fallback))))
+              (t (+ (ui-scroll-y n) (- (ui-y to) y))))))))
 
 ;; Wrap navigation above the address in narrow tiles.
 (defclass address-toolbar (ui-container) ())
@@ -163,7 +176,7 @@
       (show :panes (not drawer))
       (show :library visible)
       (show :right (not (and small visible)))
-      (show :keys (not small))
+      (show :keys (>= w (* 64 *ui-font-size*)))
       (show :forward (>= w 280))
       (show :reload (>= w 340))
       (show :inspect (>= w 410))
@@ -337,6 +350,7 @@
 
 (defun article-nodes (app d show-hints)
   (let* ((links nil) (n 0) (nodes nil)
+         (seen nil) (budget 12)
          (art (art-page-p d))
          (glyphs (when (and art (not (eq :escapes (art-mode app)))) (art-glyphs d))))
     (push (text-block (cat (string-upcase (document-source d))
@@ -353,7 +367,9 @@
                        (t "ANSI art"))) :caption) nodes))
     (when (equal (document-url d) "sample:ridge")
       (let ((img (ignore-errors (generix.image:load-image-file (root-path "assets/folio/ridge.png")))))
-        (when img (push (make-instance 'ui-article-image :image img) nodes))))
+        (when img
+          (let ((node (preview-nodes app "sample:ridge" :local img :alt "Pine Ridge at sunset")))
+            (when node (push node nodes))))))
     (dolist (block (blocks d))
       (cond
         ((fourth block)
@@ -367,6 +383,16 @@
                      :parts (vector (list (if show-hints (format nil "[~D] Open ~A" (incf n) target)
                                               (cat "Open " target)) :bold target))
                      :follow (lambda (url) (follow-link app url))) nodes))))
+        ((eq :figure (first block))
+         (let ((url (third block)) (alt (second block)))
+           (when (and (not (private-p d)) (preview-url-p url) (plusp budget))
+             (decf budget)
+             (push (preview-nodes app url :image t :alt alt) nodes))
+           (when show-hints (push url links))
+           (push (make-instance 'ui-rich-text :style :caption
+                   :parts (vector (list (if show-hints (format nil "[~D] Open image" (incf n))
+                                            "Open image") :bold url))
+                   :follow (lambda (target) (follow-link app target))) nodes)))
         ((eq :anchor (first block))
          (push (make-instance 'ui-node :id (list :anchor (second block))) nodes))
         (t
@@ -379,15 +405,24 @@
                              r)) (runs block))))
             (push (make-instance 'ui-rich-text :parts parts :style (first block)
                      :size-adjust (case (first block) (:heading 4) (:body 2) (t 0))
-                     :follow (lambda (url) (follow-link app url))) nodes)))))
+                     :follow (lambda (url) (follow-link app url))) nodes)
+            (unless (or (private-p d) (example-p d) (eq (preview-mode app) :text))
+              (dolist (r (runs block))
+                (let ((url (and (consp r) (third r))))
+                  (when (and (plusp budget) (preview-url-p url) (not (member url seen :test #'equal)))
+                    (push url seen) (decf budget)
+                    (push (preview-nodes app url) nodes)))))))))
     (setf (hints app) (nreverse links) (digits app) "")
     (nreverse nodes)))
 
 (defun clear-prompt (app)
+  (wipe-account-inputs app)
   (let ((secret (widget app :secret)))
     (when secret (ui-clear-secret secret)))
   (ui-rebuild-children (widget app :prompt) nil)
-  (setf (ui-visible-p (widget app :prompt)) nil (modal-p app) nil))
+  (setf (ui-visible-p (widget app :prompt)) nil (modal-p app) nil
+        (ui-visible-p (widget app :local-actions)) (null (source app))
+        (ui-visible-p (widget app :source-actions)) (not (null (source app)))))
 
 (defun sync-controls (app)
   (let* ((s (library-of app)) (d (shown app)) (ok (and d (not (private-p d)) (not (modal-p app))))
@@ -489,6 +524,8 @@
                                   (ui-row :id :panes :weight 1 :gap 7 :padding 0 left right))
                       (ui-row :padding 0
                         (ui-btn "?" (lambda () (show-help app)) :hint "Shortcuts")
+                        (ui-btn "Accounts" (lambda () (show-accounts app)) :id :accounts)
+                        (ui-btn "Previews / Inline" (lambda () (preview-controls app)) :id :previews :hint "Image and link previews")
                         (ui-lbl "j/k Move    Enter Open    f Links    b Save    c Clip" :id :keys :color-role :muted)
                         (ui-lbl "" :id :status :weight 1 :align :right :shrink-p t)
                         (ui-btn "Cancel" (lambda () (cancel-load app)) :id :cancel :visible-p nil))))))

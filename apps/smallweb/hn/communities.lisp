@@ -129,8 +129,8 @@
                 (f::sync-controls app)
                 (f::status app (if remove "Removed from Inbox." "Added to Inbox on this device.")))))
           :id (if mastodon :mastodon-inbox :lemmy-inbox) :weight 1))
-      (ui-btn (if mastodon "Accounts" "Communities") (lambda () (f::safely app (manage-communities app)))
-              :id (if mastodon :accounts :communities) :weight 1))))
+      (ui-btn (if mastodon "Inbox list" "Communities") (lambda () (f::safely app (manage-communities app)))
+              :id (if mastodon :inbox-accounts :communities) :weight 1))))
 
 (defun open-lemmy (app backend feed &key (host "") (query "") (sort :hot) (page 1) initial)
   (let ((local (or initial (member feed '(:saved :replies)))))

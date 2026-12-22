@@ -3,10 +3,12 @@
 (in-package #:generix.ui)
 
 (defclass ui-secret-input (ui-text-input)
-  ((storage :initform (make-string 128 :initial-element #\Nul) :reader secret-storage)
+  ((storage :reader secret-storage)
+   (capacity :initarg :capacity :initform 128 :reader secret-capacity)
    (count :initform 0 :accessor secret-count)
    (masking :initform nil :accessor secret-masking-p))
   (:documentation "Masked single-line application input. Consume or clear before dismissal.
+The optional :CAPACITY sets a fixed limit of 1 to 4096 characters (default 128).
 This protects normal UI presentations, not code running inside the same Lisp image."))
 
 (defun ui-secret-length (input)
@@ -44,7 +46,7 @@ This protects normal UI presentations, not code running inside the same Lisp ima
          (tail (- (secret-count input) b))
          (amount (count-if #'graphic-char-p replacement))
          (end (+ a amount tail)))
-    (when (> end (length buf)) (error "Secret exceeds 128 characters."))
+    (when (> end (length buf)) (error "Secret exceeds ~D characters." (length buf)))
     (replace buf buf :start1 (+ a amount) :start2 b :end2 (+ b tail))
     (loop with i = a for c across replacement when (graphic-char-p c)
           do (setf (char buf i) c) (incf i))
@@ -59,6 +61,11 @@ This protects normal UI presentations, not code running inside the same Lisp ima
         (check-type value string)
         (setf (text-cursor input) (secret-count input) (text-anchor input) 0)
         (text-replace input value))))
+
+(defmethod initialize-instance :after ((input ui-secret-input) &key)
+  (let ((n (secret-capacity input)))
+    (check-type n (integer 1 4096))
+    (setf (slot-value input 'storage) (make-string n :initial-element #\Nul))))
 
 (defmethod initialize-instance :around ((input ui-secret-input) &rest args &key value &allow-other-keys)
   (apply #'call-next-method input :value "" args)
