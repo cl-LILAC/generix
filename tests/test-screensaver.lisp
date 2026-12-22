@@ -31,6 +31,54 @@
                  (run-check (format nil "~A renders without allocating (~D B)" scene bytes) (zerop bytes))))))
       (destroy-rgba-canvas canvas))))
 
+(defun check-shaders ()
+  (dolist (scene '(:horizon :starfield :ribbons :plasma))
+    (let ((prog (glisp:find-shader scene)))
+      (run-check (format nil "~A is an editable animated GLisp screensaver" scene)
+        (and (eq :screensaver (glisp:shader-kind prog)) (glisp:shader-animated-p prog)
+             (let ((glisp:*shaders* (make-hash-table :test #'eq)))
+               (nth-value 1 (glisp:compile-shader-from-string (glisp:shader-source-string prog))))))
+      (when (glisp.egl:egl-available-p)
+        (dolist (version (if (glisp.egl:egl-gles3-p) '(:es100 :es300) '(:es100)))
+          (let ((cpu (glisp:render-to-octets scene 192 112 :time 3.2))
+                (gpu (glisp.egl:egl-render-shader-to-octets
+                      scene 192 112 :time 3.2 :version version :precision :highp)))
+            (run-check (format nil "~A CPU and ~A agree within one mean channel level" scene version)
+              (and gpu (= (length cpu) (length gpu))
+                   (< (loop for a across cpu for b across gpu sum (abs (- a b))) (length cpu)))))))))
+  (let ((state (generix.session::make-saver)))
+    (generix.session::%pace-saver state 0 (round internal-time-units-per-second 20))
+    (run-check "Slow rendering reduces resolution and schedules a rest before the next frame"
+      (and (= 640 (generix.session::saver-edge state))
+           (> (generix.session::saver-next-frame state) (round internal-time-units-per-second 20))))
+    (dotimes (i 60) (generix.session::%pace-saver state i 0))
+    (run-check "Sustained spare time recovers resolution gradually"
+      (= 960 (generix.session::saver-edge state))))
+  (unwind-protect
+       (progn
+         (define-screensaver :test-user
+             (:title "Test" :uniforms ((u-gain :float :default 0.25 :min 0.0 :max 1.0 :step 0.1)
+                                         (u-invert :bool :default nil)))
+           (vec4 (.x uv) u-gain (if u-invert 1.0 0.0) 1.0))
+         (setf (setting-value :screensaver-scene) :test-user)
+         (let* ((app (make-instance 'generix.screensaver::screensaver-app))
+                (root (ui-app-root app)) (node (ui-find-node root :preview)))
+           (run-check "User scenes supply reflected controls and the same preview program"
+             (and (ui-find-node root :u-gain) (ui-find-node root :u-invert)
+                  (eq (shader-view-shader node) (generix.screensaver::render-output 500))))
+           (glisp:compile-shader-from-string
+            "(define-shader :test-user (:kind :screensaver :uniforms ()) (vec4 0.0 0.0 1.0 1.0))")
+           (generix.screensaver::sync-preview app)
+           (run-check "Hot compilation removes obsolete controls"
+             (and (null (ui-find-node root :u-gain)) (null (ui-find-node root :u-invert))))
+           (glisp:remove-shader :test-user)
+           (generix.screensaver::sync-preview app)
+           (run-check "Missing user scene safely falls back without erasing its setting"
+             (and (eq (shader-view-shader node) (glisp:find-shader :horizon))
+                  (eq (setting-value :screensaver-scene) :test-user)))))
+    (glisp:remove-shader :test-user)
+    (setf (setting-value :screensaver-scene) :horizon)))
+
 (defun pump (s &optional (count 3))
   (dotimes (i count) (session-step s :timeout-ms 0)))
 
@@ -70,14 +118,24 @@
           (and (eq (setting-value :screensaver-scene) :starfield)
                (eq (setting-value :screensaver-speed) :fast)
                (= (setting-value :screensaver-minutes) 1)))
+        (setf (generix.screensaver::preview-next-frame (native-window-app win)) 0)
+        (pump s)
+        (click :u-warp 4/5)
+        (multiple-value-bind (program seconds cpu gpu) (generix.screensaver::render-output 1000)
+          (run-check "The slider drives both rendering paths and respects playback speed"
+            (and (eq program (glisp:find-shader :starfield)) (= seconds 2.0)
+                 (> (cdr (assoc :u-warp cpu)) 1.0)
+                 (= (cdr (assoc :u-warp cpu)) (third (first gpu))))))
         (with-temp-dir (dir "screensaver-config-")
           (let ((path (merge-pathnames "settings.lisp" dir)))
             (generix.settings:export-user-config path)
             (setf (setting-value :screensaver-minutes) 0
+                  (setting-value :screensaver-uniforms) #()
                   (setting-value :screensaver-scene) :plasma)
             (generix.settings:load-user-config path)
             (run-check "Settings survive export and reload"
               (and (= (setting-value :screensaver-minutes) 1)
+                   (= 1 (length (setting-value :screensaver-uniforms)))
                    (eq (setting-value :screensaver-scene) :starfield)))))
         (let ((canvas (native-window-canvas win)) (theme (generix.theme:active-theme)))
           (dotimes (i 10) (ui-render root canvas theme root))
@@ -102,6 +160,18 @@
         (hal-inject-pointer-button be 272 1) (pump s)
         (hal-inject-pointer-button be 272 0) (pump s)
         (run-check "Wake click on Full screen stays consumed" (not (session-screensaver-active-p s))))
+      (let ((orig (glisp:find-shader :starfield)))
+        (let* ((studio (generix.screensaver::remix-scene))
+               (copy (setting-value :screensaver-scene))
+               (view (ui-find-node (ui-app-root (native-window-app studio)) :shader-preview)))
+          (run-check "Remix loads a fresh registered copy into Workbench"
+            (and view (eq (shader-view-shader view) copy)
+                 (not (eq copy :starfield))
+                 (equal (glisp:shader-glsl orig) (glisp:shader-glsl (glisp:find-shader copy)))))
+          (invoke-command 'close-window (window-entry studio))
+          (setf (setting-value :screensaver-scene) :starfield)
+          (glisp:remove-shader copy)
+          (pump s)))
       (engine-set-fullscreen eng (surface-entry-id entry) t)
       (expire s) (pump s)
       (run-check "A full-screen client inhibits automatic start" (not (session-screensaver-active-p s)))
@@ -113,7 +183,7 @@
     (expire s)
     (hal-inject-pointer-motion be 60f0 200f0) (pump s)
     (run-check "Queued input wins at the idle boundary" (not (session-screensaver-active-p s)))
-    (let ((heads (backend-probe-outputs be)))
+    (let ((heads (backend-probe-outputs be)) (*shader-backdrop-backend* :cpu))
       (setf (getf (second heads) :enabled) t)
       (backend-apply-output-config be heads)
       (pump s)
@@ -135,7 +205,7 @@
     (hal-inject-gesture-swipe be 2 3 400f0 0f0 nil) (pump s)
     (run-check "Wake swipe never changes Activity"
       (and (not (session-screensaver-active-p s)) (eq :dev (engine-active-activity eng))))
-    (let ((*screensaver-renderer* (lambda (c ms) (declare (ignore c ms)) (error "Test renderer fault"))))
+    (let ((*screensaver-renderer* (lambda (ms) (declare (ignore ms)) (error "Test renderer fault"))))
       (invoke-command 'start-screensaver nil)
       (pump s)
       (run-check "A broken renderer releases the grab and textures"
@@ -161,6 +231,7 @@
     (and (getf (screensaver-package-self-check) :ok)
          (null (generix.workbench:audit-exported-docstrings '(:generix.screensaver)))))
   (check-scenes)
+  (check-shaders)
   (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
   (let ((s (make-workspace-session :library "build/libhal_mock.so" :nested-p nil :headless-p t
                                    :width 960 :height 720 :launch-listener-p nil :launch-inspector-p nil)))

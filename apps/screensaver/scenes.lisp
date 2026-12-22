@@ -1,175 +1,148 @@
-;;;; Stateless, time-driven renderers shared by the native widget and every output.
+;;;; The stored shader source opens directly in the Workbench's GLISP reader.
 (defpackage #:generix.screensaver
   (:use #:cl #:generix.canvas #:generix.theme #:generix.ui #:generix.protocol)
   (:local-nicknames (#:session #:generix.session) (#:win #:generix.windows)
-                    (#:tier #:generix.tier1))
-  (:export #:open-screensaver #:render-scene #:screensaver-package-version
-           #:screensaver-package-self-check))
+                    (#:tier #:generix.tier1) (#:sh #:glisp))
+  (:export #:define-screensaver #:open-screensaver #:render-scene
+           #:screensaver-package-version #:screensaver-package-self-check))
 
 (in-package #:generix.screensaver)
 
-(define-setting :screensaver-scene (member :horizon :starfield :ribbons :plasma) :horizon
-  "Animation shown in the screensaver and its preview.")
-(define-setting :screensaver-speed (member :slow :normal :fast) :normal
-  "Playback speed for all screensaver scenes.")
+(defmacro define-screensaver (name options &body body)
+  "Register an animated GLisp fragment shader in the Screensaver gallery.
+NAME is a keyword. OPTIONS accepts :TITLE, :DOC and GLisp :UNIFORMS."
+  `(sh:define-shader ,name (:kind :screensaver :animated-p t ,@options) ,@body))
 
-;; These palettes are the artwork. UI elements use the current desktop theme.
-(defun palette (&rest stops)
-  (let ((colors (make-array 256 :element-type '(unsigned-byte 32))))
-    (dotimes (i 256 colors)
-      (multiple-value-bind (index part) (floor (* i (1- (length stops))) 256)
-        (setf (aref colors i) (mix-rgba (nth index stops) (nth (1+ index) stops) (/ part 256.0)))))))
+(in-package #:glisp)
 
-(defparameter *sines*
-  (let ((table (make-array 1024 :element-type '(signed-byte 16))))
-    (dotimes (i 1024 table)
-      (setf (aref table i) (round (* 256 (sin (* i (/ pi 512)))))))))
+;; A stable cell seed, with no textures or frame-to-frame state.
+(define-shader-fn saver-seed ((col :float) (row :float)) :float
+  (let* ((a (fract (* col 0.1031))) (b (fract (* row 0.11369)))
+         (k (+ (* a (+ b 19.19)) (* b (+ a 19.19)))))
+    (fract (* (+ a k) (+ b k)))))
 
-(declaim (inline wave ink))
-(defun wave (phase)
-  (aref (the (simple-array (signed-byte 16) (1024)) *sines*) (logand phase 1023)))
+(generix.screensaver:define-screensaver :horizon
+    (:title "Horizon" :doc "A striped sunset beyond a rolling wireframe valley."
+     :uniforms ((u-cruise :float :default 1.0 :min 0.2 :max 3.0 :step 0.1
+                           :doc "Forward motion of the grid.")))
+  (let* ((x (* (- (.x uv) 0.5) (/ (.x u-resolution) (.y u-resolution))))
+         (y (- (.y uv) 0.565))
+         (tide (* u-time u-cruise))
+         (sx (* x 58.0)) (sy (* y 58.0))
+         (seed (saver-seed (floor sx) (floor sy)))
+         (dot-x (- (fract sx) (+ 0.2 (* 0.6 seed))))
+         (dot-y (- (fract sy) (+ 0.2 (* 0.6 (fract (* seed 23.1))))))
+         (stars (if (> seed 0.78)
+                    (* (- 1.0 (smoothstep 0.0 0.012 (+ (* dot-x dot-x) (* dot-y dot-y))))
+                       (+ 0.6 (* 0.4 (sin (+ (* seed 18.0) (* u-time 2.5)))))) 0.0))
+         (rise (+ y 0.182 (* 0.021 (sin (* u-time 0.42)))))
+         (r2 (+ (* x x) (* rise rise)))
+         (halo (/ 0.052 (+ 0.05 r2)))
+         (sun (* (- 1.0 (smoothstep 0.030 0.031 r2))
+                 (step (max 0.0 (* (+ rise 0.084) 2.2)) (fract (* rise 42.0)))))
+         (ridge (+ 0.032 (* 0.15 (abs x)) (* 0.033 (sin (+ (* x 24.0) (* tide 0.4))))
+                   (* 0.017 (sin (* x 61.0))) (* 0.008 (sin (* x 148.0)))))
+         (sky (step y (- ridge)))
+         (d (max 0.001 (+ y (* 0.11 (abs x) (sin (+ (* tide 1.1) (* 8.0 x) (* y 14.0)))))))
+         (depth (/ 0.64 (+ 0.042 d)))
+         (u (* x depth 4.0)) (v (+ depth (* tide 1.8)))
+         (line-x (* (abs (- (fract (+ u 0.5)) 0.5)) (/ 1.0 (* 4.0 depth))))
+         (line-y (* (abs (- (fract (+ v 0.5)) 0.5)) (/ 0.64 (* depth depth))))
+         (line (min line-x line-y))
+         (width (max 0.0011 (/ 0.76 (.y u-resolution))))
+         (mesh (* (smoothstep 0.0 0.10 d)
+                  (+ (- 1.0 (smoothstep 0.0 (* width 1.8) line)) (/ 0.26 (+ 1.0 (* 250.0 line))))))
+         (low (smoothstep 0.02 0.43 d))
+         (rim (* 0.5 (- 1.0 (smoothstep 0.0 0.012 (abs (+ y ridge)))))))
+    (vec4 (mix (+ 0.055 rim (* mesh (- 0.99 low))) (+ 0.032 stars (* halo halo 0.98) sun) sky)
+          (mix (+ 0.016 (* mesh low 0.87)) (+ 0.016 stars (* 0.115 halo) (* sun (- 0.54 (* rise 2.35)))) sky)
+          (mix (+ 0.16 rim (* mesh 0.94)) (+ 0.14 stars (* 0.53 halo) (* sun 0.10)) sky)
+          1.0)))
 
-(defun ink (palette i)
-  (aref (the (simple-array (unsigned-byte 32) (256)) palette) (logand i 255)))
+(generix.screensaver:define-screensaver :starfield
+    (:title "Starfield" :doc "Drift through a blue and amber star tunnel."
+     :uniforms ((u-warp :float :default 1.0 :min 0.2 :max 3.0 :step 0.1
+                        :doc "Length of the star trails.")))
+  ;; Bin stars by direction. Only the local ray in each depth layer can
+  ;; contribute to this fragment, regardless of the total number of stars.
+  (let* ((x (- (* (- (.x uv) 0.5) (/ (.x u-resolution) (.y u-resolution)))
+               (* 0.08 (sin (* u-time 0.47)))))
+         (y (- (.y uv) 0.5 (* 0.045 (cos (* u-time 0.59)))))
+         (r (sqrt (+ (* x x) (* y y))))
+         (theta (+ 0.5 (* 0.15915494 (atan y (+ x 0.000001)))))
+         (ray (* theta 237.0))
+         (dust (/ 0.032 (+ 0.12 r)))
+         (ice 0.0) (gold 0.0) (layer 1.0))
+    (dotimes (i 5)
+      (let* ((seed (saver-seed (floor ray) layer))
+             (age (fract (+ (* u-time (+ 0.15 (* 0.12 seed))) (fract (* seed 31.91)))))
+             (head (+ 0.018 (* 1.36 age age age)))
+             (delta (- head r))
+             (cross (* r (- (fract ray) (+ 0.15 (* 0.70 seed))) 0.02651))
+             (width (+ 0.0012 (* seed seed 0.0035)))
+             (tail (+ width (* u-warp r r 0.185)))
+             (flux (* (smoothstep 0.01 0.2 r)
+                      (- 1.0 (smoothstep 0.0 width (abs cross)))
+                      (- 1.0 (smoothstep 0.0 tail (abs delta)))
+                      (smoothstep (- width) 0.0 delta)
+                      (+ 0.42 age))))
+        (if (> seed 0.81) (setf gold (+ gold flux)) (setf ice (+ ice flux))))
+      (setf layer (+ layer 1.0))
+      (setf ray (+ ray 29.37)))
+    (vec4 (+ 0.006 (* 0.12 dust) (* 0.68 ice) (* 1.35 gold))
+          (+ 0.012 (* 0.32 dust) ice (* 0.80 gold))
+          (+ 0.043 dust (* 1.45 ice) (* 0.36 gold)) 1.0)))
 
-(defparameter *starlight* (palette #x293166ff #x468deeff #x9ff2ffff #xffffffff))
-(defparameter *stars*
-  ;; A local sequence keeps frame replay deterministic without changing *RANDOM-STATE*.
-  (let ((seed 97) (stars (make-array 2048 :element-type '(unsigned-byte 16))))
-    (dotimes (i 2048 stars)
-      (setf seed (logand #xffffffff (+ 1013904223 (* seed 1664525)))
-            (aref stars i) (ash seed -16)))))
+(define-shader-fn saver-bounce ((p :float)) :float
+  (+ 0.018 (* 1.928 (abs (- (fract p) 0.5)))))
 
-(defun stardust (canvas x y w h tick)
-  (let ((stars (the (simple-array (unsigned-byte 16) (2048)) *stars*)))
-    (loop for i from 0 below 650 by 2 do
-      (let ((sx (+ x (ash (* w (aref stars i)) -16)))
-            (sy (+ y (ash (* h (aref stars (1+ i))) -16)))
-            (glint (+ 70 (ash (wave (+ (* i 73) (ash tick -2))) -2))))
-        (canvas-fill-rect canvas sx sy 1 1 (ink *starlight* glint))))))
+(define-shader-fn saver-segment ((x :float) (y :float) (a :float) (b :float)
+                                 (c :float) (d :float) (aspect :float)) :float
+  (let* ((dx (* (- c a) aspect)) (dy (- d b))
+         (px (* (- x a) aspect)) (py (- y b))
+         (f (clamp (/ (+ (* px dx) (* py dy)) (max 0.000001 (+ (* dx dx) (* dy dy)))) 0.0 1.0))
+         (rx (- px (* dx f))) (ry (- py (* dy f))))
+    (+ (* rx rx) (* ry ry))))
 
-(defun starfield (canvas x y w h tick)
-  (canvas-fill-rect canvas x y w h #x030512ff)
-  (stardust canvas x y w h tick)
-  (let ((stars (the (simple-array (unsigned-byte 16) (2048)) *stars*))
-        (cx (+ x (ash w -1) (ash (* w (wave (floor tick 17))) -11)))
-        (cy (+ y (ash h -1) (ash (* h (wave (floor tick 13))) -11))))
-    (loop for i from 0 below 2048 by 4 do
-      ;; A near plane prevents a star shooting through infinity on wrap.
-      (let* ((z (+ 96 (logand 4095 (- (aref stars i) tick))))
-             (dx (ash (* w (- (aref stars (+ i 1)) 32768)) -6))
-             (dy (ash (* h (- (aref stars (+ i 2)) 32768)) -6))
-             (sx (+ cx (truncate dx z))) (sy (+ cy (truncate dy z)))
-             (brightness (- 255 (ash z -5)))
-             (tail (+ z 96)))
-        (when (and (<= x sx (+ x w)) (<= y sy (+ y h)))
-          (canvas-draw-line canvas (+ cx (truncate dx tail)) (+ cy (truncate dy tail))
-                            sx sy (ink *starlight* (- brightness 90)))
-          (canvas-fill-disc canvas sx sy (cond ((< z 450) 2) ((< z 1200) 1) (t 0))
-                            (if (zerop (logand 15 (aref stars (+ i 3))))
-                                #xffc880ff (ink *starlight* brightness))))))))
+(generix.screensaver:define-screensaver :ribbons
+    (:title "Ribbons" :doc "Bouncing phosphor outlines with a fading neon trail."
+     :uniforms ((u-trail :float :default 1.0 :min 0.2 :max 2.0 :step 0.1
+                         :doc "Spacing between successive outlines.")))
+  (let* ((x (.x uv)) (y (.y uv)) (aspect (/ (.x u-resolution) (.y u-resolution)))
+         (width (max 0.0016 (/ 0.84 (.y u-resolution))))
+         (age 0.0) (red 0.0) (green 0.0) (blue 0.0))
+    (dotimes (i 10)
+      (let* ((stamp (- u-time (* age u-trail 0.057)))
+             (a (saver-bounce (+ 0.12 (* stamp 0.105))))
+             (b (saver-bounce (+ 0.91 (* stamp 0.154))))
+             (c (saver-bounce (+ 0.44 (* stamp 0.138))))
+             (d (saver-bounce (+ 0.16 (* stamp 0.083))))
+             (e (saver-bounce (+ 0.66 (* stamp 0.093))))
+             (f (saver-bounce (+ 0.33 (* stamp 0.133))))
+             (g (saver-bounce (+ 0.87 (* stamp 0.167))))
+             (h (saver-bounce (+ 0.64 (* stamp 0.107))))
+             (d2 (min (min (saver-segment x y a b c d aspect) (saver-segment x y c d e f aspect))
+                      (min (saver-segment x y e f g h aspect) (saver-segment x y g h a b aspect))))
+             (ink (/ (- 1.0 (* age 0.087)) (+ 1.0 (/ d2 (* width width)))))
+             (phase (+ (* u-time 0.78) (* age 0.32))))
+        (setf red (+ red (* ink (+ 0.63 (* 0.61 (cos phase))))))
+        (setf green (+ green (* ink (+ 0.55 (* 0.53 (cos (+ phase 2.3)))))))
+        (setf blue (+ blue (* ink (+ 0.72 (* 0.51 (cos (+ phase 4.3))))))))
+      (setf age (+ age 1.0)))
+    (vec4 (+ red 0.019) (+ green 0.008) (+ blue 0.052) 1.0)))
 
-(defparameter *neon* (palette #x32eaffff #x4764ffff #xff40caff #xff944bff #xfff28aff #x3affaeff #x32eaffff))
-
-(defun bounce (size time rate phase)
-  ;; A triangle wave reflects at each edge, even after a long pause.
-  (ash (* (1- size) (abs (- 32768 (logand 65535 (+ phase (* rate time)))))) -15))
-
-(defun ribbons (canvas x y w h tick)
-  (canvas-fill-rect canvas x y w h #x070418ff)
-  (dotimes (bundle 2)
-    (loop for age downfrom 20 to 0 do
-      (let* ((time (+ tick (* bundle 21917) (* age -38)))
-             (ax (+ x (bounce w time 9 31000))) (ay (+ y (bounce h time 14 3500)))
-             (bx (+ x (bounce w time 13 4000))) (by (+ y (bounce h time 8 46999)))
-             (cx (+ x (bounce w time 7 48000))) (cy (+ y (bounce h time 11 12000)))
-             (dx (+ x (bounce w time 11 12000))) (dy (+ y (bounce h time 7 39000)))
-             (color (ink *neon* (+ (ash tick -5) (* bundle 122) (* age 2))))
-             (thickness (if (zerop age) 2 1)))
-        (canvas-draw-line canvas ax ay bx by color :thickness thickness)
-        (canvas-draw-line canvas bx by cx cy color :thickness thickness)
-        (canvas-draw-line canvas cx cy dx dy color :thickness thickness)
-        (canvas-draw-line canvas dx dy ax ay color :thickness thickness)))))
-
-(defparameter *sky* (palette #x080929ff #x231354ff #x651876ff #xf33d86ff))
-(defparameter *sun* (palette #xfff6a9ff #xffaa41ff #xff4971ff))
-(defparameter *mesh* (palette #x631eaaff #xfa40baff #x693cffff #x24edffff))
-
-(defun horizon (canvas x y w h tick)
-  (let* ((cx (+ x (ash w -1))) (sky (max 1 (floor (* 55 h) 100)))
-         (base (+ y sky))
-         (sun-x (+ cx (ash (* w (wave (floor tick 43))) -11)))
-         (radius (max 1 (floor (min w h) 6)))
-         (cy (- base radius (ash (* radius (+ 256 (wave (floor tick 27)))) -11)))
-         (phase (floor tick 3)))
-    (dotimes (i sky)
-      (canvas-fill-rect canvas x (+ y i) w 1 (ink *sky* (floor (* i 256) sky))))
-    (stardust canvas x y w (floor (* sky 3) 4) tick)
-    ;; The gaps between solar bands widen towards the horizon.
-    (loop for dy from (- radius) below radius
-          for half = (isqrt (- (* radius radius) (* dy dy)))
-          for v = (floor (* 128 (+ dy radius)) radius)
-          when (or (< v 104) (> (mod v 20) (floor (- v 90) 11))) do
-            (canvas-fill-rect canvas (- sun-x half) (+ cy dy) (1+ (* 2 half)) 1 (ink *sun* v)))
-    (canvas-fill-rect canvas x base w (- h sky) #x0b052aff)
-    ;; Project a continuous height field. The row index follows the camera,
-    ;; keeping the ridges attached to the receding grid instead of wobbling.
-    (let ((last-x (make-array 35 :element-type 'fixnum))
-          (last-y (make-array 35 :element-type 'fixnum)))
-      (declare (dynamic-extent last-x last-y))
-      (loop for row from 0 to 22
-            for depth = (+ 1024 (ash row 8) (logand phase 255))
-            for distance = (floor (* h depth depth) 83886080)
-            for world = (- row (ash phase -8))
-            for color = (ink *mesh* (min 255 (+ 10 (ash (- depth 1024) -4))))
-            do (dotimes (i 35)
-                 (let* ((k (- i 17))
-                        (px (+ cx (floor (* k w depth) 36864)
-                               (ash (* w (wave (+ (floor tick 21) (ash depth -4)))) -13)))
-                        (ridge (max 0 (- (abs k) 3)))
-                        (noise (+ 540 (wave (+ (* world 81) (* k 96)))
-                                    (wave (- (* k 67) (* world 53)))))
-                        (height (floor (* h ridge noise (min 256 (- depth 1024))) 10240000))
-                        (py (+ base distance (- height))))
-                   ;; Cull the wide near-plane edges before the rasterizer.
-                   (flet ((connect (j)
-                            (let ((sx (aref last-x j)))
-                              (when (and (< (min sx px) (+ x w)) (>= (max sx px) x))
-                                (canvas-draw-line canvas sx (aref last-y j) px py color)))))
-                     (when (plusp row) (connect i))
-                     (when (plusp i) (connect (1- i))))
-                   (setf (aref last-x i) px (aref last-y i) py)))))))
-
-(defparameter *lava*
-  (palette #x140831ff #x593ce5ff #x20dfeaff #x2819a3ff #xdb267eff #xffaf40ff #xff4964ff #x140831ff))
-
-(defun plasma (canvas x y w h tick)
-  ;; Quantized like an indexed-color demo. Limit samples even on large outputs.
-  (let* ((step (max 1 (ceiling (max w h) 256)))
-         (t1 (ash tick -2)) (t2 (ash tick -3))
-         (u-step (max 1 (floor (* 2304 step) (max w h)))))
-    (loop for dy from 0 below h by step for v from 0 by u-step
-          for a = (wave (+ v t1))
-          do (loop for dx from 0 below w by step for u from 0 by u-step
-                   for b = (wave (- u t1))
-                   for c = (wave (+ (ash (+ u v) -1) t2))
-                   for d = (wave (+ (ash (- u v) -1) a b))
-                   do (canvas-fill-rect canvas (+ x dx) (+ y dy) step step
-                                        (ink *lava* (+ (ash t2 -2) (ash (+ a b c d) -3))))))))
-
-(defun render-scene (canvas x y w h elapsed-ms &key (scene (setting-value :screensaver-scene))
-                                                   (speed (setting-value :screensaver-speed)))
-  "Paint SCENE at ELAPSED-MS into a clipped rectangle of CANVAS, scaled by SPEED."
-  (when (and (plusp w) (plusp h))
-    (with-widget-clip (canvas x y w h)
-      (let ((tick (ecase speed (:slow (ash elapsed-ms -1)) (:normal elapsed-ms) (:fast (* 2 elapsed-ms)))))
-        (ecase scene
-          (:horizon (horizon canvas x y w h tick))
-          (:starfield (starfield canvas x y w h tick))
-          (:ribbons (ribbons canvas x y w h tick))
-          (:plasma (plasma canvas x y w h tick)))))))
-
-(defun render-output (canvas elapsed-ms)
-  (render-scene canvas 0 0 (canvas-width canvas) (canvas-height canvas) elapsed-ms))
-
-(setf session:*screensaver-renderer* 'render-output)
+(generix.screensaver:define-screensaver :plasma
+    (:title "Plasma" :doc "Interference waves flowing through a cycling palette."
+     :uniforms ((u-ripples :float :default 1.0 :min 0.3 :max 2.0 :step 0.1
+                           :doc "Density of the interference pattern.")))
+  (let* ((x (* (- (.x uv) 0.5) u-ripples 8.0 (/ (.x u-resolution) (.y u-resolution))))
+         (y (* (- (.y uv) 0.5) u-ripples 8.0))
+         (a (sin (+ x (* 0.79 u-time) (cos (- y u-time)))))
+         (b (cos (+ y (* -0.62 u-time) (sin (+ x u-time)))))
+         (c (sin (+ (* 0.53 (+ x y)) (* u-time 0.43))))
+         (crest (+ a b c (sin (+ (* 0.73 (- x y)) a b))))
+         (hue (+ (* 1.77 crest) (* 0.83 u-time)))
+         (shine (* 0.19 (cos (* hue 2.0)))))
+    (vec4 (+ 0.49 (* 0.50 (cos hue)) shine)
+          (+ 0.32 (* 0.46 (cos (+ hue 1.65))) shine)
+          (+ 0.62 (* 0.38 (cos (+ hue 3.1))) (- shine)) 1.0)))

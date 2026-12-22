@@ -884,6 +884,69 @@ auto-selecting GLSL ES 3.00 vs ES 1.00 and precision, preserving last-good on er
                    (format *error-output* "~&[generix] EGL shader compile failed for ~S: ~A~%" key err))))))
           (and (consp entry) (integerp (fourth entry)) (plusp (fourth entry)) (fourth entry))))))
 
+(defun %draw-output-shader (session backend ob sh rw rh scale time-sec cpu-alist gpu-vec
+                            dim-changed-p &key etch-theme cpu-limit)
+  "Render to an output-owned texture. Share cached programs with the desktop,
+but keep the clock, uniforms, targets and software sample budget independent."
+  (let ((want-hal (member *shader-backdrop-backend* '(:auto :hal)))
+        (want-egl (member *shader-backdrop-backend* '(:auto :egl))))
+    ;; Path 1: Tier 0 GPU-resident FBO (zero CPU pixel copy; GPU scales rw x rh -> output rect)
+    (when (and want-hal (gx.shader-hal:hal-shader-supported-p backend))
+      (let ((hal-prog (%session-get-hal-shader session backend sh)))
+        (when hal-prog
+          (when (ob-canvas ob)
+            (ignore-errors (destroy-rgba-canvas (ob-canvas ob)))
+            (setf (ob-canvas ob) nil)
+            (when (/= (ob-texture ob) +hal-handle-null+)
+              (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
+              (setf (ob-texture ob) +hal-handle-null+))
+            (setf (ob-gpu-target-p ob) nil))
+          (when (or (not (ob-gpu-target-p ob))
+                    (= (ob-texture ob) +hal-handle-null+)
+                    dim-changed-p)
+            (when (/= (ob-texture ob) +hal-handle-null+)
+              (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
+              (setf (ob-texture ob) +hal-handle-null+))
+            (let ((gpu-tex (gx.shader-hal:hal-shader-target-create backend rw rh)))
+              (when (and gpu-tex (plusp gpu-tex))
+                (setf (ob-texture ob) gpu-tex
+                      (ob-gpu-target-p ob) t))))
+          (when (and (ob-gpu-target-p ob) (/= (ob-texture ob) +hal-handle-null+))
+            (if (gx.shader-hal:hal-shader-render backend hal-prog (ob-texture ob) time-sec scale gpu-vec)
+                (return-from %draw-output-shader (values nil (ob-texture ob)))
+                (progn
+                  (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
+                  (setf (ob-texture ob) +hal-handle-null+
+                        (ob-gpu-target-p ob) nil)))))))
+    ;; Path 2 & 3: Off-heap RGBA canvas via headless EGL/GLES or pure-CL CPU fallback
+    (when (ob-gpu-target-p ob)
+      (when (/= (ob-texture ob) +hal-handle-null+)
+        (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
+        (setf (ob-texture ob) +hal-handle-null+))
+      (setf (ob-gpu-target-p ob) nil))
+    (multiple-value-bind (cur-c btex recreated-p)
+        (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) rw rh)
+      (when recreated-p
+        (setf (ob-canvas ob) cur-c
+              (ob-texture ob) btex))
+      (let ((rendered-p nil))
+        (when (and want-egl (gx.shader-hal:egl-shader-available-p))
+          (let ((egl-prog (%session-get-egl-shader session sh)))
+            (when egl-prog
+              (setf rendered-p
+                    (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-vec)))))
+        (unless rendered-p
+          (gx.shader:shader-render-to-canvas sh cur-c
+                                             :time time-sec
+                                             :uniforms cpu-alist
+                                             :downsample (if cpu-limit
+                                                             (ceiling (max rw rh) cpu-limit)
+                                                             (if (> rw 640) 2 1))))
+        (when (and etch-theme (>= rw 320) (>= rh 200))
+          (%etch-empty-desktop-crest cur-c etch-theme))
+        (upload-overlay-surface backend btex cur-c)
+        (values cur-c btex)))))
+
 (defun %render-shader-to-output-backing (session backend ob sh th tgen pw ph sfp render-scale dim-changed-p empty-p is-primary)
   "Render procedural shader SH into output-backing OB via Tier 0 GPU FBO, standalone EGL/GLES,
 or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND* and RENDER-SCALE. Returns (VALUES CANVAS TEX)."
@@ -891,65 +954,10 @@ or pure-CL CPU fallback according to *SHADER-BACKDROP-BACKEND* and RENDER-SCALE.
          (rw (if (< rscale 0.999f0) (max 64 (round (* pw rscale))) pw))
          (rh (if (< rscale 0.999f0) (max 64 (round (* ph rscale))) ph))
          (scale (* (/ (float (if (> sfp +output-scale-fp-one+) sfp +output-scale-fp-one+) 1.0f0) 65536.0f0)
-                   rscale))
-         (time-sec (%session-backdrop-shader-time session))
-         (want-hal (member *shader-backdrop-backend* '(:auto :hal)))
-         (want-egl (member *shader-backdrop-backend* '(:auto :egl))))
-    (multiple-value-bind (cpu-alist gpu-vec) (%session-backdrop-uniforms session sh th tgen)
-      ;; Path 1: Tier 0 GPU-resident FBO (zero CPU pixel copy; GPU scales rw x rh -> output rect)
-      (when (and want-hal (gx.shader-hal:hal-shader-supported-p backend))
-        (let ((hal-prog (%session-get-hal-shader session backend sh)))
-          (when hal-prog
-            (when (ob-canvas ob)
-              (ignore-errors (destroy-rgba-canvas (ob-canvas ob)))
-              (setf (ob-canvas ob) nil)
-              (when (/= (ob-texture ob) +hal-handle-null+)
-                (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
-                (setf (ob-texture ob) +hal-handle-null+))
-              (setf (ob-gpu-target-p ob) nil))
-            (when (or (not (ob-gpu-target-p ob))
-                      (= (ob-texture ob) +hal-handle-null+)
-                      dim-changed-p)
-              (when (/= (ob-texture ob) +hal-handle-null+)
-                (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
-                (setf (ob-texture ob) +hal-handle-null+))
-              (let ((gpu-tex (gx.shader-hal:hal-shader-target-create backend rw rh)))
-                (when (and gpu-tex (plusp gpu-tex))
-                  (setf (ob-texture ob) gpu-tex
-                        (ob-gpu-target-p ob) t))))
-            (when (and (ob-gpu-target-p ob) (/= (ob-texture ob) +hal-handle-null+))
-              (if (gx.shader-hal:hal-shader-render backend hal-prog (ob-texture ob) time-sec scale gpu-vec)
-                  (return-from %render-shader-to-output-backing (values nil (ob-texture ob)))
-                  (progn
-                    (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
-                    (setf (ob-texture ob) +hal-handle-null+
-                          (ob-gpu-target-p ob) nil)))))))
-      ;; Path 2 & 3: Off-heap RGBA canvas via headless EGL/GLES or pure-CL CPU fallback
-      (when (ob-gpu-target-p ob)
-        (when (/= (ob-texture ob) +hal-handle-null+)
-          (ignore-errors (backend-destroy-texture backend (ob-texture ob)))
-          (setf (ob-texture ob) +hal-handle-null+))
-        (setf (ob-gpu-target-p ob) nil))
-      (multiple-value-bind (cur-c btex recreated-p)
-          (ensure-overlay-surface backend (ob-canvas ob) (ob-texture ob) rw rh)
-        (when recreated-p
-          (setf (ob-canvas ob) cur-c
-                (ob-texture ob) btex))
-        (let ((rendered-p nil))
-          (when (and want-egl (gx.shader-hal:egl-shader-available-p))
-            (let ((egl-prog (%session-get-egl-shader session sh)))
-              (when egl-prog
-                (setf rendered-p
-                      (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-vec)))))
-          (unless rendered-p
-            (gx.shader:shader-render-to-canvas sh cur-c
-                                               :time time-sec
-                                               :uniforms cpu-alist
-                                               :downsample (if (> rw 640) 2 1)))
-          (when (and empty-p is-primary (>= rw 320) (>= rh 200))
-            (%etch-empty-desktop-crest cur-c th))
-          (upload-overlay-surface backend btex cur-c)
-          (values cur-c btex))))))
+                   rscale)))
+    (multiple-value-bind (cpu gpu) (%session-backdrop-uniforms session sh th tgen)
+      (%draw-output-shader session backend ob sh rw rh scale (%session-backdrop-shader-time session)
+                           cpu gpu dim-changed-p :etch-theme (and empty-p is-primary th)))))
 
 (defun %backdrop-cache-current-p (session eng tgen ogen empty-p sh-name sh-rev sh-scale sh-prec)
   "True when every active output already has an up-to-date backdrop backing (0 B GC)."
