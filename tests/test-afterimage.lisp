@@ -734,6 +734,195 @@
                (not (stage app)) (not (recording app))))))))
 
 
+(defun editor-target (window id)
+  (let ((number (wm:surface-entry-id (win:window-entry window))))
+    (find-if (lambda (d) (and (= number (getf d :window-id)) (eq id (getf d :id)))) (live-targets))))
+
+(defun test-conductor-button (window)
+  ;; Use a temporary receiver even when the real board is already installed.
+  (let* ((app (win:native-window-app window)) (root (ui-app-root app))
+         (*conductor-package* (make-package (symbol-name (gensym "AFTERIMAGE-BOARD-")) :use nil))
+         (received nil))
+    (unwind-protect
+         (flet ((click (id) (generix.ui::activate (ui-find-node root id))))
+           (switch-tab app 5)
+           (click :conductor)
+           (generix.test-helpers:run-check "Afterimage still works when Conductor is absent"
+             (and (search "unavailable" (ui-label-text (notice app))) (null (live-drivers (preview app)))))
+           (setf (symbol-function (intern "OPEN-FOR-TARGET" *conductor-package*))
+                 (lambda (d) (push d received)))
+           (click :conductor)
+           (click :live-target)
+           (click :conductor)
+           (generix.test-helpers:run-check "Connect hands off Hue then the chosen knob in this exact window"
+             (and (= 2 (length received)) (eq :hue (getf (second received) :id))
+                  (eq :radius (getf (first received) :id))
+                  (loop for d in received always
+                    (and (eq app (resolve-live-target (getf d :handle)))
+                         (= (wm:surface-entry-id (win:window-entry window)) (getf d :window-id))))
+                  (not (live-drivers (preview app))))))
+      (delete-package *conductor-package*))))
+
+(defun test-control-glides (s window other)
+  (let* ((app (win:native-window-app window)) (root (ui-app-root app)) (view (preview app))
+         (d (editor-target window :hue)) (h (getf d :handle)) (hi (getf d :max))
+         (rival (getf (editor-target window :hue) :handle))
+         (radius (getf (editor-target window :radius) :handle))
+         (state (draft-state app)) (edits (past (board app))))
+    (labels ((value (id &optional (v view)) (current-value v (find id (links v) :key #'mapping-id)))
+             (hue () (/ (value :hue) hi))
+             (near (a b) (< (abs (- a b)) .00001))
+             (advance (fraction)
+               (advance-live-targets app (+ (live-handle-started h)
+                                            (round (* fraction internal-time-units-per-second))))))
+      (generix.test-helpers:run-check "Two Coronas advertise distinct, named Hue targets with shader ranges"
+        (and (string= "Corona" (getf d :patch)) (string= "Hue" (getf d :label))
+             (zerop (getf d :min)) (near hi +tau+) (not (eq rival h))
+             (live-target-valid-p h) (live-target-valid-p rival)
+             (/= (getf d :window-id) (getf (editor-target other :hue) :window-id))))
+      (generix.test-helpers:run-check "Invalid drives and foreign sessions cannot acquire a knob"
+        (and (not (live-target-valid-p :stale)) (not (release-live-target nil))
+             (let ((session:*active-session* nil))
+               (and (not (live-targets)) (not (drive-live-target h .5))))
+             (not (drive-live-target h -1)) (not (drive-live-target h 1.01))
+             (not (drive-live-target h .4 :glide-ms -1)) (not (drive-live-target h .4 :glide-ms 3001))
+             (not (live-drivers view))))
+      (generix.test-helpers:run-check "Immediate drive reaches the renderer and leaves the second picture alone"
+        (and (drive-live-target h .9d0 :glide-ms 0) (near (hue) .9)
+             (near (* hi .9) (cdr (assoc :hue (uniforms view (patch-program (current-patch app)) nil))))
+             (zerop (value :hue (preview (win:native-window-app other))))))
+      (generix.test-helpers:run-check "A new handle cannot overwrite or release an existing drive"
+        (multiple-value-bind (ok why) (drive-live-target rival .25)
+          (and (not ok) (stringp why) (not (release-live-target rival)) (near (hue) .9))))
+      (drive-live-target h .1 :glide-ms 1000)
+      (advance 1/2)
+      (generix.test-helpers:run-check "Hue glides through red across the wrap even with the patch paused"
+        (and (paused-p app) (active-p s) (gliding-p view) (or (near (hue) 0) (near (hue) 1))))
+      (advance 1)
+      (generix.test-helpers:run-check "A held knob stops polling at its endpoint"
+        (and (near (hue) .1) (not (gliding-p view)) (not (active-p s))))
+      (drive-live-target h .9 :glide-ms 1000)
+      (advance 1/4)
+      (generix.test-helpers:run-check "The reverse glide also takes the short path" (near (hue) .06875))
+      (advance 1)
+      (drive-live-target h .7 :glide-ms 1000)
+      (decf (live-handle-started h) (floor internal-time-units-per-second 2))
+      (let ((start (live-handle-started h)))
+        (drive-live-target h .4 :glide-ms 3000)
+        (generix.test-helpers:run-check "A fresh event redirects the current glide without a jump"
+          (let ((f (min 1f0 (/ (float (- (live-handle-started h) start) 1f0)
+                                 internal-time-units-per-second))))
+            (and (near (hue) (- .9 (* .2 f f (- 3 (* 2 f))))) (gliding-p view)))))
+      (drive-live-target h 1 :glide-ms 0)
+      (generix.test-helpers:run-check "Driving changes neither the draft nor the undo stack"
+        (and (= hi (value :hue)) (not (gliding-p view))
+             (equal state (draft-state app)) (eq edits (past (board app)))))
+      (drive-live-target radius .5 :glide-ms 0)
+      (setf (cdr (assoc :punch (signals view))) .5f0 (cdr (assoc :radius (biases view))) .012f0)
+      (generix.test-helpers:run-check "Releasing one drive restores current cable and score motion independently"
+        (and (near (value :radius) .24) (release-live-target radius)
+             (near (value :radius) (+ .255 (* .085 .5) .012)) (= hi (value :hue))))
+      (set-patch-name app "LiveTest")
+      (request-save app)
+      (generix.test-helpers:run-check "Saving and recompiling retain the live handle but write only the base"
+        (and (live-target-valid-p h) (= hi (value :hue))
+             (zerop (second (assoc :hue (link-settings (load-patch "LiveTest")))))))
+      (switch-tab app 5)
+      (generix.test-helpers:run-check "Reveal selects the original editor, knob and Controls page"
+        (and (reveal-live-target h) (eq :controls (catalog-mode (library-pane app)))
+             (eql 3 (ui-selected-index (deck app))) (null (selected-id (board app)))
+             (eq :hue (ui-value (ui-find-node root :live-target)))
+             (equal "DRIVEN" (ui-label-text (ui-find-node root :target-state)))
+             (= (getf d :window-id) (wm:engine-focused-surface-id (session:session-engine s)))))
+      (generix.test-helpers:run-check "The owning handle can stop, re-arm and stop again"
+        (and (release-live-target h) (not (release-live-target h)) (zerop (value :hue))
+             (equal "TARGET" (ui-label-text (ui-find-node root :target-state)))
+             (drive-live-target rival .4) (release-live-target rival) (not (active-p s))))
+      (drive-live-target h .25 :glide-ms 2000)
+      (load-named app)
+      (generix.test-helpers:run-check "Reloading the same patch retires all old handles and stops their glides"
+        (multiple-value-bind (ok why) (drive-live-target h .2)
+          (and (not ok) (stringp why) (not (live-target-valid-p rival))
+               (not (reveal-live-target h)) (not (release-live-target h))
+               (not (gliding-p view)) (zerop (value :hue)) (editor-target window :hue)))))))
+
+
+(defun test-instrument-targets (window)
+  (let* ((app (win:native-window-app window)) (root (ui-app-root app)) (view (preview app))
+         (glisp (ed:editor-view-buffer (glisp-editor app)))
+         (graph (ed:editor-view-buffer (graph-editor app))))
+    (open-preset app "Reflections")
+    (let* ((id (local-control :part1 :k1)) (d (editor-target window id)) (h (getf d :handle))
+           (original (ed:buffer-text glisp)) (forms (ed:buffer-text graph)))
+      (ed:buffer-replace-text glisp "(editing")
+      (ed:buffer-replace-text graph "(pending")
+      (generix.test-helpers:run-check "Revealing a different module preserves unapplied GLisp and graph text"
+        (multiple-value-bind (ok why) (reveal-live-target h)
+          (and (not ok) (search "GLisp" why) (equal "(editing" (ed:buffer-text glisp))
+               (equal "(pending" (ed:buffer-text graph)) (eq :echo (editing-picture app)))))
+      (ed:buffer-replace-text glisp original)
+      (generix.test-helpers:run-check "Reveal finds the exposed knob on one part without touching Patch text"
+        (and (equal "Part1 / Radius" (getf d :label)) (reveal-live-target h)
+             (eq :part1 (editing-picture app)) (eq :part1 (selected-id (board app)))
+             (equal "(pending" (ed:buffer-text graph)) (ui-find-node root (list :live-meter id))))
+      (ed:buffer-replace-text graph forms)
+      (drive-live-target h .9 :glide-ms 0)
+      (generix.ui::activate (ui-find-node root :expose))
+      (generix.test-helpers:run-check "Hiding a part knob drops its drive and removes it from both pickers"
+        (and (not (editor-target window id)) (not (assoc id (target-options app)))
+             (not (live-target-valid-p h)) (not (live-drivers view))))
+      (generix.ui::activate (ui-find-node root :expose))
+      (generix.test-helpers:run-check "Re-exposure cannot reanimate a retired handle"
+        (and (editor-target window id) (not (live-target-valid-p h))))
+      (install-patch app (empty-patch) :replace-text t)
+      (generix.test-helpers:run-check "An empty patch disables both target actions"
+        (and (not (ui-enabled-p (ui-find-node root :live-target)))
+             (not (ui-enabled-p (ui-find-node root :conductor))))))))
+
+(defun test-held-target-idle (s window handle)
+  (let* ((app (win:native-window-app window)) (root (ui-app-root app))
+         (canvas (win:native-window-canvas window)) (theme (active-theme)))
+    (switch-tab app 5)
+    (drive-live-target handle .5 :glide-ms 250)
+    ;; Advance the real session poller past the last frame without sleeping.
+    (decf (live-handle-started handle) internal-time-units-per-second)
+    (generix.notifications:dismiss-notification :all)
+    (dotimes (i 12) (session:session-step s :timeout-ms 3))
+    (generix.test-helpers:run-check "The actual poller settles a paused Hue drive"
+      (and (not (gliding-p (preview app)))
+           (= (live-handle-value handle) (* .5 (live-port-hi (live-handle-port handle))))))
+    (sb-ext:gc :full t)
+    (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
+    (dotimes (i 80) (session:session-step s :timeout-ms 0))
+    (let ((paints (ui-paint-count root)) (bytes (sb-ext:get-bytes-consed)))
+      (dotimes (i 4096) (session:session-step s :timeout-ms 0))
+      (generix.test-helpers:run-check "A held drive needs no repaints and allocates 0 B across 4096 idle steps"
+        (and (= bytes (sb-ext:get-bytes-consed)) (= paints (ui-paint-count root)))))
+    (dotimes (i 6) (ui-render root canvas theme root))
+    (let ((bytes (sb-ext:get-bytes-consed)))
+      (dotimes (i 100) (ui-render root canvas theme root))
+      (generix.test-helpers:run-check "100 Connect paints with a driven knob allocate 0 B"
+        (= bytes (sb-ext:get-bytes-consed))))))
+
+(defun test-live-targets (s)
+  (let* ((first (open-afterimage nil)) (other (open-afterimage nil))
+         (held (getf (editor-target other :hue) :handle)))
+    (unwind-protect
+         (progn
+           (toggle-pause (win:native-window-app first))
+           (toggle-pause (win:native-window-app other))
+           (dotimes (i 8) (session:session-step s :timeout-ms 2))
+           (test-conductor-button first)
+           (test-control-glides s first other)
+           (test-instrument-targets first)
+           (invoke-command 'close-window (win:window-entry first))
+           (test-held-target-idle s other held))
+      (dolist (w (list first other))
+        (when (win:native-window-live-p w) (invoke-command 'close-window (win:window-entry w)))))
+    (generix.test-helpers:run-check "Closing a driven editor invalidates the handle immediately"
+      (and (not (live-target-valid-p held)) (not (drive-live-target held .3))
+           (not (release-live-target held)) (not (reveal-live-target held))))))
+
 (defun test-event-inputs (app)
   (let ((dump "[{\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.name\":\"ThorTracker\",\"object.serial\":30}}},
                 {\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"node.name\":\"PatchCart\",\"object.serial\":31}}},
@@ -913,7 +1102,7 @@
                    (and (>= (ui-h (notice app)) 16)
                         (every (lambda (id) (let ((n (ui-find-node panel id)))
                                               (and (plusp (ui-w n)) (<= (+ (ui-x n) (ui-w n)) end))))
-                               '(:clear-media :camera :tint :cv :pin-picture :restore-saver))))))
+                               '(:live-target :conductor :clear-media :camera :tint :cv :pin-picture :restore-saver))))))
           (ui-layout root 0 0 width height)))
       (let* ((ink (generix.image-studio:swatch-rgba32 chip))
              (button (find-if (lambda (n) (and (typep n 'ink-chip) (= (chip-rgba n) ink)))
@@ -1272,6 +1461,7 @@
              (test-visuals s win (win:native-window-app win))
              (test-deck s)
              (test-local-png)
+             (test-live-targets s)
              (let* ((win (open-afterimage nil)) (app (win:native-window-app win)))
                (toggle-pause app)
                (test-event-inputs app)
