@@ -12,6 +12,7 @@
    (writing :accessor recording :initform nil)
    (video :accessor video-reader :initform nil)
    (source-panel :accessor source-panel :initform nil)
+   (live-ports :accessor live-ports :initform nil)
    (last-file :accessor last-file :initform nil)
    (port-choice :initform nil :accessor port-choice)
    (parents :initform nil :accessor parents)
@@ -44,7 +45,8 @@
   (:default-initargs :title "Afterimage")
   (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
 
-(declaim (ftype function poll-video stop-video sync-event-panel build-source-panel refresh-inputs video-stop-button
+(declaim (ftype function refresh-live-targets advance-live-targets
+                poll-video stop-video sync-event-panel build-source-panel refresh-inputs video-stop-button
                 assignment-button build-performance-page rebuild-performance activate-score advance-performance
                 resolve-score sync-stage close-stage finish-recording check-recording
                 clear-history-frames switch-tab make-library-pane browse-library close-library update-library
@@ -207,9 +209,11 @@
          (x (ui-draw-x meter root)) (y (ui-draw-y meter root))
          (w (ui-w meter)) (h (ui-h meter))
          (f (/ (- v (mapping-lo m)) (- (mapping-hi m) (mapping-lo m))))
-         (ink (theme-semantic-fg theme :ok)))
+         (driven (assoc (mapping-id m) (live-drivers (meter-view meter))))
+         (ink (theme-semantic-fg theme (if driven :kw :ok))))
     (with-widget-clip (c x y w h)
       (canvas-fill-rect c x y w h (theme-well-base theme))
+      (when driven (canvas-fill-rect c x y 2 h ink))
       (canvas-fill-rect c x (+ y h -3) (round (* w f)) 2 ink)
       (canvas-draw-text c (decimal-label (digits meter) v) (+ x 1) (+ y 2) ink :font :mono-small))))
 
@@ -235,7 +239,8 @@
          (range-slider app (mapping-depth link) (- extent) extent
                        (lambda (v) (setf (mapping-depth link) v (ui-label-text drive) (format nil "~,2@F" v))
                          (shader-view-mark-dirty (preview app))))
-         drive (make-instance 'live-meter :view (preview app) :mapping link))))
+         drive (make-instance 'live-meter :view (preview app) :mapping link
+                              :id (list :live-meter (mapping-id link))))))
 
 (declaim (ftype function focused-picture edit-picture))
 
@@ -281,6 +286,7 @@
       (setf (lanes (scopes app)) (build-lanes graph))
       (ui-invalidate (scopes app) :layout t))
     (when (or replace-text focus) (edit-picture app focus))
+    (refresh-live-targets app replace-text)
     (activate-score app mix keep-history)
     (when replace-text
       (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) (graph-text graph)))
@@ -427,7 +433,7 @@
                (t "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
       (3 "Drag between sockets or click two. Drag empty space to pan. Wheel to zoom.")
       (4 "Store A, change a few Base sliders, store B and play the fader. Drag across the eight steps to draw a pattern.")
-      (5 "Try Prismatica, then paint on the input. Save the output as a PNG to use it again.")))
+      (5 "Choose a knob for Conductor or try Prismatica and paint on the input.")))
   (ui-invalidate (ui-app-root app) :layout t))
 
 (defun tab-button (app text index)
@@ -516,6 +522,7 @@
                            ((eq :firefox (input-source app)) "Firefox / 48 kHz")
                            (t "Output mix / 48 kHz"))))
              (shader-view-poll (preview app)))))
+    (when (gliding-p (preview app)) (advance-live-targets app now))
     (when (video-reader app) (poll-video app))
     (when (recording app) (check-recording app))
     (when (stage app) (sync-stage app))))
@@ -528,11 +535,14 @@
 (defun active-p (session)
   (dolist (win (session:session-native-windows session))
     (let ((app (win:native-window-app win)))
-      (when (and (typep app 'afterimage-app) (or (audio-reader app) (recording app) (video-reader app))) (return t)))))
+      (when (and (typep app 'afterimage-app) (not (closed-p app))
+                 (or (audio-reader app) (recording app) (video-reader app) (gliding-p (preview app))))
+        (return t)))))
 
 (defmethod win:app-window-closing :before ((app afterimage-app) w)
   (declare (ignore w))
-  (setf (closed-p app) t)
+  (setf (closed-p app) t (live-ports app) nil
+        (live-drivers (preview app)) nil (gliding-p (preview app)) nil)
   (stop-reader (audio-reader app))
   (setf (audio-reader app) nil)
   (when (video-reader app) (stop-video app))

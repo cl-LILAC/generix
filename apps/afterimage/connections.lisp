@@ -264,10 +264,51 @@
         (ui-btn "Stop video" (lambda () (stop-video app)) :id :stop-video
                 :primary t :visible-p nil :hint "Close the active camera or movie input")))
 
+;; Resolve the optional board at click time. A descriptor is scoped to
+;; this editor even when another window is showing a patch of the same name.
+(defvar *conductor-package* "GENERIX.CONDUCTOR")
+
+(defun sync-drive-label (app)
+  (let* ((root (ui-app-root app)) (picker (ui-find-node root :live-target)))
+    (when picker
+      (setf (ui-label-text (ui-find-node root :target-state))
+            (if (assoc (ui-value picker) (live-drivers (preview app))) "DRIVEN" "TARGET")))))
+
+(defun sync-target-picker (app replace)
+  (let* ((root (ui-app-root app)) (picker (ui-find-node root :live-target))
+         (ports (live-ports app)))
+    (when picker
+      (let ((selected (or (and (not replace) (find (ui-value picker) ports :key #'live-port-id))
+                          (find-if #'live-port-hue-p ports) (first ports))))
+        (setf (cycle-options picker)
+              (or (loop for p in ports for label = (live-port-label p)
+                        collect (list (live-port-id p)
+                                      (if (<= (length label) 28) label
+                                          (concatenate 'string (subseq label 0 12) "..."
+                                                       (subseq label (- (length label) 12))))))
+                  '((nil "No exposed knobs")))
+              (ui-value picker) (and selected (live-port-id selected))
+              (ui-enabled-p picker) (not (null ports))
+              (ui-enabled-p (ui-find-node root :conductor)) (not (null ports)))
+        (sync-drive-label app)))))
+
+(defun open-conductor (app)
+  (let* ((id (ui-value (ui-find-node (ui-app-root app) :live-target)))
+         (port (find id (live-ports app) :key #'live-port-id))
+         (window (and session:*active-session*
+                      (find app (session:session-native-windows session:*active-session*) :key #'live-editor)))
+         (package (find-package *conductor-package*))
+         (open (and package (find-symbol "OPEN-FOR-TARGET" package))))
+    (unless (and port window) (error "Choose an exposed knob in a live Afterimage window."))
+    (unless (and open (fboundp open)) (error "Conductor is unavailable on this desktop."))
+    (unless (funcall open (target-descriptor window app port))
+      (error "Conductor could not open this target."))
+    t))
+
 (defun build-source-panel (app)
   (let* ((shelf (shelf-present-p))
          (pad (make-instance 'drawing-pad :app app))
-         (status (ui-lbl "Test card" :font :mono-small :min-w 80 :shrink-p t :weight 1 :color-role :ok))
+         (status (ui-lbl "Test card" :font :mono-small :min-w 64 :shrink-p t :weight 1 :color-role :ok))
          (file (make-instance 'ui-text-input :id :media-path :weight 1 :value ""
                   :tooltip "Paste a local path to a still image or movie."))
          (device (make-instance 'ui-text-input :id :device :value "/dev/video0" :weight 1
@@ -294,9 +335,15 @@
       (make-instance 'ui-scroll-view :auto-hide-p t :shrink-p t :min-h 158 :weight 1
         :children
         (list
-         (make-instance 'ui-vstack :padding 5 :gap 5 :weight 1 :id :connect
+         (make-instance 'ui-vstack :padding 5 :gap 3 :weight 1 :id :connect
            :children
            (list
+            (row (ui-lbl "TARGET" :id :target-state :font :mono-bold :color-role :kw)
+                 (make-instance 'ui-cycle-button :id :live-target :weight 1
+                   :hint "Choose a knob for Conductor. Right-click to cycle backwards."
+                   :on-change (lambda (picker id) (declare (ignore picker id)) (sync-drive-label app)))
+                 (action "Conductor" :conductor (lambda () (open-conductor app))
+                         "Open this knob in Conductor. Arm the rule there when ready."))
             (row (head "MEDIA") status
                  (try "Prismatica" :try-media)
                  (action (if shelf "Shelf image" "Use PNG") :shelf-image (lambda () (use-shelf-file app))
@@ -361,6 +408,7 @@
                (let* ((row (ui-parent next)) (items (ui-children row)) (i (position next items)))
                  (ui-rebuild-children row (append (subseq items 0 i) (list node) (nthcdr i items))))))
         (ui-attach tabs (build-source-panel app))
+        (refresh-live-targets app t)
         (before run (tab-button app "Connect" 5))
         (before stop (video-stop-button app))
         (ui-invalidate root :layout t)))))
