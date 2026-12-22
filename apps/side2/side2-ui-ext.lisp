@@ -2872,11 +2872,27 @@ followed by tabs, spaces, and fleet hosts."
     (generix.session:unregister-session-poller :side2-view-cleanup)))
 
 (defun prune-controls (session)
-  (declare (ignore session))
   (dolist (view *mounted-controls*)
-    (let* ((root (ui-root-of view)) (win (and root (generix.ui::root-window root))))
-      (when (or (null root) (and win (not (native-window-live-p win))))
-        (retire-control view)))))
+    (let* ((root (ui-root-of view)) (win (and root (generix.ui::root-window root)))
+           (app (embedded-control view)) (until (term-switch-until app)))
+      (cond ((or (null root) (and win (not (native-window-live-p win))))
+             (retire-control view))
+            ((and session until)
+             ;; The normal wait includes the SIDE2 sockets. Cap the wait even
+             ;; if an endpoint goes silent or disappears before the next poll.
+             (let ((remaining (- until (cl-side2:monotonic-ms))))
+               (when (<= remaining 0) (setf (term-switch-until app) nil))
+               (generix.session:limit-session-wait session (max 0 remaining))))))))
+
+(defun defer-workbench-terminal-paint-p (win)
+  "Keep WIN dirty until its next useful terminal frame or the switch deadline."
+  (dolist (view *mounted-controls*)
+    (let ((app (embedded-control view)))
+      (when (and (term-switch-until app)
+                 (eq (ui-root-of view) (ui-app-root (native-window-app win)))
+                 (generix.ui::eligible-p view (ui-root-of view))
+                 (terminal-switch-pending-p app (cl-side2:monotonic-ms)))
+        (return t)))))
 
 (defmethod app-window-closing :before ((app ui-window-app) win)
   (declare (ignore win))

@@ -3034,6 +3034,43 @@ theme sweep, and exported docstring audit."
       (dismiss-notification :all)
       (pump 2))))
 
+(defun switch-paint-tests (view app term)
+  "Drive the coalescing deadline without relying on how fast the test machine is."
+  (let ((grid (generix.side2::%cl-terminal-grid term))
+        (mc::*mounted-controls* (list view))
+        (limit (generix.session::session-wait-limit *session*)))
+    (unwind-protect
+         (progn
+           (let ((deadline (mc::term-switch-until app)))
+             (check "A switch can coalesce the attaching frame but never extend its deadline"
+               (and deadline (mc::terminal-switch-pending-p app (1- deadline))
+                    (not (mc::terminal-switch-pending-p app deadline))
+                    (null (mc::term-switch-until app)))))
+           (setf (mc::term-switch-until app) (cl-side2:monotonic-ms)
+                 (generix.session::session-wait-limit *session*) most-positive-fixnum)
+           (mc::prune-controls *session*)
+           (check "A silent endpoint gets one wake at expiry, with no persistent busy poll"
+             (and (zerop (generix.session::session-wait-limit *session*))
+                  (null (mc::term-switch-until app))))
+           (side2-grid-set-state grid :live)
+           (setf (mc::term-switch-until app) 100)
+           (check "The first live observer snapshot is paintable immediately"
+             (not (mc::terminal-switch-pending-p app 1)))
+           (multiple-value-bind (cols rows) (side2-terminal-geometry term)
+             (setf (mc::term-switch-until app) 100
+                   (mc::term-pending-size app) (list (1+ cols) rows))
+             (check "A claimed terminal can coalesce a pending resize until its matching frame"
+               (and (mc::terminal-switch-pending-p app 1)
+                    (progn (setf (mc::term-claimed-size app) (shiftf (mc::term-pending-size app) nil))
+                           (mc::terminal-switch-pending-p app 2))
+                    (progn (setf (mc::term-claimed-size app) (list cols rows))
+                           (not (mc::terminal-switch-pending-p app 3))))))
+           (side2-grid-set-state grid :missing)
+           (setf (mc::term-switch-until app) 100)
+           (check "Attach errors are paintable immediately" (not (mc::terminal-switch-pending-p app 1))))
+      (setf (mc::term-claimed-size app) nil (mc::term-pending-size app) nil
+            (mc::term-switch-until app) nil (generix.session::session-wait-limit *session*) limit))))
+
 (defun quiet-terminal-pick-tests (tr first second other-tab)
   "Drive a real embedded view without pumping the daemon between sidebar picks."
   (let* ((view (mc:make-side2-workbench-view :auto-connect-p nil :auto-claim-p nil))
@@ -3061,10 +3098,13 @@ theme sweep, and exported docstring audit."
              (sent)
              (check "Picking the same shell twice keeps its observer"
                (and (pick first) (null (sent))))
+             (ui-attach (make-instance 'ui-root) view)
+             (setf (aref (mc::term-key node) mc::+tk-state+) 2)
              (sent)
              (check "An active shell in another tab needs only the tab selection"
                (and (pick other-tab)
                     (equal (sent) '("terminal.detach" "terminal.attach" "tab.select"))))
+             (switch-paint-tests view app other-tab)
              (mc:set-side2-active-view app :agents)
              (sent)
              (mc::pick-tree-row app (side2-terminal-pane first))

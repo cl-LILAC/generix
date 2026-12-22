@@ -172,6 +172,7 @@ opened a prompt gets the prompt toast only."
    (term-claim-restore :initform nil :accessor term-claim-restore)
    (term-pending-size :initform nil :accessor term-pending-size)
    (term-claimed-size :initform nil :accessor term-claimed-size)
+   (term-switch-until :initform nil :accessor term-switch-until)
    (term-focused-p :initform nil :accessor term-focused-p)
    (auto-claim-p :initarg :auto-claim-p :initform nil :accessor auto-claim-p)
    ;; Chrome tightening & Master-Detail navigation
@@ -4063,11 +4064,36 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
               (focus-terminal app)))
         normalized))))
 
+(defconstant +terminal-switch-budget-ms+ 12)
+
+(defun terminal-switch-pending-p (app now)
+  "Coalesce the attaching and pre-resize frames, never past the original deadline."
+  (let* ((until (term-switch-until app))
+         (terminal (observed-terminal app)))
+    (or (and until (< now until) terminal (side2-terminal-attached-p terminal)
+             (terminal-shown-p app) (eq (term-view-mode app) :pty)
+             (zerop (length (term-note app)))
+             (multiple-value-bind (cols rows state) (side2-terminal-geometry terminal)
+               (case state
+                 (1 t)
+                 (2 (let ((size (term-claimed-size app)))
+                      (or (term-pending-size app)
+                          (and size (or (/= cols (first size)) (/= rows (second size))))))))))
+        (setf (term-switch-until app) nil))))
+
 (defun show-terminal (app terminal)
   "Make TERMINAL the one the view shows. The one it showed is detached, and
 gets back any size claimed for it."
   (let* ((node (widget app :terminal-view)) (old (term-terminal node)))
     (unless (eq old terminal)
+      ;; Leave an already painted Workbench intact while the new subscription
+      ;; starts. Input, socket polling and every other window continue normally.
+      (setf (term-switch-until app)
+            (and old terminal (= 2 (aref (term-key node) +tk-state+))
+                 (eq (term-view-mode app) :pty) (terminal-shown-p app)
+                 (let ((root (ui-root-of node)))
+                   (and root (not (eq root (ui-app-root app)))))
+                 (+ (cl-side2:monotonic-ms) +terminal-switch-budget-ms+)))
       (when (fboundp 'cancel-rename-terminal)
         (funcall 'cancel-rename-terminal app :focus nil))
       (when old
