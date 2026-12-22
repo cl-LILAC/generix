@@ -615,53 +615,57 @@ CANDIDATES, then Fontconfig FC-PATTERNS."
   "Paint within the intersection with CANVAS's enclosing half-open clip."
   `(%call-with-clip ,canvas ,x ,y ,width ,height (lambda () ,@body)))
 
+(defun %fill-pixel-rows (sap stride x0 y0 x1 y1 pixel)
+  "Fill a clipped rectangle in physical pixels. STRIDE counts pixels."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum stride x0 y0 x1 y1)
+           (type (unsigned-byte 32) pixel)
+           (optimize (speed 3) (safety 1)))
+  (when (and (< x0 x1) (< y0 y1))
+    (let ((pair (logior pixel (ash pixel 32)))
+          (span (the fixnum (* 4 (- x1 x0)))))
+      (declare (type (unsigned-byte 64) pair))
+      (loop for y fixnum from y0 below y1
+            for off fixnum = (the fixnum (* 4 (the fixnum (+ (the fixnum (* y stride)) x0))))
+            for end fixnum = (+ off span) do
+              ;; Odd strides can change alignment from row to row.
+              (when (logbitp 2 off)
+                (setf (sb-sys:sap-ref-32 sap off) pixel)
+                (incf off 4))
+              ;; Four 64-bit stores per iteration for wide fills. Leave the
+              ;; tail to scalar stores so a clip never leaks into its neighbor.
+              (loop while (<= (+ off 32) end) do
+                (setf (sb-sys:sap-ref-64 sap off) pair
+                      (sb-sys:sap-ref-64 sap (+ off 8)) pair
+                      (sb-sys:sap-ref-64 sap (+ off 16)) pair
+                      (sb-sys:sap-ref-64 sap (+ off 24)) pair)
+                (incf off 32))
+              (loop while (< off end) do
+                (setf (sb-sys:sap-ref-32 sap off) pixel)
+                (incf off 4))))))
+
 (defun canvas-fill-rect (canvas x y w h rgba)
-  "Fill rect using 32-bit packed premultiplied ARGB8888 (little-endian BGRA) stores."
+  "Fill rect using packed premultiplied ARGB8888 (little-endian BGRA) stores."
   (declare (type rgba-canvas canvas)
            (type fixnum x y w h)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
-  (let ((meta (%canvas-hidpi-meta canvas)))
-    (if (null meta)
-        (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
-          (let* ((cw (the fixnum (canvas-width canvas)))
-                 (sap (canvas-sap canvas))
-                 (x0 (max left x))
-                 (y0 (max top y))
-                 (x1 (min right (the fixnum (+ x w))))
-                 (y1 (min bottom (the fixnum (+ y h))))
-                 (px32 (%rgba->premul-argb32 rgba)))
-            (declare (type fixnum cw x0 y0 x1 y1)
-                     (type (unsigned-byte 32) px32))
-            (loop for py fixnum from y0 below y1 do
-              (let ((row-off (the fixnum (* (the fixnum (* py cw)) 4))))
-                (declare (type fixnum row-off))
-                (loop for px fixnum from x0 below x1 do
-                  (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (* px 4)))))
-                        px32))))))
-        (let* ((m (the canvas-hidpi-meta meta))
-               (sfp (chm-scale-fp m))
-               (cw (the fixnum (chm-pixel-width m)))
-               (sap (canvas-sap canvas))
-               (rx0 (canvas-scale-px x sfp))
-               (ry0 (canvas-scale-px y sfp))
-               (rx1 (canvas-scale-px (the fixnum (+ x w)) sfp))
-               (ry1 (canvas-scale-px (the fixnum (+ y h)) sfp))
-               (px32 (%rgba->premul-argb32 rgba)))
-          (declare (type fixnum cw rx0 ry0 rx1 ry1)
-                   (type (unsigned-byte 32) px32))
-          (multiple-value-bind (left top right bottom) (%physical-clip-bounds canvas)
-            (let ((x0 (max left rx0))
-                  (y0 (max top ry0))
-                  (x1 (min right rx1))
-                  (y1 (min bottom ry1)))
-              (declare (type fixnum left top right bottom x0 y0 x1 y1))
-              (loop for py fixnum from y0 below y1 do
-                (let ((row-off (the fixnum (ash (the fixnum (* py cw)) 2))))
-                  (declare (type fixnum row-off))
-                  (loop for px fixnum from x0 below x1 do
-                    (setf (sb-sys:sap-ref-32 sap (the fixnum (+ row-off (the fixnum (ash px 2)))))
-                          px32))))))))))
+  (multiple-value-bind (left top right bottom) (%clip-bounds canvas)
+    (declare (type fixnum left top right bottom))
+    ;; Scaling is monotonic. Intersect in logical coordinates, then
+    ;; round each shared edge exactly once, including for nested clips.
+    (let ((x0 (max left x)) (y0 (max top y))
+          (x1 (min right (the fixnum (+ x w)))) (y1 (min bottom (the fixnum (+ y h)))))
+      (when (and (< x0 x1) (< y0 y1))
+        (let ((meta (%canvas-hidpi-meta canvas))
+              (sap (canvas-sap canvas))
+              (pixel (%rgba->premul-argb32 rgba)))
+          (if meta
+              (let ((sfp (chm-scale-fp meta)))
+                (%fill-pixel-rows sap (chm-pixel-width meta)
+                                  (canvas-scale-px x0 sfp) (canvas-scale-px y0 sfp)
+                                  (canvas-scale-px x1 sfp) (canvas-scale-px y1 sfp) pixel))
+              (%fill-pixel-rows sap (canvas-width canvas) x0 y0 x1 y1 pixel)))))))
 
 (defun canvas-clear (canvas rgba)
   (canvas-fill-rect canvas 0 0 (canvas-width canvas) (canvas-height canvas) rgba))

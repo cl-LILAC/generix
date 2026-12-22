@@ -102,6 +102,37 @@
 ;;; 1. 1x & HiDPI Canvas Core Primitives, Fonts, Icons, Blits, and Shadows
 ;;; ---------------------------------------------------------------------------
 
+(defun clipped-fill-tests ()
+  ;; Alternating aligned/unaligned rows and spans on both sides of a
+  ;; wide store. Inspect every physical pixel, including the untouched rim.
+  (dolist (scale '(65536 81920 98304 131072))
+    (let* ((c (make-rgba-canvas 25 9 :scale-fp scale))
+           (pw (canvas-pixel-width c))
+           (ph (canvas-pixel-height c)))
+      (unwind-protect
+           (flet ((edge (v) (round (* v scale) 65536)))
+             (check (format nil "Clipped fills match scalar pixels at scale ~D" scale)
+               (loop for x from -3 to 25 always
+                 (loop for w from -1 to 30 always
+                   (progn
+                     (canvas-clear c #x123456ff)
+                     (with-canvas-clip (c 1 2 21 9)
+                       (with-canvas-clip (c 2 0 25 7)
+                         (canvas-fill-rect c x -1 w 12 #xff804080)))
+                     (loop for py below ph always
+                       (loop for px below pw always
+                         (= (phys-pixel c px py)
+                            (if (and (<= (edge (max x 2)) px)
+                                     (< px (edge (min 22 (+ x w))))
+                                     (<= (edge 2) py) (< py (edge 7)))
+                                #x80804020 #xff123456))))))))
+             (check (format nil "Packed rectangle fills allocate 0 B at scale ~D" scale)
+               (let ((before (sb-ext:get-bytes-consed)))
+                 (dotimes (i 4096)
+                   (canvas-fill-rect c (logand 1 i) 0 23 9 #xff8040ff))
+                 (= before (sb-ext:get-bytes-consed)))))
+        (destroy-rgba-canvas c)))))
+
 (defun canvas-primitive-tests ()
   (ensure-fonts-loaded)
   (icons:ensure-default-icons-loaded)
@@ -444,6 +475,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (with-checks ("Wave 6C Full HiDPI Backing Support")
+  (clipped-fill-tests)
   (canvas-primitive-tests)
   (with-temp-dir (dir "perf-hidpi-canvas-")
     (let ((old-home (uiop:getenv "HOME"))
