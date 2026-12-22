@@ -19,6 +19,7 @@
    (art-channel :initform (async:make-async-channel) :reader art-channel)
    (rotation :initform 0 :accessor disc-angle)
    (queue :initform :initial :accessor displayed-queue)
+   (visuals :initform nil :accessor visuals-of)
    (mode :initform :spectrum :accessor visualizer-mode)
    (analyzer :initform (make-analyzer) :reader analyzer-of)
    (stereo :initform (zeros +stereo-size+) :reader stereo-buffer)
@@ -333,7 +334,16 @@
   (:documentation "Clickable LispAmp visualization that cycles between analyzer views."))
 (defmethod ui-measure ((n ui-spectrum-scope) w h) (declare (ignore w h)) (values 160 52))
 (defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 272)))
-  (values :cycle "Spectrum / scope / VU / off"))
+  (values :cycle "Click for meters, [+] for GLisp, right-click to edit"))
+(defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 273)))
+  (values :edit "Edit in Shader Playground"))
+(defmethod ui-handle-pointer ((n ui-spectrum-scope) phase x y button mods)
+  (cond ((and (eq phase :press) (= button 273)) (edit-visual (scope-app n)) t)
+        ((and (eq phase :press) (= button 272)
+              (> x (- (+ (ui-x n) (ui-w n)) 45))
+              (> y (- (+ (ui-y n) (ui-h n)) 22)))
+         (toggle-visual (scope-app n)) t)
+        (t (call-next-method))))
 
 (defmethod ui-render ((n ui-spectrum-scope) c theme root)
   (let* ((app (scope-app n)) (a (analyzer-of app)) (mode (visualizer-mode app))
@@ -356,8 +366,7 @@
                               (ecase mode (:spectrum "SPECTRUM   20 BAND") (:scope "SCOPE   128 SAMPLES")
                                      (:vu "VU   STEREO") (:off "Click to enable")))
                         x (+ y h 1) (theme-muted-fg theme) :font :mono-small)
-      (canvas-fill-rect c (+ x w -32) (+ y h 5) 14 4 ink)
-      (canvas-draw-text c "V" (+ x w -10) (+ y h 1) (theme-syn-kw theme) :font :mono-small))))
+      (canvas-draw-text c "[+]" (+ x w -30) (+ y h 1) ink :font :mono-small))))
 
 ;;; Session history and pinned player locations.
 (defclass history-chip (ui-presentation-chip) ())
@@ -532,8 +541,9 @@
     (setf (current-tap app) nil)))
 
 (defun visualizing-p (app)
-  (and (playing-p (current-track app)) (not (eq :off (visualizer-mode app)))
-       (not (shaded-p app)) (not (closed-p app))))
+  (and (playing-p (current-track app)) (not (closed-p app))
+       (or (and (not (eq :off (visualizer-mode app))) (not (shaded-p app)))
+           (visual-active-p app))))
 
 (defun sync-monitor (app)
   (if (and (visualizing-p app) (not (demo-p app)))
@@ -551,6 +561,7 @@
   (ui-invalidate (widget app :scope)))
 
 (defun cycle-visualizer (app)
+  (when (cycle-scene-if-open app) (return-from cycle-visualizer t))
   (setf (visualizer-mode app)
         (ecase (visualizer-mode app) (:spectrum :scope) (:scope :vu) (:vu :off) (:off :spectrum)))
   (sync-monitor app))
@@ -691,6 +702,7 @@
                   (mock-excitation stereo (incf (demo-frame app)) (deck-volume b))
                   (and tap (tap-snapshot tap stereo)))
           (analyze-frame (analyzer-of app) stereo)
+          (advance-visuals app)
           (ui-invalidate (widget app :beat))
           (ui-invalidate (widget app :scope)))))))
 
@@ -729,6 +741,7 @@
 (defmethod win:app-window-closing :before ((app lispamp-app) w)
   (declare (ignore w))
   (setf (closed-p app) t (pending app) nil)
+  (close-visuals app)
   (detach-tap app))
 
 ;;; Keep the compact content exactly 28 px tall inside the current theme's
@@ -758,20 +771,23 @@
            (apply #'wm:engine-set-floating engine sid (shade-geometry app))
            (setf (shade-geometry app) nil))
           ((wm:surface-entry-floating-p entry)
-           (when (drawer-p app) (setf (full-height app) height))
+           (when (or (drawer-p app) (inline-visual-p app))
+             (unless (full-height app) (setf (full-height app) height)))
            (wm:engine-set-floating engine sid t :width width
-             :height (if (drawer-p app)
-                         (max height (min 600 (- (wm:engine-output-height engine) 130)))
-                         (or (full-height app) height)))))))))
+             :height (if (or (drawer-p app) (inline-visual-p app))
+                         (max height (min (if (drawer-p app) 600 720) (- (wm:engine-output-height engine) 165)))
+                         (prog1 (or (full-height app) height) (setf (full-height app) nil))))))))))
 
 (defun toggle-shade (app)
   (let ((on (not (shaded-p app))))
     (setf (ui-visible-p (widget app :main)) (not on)
           (ui-visible-p (widget app :mini)) on)
+    (when (and on (inline-visual-p app)) (suspend-inline app))
     (resize-deck app on)
     (sync-monitor app)))
 
 (defun toggle-drawer (app)
+  (when (inline-visual-p app) (hide-inline app))
   (when (shaded-p app) (toggle-shade app))
   (setf (ui-visible-p (widget app :drawer)) (not (drawer-p app))
         (ui-value (widget app :pl)) (drawer-p app))
@@ -813,7 +829,7 @@
                  (make-instance 'ui-vstack :gap 4 :padding 0 :weight 0
                    :children (list (button app :like "Like" (lambda () (request-deck app :like)) :width 58)
                                    (button app :col "Col" (lambda () (cycle-palette app)) :width 58))))
-            (lcd app :hint "SPACE play   N / P skip   V view   C color   S shade" :font :mono-small :role :muted :height 18)))))
+            (lcd app :hint "SPACE play   N / P skip   V view   G GLisp   C color   S shade" :font :mono-small :role :muted :height 18)))))
 
 (defun build-main (app)
   (let* ((face (row (make-art-bay app) (make-track-bank app)))
@@ -884,7 +900,7 @@
       (t (case ks
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
-           (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
+           (#x67 (toggle-visual app)) (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
            (#x63 (cycle-palette app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
            ((#x2b #xffab) (volume-step app 0.05f0)) ((#x2d #xffad) (volume-step app -0.05f0))
@@ -961,10 +977,11 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.1.0")
+  "0.2.0")
 
 (defun lispamp-package-self-check ()
-  "Exercise MPRIS discovery without contacting a browser or starting audio."
+  "Check MPRIS discovery and the GLisp scene library without contacting a player."
+  (check-scene-library)
   (let* ((deck (make-instance 'mpris-cockpit-backend
                  :runner (lambda (argv &rest options)
                            (declare (ignore options))

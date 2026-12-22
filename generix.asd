@@ -314,7 +314,7 @@
 
 (asdf:defsystem "generix/lispamp"
   :description "LispAmp audio deck, Nyxt YouTube Music and MPRIS controls, and pure Lisp spectrum analyzer"
-  :version "0.1.0"
+  :version "0.2.0"
   :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :components
   ((:module "apps/lispamp"
@@ -324,7 +324,10 @@
                  (:file "fft")
                  (:file "backends")
                  (:file "meters")
-                 (:file "lispamp")))))
+                 (:file "lispamp")
+                 (:file "scenes")
+                 (:file "visualizer")
+                 (:file "remix")))))
 
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
