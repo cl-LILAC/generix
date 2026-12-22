@@ -301,3 +301,7 @@
         (generix.workbench:select-mode wb :shaders)))))
 
 (install-workspace)
+(when session:*active-session*
+  (dolist (window (session:session-native-windows session:*active-session*))
+    (let ((app (hosted-deck window)))
+      (when app (upgrade-visual-tools app)))))

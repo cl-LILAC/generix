@@ -334,6 +334,18 @@
             (message-line app "Open Afterimage and save a patch first.")))
     (error (e) (message-line app (princ-to-string e)))))
 
+(defun patch-button (app)
+  (button app :patch "Patches" (lambda () (next-patch app)) :hint "Cycle Afterimage patches"))
+
+(defun upgrade-visual-tools (app)
+  ;; Decks already on screen keep their compiled program and visualizer.
+  (let* ((tools (widget app :visual-tools)) (children (when tools (ui-children tools)))
+         (pos (position (widget app :edit-visual) children)))
+    (when (and pos (not (widget app :patch)))
+      (ui-rebuild-children tools
+        (append (subseq children 0 pos) (list (patch-button app)) (nthcdr pos children)))
+      (ui-invalidate tools :layout t))))
+
 (defun visual-panel (app)
   (let* ((state (rack app))
          (view (make-instance 'visual-view :id :visual-view :app app
@@ -343,7 +355,7 @@
              (row (button app :back-scene "<" (lambda () (step-scene app t)))
                   (lcd app :scene-name (scene-title (visuals-scene state)) :role :kw :font :mono-bold)
                   (button app :next-scene ">" (lambda () (step-scene app)) :hint "Next visualizer (V)")
-                  (button app :patch "Patches" (lambda () (next-patch app)) :hint "Cycle Afterimage patches")
+                  (patch-button app)
                   (button app :edit-visual "Edit" (lambda () (edit-visual app))
                           :hint "Edit in Shader Playground")
                   (button app :pop-visual "Detach"
