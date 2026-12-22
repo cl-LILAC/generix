@@ -61,6 +61,7 @@ Inside a built generix-desktop binary, \"generix\" triggers the fast --worker im
 
 (defvar *builtin-package-systems*
   '(("calendar"          . "generix/calendar")
+    ("screensaver"       . "generix/screensaver")
     ("passwords"         . "generix/passwords")
     ("file-browser"      . "generix/file-browser")
     ("process-inspector" . "generix/process-inspector")

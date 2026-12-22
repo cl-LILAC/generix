@@ -22,7 +22,8 @@
                   (= (engine-focused-surface-id eng) (surface-entry-id e))) return e))
 
 (defun %modal-input-p (session)
-  (or (engine-locked-p (session-engine session))
+  (or (session-screensaver session)
+      (engine-locked-p (session-engine session))
       (generix.desktop-menu:desktop-menu-open-p (session-desktop-menu session))
       (generix.presentation-menu:presentation-menu-open-p (session-presentation-menu session))
       (generix.keymap-overlay:keymap-overlay-open-p (session-keymap-overlay session))
@@ -40,7 +41,7 @@
          (keyboard (or modal (and (session-front-panel session) (generix.front-panel::rename-target (session-front-panel session))) inspect (and entry (surface-shaded-p entry))
                        (and (typep win 'native-lisp-window)
                             (app-wants-keyboard-grab-p (native-window-app win)))))
-         (pointer (or modal inspect (inspect-press session) (capture-window session) (%session-drag-mode session))))
+         (pointer (or modal inspect (session-wake-button session) (inspect-press session) (capture-window session) (%session-drag-mode session))))
     (backend-set-input-grab (engine-backend eng)
                             (logior (if modal +hal-hide-popups+ 0)
                                     (if keyboard +hal-grab-keyboard+ 0)
@@ -300,6 +301,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                           (toggle-front-panel-reveal nil))))))))))
 
 (defun %set-cursor-shape-cached (session shape)
+  (when (session-screensaver session) (setf shape +hal-cursor-hidden+))
   (when (/= shape (%session-last-cursor-shape session))
     (setf (%session-last-cursor-shape session) shape)
     (backend-set-cursor-shape (session-backend session) 0 shape)))
@@ -1339,6 +1341,20 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                       t))))))))))
 
 (defun %handle-session-input (session kind a b c d &optional (e 0))
+  (when (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe))
+    (setf (session-last-input session) (get-internal-real-time))
+    ;; Keep the HAL pointer grab through the matching release, including
+    ;; over a foreign client. A second press recovers from a lost release.
+    (when (and (eq kind :pointer-button) (eql c (session-wake-button session)))
+      (setf (session-wake-button session) nil)
+      (sync-input-grab session)
+      (when (zerop d) (return-from %handle-session-input t)))
+    (when (and (eq kind :key) (eql a (session-wake-key session)))
+      (unless (= d +hal-key-repeat+) (setf (session-wake-key session) nil))
+      (unless (= d +hal-key-pressed+) (return-from %handle-session-input t)))
+    (when (session-screensaver session)
+      (%screensaver-input session kind a c d)
+      (return-from %handle-session-input t)))
   ;; Pair by physical key before routing a release to a new modal or window.
   (when (and (eq kind :key) (gethash a (session-mapped-keys session)))
     (cond ((= d +hal-key-released+)

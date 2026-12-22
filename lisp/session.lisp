@@ -137,6 +137,11 @@
    (repeat-ks          :initform 0 :accessor %session-repeat-ks)
    (repeat-mods        :initform 0 :accessor %session-repeat-mods)
    (repeat-next-ts     :initform 0 :accessor %session-repeat-next-ts)
+   (last-input :initform (get-internal-real-time) :accessor session-last-input)
+   (screensaver :initform nil :accessor session-screensaver)
+   (wake-key :initform nil :accessor session-wake-key)
+   (wake-button :initform nil :accessor session-wake-button)
+   (wait-limit :initform most-positive-fixnum :accessor session-wait-limit)
    ;; Cached cursor shape to avoid redundant control messages
    (last-cursor-shape  :initform -1 :accessor %session-last-cursor-shape)
    ;; Thread-safe main-loop REPL eval mailbox
@@ -585,6 +590,7 @@ leaving unrelated windows across all Activities untouched."
   (declare (ignore ignored))
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
+      (%stop-screensaver *active-session*)
       (%disarm-key-repeat *active-session*)
       (when (quit-confirmation-p *active-session*) (dismiss-quit-confirmation *active-session*))
       (close-desktop-menu *active-session*)
@@ -617,7 +623,8 @@ leaving unrelated windows across all Activities untouched."
   (declare (ignore ignored))
   (when *active-session*
     (let ((eng (session-engine *active-session*)))
-      (setf (engine-locked-p eng) nil
+      (setf (session-last-input *active-session*) (get-internal-real-time)
+            (engine-locked-p eng) nil
             (%session-lock-input *active-session*) ""
             (%session-lock-status *active-session*) ""
             (%session-lock-dirty-p *active-session*) nil)
@@ -2800,6 +2807,7 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
                                               (%session-screenshot-overlay-tex session))))
     (when (%session-screenshot-overlay-canvas session)
       (destroy-rgba-canvas (%session-screenshot-overlay-canvas session)))
+    (%stop-screensaver session :shutdown t)
     (%release-lock-screen-resources session)
     (when (session-engine session)
       (dolist (s (engine-list-all-active-surfaces (session-engine session) :include-parked t))
@@ -2916,8 +2924,12 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
   "Pump one idle-aware desktop cycle: drain REPL mailbox, wait for HAL events,
 drain HAL events once, advance repeat/motions/overview, sync dirty HUD/chrome/windows,
 and commit to Tier 0 at most ONCE when scene or native pane state actually changed."
+  (setf (session-wait-limit session) most-positive-fixnum)
   (poll-session session)
   (%session-drain-eval-queue session)
+  (when (session-screensaver session)
+    (%schedule-screensaver-frame session))
+  (setf timeout-ms (min timeout-ms (session-wait-limit session)))
   (let ((high-rate (session-high-rate-active-p session)))
     (generix.side2:side2-wait-events (session-backend session)
                          (cond
@@ -2936,7 +2948,8 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (%session-drain-eval-queue session)
     (%tick-key-repeat session)
     (%step-session-motions session)
-    (%step-overview session)
+    (unless (session-screensaver session) (%step-overview session))
+    (%step-screensaver session)
     (when (session-sync-hud session)
       (engine-mark-dirty eng))
     (generix.litho-overlays:sync-litho-overlays session)

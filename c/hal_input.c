@@ -202,10 +202,11 @@ static void on_keyboard_key(struct wl_listener *listener, void *data) {
         ev.u.key.modifiers = mods;
         ev.u.key.state = state;
     }
+    /* Snapshot before publishing: Lisp may drop a modal grab on this very event. */
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     hal_priv_ring_push_event(ctx, &ev);
 
     /* Route the press once. Modifier and grab changes cannot split a key pair. */
-    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     bool is_super = (mods & WLR_MODIFIER_LOGO) != 0;
     bool switch_chord = kev->keycode == KEY_TAB && (mods & WLR_MODIFIER_ALT);
     bool is_print = (keysym == XKB_KEY_Print);
@@ -352,9 +353,9 @@ static void on_cursor_button(struct wl_listener *listener, void *data) {
     ev.u.pointer_button.button = bev->button;
     ev.u.pointer_button.state = (bev->state == WL_POINTER_BUTTON_STATE_PRESSED) ? 1u : 0u;
     ev.u.pointer_button.modifiers = mods;
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     hal_priv_ring_push_event(ctx, &ev);
 
-    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     bool pressed = bev->state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (bev->button == BTN_RIGHT && (pressed ? (mods & WLR_MODIFIER_LOGO) : ctx->super_right_down)) {
         ctx->super_right_down = pressed;
@@ -388,9 +389,9 @@ static void on_cursor_axis(struct wl_listener *listener, void *data) {
     ev.u.pointer_axis.discrete = steps;
     ev.u.pointer_axis.dx = (aev->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? (float)aev->delta : 0.0f;
     ev.u.pointer_axis.dy = (aev->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) ? (float)aev->delta : 0.0f;
+    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     hal_priv_ring_push_event(ctx, &ev);
 
-    uint32_t grab = atomic_load_explicit(&ctx->input_grab_flags, memory_order_relaxed);
     if (!(grab & HAL_GRAB_POINTER) && ctx->seat->pointer_state.focused_surface) {
         wlr_seat_pointer_notify_axis(ctx->seat, aev->time_msec, aev->orientation,
                                      aev->delta, aev->delta_discrete, aev->source,
@@ -959,7 +960,11 @@ void hal_priv_input_command(hal_ctx_t *ctx, ctrl_msg_t msg) {
         publish_clip(ctx, msg.handle);
         break;
     case CTRL_CURSOR_SHAPE:
-        if (!ctx->pointer_on_foreign && ctx->cursor && ctx->cursor_mgr) {
+        if (msg.a == HAL_CURSOR_HIDDEN && ctx->cursor) {
+            wlr_seat_pointer_clear_focus(ctx->seat);
+            ctx->pointer_on_foreign = false;
+            wlr_cursor_unset_image(ctx->cursor);
+        } else if (!ctx->pointer_on_foreign && ctx->cursor && ctx->cursor_mgr) {
             wlr_cursor_set_xcursor(ctx->cursor, ctx->cursor_mgr,
                                    hal_cursor_shape_to_xcursor(msg.a));
         }

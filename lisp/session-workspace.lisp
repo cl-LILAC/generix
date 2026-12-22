@@ -314,6 +314,137 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 (setf *panel-pollers* (remove 'generix.bar-widgets::poll-widgets *panel-pollers*))
 (register-session-poller :bar-widgets 'poll-session-widgets)
 
+;;; ---------------------------------------------------------------------------
+;;; Screensaver timing, input ownership and per-output surfaces
+;;; ---------------------------------------------------------------------------
+
+(defvar *screensaver-renderer* nil
+  "Optional function of a canvas and elapsed milliseconds, installed by the Screensaver app.")
+
+(defstruct saver
+  (start (get-internal-real-time) :type fixnum)
+  (next-frame 0 :type fixnum)
+  (generation -1 :type fixnum)
+  (outputs nil :type list))
+
+(defun session-screensaver-active-p (session)
+  "True while SESSION is showing a dismissible screensaver."
+  (not (null (session-screensaver session))))
+
+(defun limit-session-wait (session milliseconds)
+  "Let a poller shorten the upcoming event wait for SESSION to at most MILLISECONDS."
+  (setf (session-wait-limit session) (min milliseconds (session-wait-limit session))))
+
+(defun %schedule-screensaver-frame (session)
+  (let ((remaining (- (saver-next-frame (session-screensaver session)) (get-internal-real-time))))
+    (limit-session-wait session (max 0 (ceiling (* remaining 1000) internal-time-units-per-second)))))
+
+(defun %stop-screensaver (session &key shutdown)
+  (let ((saver (session-screensaver session))
+        (eng (session-engine session)))
+    (when saver
+      (setf (session-screensaver session) nil
+            (session-last-input session) (get-internal-real-time))
+      (remf (engine-ext eng) :screensaver-textures)
+      (%free-output-backing-list (session-backend session) (saver-outputs saver))
+      (unless shutdown
+        (%set-cursor-shape-cached session +hal-cursor-default+)
+        (sync-input-grab session)
+        (engine-mark-dirty eng)))))
+
+(defun %screensaver-input (session kind a c d)
+  ;; Ignore the release of the button or Return key that launched the preview.
+  (unless (or (and (eq kind :key) (/= d +hal-key-pressed+))
+              (and (eq kind :pointer-button) (zerop d)))
+    (case kind
+      (:key (setf (session-wake-key session) a))
+      (:pointer-button (setf (session-wake-button session) c)))
+    (%stop-screensaver session)))
+
+(defun %start-screensaver (session)
+  (let ((eng (session-engine session)))
+    (when (and *screensaver-renderer* (eq :workspace (session-workspace-mode session))
+               (not (session-screensaver session)) (not (engine-locked-p eng))
+               (not (quit-confirmation-p session)))
+      (%disarm-key-repeat session)
+      (cancel-ui-capture session)
+      (%end-window-drag session)
+      (setf (swipe-active-p session) nil
+            (session-screensaver session) (make-saver)
+            (getf (engine-ext eng) :screensaver-textures)
+            (make-array (length (engine-output-lock-textures eng))
+                        :element-type '(unsigned-byte 64) :initial-element +hal-handle-null+))
+      (sync-input-grab session)
+      (%set-cursor-shape-cached session +hal-cursor-hidden+)
+      (engine-mark-dirty eng)
+      t)))
+
+(define-command start-screensaver ((ignored presentation-object)) ()
+  "Start the selected screensaver now. Move the pointer or press a key to return."
+  (declare (ignore ignored))
+  (when *active-session* (%start-screensaver *active-session*)))
+
+(defun %prepare-saver-outputs (session saver)
+  ;; Bound the CPU and upload cost independently of HiDPI scale. Tier 1
+  ;; stretches each backing to the logical rectangle of its own output.
+  (let* ((eng (session-engine session))
+         (backend (session-backend session))
+         (textures (getf (engine-ext eng) :screensaver-textures)))
+    (%free-output-backing-list backend (saver-outputs saver))
+    (setf (saver-outputs saver) nil)
+    (fill textures +hal-handle-null+)
+    (dotimes (i (engine-output-count eng))
+      (let ((out (svref (engine-outputs eng) i)))
+        (when (output-entry-active-p out)
+          (let* ((w (max 1 (output-entry-width out))) (h (max 1 (output-entry-height out)))
+                 (scale (max w h 1280))
+                 (ob (make-output-backing :output-id (output-entry-id out))))
+            (push ob (saver-outputs saver))
+            (multiple-value-bind (canvas tex)
+                (ensure-overlay-surface backend nil +hal-handle-null+
+                                        (max 1 (round (* 1280 w) scale))
+                                        (max 1 (round (* 1280 h) scale)))
+              (setf (ob-canvas ob) canvas (ob-texture ob) tex (aref textures i) tex)
+              (when (= tex +hal-handle-null+) (error "Could not create screensaver texture.")))))))
+    (setf (saver-generation saver) (engine-output-generation eng))))
+
+(defun %step-screensaver (session)
+  ;; Decide only after draining input, so a queued keystroke wins a timeout race.
+  (let ((eng (session-engine session)))
+    (unless (session-screensaver session)
+      (let ((minutes (setting-value :screensaver-minutes)))
+        (unless (and (plusp minutes) *screensaver-renderer*
+                     (>= (- (get-internal-real-time) (session-last-input session))
+                         (* minutes 60 internal-time-units-per-second))
+                     (zerop (engine-fullscreen-surface-id eng))
+                     (not (%modal-input-p session))
+                     (not (capture-window session)) (not (%session-drag-mode session))
+                     (not (%session-repeat-active-p session))
+                     (%start-screensaver session))
+          (return-from %step-screensaver nil))))
+    (when (or (engine-locked-p eng) (null *screensaver-renderer*))
+      (return-from %step-screensaver (%stop-screensaver session)))
+    (let* ((saver (session-screensaver session))
+           (now (get-internal-real-time))
+           (resize (/= (saver-generation saver) (engine-output-generation eng))))
+      (when (or resize (>= now (saver-next-frame saver)))
+        (handler-case
+            (progn
+              (when resize (%prepare-saver-outputs session saver))
+              (let ((elapsed (floor (* 1000 (- now (saver-start saver))) internal-time-units-per-second)))
+                (dolist (ob (saver-outputs saver))
+                  (funcall *screensaver-renderer* (ob-canvas ob) elapsed)
+                  (upload-overlay-surface (session-backend session) (ob-texture ob) (ob-canvas ob))))
+              (setf (saver-next-frame saver) (+ now (round internal-time-units-per-second 30)))
+              (engine-mark-dirty eng))
+          (error (condition)
+            (%stop-screensaver session)
+            (record-compositor-incident session condition)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Animated desktop background
+;;; ---------------------------------------------------------------------------
+
 (defun poll-backdrop-shader (session)
   "Advance animated CL->GLSL desktop backdrop shaders at ~30 Hz.
 Strictly 0 B allocated when :BACKDROP-SHADER is NIL, static, paused, locked, minimal, or between ticks."
@@ -324,7 +455,7 @@ Strictly 0 B allocated when :BACKDROP-SHADER is NIL, static, paused, locked, min
         (let ((sh (gx.shader:find-shader sh-name)))
           (when (and sh (gx.shader:shader-animated-p sh))
             (let ((eng (session-engine session)))
-              (when (and eng (not (engine-locked-p eng)))
+              (when (and eng (not (engine-locked-p eng)) (not (session-screensaver session)))
                 (let ((now (get-internal-real-time))
                       (next (%session-backdrop-shader-next-tick session)))
                   (when (or (zerop next) (>= now next))

@@ -60,6 +60,7 @@
 (defconstant +hal-cursor-text+    2)
 (defconstant +hal-cursor-probe+   3)
 (defconstant +hal-cursor-resize+  4)
+(defconstant +hal-cursor-hidden+  5 "Hide the pointer until the next cursor shape request.")
 
 ;; Draw op kinds
 (defconstant +hal-op-clear+           1)
