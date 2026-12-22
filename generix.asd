@@ -418,6 +418,19 @@
     :components ((:file "scenes")
                  (:file "screensaver")))))
 
+(asdf:defsystem "generix/garden"
+  :description "The Garden, a living Japanese maple painted with GLisp"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :serial t
+  :components ((:module "apps/garden"
+                :serial t
+                :components ((:file "package") (:file "maple") (:file "drawing")
+                             (:static-file "pot.png") (:static-file "atlas.png")
+                             (:file "wind") (:file "light") (:file "print")
+                             (:static-file "wildlife.png") (:file "wildlife")
+                             (:file "save") (:file "rustle") (:file "view") (:file "garden")))))
+
 (asdf:defsystem "generix/mahjong"
   :description "Mahjong Solitaire with the Lisp in Bloom tile set"
   :version "0.1.0"
@@ -715,6 +728,7 @@
                "generix/chroma"
                "generix/solitaire"
                "generix/mahjong"
+               "generix/garden"
                "generix/calendar"
                "generix/screensaver"
                "generix/weather"
