@@ -230,7 +230,10 @@
       (and (eq :command *opened*) (null (meta-run-window))))))
 
 (with-checks ("Meta-Run Atlas")
-  (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
+  ;; This suite supplies its own passages. Keep the disk worker and any
+  ;; locally installed Handbook out of its exact rank and allocation checks.
+  (let ((p::*atlas-search-function* nil)
+        (s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                    :width 1160 :height 740 :refresh-hz 60 :launch-listener-p nil
                                    :launch-inspector-p nil)))
     (unwind-protect

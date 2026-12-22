@@ -1529,6 +1529,8 @@ starting with ~/."
    (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
    (category         :initform :all :reader meta-run-category)
    (picker-empty-text :initform nil :accessor picker-empty-text)
+   (atlas-navigated :initform nil :accessor atlas-navigated-p)
+   (atlas-pending :initform nil :accessor atlas-pending-p)
    (atlas-split :initform nil :accessor atlas-split)
    (atlas-toggle :initform nil :accessor atlas-toggle)
    (atlas-compact-rect :initform nil :accessor atlas-compact-rect)
@@ -1584,6 +1586,14 @@ presentation Target Lighting."))
 ;;; Atlas is a second layout of the same chooser. Providers still own each
 ;;; result and its activation. Never read files, print live objects or evaluate
 ;;; actions just to show a preview.
+
+(defvar *atlas-search-function* nil
+  "Optional Generix/Atlas lookup. Return fresh passage rows and a pending flag.")
+
+(defclass passage-item (palette-item)
+  ((key :initarg :key :reader passage-key)
+   (before :initarg :before :initform nil :reader passage-before)
+   (after :initarg :after :initform nil :reader passage-after)))
 
 (defclass atlas-panes (ui-split-pane)
   ((app :initarg :app :reader atlas-app)))
@@ -1647,7 +1657,10 @@ presentation Target Lighting."))
   (cond
     ((null item)
      (list (atlas-text "No selection" :heading)
-           (atlas-text (chooser-empty-text app) :body)))
+           (atlas-text (chooser-empty-text app) :body)
+           (atlas-text (if *atlas-search-function*
+                           "Type >atlas-sources to choose where Atlas searches."
+                           "Change the filter or try a different phrase.") :caption)))
     ((vault-candidate-p item)
      (list (atlas-text "Passwords" :heading)
            (atlas-text "Private entry. Preview hidden." :body)))
@@ -1661,8 +1674,13 @@ presentation Target Lighting."))
                                    source (1+ (meta-run-selected-index app))
                                    (length (meta-run-results app))) :section)
                (atlas-text (palette-item-label item) :heading term)
+               (when (and (typep item 'passage-item) (passage-before item))
+                 (atlas-text (passage-before item) :caption))
                (when (plusp (length detail)) (atlas-text detail :body term))
-               (when (and (member (palette-item-kind item) '(:file :doc)) (pathnamep object))
+               (when (and (typep item 'passage-item) (passage-after item))
+                 (atlas-text (passage-after item) :caption))
+               (when (and (member (palette-item-kind item) '(:file :doc)) (pathnamep object)
+                          (not (eq source :notes)))
                  (atlas-text (namestring object) :caption))))))))
 
 (defun program-with-arguments-p (item term)
@@ -1762,6 +1780,10 @@ presentation Target Lighting."))
        (if (and sel (eq (palette-item-kind sel) :shelf))
            "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel"
            "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel"))
+      ((and (atlas-pending-p app) (not (or (vault-candidate-p sel) (window-candidate-p sel))))
+       (if (atlas-expanded-p app)
+           "Searching local text...   Arrows  Select   Esc  Compact"
+           "Searching local text...   Arrows  Select   F2  Preview"))
       ((atlas-expanded-p app)
        (cond ((null sel) "Edit the query   Tab  Filter   Esc  Compact")
              ((vault-candidate-p sel)
@@ -2277,11 +2299,21 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
 
 (defmethod chooser-empty-text ((app meta-run-app))
   (or (picker-empty-text app)
+      (and (atlas-pending-p app) "Searching local text...")
       (if (and (not (atlas-expanded-p app)) (member (meta-run-category app) '(:all :apps)))
           "Enter runs the typed command"
           "No matching candidates")))
 
-(defun %refilter-meta-run (app)
+(defun atlas-results (app category term)
+  ;; Never walk files or add the whole index to the ordinary provider list.
+  (multiple-value-bind (items pending)
+      (when (and *atlas-search-function* (member category '(:all :files :docs))
+                 (>= (length term) 3))
+        (funcall *atlas-search-function* app category term))
+    (setf (atlas-pending-p app) pending)
+    (nconc items (%meta-run-all-items app))))
+
+(defun %refilter-meta-run (app &key preserve-selection)
   ;; Dedicated pickers treat prefixes as literal text and search both columns.
   (when (eq :picker (meta-run-category app))
     (setf (meta-run-results app)
@@ -2304,7 +2336,7 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
       (unless (eq category (meta-run-category app))
         (setf (slot-value app 'category) category)
         (mapc #'ui-invalidate (%meta-run-chips app)))
-      (let ((ranked (%rank-candidates (%meta-run-all-items app) term
+      (let ((ranked (%rank-candidates (atlas-results app category term) term
                                       :kinds (fourth (assoc category cats))
                                       :bonus :blend :strict-detail t :limit *meta-run-result-limit*
                                       :context-ptype (meta-run-context-ptype app)
@@ -2327,11 +2359,21 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
                                  :action-fn (lambda ()
                                               (meta-run-enter-target-pick cname :ptype pick-ptype)))))
                 (setf ranked (list* top pick-item (rest ranked)))))))
-        (setf (meta-run-results app) ranked
-              (meta-run-selected-index app) 0)))))
+        (let* ((old (and preserve-selection
+                         (nth (meta-run-selected-index app) (meta-run-results app))))
+               (position (when old
+                           (if (typep old 'passage-item)
+                               (position-if (lambda (row)
+                                              (and (typep row 'passage-item)
+                                                   (equal (passage-key row) (passage-key old))))
+                                            ranked)
+                               (position old ranked)))))
+          (setf (meta-run-results app) ranked
+                (meta-run-selected-index app) (or position 0)))))))
 
 (defmethod select-candidate ((app meta-run-app) index)
-  (setf (meta-run-selected-index app) index))
+  (setf (atlas-navigated-p app) t
+        (meta-run-selected-index app) index))
 (defmethod (setf meta-run-results) :after (items (app meta-run-app))
   "Refresh the retained rows, target lighting, and contextual keyboard hint."
   (declare (ignore items))
@@ -2348,7 +2390,8 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
 (defmethod (setf meta-run-query) :after (text (app meta-run-app))
   (sync-query-field app text))
 (defmethod edit-query ((app meta-run-app) text)
-  (setf (meta-run-query app) text)
+  (setf (atlas-navigated-p app) nil
+        (meta-run-query app) text)
   (%refilter-meta-run app))
 
 (defun meta-run-set-category (app category)
@@ -2733,8 +2776,8 @@ Each provider runs under error isolation; collectors must read cached in-memory 
   "Run the highlighted candidate and close the dialog. In Atlas, ordinary
 Return activates only the previewed item. A PATH match with arguments
 requires Shift+Return to run as typed. In compact All and Apps, a query
-with arguments that matched only a program name, a query nothing matches, or
-FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
+with arguments that matched only a program name, a completed search with no
+matches, or FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
 connected, an unmatched query or Shift+Enter on a raw query opens or searches
 the typed text in Firefox. For a window-backed row, FORCE-RAW-P brings the
 window to the current Activity instead. For a Passwords vault row, Enter
@@ -2768,7 +2811,13 @@ nothing to run and the dialog stays open."
                                 (and (not (eq kind :bin))
                                      (%search-ci term (palette-item-label item)))))
                         item))
-           (raw (and (not preview-p) (not chosen) runnable (plusp (length term)) term))
+           (raw (and (not preview-p) (not chosen) runnable (plusp (length term))
+                     ;; A known program with arguments is already actionable.
+                     ;; Do not send an unresolved search phrase to the shell.
+                     (or force-raw-p (not (atlas-pending-p app))
+                         (and (eq kind :bin)
+                              (string= term (palette-item-label item) :end1 (position #\Space term))))
+                     term))
            (web-raw (and (not preview-p) (not chosen) web-omnibox-p term)))
       (when (or chosen raw web-raw)
         ;; Capture the receiving Activity before dismissal restores focus.

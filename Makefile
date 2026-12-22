@@ -630,6 +630,7 @@ test-ergonomics-phase1: mock wlroots font pty
 test-all: test-atlas
 test-atlas: mock wlroots font pty term side2
 	$(TEST_SBCL) --load tests/test-atlas.lisp
+	$(TEST_SBCL) --load tests/test-atlas-index.lisp
 
 .PHONY: test-object-shelf
 test-all: test-object-shelf

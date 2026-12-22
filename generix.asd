@@ -393,6 +393,14 @@
                  (:file "article")
                  (:file "handbook")))))
 
+(asdf:defsystem "generix/atlas"
+  :description "Local passage index for Meta-Run"
+  :version "0.1.0"
+  :depends-on ("generix/handbook" "generix/workbench" "generix/file-browser")
+  :serial t
+  :components ((:file "lisp/atlas-index")
+               (:file "lisp/atlas")))
+
 (asdf:defsystem "generix/screensaver"
   :description "Classic Lisp animations and native screensaver settings"
   :version "0.2.0"
@@ -705,6 +713,7 @@
                "generix/weather"
                "generix/relay"
                "generix/handbook"
+               "generix/atlas"
                "generix/signal"
                "generix/smallweb"
                "generix/irc"
