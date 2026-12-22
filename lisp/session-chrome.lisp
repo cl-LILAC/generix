@@ -528,6 +528,57 @@ widget placements use the unified zone ordering, including multi-zone items."
         (destroy-rgba-canvas (fp::extra-strip-canvas strip))))
     (setf (fp::extra-strips fp) next (getf (engine-ext engine) :extra-top-quads) quads)))
 
+(defun %cadrlet-surface-p (entry app-id)
+  "Return T when active surface ENTRY matches CADRLET APP-ID (case-insensitive, 0 B GC)."
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((aid (and entry (surface-entry-app-id entry))))
+    (and (stringp aid)
+         (stringp app-id)
+         (plusp (length app-id))
+         (= (length aid) (length app-id))
+         (string-equal aid app-id))))
+
+(defun %minimal-cadrlet-solo-p (session eng)
+  "True when minimal mode should hide all Generix bars: either cadrlet is fullscreen,
+or cadrlet is the sole visible window on Activity 1 (0 B GC)."
+  (declare (optimize (speed 3) (safety 1)))
+  (let* ((app-id (session-cadrlet-app-id session))
+         (fs-id (engine-fullscreen-surface-id eng))
+         (act (engine-active-activity eng))
+         (home-act (first (engine-activities eng)))
+         (n (engine-surface-count eng))
+         (vis-count 0)
+         (cadrlet-vis-p nil))
+    (declare (type fixnum n vis-count))
+    (dotimes (i n)
+      (let ((e (engine-surface-at eng i)))
+        (when (and (surface-entry-active-p e)
+                   (not (surface-parked-p e)))
+          (when (and (/= fs-id +hal-handle-null+)
+                     (= (surface-entry-id e) fs-id)
+                     (%cadrlet-surface-p e app-id))
+            (return-from %minimal-cadrlet-solo-p t))
+          (when (eq (surface-entry-activity e) act)
+            (incf vis-count)
+            (when (%cadrlet-surface-p e app-id)
+              (setf cadrlet-vis-p t))))))
+    (and (eq act home-act)
+         (= vis-count 1)
+         cadrlet-vis-p)))
+
+(defun %sync-minimal-top-bar (session)
+  "Conditionally show or hide the slim 24px Generix top strip in --minimal mode.
+Hidden (zero canvases/polling) when cadrlet is solo/fullscreen on Activity 1;
+shown when viewing foreign Activities or tiled companion windows (0 B GC steady state)."
+  (let* ((eng (session-engine session))
+         (want-top-p (not (%minimal-cadrlet-solo-p session eng))))
+    (unless (eq want-top-p (%session-minimal-top-strip-visible-p session))
+      (setf (%session-minimal-top-strip-visible-p session) want-top-p)
+      (%resize-top-bar session (engine-output-width eng))
+      (engine-reconfigure-surfaces eng)
+      (engine-mark-dirty eng)
+      t)))
+
 (defun %resize-top-bar (session new-w)
   (let* ((backend (session-backend session))
          (eng (session-engine session))
@@ -535,28 +586,35 @@ widget placements use the unified zone ordering, including multi-zone items."
          (w (max 1 (if output (output-entry-width output) new-w)))
          (bar-h 24)
          (sfp (%output-clamped-scale-fp output))
-         (show-top-p (eq (setting-value :chrome-mode) :front-panel+top-strip)))
+         (show-top-p (if (session-minimal-p session)
+                         (%session-minimal-top-strip-visible-p session)
+                         (eq (setting-value :chrome-mode) :front-panel+top-strip))))
     (when (session-front-panel session)
       (let ((fp (session-front-panel session)))
         (setf (fp::top-cache fp) nil (fp::top-widget-boxes fp) nil
               *top-bar-hit-boxes* nil)
         (unless show-top-p (fp::forget-strip-mounts fp nil))
-        (%resize-extra-strips session show-top-p)))
-    (multiple-value-bind (bar-canvas bar-tex recreated-p)
-        (ensure-overlay-surface backend
-                                (session-top-bar-canvas session)
-                                (session-top-bar-tex session)
-                                w bar-h sfp)
-      (when recreated-p
-        (setf (session-top-bar-canvas session) bar-canvas
-              (session-top-bar-tex session) bar-tex))
-      (setf (engine-top-bar-texture eng) (if show-top-p bar-tex +hal-handle-null+)
-            (session-top-bar-dirty-p session) t)
-      (let ((r (engine-top-bar-rect eng)))
-        (setf (aref r 0) (if output (float (output-entry-x output) 1f0) 0f0)
-              (aref r 1) (if output (float (output-entry-y output) 1f0) 0f0)
-              (aref r 2) (float w 1.0f0)
-              (aref r 3) (float bar-h 1.0f0))))))
+        (%resize-extra-strips session (and show-top-p (not (session-minimal-p session))))))
+    (cond
+      ((and (session-minimal-p session) (not show-top-p))
+       (setf (engine-top-bar-texture eng) +hal-handle-null+
+             (session-top-bar-dirty-p session) nil))
+      (t
+       (multiple-value-bind (bar-canvas bar-tex recreated-p)
+           (ensure-overlay-surface backend
+                                   (session-top-bar-canvas session)
+                                   (session-top-bar-tex session)
+                                   w bar-h sfp)
+         (when recreated-p
+           (setf (session-top-bar-canvas session) bar-canvas
+                 (session-top-bar-tex session) bar-tex))
+         (setf (engine-top-bar-texture eng) (if show-top-p bar-tex +hal-handle-null+)
+               (session-top-bar-dirty-p session) t)
+         (let ((r (engine-top-bar-rect eng)))
+           (setf (aref r 0) (if output (float (output-entry-x output) 1f0) 0f0)
+                 (aref r 1) (if output (float (output-entry-y output) 1f0) 0f0)
+                 (aref r 2) (float w 1.0f0)
+                 (aref r 3) (float bar-h 1.0f0))))))))
 
 (defun %sync-chrome-mode (session)
   "Update top strips and work areas for the live chrome settings."
@@ -944,20 +1002,35 @@ physical resolution (logical size * HiDPI scale) once per output/scale/theme/sha
 transition (0 B GC steady state)."
   (let* ((eng (session-engine session))
          (backend (session-backend session))
-         (th (active-theme))
-         (tgen (theme-generation))
-         (ogen (engine-output-generation eng))
-         (empty-p (%active-activity-empty-p eng))
-         (raw-sh-name (setting-value :backdrop-shader))
-         (sh (and raw-sh-name (gx.shader:find-shader raw-sh-name)))
-         (sh-name (and sh (gx.shader:shader-name sh)))
-         (sh-rev (if sh (the fixnum (gx.shader:shader-revision sh)) -1))
-         (sh-scale (if sh (%backdrop-render-scale) 1.0f0))
-         (sh-prec (setting-value :shader-precision)))
+         (th (active-theme)))
     (setf (engine-clear-rgba eng) (theme-backdrop-base th))
-    (when (and (not force)
-               (%backdrop-cache-current-p session eng tgen ogen empty-p sh-name sh-rev sh-scale sh-prec))
+    (when (session-minimal-p session)
+      (when (or (/= (engine-backdrop-texture eng) +hal-handle-null+)
+                (%session-backdrop-outputs session))
+        (setf (engine-backdrop-texture eng) +hal-handle-null+)
+        (let ((btexs (engine-output-backdrop-textures eng)))
+          (dotimes (i (length btexs))
+            (setf (aref btexs i) +hal-handle-null+)))
+        (when (%session-backdrop-outputs session)
+          (%free-output-backing-list backend (%session-backdrop-outputs session))
+          (setf (%session-backdrop-outputs session) nil
+                (%session-backdrop-canvas session) nil
+                (%session-backdrop-tex session) +hal-handle-null+))
+        (engine-mark-dirty eng)
+        (return-from %sync-backdrop t))
       (return-from %sync-backdrop nil))
+    (let* ((tgen (theme-generation))
+           (ogen (engine-output-generation eng))
+           (empty-p (%active-activity-empty-p eng))
+           (raw-sh-name (setting-value :backdrop-shader))
+           (sh (and raw-sh-name (gx.shader:find-shader raw-sh-name)))
+           (sh-name (and sh (gx.shader:shader-name sh)))
+           (sh-rev (if sh (the fixnum (gx.shader:shader-revision sh)) -1))
+           (sh-scale (if sh (%backdrop-render-scale) 1.0f0))
+           (sh-prec (setting-value :shader-precision)))
+      (when (and (not force)
+                 (%backdrop-cache-current-p session eng tgen ogen empty-p sh-name sh-rev sh-scale sh-prec))
+        (return-from %sync-backdrop nil))
     ;; Migrate away any pre-reload single-output backdrop backing cleanly.
     (when (null (%session-backdrop-outputs session))
       (when (/= (%session-backdrop-tex session) +hal-handle-null+)
@@ -1132,7 +1205,7 @@ transition (0 B GC steady state)."
               (%session-backdrop-shader-dirty-p session) nil))
       (when changed
         (engine-mark-dirty eng)
-        t))))
+        t)))))
 
 (define-command set-backdrop-shader ((shader presentation-object)) ()
   "Set the active CL->GLSL procedural desktop backdrop shader (keyword/shader-program or NIL for classic)."
@@ -1727,6 +1800,15 @@ clear Tier 1 hook and release per-output textures on close (0 B GC idle)."
 (defun %sync-front-panel (session &key force)
   "Sync the full-width bottom CDE Front Panel, live hardware instruments, Genera Mouse-Doc strip,
 and any open pop-up subpanel drawer."
+  (when (session-minimal-p session)
+    (let ((eng (session-engine session)))
+      (when (or (/= (engine-front-panel-texture eng) +hal-handle-null+)
+                (/= (engine-subpanel-texture eng) +hal-handle-null+))
+        (setf (engine-front-panel-texture eng) +hal-handle-null+
+              (engine-subpanel-texture eng) +hal-handle-null+)
+        (engine-mark-dirty eng)
+        (return-from %sync-front-panel t)))
+    (return-from %sync-front-panel nil))
   (let* ((fp (session-front-panel session))
          (eng (session-engine session))
          (backend (session-backend session)))
@@ -1956,6 +2038,8 @@ SCROLL-FN takes (session surf lx ly delta) and returns T if handled."
 
 (defun %sync-foreign-ssd-frames (session &key force)
   "Render unified 5px Motif SSD frames for active foreign Wayland surfaces (0 B GC steady state)."
+  (when (session-minimal-p session)
+    (return-from %sync-foreign-ssd-frames nil))
   (let* ((eng (session-engine session))
          (backend (session-backend session))
          (th (active-theme))
@@ -2324,6 +2408,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                (when (/= old-hl new-hl)
                  (%mark-focus-transition-dirty session old-hl new-hl))))))))
     (when (%sync-backdrop session :force force)
+      (setf changed t))
+    (when (and (session-minimal-p session)
+               (%sync-minimal-top-bar session))
       (setf changed t))
     (when (/= (engine-top-bar-texture eng) +hal-handle-null+)
       (let* ((tc (session-top-bar-canvas session))

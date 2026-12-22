@@ -743,7 +743,7 @@ has NOT been closed or recycled by another window (foreign or native)."
       (when (/= new-hl (engine-highlighted-surface-id engine))
         (setf (engine-highlighted-surface-id engine) new-hl)
         (engine-mark-dirty engine)))
-    (unless (eq box prev)
+    (unless (or generix.theme:*minimal-session-p* (eq box prev))
       (setf (native-window-dirty-p w) t))
     box))
 

@@ -585,6 +585,7 @@
    #:draw-window-frame
    #:*show-window-titlebars*
    #:*force-draw-window-titlebar*
+   #:*minimal-session-p*
    #:show-window-titlebars-p
    #:set-show-window-titlebars
    #:render-backdrop-canvas
@@ -1459,6 +1460,11 @@
    #:session-workbench-win
    #:session-side2-win
    #:session-side2-detached-windows
+   #:session-minimal-p
+   #:session-cadrlet-app-id
+   #:*cadrlet-launch-command*
+   #:cadrlet-command-argv
+   #:focus-or-spawn-cadrlet
    #:session-incidents
    #:session-shell-win
    #:session-palette-win

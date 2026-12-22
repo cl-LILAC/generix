@@ -287,7 +287,9 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 
 (defun poll-session-widgets (session)
   (let ((panel (session-front-panel session)))
-    (when panel
+    (when (and panel
+               (or (not (session-minimal-p session))
+                   (%session-minimal-top-strip-visible-p session)))
       (let* ((now (get-internal-real-time))
              (fast-p (or (session-high-rate-active-p session)
                          (generix.bar-widgets::now-playing-active-p)))
@@ -314,9 +316,9 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 
 (defun poll-backdrop-shader (session)
   "Advance animated CL->GLSL desktop backdrop shaders at ~30 Hz.
-Strictly 0 B allocated when :BACKDROP-SHADER is NIL, static, paused, locked, or between ticks."
+Strictly 0 B allocated when :BACKDROP-SHADER is NIL, static, paused, locked, minimal, or between ticks."
   (declare (optimize (speed 3) (safety 1)))
-  (when (and session *shader-backdrop-animate-p*)
+  (when (and session (not (session-minimal-p session)) *shader-backdrop-animate-p*)
     (let ((sh-name (setting-value :backdrop-shader)))
       (when sh-name
         (let ((sh (gx.shader:find-shader sh-name)))
