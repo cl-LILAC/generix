@@ -288,11 +288,14 @@
 
 (defun rail-toggle-tests ()
   (let* ((rail (find-id :rail))
+         (root (ui-app-root *app*))
+         (full-width (ui-measure rail (ui-w root) (ui-h root)))
          (inner (find-id :inner))
          (center (find-id :center))
          (w-with-rail (ui-w inner)))
-    (check "Mode rail starts visible with width 112px"
-      (and (wb:rail-open-p *app*) (ui-visible-p rail) (= 112 (ui-w rail))))
+    (check "Mode rail starts visible at its measured width with a 112px minimum"
+      (and (wb:rail-open-p *app*) (ui-visible-p rail) (= 112 (ui-min-w rail))
+           (<= 112 full-width) (= full-width (ui-w rail))))
     ;; Ctrl+Shift+\ hides rail
     (key #x5C #x05)
     (check "Ctrl+Shift+\\ hides the mode rail and expands workspace"
@@ -311,7 +314,7 @@
     ;; Clicking [RAIL] button brings rail back
     (click (find-id :rail-toggle)) (pump 3)
     (check "Clicking RAIL header button restores the mode rail"
-      (and (wb:rail-open-p *app*) (ui-visible-p rail) (= 112 (ui-w rail))))
+      (and (wb:rail-open-p *app*) (ui-visible-p rail) (= 112 (ui-min-w rail)) (= full-width (ui-w rail))))
     ;; Ctrl+Shift+B also toggles rail
     (key #x62 #x05)
     (check "Ctrl+Shift+B toggles mode rail off" (not (wb:rail-open-p *app*)))

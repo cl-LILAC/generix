@@ -109,9 +109,12 @@
     (and (every (lambda (id) (not (null (wb::find-workbench-icon id))))
                 '(:repl :lisp-shell :terminal :docs :logs :pin))
          (= 10 (length (generix.icons:list-icons)))))
-  (let ((rail (find-id :rail)))
-    (check "Mode rail starts in :FULL mode at 112px"
-      (and (eq :full (wb:rail-mode *app*)) (= 112 (ui-w rail))))
+  (let* ((rail (find-id :rail))
+         (root (ui-app-root *app*))
+         (full-width (ui-measure rail (ui-w root) (ui-h root))))
+    (check "The full rail starts at the width required by the registered labels"
+      (and (eq :full (wb:rail-mode *app*)) (= 112 (ui-min-w rail))
+           (<= 112 full-width) (= full-width (ui-w rail))))
     ;; Ctrl+Alt+B toggles Slim icon-only rail (40px)
     (key #x62 #x0C)
     (check "Ctrl+Alt+B switches rail to :SLIM icon-only mode (40px)"
@@ -121,8 +124,8 @@
     (check "Right-clicking RAIL cycles :SLIM -> :HIDDEN"
       (and (eq :hidden (wb:rail-mode *app*)) (not (wb:rail-open-p *app*))))
     (click (find-id :rail-toggle) 273) (pump 2)
-    (check "Right-clicking RAIL again cycles :HIDDEN -> :FULL (112px)"
-      (and (eq :full (wb:rail-mode *app*)) (= 112 (ui-w rail)))))
+    (check "Right-clicking RAIL again restores the original full width"
+      (and (eq :full (wb:rail-mode *app*)) (= 112 (ui-min-w rail)) (= full-width (ui-w rail)))))
   ;; Activity LEDs: set on background mode, auto-clear on entering that mode
   (wb:set-mode-led *app* :logs #xF7768EFF)
   (check "Setting :logs activity LED stores crimson RGBA"
