@@ -1,0 +1,197 @@
+;;;; Audio clock. One 512-frame hop, 75% overlap, one complex transform
+;;;; for both channels. No coefficient or sample storage is built on a hop.
+(defpackage #:generix.afterimage
+  (:use #:cl #:generix.protocol #:generix.ui #:generix.theme #:generix.canvas)
+  (:local-nicknames (#:ed #:generix.editor) (#:win #:generix.windows)
+                    (#:session #:generix.session) (#:wm #:generix.tier1)
+                    (#:amp #:generix.lispamp) (#:json #:generix.json))
+  (:export #:afterimage #:afterimage-app #:open-afterimage #:afterimage-package-version
+           #:afterimage-package-self-check #:compile-graph #:process-block #:signal-value
+           #:corona-graph #:running-graph #:signal-nodes #:find-signal))
+(in-package #:generix.afterimage)
+
+(defconstant +hop+ 512)
+(defconstant +rate+ 48000)
+(defconstant +size+ 2048)
+(defconstant +dt+ (/ 512f0 48000f0))
+(deftype samples () '(simple-array single-float (*)))
+(defun floats (size) (make-array size :element-type 'single-float :initial-element 0f0))
+
+(defstruct (spectrum (:constructor %spectrum))
+  (history (floats 4096) :type samples)
+  (re (floats 2048) :type samples) (im (floats 2048) :type samples)
+  (bins (floats 1024) :type samples)
+  (hann (floats 2048) :type samples)
+  (cosine (floats 1024) :type samples) (sine (floats 1024) :type samples)
+  (order (make-array 2048 :element-type '(unsigned-byte 16))
+         :type (simple-array (unsigned-byte 16) (*))))
+
+(defun make-spectrum ()
+  (let ((s (%spectrum)))
+    (dotimes (i +size+ s)
+      (let ((angle (/ (* 2 pi i) +size+)))
+        (setf (aref (spectrum-order s) i)
+              (loop for b below 11 sum (ash (ldb (byte 1 b) i) (- 10 b)))
+              (aref (spectrum-hann s) i) (float (- .5d0 (* .5d0 (cos angle))) 1f0))
+        (when (< i 1024)
+          (setf (aref (spectrum-cosine s) i) (float (cos angle) 1f0)
+                (aref (spectrum-sine s) i) (float (- (sin angle)) 1f0)))))))
+
+(defun analyze (s block)
+  (declare (type spectrum s) (type samples block) (optimize (speed 3) (safety 1)))
+  (let ((buffer (spectrum-history s)) (re (spectrum-re s)) (im (spectrum-im s))
+        (bins (spectrum-bins s)))
+    (replace buffer buffer :start2 1024)
+    (dotimes (i 1024)
+      (setf (aref buffer (+ 3072 i)) (min 1f0 (max -1f0 (aref block i)))))
+    (dotimes (i +size+)
+      (let ((j (aref (spectrum-order s) i)) (w (aref (spectrum-hann s) i)))
+        (setf (aref re j) (* w (aref buffer (* 2 i)))
+              (aref im j) (* w (aref buffer (1+ (* 2 i)))))))
+    (loop for half fixnum = 1 then (* 2 half)
+          for stride fixnum = (truncate 1024 half) while (< half +size+)
+          do (loop for start fixnum from 0 below +size+ by (* 2 half)
+                   do (dotimes (j half)
+                        (let* ((a (+ start j)) (b (+ a half)) (k (* j stride))
+                               (c (aref (spectrum-cosine s) k)) (sn (aref (spectrum-sine s) k))
+                               (x (- (* c (aref re b)) (* sn (aref im b))))
+                               (y (+ (* sn (aref re b)) (* c (aref im b)))))
+                          (setf (aref re b) (- (aref re a) x)
+                                (aref im b) (- (aref im a) y))
+                          (incf (aref re a) x) (incf (aref im a) y)))))
+    ;; The mirror pair sums the two channels' powers, even in antiphase.
+    ;; Hann window power gain = 3/8. Average over the two channels.
+    (loop for i fixnum from 1 below 1024 for j fixnum = (- +size+ i)
+          do (setf (aref bins i)
+                   (* (/ 1f0 (* .75f0 +size+ +size+))
+                      (+ (* (aref re i) (aref re i)) (* (aref im i) (aref im i))
+                         (* (aref re j) (aref re j)) (* (aref im j) (aref im j))))))))
+
+(defun corona-graph ()
+  "Return a fresh patch in dependency order. Times are seconds and frequencies are Hz."
+  (copy-tree '((:audio :input)
+               (:fft :spectrum :input)
+               (:band :bass :spectrum 35 190 3.0)
+               (:band :high :spectrum 4200 10000 12.0)
+               (:onset :kick :bass 0.08 4.6)
+               (:envelope :punch :kick 0.004 0.36)
+               (:sine :wave 0.14)
+               (:scale :bend :wave 0.66 0.06))))
+
+(defstruct (unit (:constructor unit (id op)))
+  id op left right
+  (lo 0 :type fixnum) (hi 0 :type fixnum)
+  (a 0f0 :type single-float) (b 0f0 :type single-float)
+  (memory 0f0 :type single-float) (value 0f0 :type single-float))
+(defstruct (graph (:constructor %graph (nodes forms fft)))
+  (nodes #() :type simple-vector) forms fft)
+
+(defun signal-nodes (graph)
+  "Return the signal graph's live objects in processing order for inspection."
+  (graph-nodes graph))
+
+(defun find-signal (graph id)
+  "Find a live node by its keyword ID, or return NIL."
+  (find id (graph-nodes graph) :key #'unit-id))
+
+(defun signal-value (graph id)
+  "Return the current scalar value of the named node."
+  (let ((node (find-signal graph id)))
+    (unless (and node (not (member (unit-op node) '(:audio :fft))))
+      (error "~S is not a scalar signal" id))
+    (unit-value node)))
+
+(defun number-in (value lo hi)
+  (unless (and (realp value) (<= lo value hi))
+    (error "Expected a number between ~A and ~A, got ~S" lo hi value))
+  (float value 1f0))
+
+(defun factor (seconds)
+  (exp (/ (- +dt+) (number-in seconds .001 60))))
+
+(defun valid-id-p (id)
+  (and (keywordp id) (<= 1 (length (symbol-name id)) 24)
+       (every (lambda (c) (or (alphanumericp c) (find c "-_"))) (symbol-name id))))
+
+(defun compile-graph (forms)
+  "Validate and link a list of (operation id inputs... parameters...) forms.
+Inputs must refer to earlier nodes. The result owns its DSP state."
+  (unless (and (listp forms) (<= 1 (length forms) 64)) (error "Supply 1 to 64 nodes"))
+  (let ((seen nil) (fft nil))
+    (dolist (form forms)
+      (destructuring-bind (op id &rest args) form
+        (unless (and (valid-id-p id) (not (find id seen :key #'unit-id)))
+          (error "Invalid or repeated signal name ~S" id))
+        (let ((u (unit id op)))
+          (labels ((take () (unless args (error "Missing input for ~S" id)) (pop args))
+                   (param (&optional (low -1000) (high 1000)) (number-in (take) low high))
+                   (link (&optional type)
+                     (let* ((key (take)) (src (find key seen :key #'unit-id)))
+                       (unless (and src (if type (eq type (unit-op src))
+                                            (not (member (unit-op src) '(:audio :fft)))))
+                         (error "~S needs an earlier ~A input, got ~S" id (or type "scalar") key))
+                       src)))
+            (case op
+              (:audio)
+              (:fft (setf (unit-left u) (link :audio) fft t))
+              (:band
+               (setf (unit-left u) (link :fft))
+               (let ((lo (param 0 24000)) (hi (param 0 24000)))
+                 (setf (unit-lo u) (max 1 (ceiling (* lo +size+) +rate+))
+                       (unit-hi u) (ceiling (* hi +size+) +rate+)
+                       (unit-a u) (param 0 1000))
+                 (unless (< (unit-lo u) (unit-hi u)) (error "No FFT bins in ~S" id))))
+              (:constant (setf (unit-a u) (param)))
+              (:sine (setf (unit-a u) (* +dt+ (param 0 40))))
+              (otherwise
+               (setf (unit-left u) (link))
+               (case op
+                 (:onset (setf (unit-a u) (param 0 1) (unit-b u) (param 0 100)))
+                 (:envelope (setf (unit-a u) (factor (take)) (unit-b u) (factor (take))))
+                 (:smooth (setf (unit-a u) (factor (take)) (unit-b u) (unit-a u)))
+                 (:offset (setf (unit-a u) 1f0 (unit-b u) (param)))
+                 (:scale (setf (unit-a u) (param) (unit-b u) (param)))
+                 (:clamp (setf (unit-a u) (param) (unit-b u) (param))
+                         (when (> (unit-a u) (unit-b u)) (error "Reversed limits in ~S" id)))
+                 (:mix (setf (unit-right u) (link) (unit-a u) (param 0 1)))
+                 (t (error "Unknown operation ~S" op)))))
+            (when args (error "Extra parameters for ~S" id))
+            (push u seen)))))
+    (%graph (coerce (nreverse seen) 'vector) (copy-tree forms) (when fft (make-spectrum)))))
+
+(defun step-unit (u fft)
+  (declare (type unit u) (optimize (speed 3)))
+  (let* ((op (unit-op u)) (a (unit-a u)) (b (unit-b u))
+         (x (if (unit-left u) (unit-value (unit-left u)) 0f0))
+         (v (unit-value u)) (state (unit-memory u)))
+    (setf (unit-value u)
+          (case op
+            ((:audio :fft) 0f0)
+            (:constant a)
+            (:band
+             (let ((bins (spectrum-bins fft)) (power 0f0))
+               (declare (single-float power))
+               (loop for i fixnum from (unit-lo u) below (unit-hi u)
+                     do (incf power (aref bins i)))
+               (min 1f0 (* a (sqrt power)))))
+            (:onset
+             (let ((delta (- x state)))
+               (setf (unit-memory u) (+ state (* #.(- 1f0 (exp (* -3f0 +dt+))) delta)))
+               (max (* #.(exp (* -12f0 +dt+)) v)
+                    (if (> delta a) (min 1f0 (* b (- delta a))) 0f0))))
+            ((:envelope :smooth) (+ x (* (if (> x v) a b) (- v x))))
+            (:sine
+             (let ((next (+ a state)))
+               (setf (unit-memory u) (if (>= next 1f0) (- next 1f0) next))
+               (+ .5f0 (* .5f0 (sin (* #.(float (* 2 pi) 1f0) state))))))
+            ((:scale :offset) (min 1000f0 (max -1000f0 (+ b (* a x)))))
+            (:clamp (min b (max a x)))
+            (:mix (+ x (* a (- (unit-value (unit-right u)) x))))))))
+
+(defun process-block (graph stereo)
+  "Advance GRAPH by 512 interleaved pairs of 48 kHz single-float samples."
+  (declare (type graph graph) (type samples stereo))
+  (unless (= (length stereo) 1024) (error "Expected 512 stereo frames"))
+  (when (graph-fft graph) (analyze (graph-fft graph) stereo))
+  (loop for u across (graph-nodes graph) do (step-unit u (graph-fft graph)))
+  graph)

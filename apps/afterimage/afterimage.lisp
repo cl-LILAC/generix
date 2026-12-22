@@ -1,0 +1,406 @@
+;;;; Afterimage: signal scopes and the two editors share one GLisp output.
+(in-package #:generix.afterimage)
+
+(defclass afterimage-app (ui-window-app)
+  ((patch :accessor current-patch)
+   (clock :accessor audio-clock)
+   (reader :initform nil :accessor audio-reader)
+   (source :initform :loop :accessor input-source)
+   (paused :initform nil :accessor paused-p)
+   (closed :initform nil :accessor closed-p)
+   (last-tick :initform 0 :accessor last-tick)
+   (view :initform (make-instance 'display-view :id :output :weight 5) :reader preview)
+   (deck :accessor deck)
+   (scopes :accessor scopes)
+   (glisp :accessor glisp-editor)
+   (graph :accessor graph-editor)
+   (controls :initform (make-instance 'ui-vstack :gap 5 :padding 2) :reader controls)
+   (saved :accessor saved-names)
+   (name :initform (make-instance 'ui-text-input :id :name :value "Corona" :min-w 110 :weight 1)
+         :reader patch-name)
+   (status :initform (make-instance 'ui-wrapped-label :font :mono-small :id :status)
+           :reader notice)
+   (monitor :initform (ui-lbl "Silent loop" :font :mono-small :weight 1) :reader monitor))
+  (:default-initargs :title "Afterimage")
+  (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
+
+(defun running-graph (app)
+  "Return the graph currently driving APP, including the state of its processors."
+  (patch-graph (current-patch app)))
+
+(defun row (&rest children)
+  (make-instance 'ui-hstack :children children :padding 0 :gap 5))
+
+(defun message-line (app text)
+  (setf (ui-label-text (notice app))
+        (if (> (length text) 260) (concatenate 'string (subseq text 0 257) "...") text)))
+
+(defclass scope-bank (ui-node)
+  ((lanes :initform nil :accessor lanes)
+   (cursor :initform 0 :accessor cursor))
+  (:default-initargs :weight 1 :min-w 224 :min-h 128))
+
+(defparameter *levels*
+  (coerce (loop for i from 0 to 100 collect (format nil "~,2F" (/ i 100f0))) 'vector))
+
+(defstruct lane index name kind color (history (floats +trace-length+)))
+(defun scalar-p (u) (not (member (unit-op u) '(:audio :fft))))
+
+(defun build-lanes (graph)
+  (loop for u across (signal-nodes graph) for i from 0
+        when (scalar-p u)
+          collect (make-lane :index i :name (symbol-name (unit-id u))
+                             :kind (string-downcase (symbol-name (unit-op u)))
+                             :color (case (unit-op u)
+                                      (:onset :warn) (:sine :kw) (:band (if (eq (unit-id u) :high) :str :ok))
+                                      (:envelope :num) (otherwise :accent)))))
+
+(defmethod ui-measure ((bank scope-bank) w h)
+  (declare (ignore w h))
+  (values 248 (* 64 (max 1 (length (lanes bank))))))
+
+(defun draw-trace (c hist cursor x y w h ink)
+  (declare (type samples hist) (type fixnum cursor x y w h) (optimize (speed 3)))
+  (let ((px x) (py y))
+    (dotimes (j +trace-length+)
+      (let* ((sample (aref hist (mod (+ cursor j) +trace-length+)))
+             (nx (+ x (floor (* j (1- w)) (1- +trace-length+))))
+             (ny (+ y (round (* (1- h) (- 1f0 (min 1f0 (max 0f0 sample))))))))
+        (unless (zerop j) (canvas-draw-line c px py nx ny ink :thickness 2))
+        (setf px nx py ny)))))
+
+(defmethod ui-render ((bank scope-bank) c theme root)
+  (let* ((x (ui-draw-x bank root)) (y (ui-draw-y bank root)) (w (ui-w bank)) (h (ui-h bank))
+         (base (theme-well-base theme)) (line (theme-hairline theme))
+         (muted (theme-semantic-fg theme :muted)) (rows (max 1 (length (lanes bank))))
+         (height (floor h rows)) (left (+ x 95)) (width (- w 104)))
+    (with-widget-clip (c x y w h)
+      (canvas-fill-rect c x y w h base)
+      (loop for lane in (lanes bank) for top from y by (max 1 height)
+            for ink = (theme-semantic-fg theme (lane-color lane))
+            do (canvas-fill-rect c x top w 1 line)
+               (canvas-fill-rect c (+ x 3) (+ top 7) 3 (max 1 (- height 14)) ink)
+               (with-widget-clip (c (+ x 9) top 82 height)
+                 (canvas-draw-text c (lane-name lane) (+ x 12) (+ top 7) ink :font :mono-bold)
+                 (canvas-draw-text c (lane-kind lane) (+ x 12) (+ top 24) muted :font :mono-small)
+                 (when (>= height 58)
+                   (let ((v (aref (lane-history lane) (mod (1- (cursor bank)) +trace-length+))))
+                     (canvas-draw-text c (svref *levels* (round (* 100 (clamp-to v 0f0 1f0))))
+                                       (+ x 12) (+ top 41) ink :font :mono-small))))
+               (when (and (> width 16) (> height 20))
+                 (dotimes (j 9)
+                   (canvas-fill-rect c (+ left (floor (* width j) 8)) (+ top 7) 1 (- height 14) line))
+                 (canvas-fill-rect c left (+ top (floor height 2)) width 1 line)
+                 (draw-trace c (lane-history lane) (cursor bank)
+                             left (+ top 9) width (- height 18) ink))))))
+
+(defun snapshot (app)
+  ;; Copy, then release the mutex before calling any UI or GPU function.
+  (let ((clock (audio-clock app)) (bank (scopes app)) (view (preview app)))
+    (sb-thread:with-mutex ((clock-lock clock))
+      (loop for u across (graph-nodes (clock-graph clock)) for pair in (signals view)
+            do (setf (cdr pair) (unit-value u)))
+      (when (zerop (ui-selected-index (deck app)))
+        (setf (cursor bank) (clock-cursor clock))
+        (dolist (lane (lanes bank))
+          (replace (lane-history lane) (svref (clock-traces clock) (lane-index lane))))))
+    (when (zerop (ui-selected-index (deck app))) (ui-invalidate bank))
+    (ui-invalidate (controls app))))
+
+(defun set-input (app source)
+  (stop-reader (audio-reader app))
+  (setf (input-source app) source
+        (audio-reader app) (unless (paused-p app) (start-reader source (audio-clock app)))
+        (ui-label-text (monitor app))
+        (cond ((paused-p app) "Paused")
+              ((eq source :loop) "Silent loop / 108 BPM")
+              (t "Connecting to PipeWire...")))
+  (ui-invalidate (ui-app-root app)))
+
+(defun toggle-pause (app)
+  (setf (paused-p app) (not (paused-p app))
+        (shader-view-playing-p (preview app)) (not (paused-p app)))
+  (set-input app (input-source app)))
+
+(defun range-slider (current lo hi fn)
+  (make-instance 'ui-slider :weight 1 :max 400
+    :value (clamp-to (round (* 400 (- current lo)) (- hi lo)) 0 400)
+    :action (lambda (node) (funcall fn (+ lo (* (- hi lo) (/ (ui-value node) 400f0)))))))
+
+(defclass live-meter (ui-node)
+  ((view :initarg :view :reader meter-view)
+   (mapping :initarg :mapping :reader meter-link)
+   (digits :reader digits :initform (copy-seq " 000.000")))
+  (:default-initargs :min-w 63 :min-h 20))
+
+(defun decimal-label (buffer v)
+  ;; Keep the same string across frames. Unusually large uniforms still
+  ;; show the full range as a bar, without drawing over the next control.
+  (if (> (abs v) 999.999f0)
+      "  >999  "
+      (let ((n (round (* 1000 (abs v)))))
+        (loop for i downfrom 7 to 0 unless (= i 4) do
+          (setf (char buffer i)
+                (cond ((and (< i 3) (zerop n))
+                       (prog1 (if (minusp v) #\- #\Space) (setf v 0f0)))
+                      (t (digit-char (mod n 10)))))
+          (setf n (floor n 10)))
+        buffer)))
+
+(defmethod ui-render ((meter live-meter) c theme root)
+  (let* ((m (meter-link meter)) (v (current-value (meter-view meter) m))
+         (x (ui-draw-x meter root)) (y (ui-draw-y meter root))
+         (w (ui-w meter)) (h (ui-h meter))
+         (f (/ (- v (mapping-lo m)) (- (mapping-hi m) (mapping-lo m))))
+         (ink (theme-semantic-fg theme :ok)))
+    (with-widget-clip (c x y w h)
+      (canvas-fill-rect c x y w h (theme-well-base theme))
+      (canvas-fill-rect c x (+ y h -3) (round (* w f)) 2 ink)
+      (canvas-draw-text c (decimal-label (digits meter) v) (+ x 1) (+ y 2) ink :font :mono-small))))
+
+(defun make-control (app link choices)
+  (let* ((lo (mapping-lo link)) (hi (mapping-hi link)) (span (- hi lo))
+         (extent (max span (abs (mapping-depth link))))
+         (base (ui-lbl (format nil "~,3F" (mapping-base link)) :font :mono-small :min-w 45))
+         (drive (ui-lbl (format nil "~,2@F" (mapping-depth link)) :font :mono-small :min-w 43))
+         (source (make-instance 'ui-cycle-button :options choices :min-w 78
+                   :value (mapping-source link) :hint "Source | Right-click to cycle back"
+                   :on-change (lambda (node value)
+                                (declare (ignore node)) (setf (mapping-source link) value)
+                                (shader-view-mark-dirty (preview app))))))
+    (row (ui-lbl (string-downcase (mapping-id link)) :font :mono-bold :min-w 62)
+         (range-slider (mapping-base link) lo hi
+                       (lambda (v) (setf (mapping-base link) v (ui-label-text base) (format nil "~,3F" v))
+                         (shader-view-mark-dirty (preview app))))
+         base source
+         (range-slider (mapping-depth link) (- extent) extent
+                       (lambda (v) (setf (mapping-depth link) v (ui-label-text drive) (format nil "~,2@F" v))
+                         (shader-view-mark-dirty (preview app))))
+         drive (make-instance 'live-meter :view (preview app) :mapping link))))
+
+(defun rebuild-links (app)
+  (let ((choices (cons '(nil "Manual")
+                       (loop for u across (signal-nodes (running-graph app)) when (scalar-p u)
+                             collect (list (unit-id u) (string-capitalize (unit-id u)))))))
+    (ui-rebuild-children (controls app)
+      (loop for link in (links (preview app)) collect (make-control app link choices)))))
+
+(defun editor-text (view)
+  (ed:buffer-text (ed:editor-view-buffer view)))
+
+(defun install-patch (app patch &key replace-text)
+  ;; A shader-only recompile retains the actual running envelope and phase.
+  (let* ((previous (and (slot-boundp app 'patch) (current-patch app)))
+         (graph (patch-graph patch))
+         (keep (and previous (equal (graph-forms graph) (graph-forms (patch-graph previous))))))
+    (when keep (setf (patch-graph patch) (patch-graph previous)))
+    (configure-view (preview app) patch)
+    (setf (current-patch app) patch)
+    (unless keep
+      (if previous
+          (let ((clock (audio-clock app)))
+            (sb-thread:with-mutex ((clock-lock clock))
+              (setf (clock-graph clock) graph (clock-cursor clock) 0)
+              (loop for hist across (clock-traces clock) do (fill hist 0f0))))
+          (setf (audio-clock app) (make-clock graph)))
+      (setf (lanes (scopes app)) (build-lanes graph))
+      (ui-invalidate (scopes app) :layout t))
+    (when replace-text
+      (ed:buffer-replace-text (ed:editor-view-buffer (glisp-editor app)) (patch-text patch))
+      (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) (graph-text graph)))
+    (rebuild-links app)
+    (snapshot app)
+    (ui-invalidate (ui-app-root app) :layout t)
+    patch))
+
+(defun compile-draft (app)
+  (handler-case
+      (let ((patch (compile-patch (read-data (editor-text (graph-editor app)))
+                                  (editor-text (glisp-editor app)) (link-settings (current-patch app)))))
+        (install-patch app patch)
+        (message-line app "Compiled | Each slider sets the base. Source x depth adds motion.")
+        patch)
+    (error (c) (message-line app (format nil "Last good patch still running | ~A" c)) nil)))
+
+(defun refresh-names (app)
+  (let ((names (mapcar #'pathname-name (uiop:directory-files (patch-directory) "*.sexp"))))
+    (setf (cycle-options (saved-names app)) (or names '("Saved"))
+          (ui-value (saved-names app)) (or (find (ui-value (patch-name app)) names :test #'equal)
+                                           (first names) "Saved"))))
+
+(defun store-draft (app)
+  (handler-case
+      (let* ((name (ui-value (patch-name app))) (path (patch-path name))
+             (patch (compile-draft app)))
+        (when patch
+          (save-patch patch name)
+          (refresh-names app)
+          (message-line app (format nil "Saved ~A" (namestring path)))))
+    (error (c) (message-line app (format nil "Save failed | ~A" c)))))
+
+(defun load-named (app)
+  (handler-case
+      (let ((name (ui-value (saved-names app))))
+        (install-patch app (load-patch name) :replace-text t)
+        (setf (ui-value (patch-name app)) name)
+        (ui-text-set-caret (patch-name app) (length name))
+        (message-line app (format nil "Loaded ~A" name)))
+    (error (c) (message-line app (format nil "Load failed | ~A" c)))))
+
+(defclass patch-editor (ed:ui-editor-view)
+  ((app :initarg :app :reader editor-app))
+  (:default-initargs :mode :insert :read-only-p nil))
+
+(defmethod ui-handle-key ((node patch-editor) kc ks mods state)
+  (cond ((and (= state 1) (logbitp 2 mods) (member ks '(#xff0d #xff8d)))
+         (compile-draft (editor-app node)) t)
+        (t (call-next-method))))
+
+(defmethod ed:editor-ex-command ((node patch-editor) cmd arg win eng)
+  (if (member cmd '("w" "wq" "write") :test #'string=)
+      (progn (store-draft (editor-app node)) t)
+      (call-next-method)))
+
+(defun make-editor (app name)
+  (make-instance 'patch-editor :app app
+                 :buffer (ed:make-editor-buffer :name name :syntax :lisp)))
+
+(defun switch-tab (app index)
+  (setf (ui-selected-index (deck app)) index)
+  (ui-focus (ui-app-root app) (case index (1 (graph-editor app)) (2 (glisp-editor app))))
+  (message-line app
+    (ecase index
+      (0 "Signal history | 2 seconds. Change a source with left or right click.")
+      (1 "Edit the signal chain. Ctrl+Enter applies both editors. Band limits are Hz.")
+      (2 "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
+  (ui-invalidate (ui-app-root app) :layout t))
+
+(defun tab-button (app text index)
+  (ui-btn text (lambda () (switch-tab app index))
+          :active-fn (lambda () (eql index (ui-selected-index (deck app))))))
+
+(defun input-button (app text source)
+  (ui-btn text (lambda () (set-input app source))
+          :active-fn (lambda () (eq source (input-source app)))))
+
+(defun build-workspace (app)
+  (let* ((bank (make-instance 'scope-bank :id :signals))
+         (graph (make-editor app "signals.lisp")) (glisp (make-editor app "corona.lisp"))
+         (deck (make-instance 'ui-deck :weight 1 :min-w 260
+                  :children (list (make-instance 'ui-scroll-view :children (list bank)) graph glisp)))
+         (saved (make-instance 'ui-cycle-button :id :saved :options '("Saved") :value "Saved"
+                  :hint "Select a saved patch, then Load"))
+         (left (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
+                 :children (list (row (tab-button app "Signals" 0) (tab-button app "Patch" 1)
+                                      (tab-button app "GLisp" 2)
+                                      (ui-btn "Compile" (lambda () (compile-draft app))
+                                              :primary t :id :compile :hint "Ctrl+Enter in either editor"))
+                                 deck)))
+         (right (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1 :min-w 470
+                  :children
+                  (list (row (ui-lbl "Output" :font :ui-bold)
+                             (monitor app)
+                             (ui-btn "Pause / Run" (lambda () (toggle-pause app)) :id :pause
+                                     :active-fn (lambda () (paused-p app))))
+                        (preview app)
+                        (row (ui-lbl "Uniform" :font :ui-bold :min-w 62)
+                             (ui-lbl "Base" :weight 1) (ui-lbl "Signal" :min-w 78)
+                             (ui-lbl "Depth" :weight 1) (ui-lbl "Live" :min-w 78))
+                        (make-instance 'ui-scroll-view :weight 2 :min-h 122
+                                       :children (list (controls app)))))))
+    (setf (scopes app) bank (graph-editor app) graph (glisp-editor app) glisp
+          (deck app) deck (saved-names app) saved)
+    (make-instance 'ui-vstack :gap 5 :padding 6 :weight 1 :raised-p t
+      :children
+      (list (row (ui-lbl "Audio" :font :ui-bold)
+                 (input-button app "Loop" :loop) (input-button app "Firefox" :firefox)
+                 (input-button app "Output mix" :output)
+                 (ui-lbl "Patch" :font :ui-bold)
+                 (patch-name app) (ui-btn "Save" (lambda () (store-draft app)) :id :save)
+                 saved (ui-btn "Load" (lambda () (load-named app)) :hint "Replace the draft with the selected patch")
+                 (ui-btn "Factory" (lambda ()
+                                    (install-patch app (factory-patch) :replace-text t)
+                                    (setf (ui-value (patch-name app)) "Corona")
+                                    (ui-text-set-caret (patch-name app) 6)
+                                    (message-line app "Restored Corona"))
+                         :hint "Replace the draft with the factory patch"))
+            (make-instance 'ui-split-pane :orientation :horizontal :ratio .46 :preserve-ratio-p t
+                           :weight 1 :children (list left right))
+            (notice app)))))
+
+(defmethod initialize-instance :after ((app afterimage-app) &key (play t))
+  (ui-attach (ui-app-root app) (build-workspace app))
+  (install-patch app (factory-patch) :replace-text t)
+  (refresh-names app)
+  (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
+  (set-input app :loop)
+  (message-line app "Try GLisp | Change (petals 5.0) to (petals 8.0), then Ctrl+Enter."))
+
+(defun tick (app)
+  (let ((now (get-internal-real-time)) (reader (audio-reader app)))
+    (when (and reader (>= now (last-tick app)))
+      (setf (last-tick app) (+ now (floor internal-time-units-per-second 30)))
+      (cond ((reader-issue reader)
+             (setf (ui-label-text (monitor app)) "Input stopped")
+             (message-line app (reader-issue reader))
+             (setf (audio-reader app) nil))
+            (t
+             (snapshot app)
+             (when (and (reader-streaming reader)
+                        (equal (ui-label-text (monitor app)) "Connecting to PipeWire..."))
+               (setf (ui-label-text (monitor app))
+                     (if (eq :firefox (input-source app)) "Firefox / 48 kHz" "Output mix / 48 kHz")))
+             (shader-view-poll (preview app)))))))
+
+(defun poll-apps (session)
+  (dolist (win (session:session-native-windows session))
+    (let ((app (win:native-window-app win)))
+      (when (and (typep app 'afterimage-app) (not (closed-p app))) (tick app)))))
+
+(defun active-p (session)
+  (dolist (win (session:session-native-windows session))
+    (let ((app (win:native-window-app win)))
+      (when (and (typep app 'afterimage-app) (audio-reader app)) (return t)))))
+
+(defmethod win:app-window-closing :before ((app afterimage-app) w)
+  (declare (ignore w))
+  (setf (closed-p app) t)
+  (stop-reader (audio-reader app))
+  (setf (audio-reader app) nil)
+  (release-view (preview app)))
+
+(define-application afterimage (:title "Afterimage")
+  "Shape a live GLisp picture with audio, envelopes and oscillators."
+  (make-instance 'afterimage-app))
+
+(define-command open-afterimage ((object presentation-object)) ()
+  "Open an Afterimage patch workspace with a silent reference loop."
+  (declare (ignore object))
+  (let* ((window (session:open-session-tool 'afterimage))
+         (engine (session:session-engine session:*active-session*)))
+    (when window
+      (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry window)) t
+                              :width (min 1160 (- (wm:engine-output-width engine) 32))
+                              :height (max 280 (min 720 (- (wm:engine-output-height engine) 152))) :y 30))
+    window))
+
+(session:register-session-poller :afterimage 'poll-apps)
+(session:register-session-high-rate-hook :afterimage 'active-p)
+(when (generix.desktop-menu:find-desktop-menu-item :applications)
+  (generix.desktop-menu:ensure-desktop-menu-item :afterimage :parent :applications
+    :label "Afterimage" :command "OPEN-AFTERIMAGE"))
+
+(pushnew '("afterimage" . "generix/afterimage") generix.packages:*builtin-package-systems*
+         :key #'car :test #'string=)
+
+(defun afterimage-package-version ()
+  "Return the native Afterimage package version."
+  "0.1.0")
+
+(defun afterimage-package-self-check ()
+  "Check the bundled GLisp shader and the real-time graph without opening an audio device."
+  (let* ((patch (factory-patch)) (g (patch-graph patch)) (block (floats 1024)))
+    (dotimes (i 5) (process-block g (fill-loop block (* i +hop+))))
+    (assert (plusp (signal-value g :kick)))
+    (assert (= 4 (length (patch-mappings patch))))
+    (list :ok t :app :afterimage :version (afterimage-package-version))))

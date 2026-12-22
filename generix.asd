@@ -331,6 +331,14 @@
                  (:file "visualizer")
                  (:file "remix")))))
 
+(asdf:defsystem "generix/afterimage"
+  :description "Afterimage audio patches and live GLisp visuals"
+  :version "0.1.0"
+  :depends-on ("generix/lispamp")
+  :components ((:module "apps/afterimage" :serial t
+                :components ((:file "signals") (:file "audio") (:file "patch")
+                             (:file "afterimage")))))
+
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
   :version "0.1.0"
@@ -688,6 +696,7 @@
                "generix/image-studio"
                "generix/lispcalc"
                "generix/lispamp"
+               "generix/afterimage"
                "generix/chroma"
                "generix/solitaire"
                "generix/mahjong"
