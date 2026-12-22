@@ -83,7 +83,9 @@
              (bar (id index)
                (generix.ui::%select-segment-index (node id) index)
                (pump s))
-             (grid () (find-if (lambda (w) (typep w 'f::gopher-grid)) (ui-children (node :article)))))
+             (strip () (find-if (lambda (w) (typep w 'f::gopher-strip)) (ui-children (node :article))))
+             (grid () (if (strip) (first (ui-children (strip)))
+                          (find-if (lambda (w) (typep w 'f::gopher-grid)) (ui-children (node :article))))))
       (f::visit app doc) (pump s)
       (run-check "Sample Gopher art fits the reader without a network request"
         (and (grid) (not (f::active app)) (node :gopher-display)
@@ -96,14 +98,16 @@
         (generix.theme:switch-theme :litho-stone) (pump s))
       (bar :gopher-width 1)
       (when narrow
-        (ui-scroll-to (node :scroll) :x 90) (pump s)
-        (run-check "Fixed size permits horizontal scrolling without reflow"
-          (and (f::grid-fixed-p (grid)) (plusp (ui-scroll-x (node :scroll)))))
+        (ui-scroll-to (strip) :x 90) (pump s)
+        (run-check "Panning moves the fixed grid and leaves the page and its links in place"
+          (and (f::grid-fixed-p (grid)) (plusp (ui-scroll-x (strip)))
+               (zerop (ui-scroll-x (node :scroll)))
+               (= (ui-h (grid)) (generix.ui::viewport-height (strip)))))
         (capture s "ansi-pan"))
       (bar :gopher-width 0)
       (bar :gopher-display 1)
       (run-check "Plain mode retains the cell grid and resets horizontal scrolling"
-        (and (f::grid-plain-p (grid)) (zerop (ui-scroll-x (node :scroll)))))
+        (and (null (strip)) (f::grid-plain-p (grid)) (zerop (ui-scroll-x (node :scroll)))))
       (unless narrow (capture s "ansi-plain"))
       (bar :gopher-display 2)
       (run-check "Escapes is a local source view with no width toggle"

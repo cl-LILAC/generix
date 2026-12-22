@@ -11,6 +11,24 @@
    (regular :accessor grid-regular)
    (bold :accessor grid-bold)))
 
+;; Keep the horizontal scrollbar on the picture. The title, links and
+;; the other menu items must stay at the left edge when the user pans.
+(defclass gopher-strip (ui-scroll-view) ()
+  (:default-initargs :auto-hide-p t :min-h 0 :focusable-p nil))
+
+(defmethod ui-measure ((node gopher-strip) w h)
+  (multiple-value-bind (width height) (ui-measure (first (ui-children node)) w h)
+    (if (<= width w)
+        (values width height)
+        ;; Reserve the toolkit's horizontal gutter, leaving vertical
+        ;; scrolling to the article even if the picture has many rows.
+        (call-next-method node w most-positive-fixnum))))
+
+(defun art-widget (art glyphs mode fixed)
+  (let ((grid (make-instance 'gopher-grid :art art :glyphs glyphs
+                             :plain (eq mode :plain) :fixed fixed)))
+    (if fixed (make-instance 'gopher-strip :children (list grid)) grid)))
+
 (defun art-glyphs (d)
   ;; One cached string per distinct glyph on the entire page. Drawing one
   ;; cell at a time keeps fallback fonts from moving later columns.

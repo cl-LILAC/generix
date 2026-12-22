@@ -170,7 +170,7 @@
   (with-output-to-string (out)
     (loop for ch across (gopher-art-source art) for n below 8192 for code = (char-code ch) do
       (case code
-        (27 (write-string "ESC" out)) (10 (terpri out)) (13 (write-string "<CR>" out))
+        (27 (write-string "<ESC>" out)) (10 (terpri out)) (13 (write-string "<CR>" out))
         (t (if (or (< code 32) (<= 127 code 159))
                (format out "<~2,'0X>" code) (write-char ch out))))
       finally (when (> (length (gopher-art-source art)) 8192) (write-string " ... [truncated]" out)))))

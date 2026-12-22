@@ -323,7 +323,6 @@
   (when (art-page-p d)
     (flet ((change (id value)
              (setf (gethash id (source-data app)) value)
-             (ui-scroll-to (widget app :scroll) :x 0)
              (draw-page app (not (null (hints app))) (offset app))))
       (remove nil
         (list (make-instance 'ui-segmented-bar :id :gopher-display :weight 1
@@ -331,7 +330,7 @@
                 :value (art-mode app)
                 :on-change (lambda (n value) (declare (ignore n)) (change :gopher-display value)))
               (unless (eq :escapes (art-mode app))
-                (make-instance 'ui-segmented-bar :id :gopher-width
+                (make-instance 'ui-segmented-bar :id :gopher-width :min-w 114
                   :options '((:fit "Fit") (:fixed "80 cols"))
                   :value (art-width app)
                   :on-change (lambda (n value) (declare (ignore n)) (change :gopher-width value)))))))))
@@ -360,8 +359,7 @@
         ((fourth block)
          (push (if (eq (art-mode app) :escapes)
                    (text-block (art-escapes (fourth block)) :code)
-                   (make-instance 'gopher-grid :art (fourth block) :glyphs glyphs
-                     :plain (eq (art-mode app) :plain) :fixed (eq (art-width app) :fixed))) nodes)
+                   (art-widget (fourth block) glyphs (art-mode app) (eq (art-width app) :fixed))) nodes)
          (when (third block)
            (let ((target (third block)))
              (when show-hints (push target links))
