@@ -61,9 +61,9 @@
                                     :default (mapping-base m))))
          (bindings (loop for m in links for s in specs
                          collect (list (intern (symbol-name (mapping-id m)) :cl-user) (first s)))))
-    (when (find :feedback (gx.shader:shader-uniform-specs (patch-program patch))
-                :key #'gx.shader:shader-uniform-name)
-      (push '(:feedback :sampler2d) specs))
+    (dolist (spec (gx.shader:shader-uniform-specs (patch-program patch)))
+      (when (eq :sampler2d (gx.shader:shader-uniform-type spec))
+        (push (list (gx.shader:shader-uniform-name spec) :sampler2d) specs)))
     (code-string (list 'cl-user::define-shader :instrument (list :uniforms specs)
                        (list* 'let bindings body)))))
 
@@ -138,6 +138,8 @@
         for prior = (find-signal old (unit-id unit))
         when (and prior (eq (unit-op prior) (unit-op unit))) do
           (setf (unit-memory unit) (unit-memory prior) (unit-value unit) (unit-value prior))
+          (when (member (unit-op unit) '(:hit :gate :cv :note))
+            (setf (unit-a unit) (unit-a prior)))
           (when (and (delay-line-p unit) (delay-line-p prior))
             (setf (delay-line-ring unit) (delay-line-ring prior)
                   (delay-line-cursor unit) (delay-line-cursor prior)))))

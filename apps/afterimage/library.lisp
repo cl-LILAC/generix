@@ -233,7 +233,9 @@
     (:mix "Blend two signals" :def) (:onset "Catch transients" :warn)
     (:offset "Shift level" :str) (:clamp "Limit range" :str)
     (:constant "Fixed value" :accent) (:band "Frequency level" :ok)
-    (:fft "Split frequencies" :def) (:audio "Stereo input" :def)))
+    (:fft "Split frequencies" :def) (:audio "Stereo input" :def)
+    (:hit "Event / trigger" :warn) (:note "Event / pitch" :kw)
+    (:gate "Event / hold" :ok) (:cv "Event / value" :str)))
 
 (defun module-trace (op)
   ;; Draw the response to the same test pulses in each card. Scroll these
@@ -248,7 +250,8 @@
               (case op
                 (:sine wave) (:delay (if (< .28f0 s .42f0) 1f0 0f0)) (:constant .45f0) (:envelope (exp (* -4f0 s)))
                 (:smooth level) (:mix (* .6f0 (+ wave (* .6f0 level))))
-                (:onset peak) (:offset (+ .4f0 (* .55f0 wave))) (:scale (* .6f0 wave))
+                ((:onset :hit) peak) (:note (* .2f0 (floor (* s 5))))
+                (:cv s) (:gate (if (< s .55f0) 1f0 0f0)) (:offset (+ .4f0 (* .55f0 wave))) (:scale (* .6f0 wave))
                 (:clamp (clamp-to wave .28f0 .72f0))
                 (:fft (if (zerop (mod i 8)) wave .04f0))
                 (:band (* wave wave)) (otherwise (+ .5f0 (* wave .4f0 (sin (* 32f0 s)))))))))))
@@ -553,7 +556,7 @@
                       :children (list (row (ui-lbl "Knob" :font :ui-bold :min-w 62)
                                            (ui-lbl "Base" :weight 1) (ui-lbl "Signal" :min-w 78)
                                            (ui-lbl "Depth" :weight 1) (ui-lbl "Live" :min-w 78))
-                                      (make-instance 'ui-scroll-view :weight 1 :min-h 118
+                                      (make-instance 'ui-scroll-view :weight 1 :min-h 118 :shrink-p t :auto-hide-p t
                                                      :children (list (controls app)))))))
     (setf (library-pane app) lib (query-field lib) field
           (panel lib) (make-instance 'ui-deck :weight 1 :children (list controls browse)))

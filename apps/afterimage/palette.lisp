@@ -10,7 +10,7 @@
                         (loop for (label base lo hi) in controls for first = t then nil
                               unless first do (format out "~%    ")
                               do (format out "(~A :float :default ~S :min ~S :max ~S)" label base lo hi))
-                        (when feedback (format out "~%    (feedback :sampler2d)"))
+                        (when feedback (format out "~%    (~A :sampler2d)" (if (eq feedback :media) "media" "feedback")))
                         (format out "))~%  ~A)" body)))))
 
 (defun brush-for (op) (find op *brushes* :key #'brush-op))
@@ -177,6 +177,24 @@
 (setf *generators* (append *generators*
   (list (brush :previous "Previous" :generator "Output return"
                '((:level 0.9 0 1)) "(vec4 (* level (.rgb (sample feedback uv))) 1.0)" t))))
+(setf *generators*
+      (append *generators*
+              (list
+               (brush :media "Media" :generator "Image / movie / cam"
+                      '((:zoom 1 0.25 5) (:shift 0 -0.5 0.5) (:gain 1 0 3))
+                      "(let* ((q (+ 0.5 (/ (- uv 0.5) zoom) (vec2 shift 0.0)))
+         (rgb (.rgb (sample media (fract q)))))
+    (vec4 (* gain rgb) 1.0))" :media))))
+(setf *effects*
+      (append *effects*
+              (list
+               (brush :ink "Ink" :effect "Tint / Shelf color"
+                      '((:red 0.24 0 1) (:green 0.94 0 1) (:blue 0.98 0 1) (:amount 0.9 0 1))
+                      "(let* ((c (.rgb (input uv)))
+         (v (dot c (vec3 0.2126 0.7152 0.0722)))
+         (pigment (* (vec3 red green blue) (* 1.65 v)))
+         (paper (+ pigment (* (smoothstep 0.62 1.05 v) (vec3 0.8 0.88 1.0)))))
+    (vec4 (mix c paper amount) 1.0))"))))
 (setf *brushes* (append *generators* *transforms* *effects* *blends*))
 
 (defun brush-node (id op &optional input layer)
@@ -198,6 +216,21 @@
       (:glass :kaleido :veil) (:light :feedback :glass))
      ((:glass :offset 0.015 :pulse 0.13) (:light :decay 0.53 :pulse 0.22)
       (:light :turn 0.024 nil 0.08) (:light :zoom 1.032 nil 0.15)))
+    ("Relay" "Hit / Note / Gate / CV"
+     ((:hit :hit) (:note :note) (:gate :gate) (:cv :fader)
+      (:audio :bus) (:fft :analyzer :bus) (:band :bass :analyzer 32 215 3.2)
+      (:envelope :tail :bass 0.008 0.28) (:mix :impact :tail :hit 0.65))
+     ((:bloom :rings) (:glass :kaleido :bloom) (:ink :ink :glass) (:tails :feedback :ink))
+     ((:bloom :density 4.4 :note 7.5) (:bloom :speed 0.65 :gate 3.0)
+      (:glass :offset -0.02 :impact 0.19) (:ink :amount 0.6 :fader 0.4)
+      (:ink :red 1 nil 0.5) (:ink :green 0.2 :gate 0.65) (:ink :blue 0.29 nil 0.5)
+      (:tails :zoom 1.017 :hit 0.06) (:tails :turn 0.018 :note -0.05) (:tails :decay 0.75 :fader 0.23)))
+    ("Prismatica" "Media / glass"
+     ((:sine :turn 0.065) (:hit :hit) (:audio :bus) (:fft :bins :bus)
+      (:band :bass :bins 32 195 3.0) (:onset :kick :bass 0.08 4.6)
+      (:envelope :pulse :kick 0.004 0.18) (:mix :flash :pulse :hit 0.65))
+     ((:feed :media) (:lens :kaleido :feed) (:split :chroma :lens))
+     ((:lens :offset -0.06 :turn 0.34) (:split :amount 0.002 :flash 0.055)))
     ("Loopback" "Self-patched LFO"
      ((:delay :past :spin 0.14) (:sine :spin (:mod 0.2 :past 1.8)))
      ((:light :rings) (:echo :feedback :light))

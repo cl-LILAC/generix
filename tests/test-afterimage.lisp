@@ -3,6 +3,7 @@
 (require :sb-posix)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system "generix/lispamp")
+(asdf:load-system "generix/screensaver")
 ;; Match the package worker's reader even when a previous test cached FASLs.
 (let ((*read-eval* nil))
   (asdf:load-system "generix/afterimage" :force '("generix/afterimage")))
@@ -733,6 +734,352 @@
                (not (stage app)) (not (recording app))))))))
 
 
+(defun test-event-inputs (app)
+  (let ((dump "[{\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.name\":\"ThorTracker\",\"object.serial\":30}}},
+                {\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"node.name\":\"PatchCart\",\"object.serial\":31}}},
+                {\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Input/Audio\",\"application.name\":\"PatchCart\",\"object.serial\":32}}},
+                {\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"media.role\":\"Notification\",\"application.name\":\"PatchCart\",\"object.serial\":33}}},
+                {\"info\":{\"state\":\"idle\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.name\":\"ThorTracker\",\"object.serial\":34}}}]"))
+    (generix.test-helpers:run-check "Only the specified playing output is monitored"
+      (and (equal "30" (match-stream dump "thor")) (equal "31" (match-stream dump "PATCHCART"))
+           (fails-p (lambda () (match-stream dump "t")))
+           (fails-p (lambda () (match-stream dump "absent")))
+           (fails-p (lambda () (match-stream dump "")))
+           (search "dont-fallback=true" (nth 9 (capture-args "30"))))))
+  (let ((silent (floats 1024)))
+    (install-patch app (preset-patch "Relay") :replace-text t)
+    (let ((graph (running-graph app)))
+      (post-event app :note .3f0)
+      (post-event app :gate)
+      (post-event app :cv .7f0)
+      (post-event app :hit .9f0)
+      (feed (audio-clock app) silent)
+      (generix.test-helpers:run-check "Event values arrive at the next hop"
+        (and (= .9f0 (signal-value graph :hit)) (= .3f0 (signal-value graph :note))
+             (= 1f0 (signal-value graph :gate)) (= .7f0 (signal-value graph :fader))))
+      (post-event app :gate 0)
+      (dotimes (i 20) (feed (audio-clock app) silent))
+      (generix.test-helpers:run-check "Hit decays, gate releases, note and CV hold"
+        (and (< 0 (signal-value graph :hit) .2f0) (zerop (signal-value graph :gate))
+             (= .3f0 (signal-value graph :note)) (= .7f0 (signal-value graph :fader))
+             (fails-p (lambda () (post-event app :bogus)))
+             (fails-p (lambda () (post-event app :cv -2)))))
+      (add-module (board app) :note)
+      (feed (audio-clock app) silent)
+      (generix.test-helpers:run-check "Wiring a new receiver preserves held values"
+        (and (= .3f0 (signal-value (running-graph app) :note)) (= 2 (post-event app :note .45f0))))
+      (install-patch app
+                     (compile-composition '((:gate :other))
+                      (list :pictures :child (list (instrument-node :child "Relay" (preset-patch "Relay") nil))) nil)
+                     :replace-text t)
+      (generix.test-helpers:run-check "Events reach independent instruments from the UI and a producer thread"
+        (and (= 2 (post-event app :gate))
+             (= 1 (sb-thread:join-thread (sb-thread:make-thread (lambda () (post-event app :cv .33f0)))))
+             (progn (feed (audio-clock app) silent) (snapshot app)
+                    (let ((child (aref (ensemble-parts (running-graph app)) 0)))
+                      (and (= 1f0 (signal-value child :gate)) (= .33f0 (signal-value child :fader)))))))
+      (switch-tab app 5)
+      (let ((panel (source-panel app)))
+        (generix.test-helpers:run-check "Connect mirrors the actual values from an external event producer"
+          (and (ports-gate panel) (= 33 (ui-value (ports-cv panel)))
+               (zerop (ui-value (ports-note panel)))))
+        (generix.ui::activate (ports-gate-button panel))
+        (generix.test-helpers:run-check "Gate can immediately release a latch set from Lisp"
+          (and (not (ports-gate panel)) (zerop (event-setting (running-graph app) :gate)))))
+      (dotimes (i 8) (feed (audio-clock app) silent))
+      (let ((before (sb-ext:get-bytes-consed)))
+        (dotimes (i 4096) (feed (audio-clock app) silent))
+        (generix.test-helpers:run-check "Nested event receivers allocate 0 B over 4096 audio hops"
+          (= before (sb-ext:get-bytes-consed)))))))
+
+(defun test-scenes (app)
+  (let* ((*scene-slots* nil)
+         (wall (setting-value :backdrop-shader)) (saver (setting-value :screensaver-scene)))
+    (unwind-protect
+         (progn
+           (install-patch app (compile-patch nil "(vec4 (.x uv) 0.0 0.3 1.0)" nil) :replace-text t)
+           (generix.test-helpers:run-check "Still backdrops do not request continuous redrawing"
+             (not (gx.shader:shader-animated-p (share-scene app :backdrop))))
+           (install-patch app (preset-patch "Cathedral") :replace-text t)
+           (let* ((prog (share-scene app :backdrop)) (key (gx.shader:shader-name prog)))
+             (generix.test-helpers:run-check "Backdrop copies the current GLisp into the compositor with a live sine clock"
+               (and (eq key (setting-value :backdrop-shader)) (not (eq key :afterimage))
+                    (eq :backdrop (gx.shader:shader-kind prog))
+                    (gx.shader:shader-animated-p prog)
+                    (search "u-time" (gx.shader:shader-source-string prog) :test #'char-equal)
+                    (not (equalp (multiple-value-list (gx.shader:shader-eval-cpu prog .26 .71 160 90 .01))
+                                 (multiple-value-list (gx.shader:shader-eval-cpu prog .26 .71 160 90 2.27))))
+                    (generix.session::%shader-build-backdrop-uniforms prog (active-theme))))
+             (install-patch app (preset-patch "Nightshift") :replace-text t)
+             (let ((s (share-scene app :screensaver)))
+               (generix.test-helpers:run-check "Screensaver runs without the feedback surface or an audio monitor"
+                 (and (not (eq (gx.shader:shader-name s) key))
+                      (eq s (generix.screensaver::render-output 600))
+                      (not (find :sampler2d (gx.shader:shader-uniform-specs s) :key #'gx.shader:shader-uniform-type))
+                      (not (audio-reader app))
+                      (search "bypassed" (ui-label-text (notice app))))))
+             (let* ((*scene-slots* nil) (gx.shader:*shaders* (make-hash-table :test #'eq))
+                    (old-saver (setting-value :screensaver-scene))
+                    (wallpaper (register-saved-scene :backdrop)) (cached (register-saved-scene :screensaver)))
+               (generix.test-helpers:run-check "A clean login recovers both scenes with private controls and no input"
+                 (and (eq key (gx.shader:shader-name wallpaper))
+                      (eq old-saver (gx.shader:shader-name cached))
+                      (eq old-saver (setting-value :screensaver-scene))
+                      (eq :backdrop (gx.shader:shader-kind wallpaper))
+                      (equal (gx.shader:shader-source-string wallpaper) (gx.shader:shader-source-string prog))
+                      (not (eq wallpaper prog))
+                      (equalp (multiple-value-list (gx.shader:shader-eval-cpu wallpaper .31 .54 48 48 .2))
+                              (multiple-value-list (gx.shader:shader-eval-cpu prog .31 .54 48 48 .2)))
+                      (null (register-saved-scene :backdrop))))
+               (let ((*scene-slots* nil))
+                 (generix.test-helpers:run-check "Existing library entries are never overwritten on load"
+                   (and (not (register-saved-scene :backdrop))
+                        (eq wallpaper (gx.shader:find-shader key)))))
+               (generix.test-helpers:run-check "Scene files cannot replace a different shader or evaluate reader forms"
+                 (and (fails-p (lambda ()
+                                 (validate-scene-source :backdrop :horizon
+                                      "(define-shader :horizon (:kind :backdrop) (vec4 1.0))")))
+                      (fails-p (lambda () (validate-scene-source :backdrop key "#.(error 1)"))))))
+             (install-patch app (preset-patch "Prismatica") :replace-text t)
+             (generix.test-helpers:run-check "A camera or image patch cannot replace the active desktop scene"
+               (and (fails-p (lambda () (share-scene app :backdrop)))
+                    (eq key (setting-value :backdrop-shader)) (eq prog (gx.shader:find-shader key))))
+             (generix.test-helpers:run-check "Both destinations restore their prior choices"
+               (and (restore-scene app :backdrop) (restore-scene app :screensaver)
+                    (eq wall (setting-value :backdrop-shader)) (eq saver (setting-value :screensaver-scene))))
+             (install-patch app (factory-patch) :replace-text t)
+             (share-scene app :screensaver)
+             (setf (setting-value :screensaver-scene) :starfield)
+             (generix.test-helpers:run-check "Restore respects a later choice made in another app"
+               (and (fails-p (lambda () (restore-scene app :screensaver)))
+                    (eq :starfield (setting-value :screensaver-scene))))
+             (let ((*scene-slots* nil) (gx.shader:*shaders* (make-hash-table :test #'eq)))
+               (with-open-file (out (scene-file :screensaver) :direction :output :if-exists :supersede)
+                 (write-string "(incomplete" out))
+               (generix.test-helpers:run-check "A damaged scene leaves the other destination and settings intact"
+                 (and (fails-p (lambda () (register-saved-scene :screensaver)))
+                      (register-saved-scene :backdrop)
+                      (eq :starfield (setting-value :screensaver-scene)))))))
+      (session:set-backdrop-shader wall)
+      (setf (setting-value :screensaver-scene) saver)
+      (loop for (kind . slot) in *scene-slots* do (gx.shader:remove-shader (scene-slot-name slot))))))
+
+(defun test-input-media (s win app)
+  (let* ((root (ui-app-root app)) (panel (source-panel app)) (pad (ports-pad panel))
+         (view (preview app)) (*output-directory* (merge-pathnames "source-out/" *patch-directory*))
+         (*scene-slots* nil)
+         (chip (generix.image-studio:make-color-swatch 86 209 254)))
+    (labels ((pump () (dotimes (i 8) (session:session-step s :timeout-ms 3)))
+             (activate (id) (generix.ui::activate (ui-find-node root id)))
+             (pixel (x y)
+               (sb-sys:sap-ref-32 (canvas-sap (plate-canvas (media-input view))) (* 4 (+ x (* 640 y))))))
+      (generix.shelf:remember-object chip)
+      (install-patch app (factory-patch) :replace-text t)
+      (switch-tab app 5)
+      (pump)
+      (let ((width (ui-w root)) (height (ui-h root)))
+        (unwind-protect
+             (progn
+               (ui-layout root 0 0 914 496)
+               (let* ((panel (ui-find-node root :connect)) (scroll (ui-parent panel))
+                      (end (+ (ui-x scroll) (generix.ui::viewport-width scroll))))
+                 (generix.test-helpers:run-check "Connect fits a 970 by 690 desktop without horizontal scrolling"
+                   (and (>= (ui-h (notice app)) 16)
+                        (every (lambda (id) (let ((n (ui-find-node panel id)))
+                                              (and (plusp (ui-w n)) (<= (+ (ui-x n) (ui-w n)) end))))
+                               '(:clear-media :camera :tint :cv :pin-picture :restore-saver))))))
+          (ui-layout root 0 0 width height)))
+      (let* ((ink (generix.image-studio:swatch-rgba32 chip))
+             (button (find-if (lambda (n) (and (typep n 'ink-chip) (= (chip-rgba n) ink)))
+                              (ui-children (ports-chips panel)))))
+        (generix.ui::activate button)
+        (activate :tint)
+        (let* ((patch (current-patch app)) (p (find :ink (composition-nodes patch) :key #'picture-op))
+               (id (local-control (picture-id p) :green)))
+          (generix.test-helpers:run-check "A captured Shelf swatch becomes three editable GLisp controls"
+            (and (= ink (ports-ink panel)) (= (/ 209 255f0) (second (assoc id (link-settings patch))))
+                 (null (shader-view-last-error view))))
+          (save-patch patch "Tint")
+          (generix.test-helpers:run-check "Saved Ink reproduces a Shelf color without the original object"
+            (equal (link-settings (load-patch "Tint")) (link-settings patch)))
+          (history-step (board app) nil)
+          (generix.test-helpers:run-check "One undo removes a new Ink module"
+            (not (composition-p (current-patch app))))))
+      (install-patch app (preset-patch "Prismatica") :replace-text t)
+      (activate :blank)
+      (pump)
+      (let ((x (ui-x pad)) (y (+ (ui-y pad) (floor (ui-h pad) 2))))
+        (ui-handle-pointer pad :press (+ x 24) y 272 0)
+        (ui-handle-pointer pad :motion (+ x (ui-w pad) -24) y 272 0)
+        (ui-handle-pointer pad :release (+ x (ui-w pad) -24) y 272 0))
+      (pump)
+      (generix.test-helpers:run-check "A stroke in the input reaches Media through a live sampler"
+        (and (= (logand #xffffff (pixel 320 180)) #x56d1fe)
+             (shader-view-canvas view) (not (shader-view-last-error view))
+             (not (video-reader app))))
+      (let ((file (pin-picture app)))
+        (activate :undo-stroke)
+        (generix.test-helpers:run-check "The draw pad undoes the complete stroke"
+          (zerop (logand #xffffff (pixel 320 180))))
+        (activate :shelf-image)
+        (generix.test-helpers:run-check "Pin PNG and Shelf image round trip a real output through Files"
+          (and (probe-file file) (ports-last-item panel)
+               (equal "Still image" (plate-label (media-input view)))
+               (string= (file-namestring file) (generix.shelf:item-label (ports-last-item panel))))))
+      (let* ((pixels (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(255 128 64 255)))
+             (image (generix.image:make-generix-image 1 1 pixels)))
+        (send-image win image)
+        (fill pixels 0)
+        (generix.test-helpers:run-check "An in-memory image is copied with aspect fit and original RGB order"
+          (and (= #xff8040 (logand #xffffff (pixel 320 180))) (zerop (logand #xffffff (pixel 1 180))))))
+      (add-picture (board app) :feedback)
+      (pump)
+      (let* ((p (current-patch app)) (bytes (uiop:read-file-string (save-patch p "External")))
+             (nested (compile-composition nil (list :pictures :lens
+                             (list (instrument-node :lens "Glass" p nil))) nil)))
+        (generix.test-helpers:run-check "A Media sampler coexists with feedback inside a reusable patch"
+          (and (uses-media-p nested) (last-frame view) (null (shader-view-last-error view))
+               (= 2 (count :sampler2d (gx.shader:shader-uniform-specs (patch-program nested))
+                           :key #'gx.shader:shader-uniform-type))))
+        (generix.test-helpers:run-check "v6 restores media cables without a path, external pixels or open reader"
+          (and (= 6 (second (read-data bytes))) (not (search "/dev/" bytes))
+               (not (search (namestring *patch-directory*) bytes))
+               (uses-media-p (load-patch "External")) (null (video-reader app))))
+        (multiple-value-bind (source frag settings) (export-program app)
+          (declare (ignore source frag))
+          (let ((info (getf (read-data (uiop:read-file-string settings)) :uniforms)))
+            (generix.test-helpers:run-check "Export names media and history separately"
+              (and (eq :media-input (third (assoc :media info)))
+                   (eq :previous-frame (third (assoc :feedback info))))))))
+      (generix.test-helpers:run-check "Remote media and non-camera paths are rejected before spawning a reader"
+        (and (fails-p (lambda () (decoder-options :movie "https://invalid.example/something.mp4")))
+             (fails-p (lambda () (decoder-options :camera "/dev/null"))) (not (video-reader app))))
+      (activate :clear-media)
+      (pump)
+      (let ((c (win:native-window-canvas win)) (theme (active-theme)))
+        (dotimes (i 6) (ui-render root c theme root))
+        (let ((before (sb-ext:get-bytes-consed)))
+          (dotimes (i 100) (ui-render root c theme root))
+          (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+            (generix.test-helpers:run-check (format nil "100 paused Connect paints allocated ~D B" bytes)
+              (zerop bytes)))))
+      (when (uiop:getenv "AFTERIMAGE_TEST_FFMPEG")
+        (let* ((movie (merge-pathnames "input.mp4" *patch-directory*))
+               (ff (sb-ext:run-program *video-encoder*
+                     (list "-nostdin" "-loglevel" "error" "-f" "lavfi" "-i"
+                           "testsrc2=duration=0.18:size=240x180:rate=30" "-an" "-threads" "1"
+                           "-c:v" "libx264" (namestring movie))
+                     :search t :wait t :output nil :error nil)))
+          (assert (zerop (sb-ext:process-exit-code ff)))
+          (sb-ext:process-close ff)
+          (toggle-pause app)
+          (let ((*video-decoder* "/missing/afterimage-ffmpeg"))
+            (generix.test-helpers:run-check "Missing decoder leaves the old image in place"
+              (and (fails-p (lambda () (start-video app :movie movie))) (null (video-reader app)))))
+          (let ((r (start-video app :movie movie)) (n 0))
+            (loop repeat 220 until (or (stream-reader-issue r) (>= n 9)) do
+              (sleep .016)
+              (when (stream-reader-ready r) (incf n))
+              (poll-video app))
+            (generix.test-helpers:run-check "A local FFmpeg movie loops past its sixth frame and exposes Stop video"
+              (and (>= n 9) (ui-visible-p (ports-stop panel)) (not (stream-reader-issue r))))
+            (toggle-pause app)
+            (generix.test-helpers:run-check "Pause reaps the decoder and an ordinary resume never reopens it"
+              (and (not (video-reader app)) (not (ui-visible-p (ports-stop panel)))
+                   (not (sb-thread:thread-alive-p (stream-reader-thread r)))
+                   (progn (toggle-pause app) (null (video-reader app)))))))))))
+
+(defun test-deck (s)
+  (let* ((*patch-directory* (merge-pathnames "on-deck/" *patch-directory*))
+         (backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0)))
+         (window (amp:open-lispamp :backend backend)) (deck (win:native-window-app window))
+         (rack (amp::rack deck)))
+    (unwind-protect
+         (progn
+           (save-patch (factory-patch) "Corona")
+           (generix.test-helpers:run-check "LispAmp keeps saved and factory names distinct"
+             (and (equal "Corona" (first (deck-library))) (member "@Corona" (deck-library) :test #'equal)))
+           (multiple-value-bind (one read-one draw-one feed-one close-one) (play-on-deck "Corona")
+             (declare (ignore draw-one))
+             (multiple-value-bind (two read-two draw-two feed-two close-two) (play-on-deck "Corona")
+               (declare (ignore draw-two feed-two))
+               (unwind-protect
+                    (let ((block (floats 1024)))
+                      (dotimes (i 5) (funcall feed-one (fill-loop block (* i +hop+))))
+                      (generix.test-helpers:run-check "Two instances have independent envelopes and share no shader state"
+                        (and (not (eq one two))
+                             (> (cdr (assoc :radius (funcall read-one nil one (active-theme))))
+                                (cdr (assoc :radius (funcall read-two nil two (active-theme))))))))
+                 (funcall close-one) (funcall close-two))))
+           (amp::show-inline deck)
+           (let ((view (amp::visuals-view rack)))
+             (generix.ui::activate (amp::widget deck :patch))
+             (dotimes (i 12) (session:session-step s :timeout-ms 6))
+             (generix.test-helpers:run-check "Patches selects a saved visual on the running demo deck"
+               (and (equal "Corona" (amp::patch-scene-key (amp::visuals-scene rack)))
+                    (amp::view-feed view) (amp::view-cleanup view) (eq backend (amp:lispamp-backend deck))
+                    (not (shader-view-last-error view)) (plusp (shader-view-target-width view))))
+             (let* ((program (shader-view-shader view))
+                    (editor (amp::edit-visual deck))
+                    (app (win:native-window-app editor)))
+               (generix.test-helpers:run-check "Edit opens a fresh window while the original scene plays"
+                 (and (equal "Corona" (loaded-name app)) (not (eq program (patch-program (current-patch app))))
+                      (eq program (shader-view-shader view))))
+               (generix.test-helpers:run-check "An explicit send updates LispAmp without restarting its player"
+                 (and (progn (send-to-player app) (not (eq program (shader-view-shader view))))
+                      (eq backend (amp:lispamp-backend deck))))
+               (setf program (shader-view-shader view))
+               (ed:buffer-replace-text (ed:editor-view-buffer (glisp-editor app)) "unsaved")
+               (generix.test-helpers:run-check "Send will not silently use an older save"
+                 (and (fails-p (lambda () (send-to-player app))) (eq program (shader-view-shader view))))
+               (invoke-command 'close-window (win:window-entry editor))
+               (generix.test-helpers:run-check "A missing patch leaves the current scene alive"
+                 (and (not (amp::choose-scene deck (amp::make-patch-scene :key "missing")))
+                      (eq program (shader-view-shader view)) (amp::view-feed view))))
+             (save-patch (preset-patch "Solarwind") "Feedback")
+             (amp::next-patch deck)
+             (dotimes (i 10) (session:session-step s :timeout-ms 6))
+             (generix.test-helpers:run-check "Feedback displays using the deck's previous frame"
+               (and (equal "Feedback" (amp::patch-scene-key (amp::visuals-scene rack)))
+                    (shader-view-canvas view) (null (shader-view-last-error view))))
+             (amp::next-patch deck)
+             (dotimes (i 10) (session:session-step s :timeout-ms 6))
+             (generix.test-helpers:run-check "The next patch recalls Nightshift automation"
+               (and (equal "@Nightshift" (amp::patch-scene-key (amp::visuals-scene rack)))
+                    (null (shader-view-last-error view))))
+             (amp::next-patch deck)
+             (dotimes (i 8) (session:session-step s :timeout-ms 5))
+             (flet ((set-color (red blue)
+                      (amp::set-cover deck
+                        (amp::make-cover :image
+                          (generix.image:make-generix-image
+                           1 1 (make-array 4 :element-type '(unsigned-byte 8)
+                                           :initial-contents (list red 0 blue 255))))))
+                    (sample ()
+                      (let ((cpu (funcall (shader-view-uniform-fn view) view
+                                          (shader-view-shader view) (active-theme))))
+                        (funcall (gx.shader:shader-sampler-fn (cdr (assoc :media cpu))) .01f0 .01f0))))
+               (set-color 0 255)
+               (generix.test-helpers:run-check "Prismatica fills Media from the playing deck's album cover"
+                 (and (equal "@Prismatica" (amp::patch-scene-key (amp::visuals-scene rack)))
+                      (null (shader-view-last-error view))
+                      (equalp #(0 0 1 1) (sample))))
+               (set-color 255 0)
+               (generix.test-helpers:run-check "New artwork refreshes the running Media sampler"
+                 (equalp #(1 0 0 1) (sample)))
+               (let* ((editor (amp::edit-visual deck)) (app (win:native-window-app editor)))
+                 (amp::set-cover deck nil)
+                 (generix.test-helpers:run-check "A missing cover resets the deck and keeps the editor's own copy"
+                   (and (equal "Album cover" (plate-label (media-input (preview app))))
+                        (equalp #(1 0 0 1)
+                          (funcall (gx.shader:shader-sampler-fn (media-uniform (preview app))) .5f0 .5f0))
+                        (equalp (vector (/ 249 255f0) (/ 94 255f0) (/ 89 255f0) 1f0) (sample))))
+                 (invoke-command 'close-window (win:window-entry editor))))
+             (amp::choose-scene deck (first amp::*factory-scenes*))
+             (generix.test-helpers:run-check "Changing scenes releases the remote graph and audio feed"
+               (not (or (amp::view-feed view) (amp::view-cleanup view))))))
+      (invoke-command 'close-window (win:window-entry window)))))
+
 (defun test-visuals (s window app)
   (let ((root (ui-app-root app)) (view (preview app)))
     (flet ((step-ui ()
@@ -896,5 +1243,12 @@
                       (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))))
       (unwind-protect
            (let ((win (invoke-command 'open-afterimage nil)))
-             (test-visuals s win (win:native-window-app win)))
+             (test-visuals s win (win:native-window-app win))
+             (test-deck s)
+             (let* ((win (open-afterimage nil)) (app (win:native-window-app win)))
+               (toggle-pause app)
+               (test-event-inputs app)
+               (test-scenes app)
+               (test-input-media s win app)
+               (invoke-command 'close-window (win:window-entry win))))
         (session:destroy-desktop-session s)))))

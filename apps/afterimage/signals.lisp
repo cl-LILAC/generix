@@ -7,7 +7,7 @@
                     (#:amp #:generix.lispamp) (#:json #:generix.json))
   (:export #:afterimage #:afterimage-app #:open-afterimage #:afterimage-package-version
            #:afterimage-package-self-check #:compile-graph #:process-block #:signal-value
-           #:define-visual-module #:corona-graph #:running-graph #:signal-nodes #:find-signal))
+           #:post-event #:send-image #:define-visual-module #:corona-graph #:running-graph #:signal-nodes #:find-signal))
 (in-package #:generix.afterimage)
 
 (defconstant +hop+ 512)
@@ -218,7 +218,7 @@
                          (error "~S needs an earlier ~A input, got ~S" id (or type "scalar") key))
                        src)))
             (case op
-              (:audio)
+              ((:audio :hit :note :gate :cv))
               (:fft (setf (unit-left u) (link :audio) fft t))
               (:band
                (setf (unit-left u) (link :fft))
@@ -271,7 +271,12 @@ Other inputs must refer to earlier nodes. The result owns its DSP state."
           (case op
             (:delay (read-delay u))
             ((:audio :fft) 0f0)
-            (:constant a)
+            ((:constant :note :gate :cv) a)
+            (:hit
+             ;; Keep a one-shot visible for a short time after its arrival.
+             ;; The next event retriggers even if a previous one is decaying.
+             (setf (unit-a u) 0f0)
+             (cond ((plusp a) a) ((< v 1f-6) 0f0) (t (* v +onset-decay+))))
             (:band
              (let ((bins (spectrum-bins fft)) (power 0f0))
                (declare (single-float power))

@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-lispamp"
   :description "Live-updatable LispAmp audio deck with Nyxt and MPRIS controls"
-  :version "0.3.0"
+  :version "0.3.1"
   :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :serial t
   :components ((:file "protocol")

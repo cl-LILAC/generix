@@ -48,13 +48,13 @@
       (bind mix patch (loop for cell in biases collect (cons (car cell) cell))))
     (setf (performers app) (nreverse players) (performance app) mix (biases view) biases)
     (watch-triggers app)
-    (when (eql 4 (ui-selected-index (deck app))) (rebuild-performance app))))
+    (when (and (performance-ui app) (eql 4 (ui-selected-index (deck app)))) (rebuild-performance app))))
 
 (defun advance-performance (app blocks)
   (when (performers app)
     (loop for bias in (biases (preview app)) do (setf (cdr bias) 0f0))
     (dolist (player (performers app)) (apply-score player blocks))
-    (when (and (eql 4 (ui-selected-index (deck app))) (performance-ui app))
+    (when (and (performance-ui app) (eql 4 (ui-selected-index (deck app))))
       (ui-invalidate (performance-ui app)))))
 
 (defun monitor-performance (app)
@@ -346,7 +346,7 @@
 (defun build-performance-page (app)
   (let ((box (make-instance 'ui-vstack :padding 2 :gap 5 :id :perform-bank :weight 1)))
     (setf (performance-ui app) box)
-    (make-instance 'ui-scroll-view :children (list box) :auto-hide-p t :min-h 158 :weight 1)))
+    (make-instance 'ui-scroll-view :children (list box) :auto-hide-p t :shrink-p t :min-h 158 :weight 1)))
 
 (defun nightshift ()
   (let* ((s (make-score :beats 8)) (lanes (score-strips s)))

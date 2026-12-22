@@ -76,12 +76,17 @@
 (defun patch-scenes ()
   (when *patch-library*
     (loop for name in (ignore-errors (funcall *patch-library*))
-          collect (make-patch-scene :title (format nil "Afterimage / ~A" name) :key name))))
+          collect (make-patch-scene
+                   :title (if (and (plusp (length name)) (char= #\@ (char name 0)))
+                              (format nil "Preset / ~A" (subseq name 1))
+                              (format nil "Afterimage / ~A" name))
+                   :key name))))
 
 (defun discard-patch (view)
   (when (and view (view-cleanup view))
     (let ((cleanup (view-cleanup view)))
-      (setf (view-cleanup view) nil (view-feed view) nil)
+      (setf (view-cleanup view) nil (view-feed view) nil
+            (shader-view-uniform-fn view) nil (shader-view-on-render view) nil)
       (funcall cleanup))))
 
 (defun release-view (view)
@@ -195,6 +200,11 @@
 (defun visual-active-p (app)
   (and (visuals-of app)
        (or (screen-active-p app) (visuals-preview (visuals-of app)))))
+
+(defun refresh-patch-image (app)
+  (let ((state (visuals-of app)))
+    (when (and state (patch-scene-p (visuals-scene state)) (visuals-view state))
+      (shader-view-mark-dirty (visuals-view state)))))
 
 (defun attach-patch-feed (app)
   (let ((tap (current-tap app)) (state (visuals-of app)))
@@ -349,7 +359,7 @@
 (defun visual-panel (app)
   (let* ((state (rack app))
          (view (make-instance 'visual-view :id :visual-view :app app
-                                           :tooltip "Right-click to edit in Shader Playground"))
+                                           :tooltip "Right-click to edit in Remix or Afterimage"))
          (tools
            (register-widget app :visual-tools
              (row (button app :back-scene "<" (lambda () (step-scene app t)))
@@ -357,7 +367,7 @@
                   (button app :next-scene ">" (lambda () (step-scene app)) :hint "Next visualizer (V)")
                   (patch-button app)
                   (button app :edit-visual "Edit" (lambda () (edit-visual app))
-                          :hint "Edit in Shader Playground")
+                          :hint "Edit in Remix or Afterimage")
                   (button app :pop-visual "Detach"
                     (lambda ()
                       (if (visuals-window state)
@@ -398,7 +408,7 @@
           (t (show-inline app)))))
 
 (defmethod ui-pointer-action ((n visual-view) (button (eql 273)))
-  (values :edit "Edit in Shader Playground"))
+  (values :edit "Edit in Remix or Afterimage"))
 
 (defmethod ui-handle-pointer ((n visual-view) phase x y button mods)
   (cond ((and (eq phase :press) (= button 273))

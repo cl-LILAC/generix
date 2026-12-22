@@ -10,6 +10,8 @@
    (strip :accessor selected-strip :initform 1)
    (stage :accessor stage :initform nil)
    (writing :accessor recording :initform nil)
+   (video :accessor video-reader :initform nil)
+   (source-panel :accessor source-panel :initform nil)
    (last-file :accessor last-file :initform nil)
    (port-choice :initform nil :accessor port-choice)
    (parents :initform nil :accessor parents)
@@ -22,7 +24,7 @@
    (closed :initform nil :accessor closed-p)
    (last-tick :initform 0 :accessor last-tick)
    (view :initform (make-instance 'display-view :id :output :weight 5) :reader preview)
-   (deck :accessor deck)
+   (deck :initform nil :accessor deck)
    (board :initform nil :accessor board)
    (library :initform nil :accessor library-pane)
    (loaded :initform nil :accessor loaded-name)
@@ -37,11 +39,13 @@
          :reader patch-name)
    (status :initform (make-instance 'ui-wrapped-label :font :mono-small :id :status)
            :reader notice)
-   (monitor :initform (ui-lbl "Silent loop" :font :mono-small :weight 1) :reader monitor))
+   (monitor :initform (ui-lbl "Silent loop" :font :mono-small :weight 1 :min-w 50 :shrink-p t)
+            :reader monitor))
   (:default-initargs :title "Afterimage")
   (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
 
-(declaim (ftype function assignment-button build-performance-page rebuild-performance activate-score advance-performance
+(declaim (ftype function poll-video stop-video sync-event-panel build-source-panel refresh-inputs video-stop-button
+                assignment-button build-performance-page rebuild-performance activate-score advance-performance
                 resolve-score sync-stage close-stage finish-recording check-recording
                 clear-history-frames switch-tab make-library-pane browse-library close-library update-library
                 mark-clean save-thumbnail restore-factory confirm-switch request-save
@@ -119,7 +123,7 @@
 
 (defun snapshot (app)
   ;; Copy, then release the mutex before calling any UI or GPU function.
-  (let ((clock (audio-clock app)) (bank (scopes app)) (view (preview app)))
+  (let ((clock (audio-clock app)) (bank (and (deck app) (scopes app))) (view (preview app)))
     (sb-thread:with-mutex ((clock-lock clock))
       (loop for player in (performers app) for trigger = (conductor-trigger player)
             for counter = (conductor-counter player)
@@ -130,18 +134,20 @@
       (sync-instruments (links view))
       (loop for u across (graph-nodes (clock-graph clock)) for pair in (signals view)
             do (setf (cdr pair) (unit-value u)))
-      (when (member (ui-selected-index (deck app)) '(0 3))
+      (when (and bank (member (ui-selected-index (deck app)) '(0 3)))
         (when (and (eql 3 (ui-selected-index (deck app))) (graph-fft (clock-graph clock)))
           (replace (bins (board app)) (spectrum-bins (graph-fft (clock-graph clock)))))
         (setf (cursor bank) (clock-cursor clock))
         (dolist (lane (lanes bank))
           (replace (lane-history lane) (svref (clock-traces clock) (lane-index lane))))))
     (advance-performance app (clock-blocks clock))
-    (case (ui-selected-index (deck app))
-      (0 (ui-invalidate bank))
-      (3 (ui-invalidate (board app))))
-    (when (library-pane app) (update-library app))
-    (ui-invalidate (controls app))))
+    (when bank
+      (case (ui-selected-index (deck app))
+        (0 (ui-invalidate bank))
+        (3 (ui-invalidate (board app)))
+        (5 (sync-event-panel app)))
+      (when (library-pane app) (update-library app))
+      (ui-invalidate (controls app)))))
 
 (defun set-input (app source)
   (stop-reader (audio-reader app))
@@ -154,6 +160,7 @@
   (ui-invalidate (ui-app-root app)))
 
 (defun toggle-pause (app)
+  (when (video-reader app) (stop-video app))
   (setf (paused-p app) (not (paused-p app))
         (shader-view-playing-p (preview app)) (not (paused-p app)))
   (set-input app (input-source app)))
@@ -259,6 +266,7 @@
          (keep (and previous (not (or (rack-p previous) (rack-p patch)))
                     (equal (graph-forms graph) (graph-forms (patch-graph previous))))))
     (when keep (setf (patch-graph patch) (patch-graph previous)))
+    (when (and (video-reader app) (or replace-text (not (uses-media-p patch)))) (stop-video app))
     (configure-view (preview app) patch)
     (setf (current-patch app) patch)
     (unless keep
@@ -401,6 +409,7 @@
   (when (= index 4) (browse-library app :controls) (rebuild-performance app))
   (let ((prior (ui-selected-index (deck app))))
     (setf (ui-selected-index (deck app)) index)
+    (when (= index 5) (refresh-inputs app))
     (when (or (= 4 index) (= 4 prior))
       (let ((stop (ui-find-node (ui-app-root app) :stop-output)))
         (when stop (setf (ui-visible-p stop) (and (recording app) (/= 4 index)))))
@@ -417,7 +426,8 @@
                ((composition-p (current-patch app)) "Add a picture first, then select its tile to edit.")
                (t "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
       (3 "Drag between sockets or click two. Drag empty space to pan. Wheel to zoom.")
-      (4 "Store A, change a few Base sliders, store B and play the fader. Drag across the eight steps to draw a pattern.")))
+      (4 "Store A, change a few Base sliders, store B and play the fader. Drag across the eight steps to draw a pattern.")
+      (5 "Try Prismatica, then paint on the input. Pin PNG sends a snapshot to the Object Shelf.")))
   (ui-invalidate (ui-app-root app) :layout t))
 
 (defun tab-button (app text index)
@@ -433,19 +443,21 @@
          (graph (make-editor app "signals.lisp")) (glisp (make-editor app "corona.lisp"))
          (deck (make-instance 'ui-deck :weight 1 :min-w 330 :selected-index 3
                   :children (list (make-instance 'ui-scroll-view :children (list bank))
-                                  graph glisp (make-board-page app) (build-performance-page app))))
+                                  graph glisp (make-board-page app) (build-performance-page app)
+                                  (build-source-panel app))))
          (saved (make-instance 'ui-cycle-button :id :saved :options '("Saved") :value "Saved"
                   :hint "Select a saved patch, then Load"))
          (left (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
                  :children (list (row (tab-button app "Cables" 3) (tab-button app "Signals" 0) (tab-button app "Patch" 1)
                                       (tab-button app "GLisp" 2) (tab-button app "Perform" 4)
+                                      (tab-button app "Connect" 5)
                                       (ui-btn "Compile" (lambda () (compile-draft app))
                                               :primary t :id :compile :hint "Ctrl+Enter in either editor"))
                                  deck)))
          (right (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1 :min-w 470
                   :children
                   (list (row (ui-lbl "Output" :font :ui-bold)
-                             (monitor app)
+                             (monitor app) (video-stop-button app)
                              (ui-btn "Stop REC" (lambda () (finish-recording app))
                                      :id :stop-output :visible-p nil :primary t)
                              (ui-btn "Clear" (lambda () (clear-history-frames app))
@@ -471,13 +483,21 @@
                            :weight 1 :children (list left right))
             (notice app)))))
 
-(defmethod initialize-instance :after ((app afterimage-app) &key (play t))
-  (ui-attach (ui-app-root app) (build-workspace app))
-  (install-patch app (factory-patch) :replace-text t)
-  (refresh-names app)
-  (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
-  (set-input app :loop)
-  (message-line app "Try New and choose Plasma, or add an effect to Corona in + Modules."))
+(defmethod initialize-instance :after ((app afterimage-app) &key (play t) player-patch player-mix)
+  (if player-patch
+      (progn
+        ;; A LispAmp scene shares the deck's surface and audio monitor.
+        (setf (audio-clock app) (make-performance-clock (patch-graph player-patch))
+              (current-patch app) player-patch)
+        (configure-view (preview app) player-patch)
+        (activate-score app (or player-mix (make-score))))
+      (progn
+        (ui-attach (ui-app-root app) (build-workspace app))
+        (install-patch app (factory-patch) :replace-text t)
+        (refresh-names app)
+        (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
+        (set-input app :loop)
+        (message-line app "Try New and choose Plasma, or add an effect to Corona in + Modules."))))
 
 (defun tick (app)
   (let ((now (get-internal-real-time)) (reader (audio-reader app)))
@@ -492,8 +512,11 @@
              (when (and (reader-streaming reader)
                         (equal (ui-label-text (monitor app)) "Connecting to PipeWire..."))
                (setf (ui-label-text (monitor app))
-                     (if (eq :firefox (input-source app)) "Firefox / 48 kHz" "Output mix / 48 kHz")))
+                     (cond ((stringp (input-source app)) "App / 48 kHz")
+                           ((eq :firefox (input-source app)) "Firefox / 48 kHz")
+                           (t "Output mix / 48 kHz"))))
              (shader-view-poll (preview app)))))
+    (when (video-reader app) (poll-video app))
     (when (recording app) (check-recording app))
     (when (stage app) (sync-stage app))))
 
@@ -505,13 +528,14 @@
 (defun active-p (session)
   (dolist (win (session:session-native-windows session))
     (let ((app (win:native-window-app win)))
-      (when (and (typep app 'afterimage-app) (or (audio-reader app) (recording app))) (return t)))))
+      (when (and (typep app 'afterimage-app) (or (audio-reader app) (recording app) (video-reader app))) (return t)))))
 
 (defmethod win:app-window-closing :before ((app afterimage-app) w)
   (declare (ignore w))
   (setf (closed-p app) t)
   (stop-reader (audio-reader app))
   (setf (audio-reader app) nil)
+  (when (video-reader app) (stop-video app))
   (when (recording app) (finish-recording app :closing t))
   (when (stage app) (close-stage app))
   (when (library-pane app) (close-library app))
@@ -543,7 +567,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.6.0")
+  "0.7.0")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."
@@ -552,4 +576,6 @@
     (assert (plusp (signal-value g :kick)))
     (assert (= 4 (length (patch-mappings patch))))
     (assert (picture-for (example-picture (brush-for :kaleido)) :example))
+    (assert (uses-media-p (preset-patch "Prismatica")))
+    (assert (find-signal (patch-graph (preset-patch "Relay")) :hit))
     (list :ok t :app :afterimage :version (afterimage-package-version))))

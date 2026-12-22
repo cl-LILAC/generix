@@ -55,10 +55,10 @@
         for id = (gx.shader:shader-uniform-name spec)
         for ty = (gx.shader:shader-uniform-type spec)
         for old = (assoc id settings)
-        unless (and (eq ty :sampler2d) (eq id :feedback))
+        unless (and (eq ty :sampler2d) (member id '(:feedback :media)))
         collect
         (progn
-          (unless (eq ty :float) (error "Use float controls or a feedback sampler2d, not ~A" ty))
+          (unless (eq ty :float) (error "Use float controls or a feedback or media sampler2d. Found ~A" ty))
           (let* ((default (or (gx.shader:shader-uniform-default spec) 0))
                  (lo (float (or (gx.shader:shader-uniform-min spec) 0) 1f0))
                  (hi (float (or (gx.shader:shader-uniform-max spec) (max 1 default)) 1f0)))
@@ -133,12 +133,16 @@
    (biases :initform nil :accessor biases)
    (mirror :initform nil :accessor mirror)
    (signals :initform nil :accessor signals)
+   (input :initform nil :accessor media-input)
    (frame :initform nil :accessor last-frame)
    (texture :initform nil :accessor texture)
    (sampler :initform nil :accessor sampler))
   (:default-initargs :playing-p t :weight 1 :min-h 120 :mouse-enabled-p t))
 
-(defun release-view (view)
+(declaim (ftype function media-uniform release-media))
+
+(defun release-view (view &key keep-input)
+  (unless keep-input (release-media view))
   (when (texture view) (gx.shader-hal:egl-shader-destroy-texture (texture view)))
   (when (last-frame view) (destroy-rgba-canvas (last-frame view)))
   (setf (last-frame view) nil (texture view) nil (sampler view) nil)
@@ -149,20 +153,22 @@
   (when (and (not error) (last-frame view) (shader-view-canvas view))
     (blit-bgra-canvas-scaled (last-frame view) (shader-view-canvas view) 0 0 640 360)))
 
+(defun canvas-sampler (canvas)
+  ;; Both history and external pictures use a fixed 16:9 input surface.
+  (gx.shader:make-shader-sampler
+   :width 640 :height 360
+   :fn (lambda (u v)
+         (let* ((x (clamp-to (floor (* u 640)) 0 639))
+                (y (clamp-to (floor (* v 360)) 0 359))
+                (p (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 (+ x (* y 640))))))
+           (vector (/ (ldb (byte 8 16) p) 255f0) (/ (ldb (byte 8 8) p) 255f0)
+                   (/ (ldb (byte 8 0) p) 255f0) 1f0)))))
+
 (defun feedback (view)
   (unless (last-frame view)
     (let ((canvas (make-rgba-canvas 640 360)))
       (canvas-clear canvas #x000000ff)
-      (setf (last-frame view) canvas
-            (sampler view)
-            (gx.shader:make-shader-sampler
-             :width 640 :height 360
-             :fn (lambda (u v)
-                   (let* ((x (clamp-to (floor (* u 640)) 0 639))
-                          (y (clamp-to (floor (* v 360)) 0 359))
-                          (p (sb-sys:sap-ref-32 (canvas-sap canvas) (* 4 (+ x (* y 640))))))
-                     (vector (/ (ldb (byte 8 16) p) 255f0) (/ (ldb (byte 8 8) p) 255f0)
-                             (/ (ldb (byte 8 0) p) 255f0) 1f0)))))))
+      (setf (last-frame view) canvas (sampler view) (canvas-sampler canvas))))
   (when (gx.shader-hal:egl-shader-available-p)
     (if (texture view)
         (gx.shader-hal:egl-shader-update-canvas (texture view) (last-frame view))
@@ -183,7 +189,7 @@
       (let ((name (gx.shader:shader-uniform-name spec)) (ty (gx.shader:shader-uniform-type spec)))
         (multiple-value-bind (cv gv)
             (if (eq ty :sampler2d)
-                (feedback view)
+                (ecase name (:feedback (feedback view)) (:media (media-uniform view)))
                 (let ((v (current-value view (find spec (links view) :key #'mapping-spec))))
                   (values v v)))
           (push (cons name cv) cpu)
@@ -192,7 +198,7 @@
 
 (defun configure-view (view patch)
   (let ((gpu (gx.shader-hal:egl-shader-available-p)) (program (patch-program patch)))
-    (release-view view)
+    (release-view view :keep-input t)
     (setf (shader-view-shader view) program
           (links view) (patch-mappings patch) (biases view) nil
           (signals view) (loop for u across (signal-nodes (patch-graph patch))

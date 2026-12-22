@@ -511,7 +511,8 @@
     (:constant "Constant" (.5) (2 "Value" -1 1))
     (:band "Band" (:fft 200 1200 4) (5 "Gain" 0 20) (3 "Low Hz" 0 12000) (4 "High Hz" 0 24000))
     (:fft "FFT" (:audio))
-    (:audio "Audio" ())))
+    (:audio "Audio" ())
+    (:hit "Hit" ()) (:note "Note" ()) (:gate "Gate" ()) (:cv "CV" ())))
 
 (defun add-module (b op &optional drop-x drop-y)
   (with-board-errors (b)

@@ -48,7 +48,7 @@
 
 (defvar *docking* nil)
 (defvar *embedded-players* (make-hash-table :test #'eq :weakness :key))
-(declaim (ftype function player-closed show-hosted-player attach-patch-feed))
+(declaim (ftype function player-closed show-hosted-player attach-patch-feed refresh-patch-image))
 
 (defun widget (app id) (ui-widget app id))
 (defun player-root (app) (or (ui-root-of (widget app :main)) (ui-app-root app)))
@@ -153,6 +153,7 @@
           (ui-object bay) (album-art app)
           (ui-ptype bay) (when cover 'img:generix-image))
     (ui-invalidate bay)
+    (refresh-patch-image app)
     (ui-invalidate (widget app :scope))))
 
 (defun start-cover-load (app)
@@ -1002,7 +1003,7 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.3.0")
+  "0.3.1")
 
 (defun lispamp-package-self-check ()
   "Check MPRIS discovery and the GLisp scene library without contacting a player."

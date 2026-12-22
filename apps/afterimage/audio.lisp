@@ -60,6 +60,35 @@
     (or (and (eql code 0) (not truncated) (firefox-target out))
         (error "Play music in Firefox, then click Firefox again."))))
 
+(defun match-stream (dump query)
+  ;; Accept only playing output streams. Never fall through to a microphone
+  ;; or to the mixed output when an application quits or the name is vague.
+  (let ((matches nil))
+    (unless (<= 1 (length (string-trim " " query)) 96) (error "Enter a player or stream name."))
+    (loop for row across (json:parse-json dump)
+          for info = (json:json-field row "info")
+          for props = (json:json-field info "props")
+          for serial = (json:json-field props "object.serial")
+          when (and (typep serial '(integer 1))
+                    (equal "running" (json:json-field info "state"))
+                    (equal "Stream/Output/Audio" (json:json-field props "media.class"))
+                    (not (equal "Notification" (json:json-field props "media.role")))
+                    (some (lambda (key)
+                            (let ((s (json:json-field props key)))
+                              (and (stringp s) (search query s :test #'char-equal))))
+                          '("application.process.binary" "application.name" "node.name" "media.name")))
+            do (pushnew serial matches))
+    (cond ((null matches) (error "No playing stream named ~A. Check playback and try again." query))
+          ((cdr matches) (error "Several streams match ~A. Enter a longer name." query))
+          (t (princ-to-string (first matches))))))
+
+(defun named-stream (query)
+  (multiple-value-bind (out err code truncated)
+      (generix.async:run-bounded-command '("pw-dump") :timeout 1 :output-limit (* 8 1024 1024))
+    (declare (ignore err))
+    (unless (and (eql code 0) (not truncated)) (error "Could not read the PipeWire stream list."))
+    (match-stream out query)))
+
 (defun capture-args (target)
   (append '("--record" "--raw" "--format" "f32" "--rate" "48000" "--channels" "2" "--properties")
           (if target
@@ -68,7 +97,10 @@
           '("-")))
 
 (defun monitor-pipewire (reader)
-  (let* ((target (when (eq (reader-source reader) :firefox) (find-firefox)))
+  (let* ((source (reader-source reader))
+         (target (cond ((stringp source) (named-stream source))
+                       ((eq source :firefox) (find-firefox))
+                       ((not (eq source :output)) (error "Unknown audio source"))))
          (bytes (make-array 4096 :element-type '(unsigned-byte 8))) (block (floats 1024))
          (p (sb-thread:with-mutex ((reader-lock reader))
               (when (reader-cancelled reader) (return-from monitor-pipewire))
@@ -125,9 +157,7 @@
           (sb-thread:make-thread
            (lambda ()
              (handler-case
-                 (ecase source
-                   (:loop (run-loop reader))
-                   ((:firefox :output) (monitor-pipewire reader)))
+                 (if (eq source :loop) (run-loop reader) (monitor-pipewire reader))
                (error (c)
                  (unless (reader-cancelled reader)
                    (setf (reader-issue reader) (princ-to-string c))))))

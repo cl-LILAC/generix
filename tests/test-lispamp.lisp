@@ -857,6 +857,14 @@
         (key #\l) (key #\s)
         (run-check "Player supports shade mode in the frame" (amp::shaded-p app))
         (key #\s)
+        (key #\g)
+        (pump s)
+        (let ((visual (amp::visuals-view (amp::rack app)))
+              (slot (amp::music-frame-player frame)))
+          (run-check "Embedded inline GLisp uses the free height below the transport"
+            (and (> (ui-h visual) 140)
+                 (<= (- (+ (ui-y slot) (ui-h slot)) (ui-y visual) (ui-h visual)) 12))))
+        (key #\g)
         (move-player)
         (run-check "Detach moves the same transport, backend and track into a real window"
           (and (eq :floating (amp::player-location frame)) (eq (ui-root-of transport) (ui-app-root app))

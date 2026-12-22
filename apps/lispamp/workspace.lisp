@@ -22,7 +22,7 @@
 (defun edit-patch (app)
   (let ((scene (visuals-scene (rack app))))
     (handler-case
-        (if *patch-editor* (funcall *patch-editor* (and (patch-scene-p scene) (patch-scene-key scene)))
+        (if *patch-editor* (funcall *patch-editor* (and (patch-scene-p scene) (patch-scene-key scene)) app)
             (message-line app "Install Afterimage to edit patches."))
       (error (e) (message-line app (princ-to-string e))))))
 
@@ -67,6 +67,9 @@
   ;; Destroy the quad associated with the old native surface. The program,
   ;; stream, spectrum, playlist and persistent settings remain on the deck.
   (when (inline-visual-p deck) (suspend-inline deck))
+  ;; The player lives inside a vertical stack in Workbench. Let the
+  ;; transport take its full share so GLisp gets all remaining height.
+  (setf (ui-weight (widget deck :main)) 1)
   (ui-attach destination (widget deck :main))
   (ui-attach destination (widget deck :mini))
   (when (inline-visual-p deck)
@@ -304,4 +307,8 @@
 (when session:*active-session*
   (dolist (window (session:session-native-windows session:*active-session*))
     (let ((app (hosted-deck window)))
-      (when app (upgrade-visual-tools app)))))
+      (when app
+        (upgrade-visual-tools app)
+        (when (and (gethash app *player-owners*) (not (app-window app)))
+          (setf (ui-weight (widget app :main)) 1)
+          (ui-invalidate (widget app :main) :layout t))))))
