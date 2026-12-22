@@ -117,9 +117,9 @@
   (and (keywordp id) (<= 1 (length (symbol-name id)) 24)
        (every (lambda (c) (or (alphanumericp c) (find c "-_"))) (symbol-name id))))
 
-(defun compile-graph (forms)
-  "Validate and link a list of (operation id inputs... parameters...) forms.
-Inputs must refer to earlier nodes. The result owns its DSP state."
+(defun link-units (forms)
+  ;; Validation and coefficient calculation also serve the canvas slider.
+  ;; Scrubbing a parameter does not require building an FFT plan.
   (unless (and (listp forms) (<= 1 (length forms) 64)) (error "Supply 1 to 64 nodes"))
   (let ((seen nil) (fft nil))
     (dolist (form forms)
@@ -161,7 +161,13 @@ Inputs must refer to earlier nodes. The result owns its DSP state."
                  (t (error "Unknown operation ~S" op)))))
             (when args (error "Extra parameters for ~S" id))
             (push u seen)))))
-    (%graph (coerce (nreverse seen) 'vector) (copy-tree forms) (when fft (make-spectrum)))))
+    (values (coerce (nreverse seen) 'vector) fft)))
+
+(defun compile-graph (forms)
+  "Validate and link a list of (operation id inputs... parameters...) forms.
+Inputs must refer to earlier nodes. The result owns its DSP state."
+  (multiple-value-bind (nodes fft) (link-units forms)
+    (%graph nodes (copy-tree forms) (when fft (make-spectrum)))))
 
 (defun step-unit (u fft)
   (declare (type unit u) (optimize (speed 3)))

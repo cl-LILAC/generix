@@ -11,6 +11,7 @@
    (last-tick :initform 0 :accessor last-tick)
    (view :initform (make-instance 'display-view :id :output :weight 5) :reader preview)
    (deck :accessor deck)
+   (board :initform nil :accessor board)
    (scopes :accessor scopes)
    (glisp :accessor glisp-editor)
    (graph :accessor graph-editor)
@@ -23,6 +24,8 @@
    (monitor :initform (ui-lbl "Silent loop" :font :mono-small :weight 1) :reader monitor))
   (:default-initargs :title "Afterimage")
   (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
+
+(declaim (ftype function bins make-board-page board-layout reset-board clear-pending record-routing))
 
 (defun running-graph (app)
   "Return the graph currently driving APP, including the state of its processors."
@@ -100,11 +103,15 @@
     (sb-thread:with-mutex ((clock-lock clock))
       (loop for u across (graph-nodes (clock-graph clock)) for pair in (signals view)
             do (setf (cdr pair) (unit-value u)))
-      (when (zerop (ui-selected-index (deck app)))
+      (when (member (ui-selected-index (deck app)) '(0 3))
+        (when (and (eql 3 (ui-selected-index (deck app))) (graph-fft (clock-graph clock)))
+          (replace (bins (board app)) (spectrum-bins (graph-fft (clock-graph clock)))))
         (setf (cursor bank) (clock-cursor clock))
         (dolist (lane (lanes bank))
           (replace (lane-history lane) (svref (clock-traces clock) (lane-index lane))))))
-    (when (zerop (ui-selected-index (deck app))) (ui-invalidate bank))
+    (case (ui-selected-index (deck app))
+      (0 (ui-invalidate bank))
+      (3 (ui-invalidate (board app))))
     (ui-invalidate (controls app))))
 
 (defun set-input (app source)
@@ -166,7 +173,9 @@
          (source (make-instance 'ui-cycle-button :options choices :min-w 78
                    :value (mapping-source link) :hint "Source | Right-click to cycle back"
                    :on-change (lambda (node value)
-                                (declare (ignore node)) (setf (mapping-source link) value)
+                                (declare (ignore node))
+                                (when (board app) (record-routing (board app)))
+                                (setf (mapping-source link) value)
                                 (shader-view-mark-dirty (preview app))))))
     (row (ui-lbl (string-downcase (mapping-id link)) :font :mono-bold :min-w 62)
          (range-slider (mapping-base link) lo hi
@@ -188,7 +197,7 @@
 (defun editor-text (view)
   (ed:buffer-text (ed:editor-view-buffer view)))
 
-(defun install-patch (app patch &key replace-text)
+(defun install-patch (app patch &key replace-text layout)
   ;; A shader-only recompile retains the actual running envelope and phase.
   (let* ((previous (and (slot-boundp app 'patch) (current-patch app)))
          (graph (patch-graph patch))
@@ -209,6 +218,9 @@
       (ed:buffer-replace-text (ed:editor-view-buffer (glisp-editor app)) (patch-text patch))
       (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) (graph-text graph)))
     (rebuild-links app)
+    (when (board app)
+      (reset-board (board app) replace-text layout
+                   (and keep (not replace-text) (equal (patch-text patch) (patch-text previous)))))
     (snapshot app)
     (ui-invalidate (ui-app-root app) :layout t)
     patch))
@@ -233,7 +245,7 @@
       (let* ((name (ui-value (patch-name app))) (path (patch-path name))
              (patch (compile-draft app)))
         (when patch
-          (save-patch patch name)
+          (save-patch patch name (when (board app) (board-layout (board app))))
           (refresh-names app)
           (message-line app (format nil "Saved ~A" (namestring path)))))
     (error (c) (message-line app (format nil "Save failed | ~A" c)))))
@@ -241,7 +253,8 @@
 (defun load-named (app)
   (handler-case
       (let ((name (ui-value (saved-names app))))
-        (install-patch app (load-patch name) :replace-text t)
+        (multiple-value-bind (patch layout) (load-patch name)
+          (install-patch app patch :replace-text t :layout layout))
         (setf (ui-value (patch-name app)) name)
         (ui-text-set-caret (patch-name app) (length name))
         (message-line app (format nil "Loaded ~A" name)))
@@ -266,13 +279,16 @@
                  :buffer (ed:make-editor-buffer :name name :syntax :lisp)))
 
 (defun switch-tab (app index)
+  (when (board app) (clear-pending (board app)))
   (setf (ui-selected-index (deck app)) index)
-  (ui-focus (ui-app-root app) (case index (1 (graph-editor app)) (2 (glisp-editor app))))
+  (snapshot app)
+  (ui-focus (ui-app-root app) (case index (1 (graph-editor app)) (2 (glisp-editor app)) (3 (board app))))
   (message-line app
     (ecase index
       (0 "Signal history | 2 seconds. Change a source with left or right click.")
       (1 "Edit the signal chain. Ctrl+Enter applies both editors. Band limits are Hz.")
-      (2 "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
+      (2 "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")
+      (3 "Drag between sockets or click two. Drag empty space to pan. Wheel to zoom.")))
   (ui-invalidate (ui-app-root app) :layout t))
 
 (defun tab-button (app text index)
@@ -286,12 +302,13 @@
 (defun build-workspace (app)
   (let* ((bank (make-instance 'scope-bank :id :signals))
          (graph (make-editor app "signals.lisp")) (glisp (make-editor app "corona.lisp"))
-         (deck (make-instance 'ui-deck :weight 1 :min-w 260
-                  :children (list (make-instance 'ui-scroll-view :children (list bank)) graph glisp)))
+         (deck (make-instance 'ui-deck :weight 1 :min-w 330 :selected-index 3
+                  :children (list (make-instance 'ui-scroll-view :children (list bank))
+                                  graph glisp (make-board-page app))))
          (saved (make-instance 'ui-cycle-button :id :saved :options '("Saved") :value "Saved"
                   :hint "Select a saved patch, then Load"))
          (left (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1
-                 :children (list (row (tab-button app "Signals" 0) (tab-button app "Patch" 1)
+                 :children (list (row (tab-button app "Cables" 3) (tab-button app "Signals" 0) (tab-button app "Patch" 1)
                                       (tab-button app "GLisp" 2)
                                       (ui-btn "Compile" (lambda () (compile-draft app))
                                               :primary t :id :compile :hint "Ctrl+Enter in either editor"))
@@ -324,7 +341,7 @@
                                     (ui-text-set-caret (patch-name app) 6)
                                     (message-line app "Restored Corona"))
                          :hint "Replace the draft with the factory patch"))
-            (make-instance 'ui-split-pane :orientation :horizontal :ratio .46 :preserve-ratio-p t
+            (make-instance 'ui-split-pane :orientation :horizontal :ratio .55 :preserve-ratio-p t
                            :weight 1 :children (list left right))
             (notice app)))))
 
@@ -334,7 +351,7 @@
   (refresh-names app)
   (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
   (set-input app :loop)
-  (message-line app "Try GLisp | Change (petals 5.0) to (petals 8.0), then Ctrl+Enter."))
+  (message-line app "Try dragging WAVE to radius. Click a module to edit it. Drag empty space to pan."))
 
 (defun tick (app)
   (let ((now (get-internal-real-time)) (reader (audio-reader app)))
@@ -395,7 +412,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.1.1")
+  "0.2.0")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."

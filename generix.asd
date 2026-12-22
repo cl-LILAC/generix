@@ -333,11 +333,11 @@
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"
-  :version "0.1.1"
+  :version "0.2.0"
   :depends-on ("generix/lispamp")
   :components ((:module "apps/afterimage" :serial t
                 :components ((:file "signals") (:file "audio") (:file "patch")
-                             (:file "afterimage")))))
+                             (:file "afterimage") (:file "cables")))))
 
 (asdf:defsystem "generix/chroma"
   :description "CHROMA: Color Hardware-Oriented Macro-Assembler, GOAL Layer 2 structs/entities, MBC5 linker, asset compiler, and live SameBoy semantic debug/MCP bridge"
