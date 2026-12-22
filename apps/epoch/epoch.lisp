@@ -102,7 +102,9 @@
                    (ui-lbl (case page (:map "Select an object to inspect") (:herbarium "Signed releases")
                                        (:packages (package-results app))
                                        (:transfer "Choose what travels") (:os "System-wide") (t ""))
-                           :font :ui :color-role :muted :align :right :shrink-p t :weight 1))
+                           :font (if (eq page :packages) :mono-small :ui)
+                           :tooltip (when (eq page :packages) (package-results app))
+                           :color-role :muted :align :right :shrink-p t :weight 1))
                  (when (eq page :packages) (package-toolbar app))
                  browser)
                (ui-col :gap 3 :padding 0

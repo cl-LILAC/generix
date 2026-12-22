@@ -360,7 +360,7 @@
 (defun package-results (app)
   (let* ((index (package-catalog app)) (n (catalog-matches index)))
     (format nil "~D app~:P  |  ~A~A" n (or (packages-status app) "Local packages")
-            (case (packages-storage app) (:btrfs "  |  Btrfs sealed") ((nil) "") (t "  |  Dir sealed")))))
+            (case (packages-storage app) (:btrfs "  |  Btrfs") ((nil) "") (t "  |  Directory")))))
 
 (defun packages-page (app)
   (let* ((index (ensure-catalog app))
