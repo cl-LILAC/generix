@@ -1,12 +1,15 @@
-;;;; The first fork. Geometry uses the 1000-unit square of the botanical print.
+;;;; The first fork. World coordinates are measured in thousandths of the original print.
 (in-package #:generix.garden)
 
-(defconstant +capacity+ 104)
+(defconstant +capacity+ 156)
 (defconstant +year+ 86400)
 (defstruct (shoot (:constructor shoot (id x y bend radius &rest children)))
   id x y bend radius children)
 (defstruct (maple (:conc-name tree-) (:constructor %maple (planted root)))
-  planted root (hour 0) (cuts 0))
+  planted root (hour 0) (cuts 0) (host 16) (moss 0))
+
+(defconstant +base+ #c(433 749))
+(defun point (s) (if s (complex (shoot-x s) (shoot-y s)) +base+))
 
 (defun maple-root (tree)
   "Return the root of TREE, a Japanese maple. Treat the result as immutable."
@@ -47,21 +50,6 @@
   ;; Leave the first two sections of the trunk as a permanent stock.
   (and s (> (shoot-id s) 2)))
 
-(defun prune (tree id)
-  "Return a maple without shoot ID and its descendants. TREE is never mutated."
-  (unless (prunable-p (find-shoot (tree-root tree) id))
-    (error "Choose a living side shoot."))
-  (labels ((cut (s)
-             (let ((new (copy-shoot s)))
-               (setf (shoot-children new)
-                     (loop for c in (shoot-children s) unless (= id (shoot-id c))
-                           collect (cut c)))
-               new)))
-    (let ((new (copy-maple tree)))
-      (setf (tree-root new) (cut (tree-root tree)))
-      (incf (tree-cuts new))
-      new)))
-
 (defun noise-at (id tick)
   ;; A local stream per shoot. Looking into a possible future cannot use up
   ;; randomness in the living tree or move a neighbouring spray of leaves.
@@ -80,44 +68,144 @@
     (walk-tree root (lambda (s p) (declare (ignore p)) (push s all)))
     all))
 
+(defun sky (x y all slope &optional ignore)
+  ;; Cast a narrow ray towards morning, noon or afternoon. A clear gap
+  ;; through an otherwise crowded crown is enough to draw a branch out.
+  (not (loop for o in all for height = (- y (shoot-y o))
+             thereis (and (not (eq o ignore)) (> height 24)
+                          (< (abs (- (shoot-x o) x (* slope height))) 64)))))
+
+(defun exposure (x y all &optional ignore)
+  (flet ((daylight (slope n) (if (sky x y all slope ignore) n 0)))
+    (+ (daylight -.72 1) (daylight 0 2) (daylight .72 1))))
+
 (defun sunlit-p (s all)
-  (not (loop for other in all
-             thereis (and (< (shoot-y other) (- (shoot-y s) 32))
-                          (< (abs (- (shoot-x other) (shoot-x s))) 85)))))
+  (>= (exposure (shoot-x s) (shoot-y s) all) 3))
 
 (defun proposal (s parent all hour)
-  ;; Try both sides of the growing tip. Favour an open patch of sky.
+  ;; Spend the bud's energy on continuing its leader or reaching an open
+  ;; flank. Inherited direction matters, but there is no window here.
   (let* ((id (shoot-id s)) (x (shoot-x s)) (y (shoot-y s))
-         (angle (atan (- y (shoot-y parent)) (- x (shoot-x parent))))
-         (bright (sunlit-p s all))
-         (reach (if bright 73 53))
+         (a (atan (- (shoot-x s) (shoot-x parent)) (- (shoot-y parent) y)))
+         (light (exposure x y all))
          (phase (noise-at id hour))
-         (best 0) point)
-    (dolist (offset '(0.0 -0.86 0.86 -1.45 1.45))
-      (let* ((a (+ angle offset (* .84 (- phase .5))))
-             (px (round (+ x (* reach (cos a)))))
-             (py (round (+ y (* reach (sin a)) -11))))
-        (when (and (<= 115 px 886) (<= 118 py 581)
+         (reach (+ (if (shoot-children s) 31 41) (* light 5) (round (* 13 phase))))
+         (heading (max -1.29 (min 1.29 (+ (* .85 a) (* .74 (- (noise-at id (+ hour 151)) .5))))))
+         (best most-negative-single-float) point)
+    (dolist (offset '(0.0 -.64 .64 -1.24 1.24 -2.0 2.0))
+      (let* ((angle (+ heading offset))
+             (px (round (+ x (* reach (sin angle)))))
+             (py (round (- y (* reach (cos angle))))))
+        (when (and (< (abs angle) 1.55)
                    (not (loop for o in all
                               thereis (< (+ (expt (- (shoot-x o) px) 2)
-                                            (expt (- (shoot-y o) py) 2)) 1950))))
-          (let ((score (+ (if bright 5 1) (* 2 phase) (* -.65 (abs offset))
-                          (if (< py y) 1 0) (if (and bright (> y 445)) 3 0) (if (shoot-children s) -2 0))))
+                                            (expt (- (shoot-y o) py) 2)) 1510))))
+          (let* ((open (exposure px py all s))
+                 (bud-energy (if (shoot-children s) 2.55 .64))
+                 ;; Share vigour with the lower crown. With sustained light
+                 ;; a lateral bud can overtake the top of the tree.
+                 (score (+ (* .4 open) (* .32 light) (* 3.8 phase) bud-energy
+                           (* -.51 (abs offset)) (* .13 (cos angle))
+                           (* .00145 y) (if (and (>= light 3) (> y 445)) 3.6 0))))
             (when (> score best)
-              (setf best score point (list s px py (round (* 20 (- phase .5))))))))))
+              (setf best score point (list s px py (round (* 22 (- phase .5))))))))))
     (values point best)))
+
+;; The weather is a function of the planting time and the garden hour.
+;; A preview never consumes random numbers or changes the living habitat.
+(defun shower-p (tree hour)
+  (multiple-value-bind (year h) (floor hour 24)
+    (let ((seed (+ year (tree-planted tree))))
+      (or (= h (+ 1 (floor (* 3 (noise-at seed 41)))))
+          (= h (+ 6 (floor (* 3 (noise-at seed 42)))))
+          (= h (+ 13 (floor (* 3 (noise-at seed 43)))))
+          (= h 16)))))
+
+(defun humidity (tree hour)
+  (or (loop for lag from 0 to 5
+            when (shower-p tree (- hour lag)) return (- 1.0 (* .14 lag)))
+      .19))
+
+(defun host-shoot (tree)
+  (find-shoot (tree-root tree) (tree-host tree)))
+
+(defun shelter (tree)
+  ;; If the player removes an occupied branch, move its inhabitants to a
+  ;; surviving twig. Their biological clock is independent of that choice.
+  (let* ((all (shoots (tree-root tree)))
+         (candidates (remove-if-not (lambda (s) (and (prunable-p s) (not (sunlit-p s all)))) all))
+         (pool (or candidates all)))
+    (setf (tree-host tree) (shoot-id (nth (mod (floor (tree-hour tree) 24) (length pool)) pool)))))
+
+(defun tend-floor (tree hour)
+  ;; The understory retains a little history of canopy shade and moisture.
+  (when (and (< (tree-moss tree) 100) (< (mod hour 24) 18)
+             (>= (humidity tree hour) .70))
+    (let ((shade (- 4 (exposure 540 750 (shoots (tree-root tree))))))
+      (setf (tree-moss tree) (min 100 (+ (tree-moss tree) 1 shade))))))
+
+(defun moth-stage (tree)
+  (let ((h (mod (tree-hour tree) 24)))
+    (cond ((< h 3) :eggs) ((< h 7) :caterpillar) ((< h 10) :cocoon)
+          ((< h 15) :moth) (t :empty-cocoon))))
+
+(defun residents (tree)
+  ;; Each record is (branch-id species stage). The expressions in the
+  ;; Inspector and the creatures in the print use the same observations.
+  (let* ((age (tree-hour tree)) (h (mod age 24)) (host (host-shoot tree))
+         (root (tree-root tree)) (life (list (list (shoot-id host) 'silk-moth (moth-stage tree)))))
+    (flet ((vacant-fork (s)
+             (and s (prunable-p s) (second (shoot-children s))
+                  (not (assoc (shoot-id s) life))
+                  (> (abs (- (point s) (point host))) 140))))
+      (when (and (>= age 24) (< h 9))
+        (let ((fork (find-if #'vacant-fork (reverse (shoots root)))))
+          (when fork (push (list (shoot-id fork) 'songbird (if (< h 5) :nest :perched)) life))))
+      (when (and (<= 3 h 17) (>= (humidity tree age) .55))
+        (let ((fork (find-if #'vacant-fork (shoots root))))
+          (when fork (push (list (shoot-id fork) 'spider :web) life)))))
+    life))
+
+(defun branch-life (tree limb)
+  "Describe a maple branch with the creatures sheltering on it and its descendants."
+  (let ((life (residents tree)))
+    (labels ((visit (s)
+               (let ((guest (assoc (shoot-id s) life)))
+                 (list* (if (shoot-children s) 'fork 'bud) (shoot-id s)
+                        (append (when guest (list (list 'inhabitants (cdr guest))))
+                                (mapcar #'visit (shoot-children s)))))))
+      (visit limb))))
+
+(defun prune (tree id)
+  "Return a maple without shoot ID and its descendants. TREE is never mutated."
+  (unless (prunable-p (find-shoot (tree-root tree) id))
+    (error "Choose a living side shoot."))
+  (labels ((cut (s)
+             (let ((new (copy-shoot s)))
+               (setf (shoot-children new)
+                     (loop for c in (shoot-children s) unless (= id (shoot-id c))
+                           collect (cut c)))
+               new)))
+    (let ((new (copy-maple tree)))
+      (setf (tree-root new) (cut (tree-root tree)))
+      (incf (tree-cuts new))
+      (unless (host-shoot new) (shelter new))
+      new)))
 
 (defun flush-buds (root hour)
   ;; ROOT belongs to a private copy. The canopy shares a finite supply of
-  ;; energy. Once it fills the pot's silhouette, a cut can open it again.
+  ;; energy. Slow the flush as the maple matures.
   ;; A flush has three numbered positions. This keeps IDs stable across
   ;; save/load even if every shoot made during an earlier flush was cut.
-  (let* ((all (shoots root)) (budget (min 3 (- +capacity+ (length all)))) options)
+  (let* ((all (shoots root)) (size (length all))
+         (budget (min (cond ((< size 55) 3) ((< size 95) 2) (t 1)) (- +capacity+ size)))
+         (options nil))
     (when (plusp budget)
       (walk-tree root
         (lambda (s p)
+          ;; Tip buds open first. Side buds join from the second flush.
           (when (and p (< (length (shoot-children s)) 2)
-                     (or (null (shoot-children s)) (oddp (shoot-id s)) (= (shoot-id s) 2)))
+                     (or (not (shoot-children s)) (>= hour 3)))
             (multiple-value-bind (plan score) (proposal s p all hour)
               (when plan (push (cons score plan) options))))))
       (let ((born nil))
@@ -134,18 +222,28 @@
   (let* ((end (max 0 (floor (- now (tree-planted tree)) 3600)))
          (start (tree-hour tree)))
     (when (<= end start) (return-from grow-to tree))
-    (let ((new (copy-maple tree)))
+    (let* ((spring (* 24 (floor end 24)))
+           ;; Split at the last budbreak so a visitor stays on its original
+           ;; branch as the year's new shoots open around it.
+           (tree (if (< start spring end) (grow-to tree (+ (tree-planted tree) (* 3600 spring))) tree))
+           (start (tree-hour tree)) (new (copy-maple tree)))
       (setf (tree-hour new) end)
       (labels ((duplicate (s)
                  (let ((copy (copy-shoot s)))
                    (setf (shoot-children copy) (mapcar #'duplicate (shoot-children s)))
                    copy)))
-        (loop for hour from (1+ start) to end
-              when (member (mod hour 24) '(1 3 5 7 9 11)) do
-                (when (>= (length (shoots (tree-root new))) +capacity+) (return))
-                (when (eq (tree-root new) (tree-root tree))
-                  (setf (tree-root new) (duplicate (tree-root tree))))
-                (flush-buds (tree-root new) hour)))
+        (let ((full (>= (length (shoots (tree-root new))) +capacity+)))
+          (loop for hour from (1+ start) to end do
+            (when (and full (= (tree-moss new) 100)) (return))
+            (when (and (not full) (member (mod hour 24) '(1 3 5 7 9 11)))
+              (when (eq (tree-root new) (tree-root tree))
+                (setf (tree-root new) (duplicate (tree-root tree))))
+              (flush-buds (tree-root new) hour)
+              (setf full (>= (length (shoots (tree-root new))) +capacity+)))
+            (tend-floor new hour))))
+      ;; Choose a new home at budbreak, using the same tree whether the
+      ;; window was closed or open. A full crown can skip whole years.
+      (when (< (floor start 24) (floor end 24)) (shelter new))
       new)))
 
 (defun season-at (tree time)

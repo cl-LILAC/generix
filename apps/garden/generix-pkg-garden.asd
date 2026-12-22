@@ -6,4 +6,5 @@
   :components ((:file "package") (:file "maple") (:file "drawing")
                (:static-file "pot.png") (:static-file "atlas.png")
                (:file "wind") (:file "light") (:file "print")
+               (:static-file "wildlife.png") (:file "wildlife")
                (:file "save") (:file "rustle") (:file "view") (:file "garden")))

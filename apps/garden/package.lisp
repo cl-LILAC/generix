@@ -3,7 +3,7 @@
   (:local-nicknames (#:egl #:glisp.egl) (#:win #:generix.windows)
                     (#:session #:generix.session) (#:wm #:generix.tier1))
   (:export #:garden-app #:open-garden #:garden-package-version #:garden-package-self-check
-           #:sapling #:grow-to #:prune #:branch-form #:maple-root))
+           #:sapling #:grow-to #:prune #:branch-form #:branch-life #:maple-root))
 (in-package #:generix.garden)
 
 ;; Keep the data passes private. They require specific textures and are

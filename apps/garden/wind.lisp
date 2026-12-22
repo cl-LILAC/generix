@@ -10,14 +10,14 @@
          (eddy (* (smoothstep 3.1 4.35 age) (- 1.0 (smoothstep 4.35 6.4 age)))))
     (+ (* rise decay ripple) (* eddy 0.22))))
 
-(glisp:define-shader-fn garden-bough ((p :vec2) (clock :float) (seed :float) (power :float)) :vec2
+(glisp:define-shader-fn garden-bough ((p :vec2) (sheet :vec2) (clock :float) (seed :float) (power :float)) :vec2
   ;; Hard wood stays still at the base. The long arm yields towards its
   ;; far tip. Lookup is shared by the twig drawing and every attached stem.
   (let* ((x (.x p)) (y (.y p))
          (reach (max (smoothstep 0.38 0.92 x) (- 1.0 (smoothstep 0.0 0.32 x))))
          (top (- 1.0 (smoothstep 0.03 0.36 y)))
          (flex (* (max (max top reach) (* 0.57 (- 1.0 (smoothstep 0.17 0.65 y)))) (- 1.0 (smoothstep 0.603 0.704 y))))
-         (pulse (* power flex (garden-gust p clock seed)))
+         (pulse (* power flex (garden-gust sheet clock seed)))
          (wave (sin (+ (* x 25.0) (* y 31.0) (* -5.2 clock) seed))))
     (* pulse (vec2 (+ 0.017 (* wave 0.0042)) (+ (* reach 0.008) (* wave 0.0064))))))
 
@@ -32,7 +32,7 @@
 ;; straight RGBA from compile-shader-glsl, so the fourth channel is available.
 (defpass :pose
   (:title "Breeze / petioles" :kind :effect :animated-p t
-   :uniforms ((u-buds :sampler2d) (u-cut :vec2) (u-season :float :default 2.0)
+   :uniforms ((u-pot-map :vec3) (u-buds :sampler2d) (u-cut :vec2) (u-season :float :default 2.0)
               (u-wind :float :default 0.66 :min 0.0 :max 1.0 :step 0.01)
               (u-turn :float :default 0.0) (u-seed :float :default 0.0)))
   (let* ((i (int (.x frag-coord))) (row (int (.y frag-coord)))
@@ -57,7 +57,10 @@
       (when (and (> (.x u-cut) 0.0) (< u-time 6.0))
         (let* ((f (clamp (/ u-time (+ 2.1 (* 0.51 (float (- i 8))))) 0.0 1.0))
                (air (sin (* f 3.141593)))
-               (end (vec2 (clamp (+ (.x u-cut) (* 0.11 (sin phase))) 0.17 0.85) (.y stem))))
+               (scale (.z u-pot-map))
+               (left (+ (.x u-pot-map) (* scale 0.17)))
+               (end (vec2 (clamp (+ (.x u-cut) (* scale 0.11 (sin phase)))
+                                 left (+ left (* scale 0.68))) (.y stem))))
           (setf spot (+ (mix u-cut end (* f f))
                         (* air (vec2 (* 0.08 (sin (+ (* u-time 4.8) phase))) (* 0.022 (sin phase))))))
           (setf angle (+ angle (* f 6.28318) (* 0.38 (sin (+ phase (* 6.0 u-time))))))
@@ -88,12 +91,12 @@
                                  (+ landing 6.283185) last))
                 (setf stretch (mix (mix stretch (+ 0.19 (* 0.81 (abs (cos spin))))
                                          (smoothstep 0.0 0.14 f)) 0.72 last))
-                (setf extent (mix extent 0.398 last))
+                (setf extent (mix extent (* 0.398 (.z u-pot-map)) last))
                 (setf tone (mix (+ tone (* 0.21 air (sin spin))) (.b attrs) last)))
               (when (or (< age 6.5) (< u-time 4.0))
                 (setf spot target)
                 (setf angle landing)
-                (setf extent 0.398)
+                (setf extent (* 0.398 (.z u-pot-map)))
                 (setf stretch 0.72)
                 (setf tone (.b attrs))
                 (when (> age 6.5) (setf alpha (- 1.0 (smoothstep 1.0 3.9 u-time))))))
@@ -107,9 +110,10 @@
 ;; back order. The one travelling blade may cross arbitrary cell boundaries.
 (defpass :foliage
   (:title "Breeze / blades" :kind :effect :animated-p t
-   :uniforms ((u-pose :sampler2d) (u-cut :vec2) (u-atlas :sampler2d) (u-bins :sampler2d)
+   :uniforms ((u-map :vec3) (u-pose :sampler2d) (u-cut :vec2) (u-atlas :sampler2d) (u-bins :sampler2d)
               (u-turn :float :default 0.0) (u-season :float :default 2.0)))
-  (let* ((cell (ivec2 (* uv 32.0))) (bin (+ (.x cell) (* 32 (.y cell))))
+  (let* ((sheet (+ (.xy u-map) (* uv (.z u-map))))
+         (cell (ivec2 (* (clamp sheet 0.0 0.99999) 32.0))) (bin (+ (.x cell) (* 32 (.y cell))))
          (active-id (int (mod u-turn 8.0)))
          (cutting (and (> (.x u-cut) 0.0) (< u-time 6.0)))
          (drop (* (clamp (- u-season 2.0) 0.0 1.0) (- 1.0 (smoothstep 3.55 4.0 u-season))))
@@ -129,7 +133,7 @@
         (let* ((anchor (garden-unpack-point (texel-fetch u-pose (ivec2 id 0))))
                (params (texel-fetch u-pose (ivec2 id 1)))
                (basis (- (* 2.0 (.xy params)) 1.0))
-               (v (* 8.0 (/ (- uv anchor) (max (.z params) 0.01))))
+               (v (* 8.0 (/ (- sheet anchor) (max (.z params) 0.01))))
                (local (vec2 (+ 0.066 (dot v basis))
                             (+ 0.5 (/ (dot v (vec2 (- (.y basis)) (.x basis)))
                                       (max 0.07 (.w params)))))))

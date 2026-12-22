@@ -34,6 +34,7 @@
     (unless (equal label (ui-label-text (date-label v)))
       (setf (ui-label-text (date-label v)) label))
     (paint-maple (studio v) tree phase (palette v) seconds (gust-turn v) opening)
+    (paint-wildlife (studio v) tree seconds (gust-turn v))
     (ui-invalidate v)))
 
 (defun elapsed (now start)
@@ -49,7 +50,8 @@
   (when (sound v)
     (hush (audio v))
     (setf (audio v) (play-rustle snip (1+ (gust-turn v))
-                               (>= (season-at (living v) (funcall *clock*)) 3)))))
+                               (>= (season-at (living v) (funcall *clock*)) 3)
+                               (shower-p (living v) (tree-hour (living v)))))))
 
 (defun breeze (v &optional (rustle t))
   (unless (or (future v) (studio-issue (studio v)))
@@ -72,6 +74,30 @@
         (repaint v time (if (motion v) (* 10.0 (/ (float day) +year+)) 0.0) new
                  (when (and age (< age 4800) (< day +year+))
                    (max .08 (/ age 4800.0))))))))
+
+(defun refresh-print (v)
+  (let ((f (future v)))
+    (if f
+        (repaint v (+ (forecast-time f) (forecast-day f))
+                 (if (and (motion v) (forecast-paused f)) 2.5 0.0) (forecast-tree f))
+        (repaint v (funcall *clock*)
+                 (if (gust v) (min 10.0 (elapsed (get-internal-real-time) (gust v))) 0.0)))))
+
+(defun step-hour (v direction)
+  ;; Rewind from the same persistent root, never from a future tree.
+  (unless (future v)
+    (quiet v)
+    ;; Let the pointer rest on an inhabitant without proposing a cut.
+    ;; Only a deliberate selection or an existing Space preview implies one.
+    (setf (future v) (make-forecast :time (funcall *clock*) :id (selected v)
+                                    :day (if (minusp direction) +year+ 0))))
+  (let* ((f (future v)) (id (forecast-id f)) (base (living v))
+         (hour (clamp (+ (round (forecast-day f) 3600) direction) 0 24)))
+    (setf (forecast-day f) (* 3600 hour) (forecast-paused f) t
+          (forecast-tree f) (grow-to (if id (prune base id) base)
+                                     (+ (forecast-time f) (forecast-day f))))
+    (refresh-print v)
+    (update-action v)))
 
 (defun look-ahead (v &optional (time (funcall *clock*)))
   (unless (or (future v) (panel v))
@@ -162,7 +188,9 @@
     (message-line v (if (sound v) "Sound on." "Sound off."))))
 
 (defun animating (v)
-  (if (future v) (< (forecast-day (future v)) +year+) (gust v)))
+  (if (future v)
+      (and (not (forecast-paused (future v))) (< (forecast-day (future v)) +year+))
+      (gust v)))
 
 (defun tick (v now)
   ;; A sleeping garden polls the wall clock once a minute. A season or a
@@ -207,7 +235,7 @@
           (cut-button v) (ui-btn "Prune" (lambda () (make-cut v))
                                  :tooltip "Remove the selected branch permanently")
           (sound-button v) (ui-btn "Sound" (lambda () (change-sound v)) :latched (sound v)
-                                   :tooltip "M - toggle the rustle of leaves"))
+                                   :tooltip "M - toggle wind and rain"))
     (ui-attach (ui-app-root app)
       (ui-col :padding 0 :gap 0
         v
@@ -231,8 +259,13 @@
     (cond ((and (= ks 32) (zerop state)) (return-to-present v) t)
           ((/= state 1) (call-next-method))
           ((= ks #xff1b) (return-to-present v) (setf (selected v) nil) (dismiss v) t)
-          ((future v) t)
           ((or (panel v) (logtest #x4c mods)) (call-next-method))
+          ((= ks #xff51) (step-hour v -1) t)
+          ((= ks #xff53) (step-hour v 1) t)
+          ((member ks '(#x66 #x30)) (frame-print v) t)
+          ((member ks '(#x2b #x3d)) (zoom-print v 1.2) t)
+          ((= ks #x2d) (zoom-print v (/ 1.2)) t)
+          ((future v) t)
           ((= ks 32) (look-ahead v) t)
           ((= ks #x67) (breeze v) t)
           ((= ks #x6d) (change-sound v) t)

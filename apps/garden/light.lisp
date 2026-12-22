@@ -12,7 +12,7 @@
     (* (smoothstep -0.001 0.001 y) (- 1.0 (smoothstep 0.0 0.065 y)))))
 
 (glisp:define-shader-fn garden-sky ((p :vec2) (night :float) (light :float)
-                              (cold :float) (wash :float) (beam :float)) :vec3
+                              (cold :float) (wash :float) (beam :float) (ground :float)) :vec3
   (let* ((y (.y p))
          (sun (mix (vec3 1.0 0.835 0.737) (vec3 0.73 0.79 0.88) cold))
          (paper (mix (vec3 1.0 0.938 0.819) (vec3 0.94 0.929 0.854) cold))
@@ -29,7 +29,7 @@
     (setf sky (mix sky (vec3 0.085 0.236 0.311) ridge))
     (setf sky (+ sky (* (vec3 0.14 0.108 0.045) (- 1.0 (smoothstep 0.1 0.31 d)))))
     (setf sky (mix sky (vec3 1.0 0.889 0.683) (- 1.0 (smoothstep 0.113 0.1142 d))))
-    (setf sky (mix sky (vec3 0.048 0.108 0.167) (smoothstep 0.918 0.920 y)))
+    (setf sky (mix sky (vec3 0.048 0.108 0.167) (smoothstep 0.918 0.920 ground)))
     (mix day sky night)))
 
 ;; Wood plate stores pigment value, material ID, light exposure, coverage.
@@ -86,10 +86,22 @@
          (d (length (- (fract uvs) centre))))
     (* (step (mix 0.90 0.74 cold) a) (- 1.0 (smoothstep 0.002 (+ 0.044 (* b 0.064)) d)))))
 
+(glisp:define-shader-fn garden-shower ((p :vec2) (clock :float)) :float
+  (let* ((q (vec2 (* 88.0 (+ (.x p) (* 0.16 (.y p)))) (* 7.0 (- (.y p) (* clock 1.32)))))
+         (drop (hash21 (floor q)))
+         (d (- (fract q) (vec2 (+ 0.1 (* 0.8 (fract (* drop 11.0)))) 0.5))))
+    (* (step 0.76 drop) (- 1.0 (smoothstep 0.005 0.078 (abs (.x d))))
+       (- 1.0 (smoothstep 0.005 0.19 (abs (.y d)))))))
+
+(glisp:define-shader-fn garden-inside ((p :vec2)) :float
+  (let ((q (abs (- p 0.5))))
+    (- 1.0 (step 0.5 (max (.x q) (.y q))))))
+
 (defpass :garden
   (:title "The Garden / Acer palmatum" :kind :effect :animated-p t
    :doc "The moving print. See wind.lisp for the two geometry passes."
-   :uniforms ((u-wood :sampler2d) (u-leaf :sampler2d)
+   :uniforms ((u-pot :sampler2d) (u-map :vec3) (u-world :vec3) (u-weather :vec3)
+              (u-wood :sampler2d) (u-leaf :sampler2d)
               (u-season :float :default 2.0 :min 0.0 :max 4.0 :step 0.01 :doc "Season")
               (u-ink :float :default 0.75 :min 0.0 :max 1.0 :step 0.01 :doc "Ink")
               (u-light :float :default 0.69 :min 0.0 :max 1.0 :step 0.01 :doc "Sunlight")
@@ -98,7 +110,8 @@
               (u-air :float :default 0.67 :min 0.0 :max 1.0 :step 0.01 :doc "Atmosphere")
               (u-seed :float :default 0.0)
               (u-grain :float :default 0.54 :min 0.0 :max 1.0 :step 0.01 :doc "Paper grain")))
-  (let* ((p uv)
+  (let* ((p uv) (world (+ (.xy u-world) (* p (.z u-world))))
+         (rain (.x u-weather)) (damp (.y u-weather))
          (x (.x p)) (y (.y p))
          (night u-night) (ink u-ink)
          (thaw (smoothstep 3.42 4.0 u-season))
@@ -117,15 +130,21 @@
          (beam (smoothstep -0.64 0.84 (+ (sin (* axis 14.0)) (* 0.39 (sin (* axis 45.0))))))
          (light (* u-light (+ 0.24 (* 0.76 beam)) (- 1.0 (* passing 0.28 cloud))))
          (q (+ p (* (- 1.0 ink) (vec2 rag grain) 0.0025)))
-         (local (- q (garden-bough q u-time u-seed u-wind)))
-         (wood (sample u-wood local))
+         (sheet (+ (.xy u-map) (* q (.z u-map))))
+         (local (- q (/ (garden-bough world sheet u-time u-seed u-wind) (.z u-world))))
+         (wood-uv (+ (.xy u-map) (* local (.z u-map))))
+         (branch (sample u-wood wood-uv))
+         (pot (sample u-pot world))
+         (wood (mix pot branch (.a branch)))
          (leaf (sample u-leaf local))
-         (cover (.a leaf))
+         (cover (* (.a leaf) (garden-inside local)))
          (shadow-pos (- local (vec2 (+ 0.082 (* drift 0.022)) 0.066) (* wash 0.076)))
-         (silhouette (max (.a (sample u-wood shadow-pos)) (.a (sample u-leaf shadow-pos))))
-         (contact (length (/ (- p (vec2 0.506 0.937)) (vec2 0.446 0.029))))
+         (shadow-uv (+ (.xy u-map) (* shadow-pos (.z u-map))))
+         (silhouette (max (.a (sample u-wood shadow-uv))
+                          (* (garden-inside shadow-pos) (.a (sample u-leaf shadow-pos)))))
+         (contact (length (/ (- world (vec2 0.506 0.937)) (vec2 0.446 0.029))))
          (shade (* 0.34 (- 1.0 (smoothstep 0.0 1.0 contact))))
-         (bg (garden-sky p night light winter wash beam))
+         (bg (garden-sky p night light winter wash beam (.y world)))
          (snow-uv (* p 95.0))
          (flake (* night winter (step 0.982 (hash21 (floor snow-uv)))
                    (- 1.0 (smoothstep 0.012 0.188 (length (- (fract snow-uv) 0.5))))))
@@ -136,6 +155,10 @@
          (leaf-color (garden-leaf leaf (if (> u-season 3.0) 0.0 u-season) night ink light wash))
          (paper (+ (* grain 0.122) (* rag 0.069) (* wash 0.12)))
          (col bg))
+    ;; The soil darkens in a shower and the moss slowly takes on green.
+    (when (and (> (.g wood) 0.336) (< (.g wood) 0.52))
+      (setf wood-color (* wood-color (vec3 (- 1.0 (* 0.23 damp))
+                                           (+ 1.0 (* 0.18 (.z u-weather))) 1.0))))
     (setf col (mix col (vec3 0.98 0.945 0.871) flake))
     (setf col (mix col (vec3 0.437 0.307 0.603)
                    (* 0.20 u-light (- 1.0 night) silhouette (- 1.0 (smoothstep 0.62 0.88 y)))))
@@ -150,5 +173,13 @@
     (setf col (mix col leaf-color (* cover (+ 0.895 (* 0.105 ink)))))
     (setf col (mix col (vec3 1.0 0.991 0.846) (* 0.86 dust)))
     (setf col (mix col (vec3 1.0 0.924 0.819) (* light (+ 0.074 (* 0.296 beam)) (- 1.0 (* night 0.56)))))
+    (when (> rain 0.0)
+      (setf col (mix col (vec3 0.36 0.51 0.61) (* rain 0.17)))
+      (setf col (mix col (vec3 0.86 0.94 0.98) (* rain 0.53 passing (garden-shower p u-time)))))
+    (when (and (> damp 0.66) (> cover 0.3))
+      (let* ((drops (* 67.0 world))
+             (dew (* (step 0.86 (hash21 (floor drops)))
+                     (- 1.0 (smoothstep 0.03 0.136 (length (- (fract drops) 0.5)))))))
+        (setf col (mix col (vec3 1.0 0.98 0.86) (* dew damp 0.85)))))
     (setf col (+ col (* (- col 0.52) (* 0.171 (- ink 0.45))) (* u-grain paper)))
     (vec4 col 1.0)))
