@@ -41,10 +41,28 @@
   (and descriptor (ignore-errors
                     (studio-call "LIVE-TARGET-VALID-P" (getf descriptor :handle)))))
 
+(defmacro do-studios ((app session &optional (window (gensym "WINDOW"))) &body body)
+  `(dolist (,window (session:session-native-windows ,session))
+     (let ((,app (win:native-window-app ,window)))
+       (when (and (typep ,app 'conductor-app) (not (closed-p ,app))) ,@body))))
+
+(defun bound-window (descriptor)
+  ;; Match a newly enumerated descriptor only to a still-valid handle.
+  ;; If two boards have selected the same knob, prefer the one in control.
+  (let (candidate)
+    (do-studios (app session:*active-session* window)
+      (let ((other (target app)))
+        (when (and (valid-target-p other)
+                   (eql (getf descriptor :window-id) (getf other :window-id))
+                   (eql (getf descriptor :id) (getf other :id)))
+          (if (armed app) (return-from bound-window window) (setf candidate window)))))
+    candidate))
+
 (defun target-text (descriptor)
   (if descriptor
+      ;; Omit Tier 1's native-surface bit for display only.
       (format nil "~A / ~A  [window ~D]" (getf descriptor :patch)
-              (getf descriptor :label) (getf descriptor :window-id))
+              (getf descriptor :label) (ldb (byte 63 0) (getf descriptor :window-id)))
       "Choose an Afterimage control"))
 
 (defun require-stopped (app)
@@ -74,17 +92,22 @@
 
 (defun reveal-target (app)
   (with-feedback (app)
-    (unless (and (valid-target-p (target app))
-                 (studio-call "REVEAL-LIVE-TARGET" (getf (target app) :handle)))
-      (error "Choose a live Afterimage control first."))))
+    (unless (valid-target-p (target app)) (error "Choose a live Afterimage control first."))
+    (multiple-value-bind (ok reason)
+        (studio-call "REVEAL-LIVE-TARGET" (getf (target app) :handle))
+      (unless ok (error "~A" (or reason "Afterimage could not reveal this control."))))))
 
 (defun arm-patch (app)
   (require-stopped app)
   (unless (and (not (closed-p app)) (sh:available-p session:*active-session*))
     (error "The Shelf is unavailable."))
   (let ((plan (graph-order (parts app) :complete t)))
-    (when (and (by-op plan :afterimage) (not (valid-target-p (target app))))
-      (error "Choose a live control before arming Afterimage."))
+    (when (by-op plan :afterimage)
+      (unless (valid-target-p (target app))
+        (error "Choose a live control before arming Afterimage."))
+      (let ((other (bound-window (target app))))
+        (when (and other (armed (win:native-window-app other)))
+          (error "Another board is listening for this knob. Stop that board first."))))
     (stop-patch app)
     (setf (armed app) plan)
     (refresh app)
@@ -107,7 +130,8 @@
     (cond
       ((null last) "No event.")
       ((filtered-p last)
-       (format nil "~A stopped at ~A - ~A." mode (title (reading-node last)) (reading-label last)))
+       (format nil "~A / ~A blocked this branch. ~A.~A" mode (title (reading-node last))
+               (reading-label last) (if (run-remaining run) " Step to continue." "")))
       ((run-remaining run)
        (format nil "~A / ~A   ~A    Step to continue." mode (title (reading-node last)) (reading-label last)))
       (live "Pin delivered. Listening for the next one.")
@@ -144,11 +168,6 @@
              (message-line app (format nil "Stopped. ~A" e))))
       (setf (dispatching-p app) nil))))
 
-(defmacro do-studios ((app session &optional (window (gensym "WINDOW"))) &body body)
-  `(dolist (,window (session:session-native-windows ,session))
-     (let ((,app (win:native-window-app ,window)))
-       (when (and (typep ,app 'conductor-app) (not (closed-p ,app))) ,@body))))
-
 (defmethod sh:item-pinned :after ((session session:desktop-session) item)
   (do-studios (app session) (dispatch-pin app item)))
 
@@ -168,7 +187,8 @@
             ((armed app)
              ;; Afterimage alone advances the glide. Repaint only when the
              ;; measured knob changes by a visible fraction of the scale.
-             (let* ((level (studio-call "LIVE-TARGET-LEVEL" (getf (target app) :handle)))
+             (let* ((level (ignore-errors
+                             (studio-call "LIVE-TARGET-LEVEL" (getf (target app) :handle))))
                     (mark (when level (round (* 100 level)))))
                (unless (eql mark (meter app))
                  (setf (meter app) mark)

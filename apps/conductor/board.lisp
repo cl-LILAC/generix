@@ -68,7 +68,8 @@
 
 ;;; Edits replace a validated snapshot. A failed cable or bad import
 ;;; preserves the running graph, trace, selection and both history stacks.
-(defun snapshot (app) (list (parts app) (selected app)))
+(defun snapshot (app &optional document)
+  (list (parts app) (selected app) (when document (ui-value (widget app :name)))))
 
 (defun install-graph (app parts selection &key fit)
   (let ((b (board app)))
@@ -79,11 +80,12 @@
     (when fit (fit-board b))
     (refresh app)))
 
-(defun change-graph (app parts selection &key fit)
+(defun change-graph (app parts selection &key fit name)
   (require-stopped app)
   (graph-order parts)
-  (unless (equalp parts (parts app))
-    (push (snapshot app) (past app))
+  (when (or name (not (equalp parts (parts app))))
+    (push (snapshot app name) (past app))
+    (when name (setf (ui-value (widget app :name)) name))
     (let ((tail (nthcdr 49 (past app)))) (when tail (setf (cdr tail) nil)))
     (setf (future app) nil)
     (install-graph app parts selection :fit fit)
@@ -94,9 +96,28 @@
     (require-stopped app)
     (let ((state (if redo (pop (future app)) (pop (past app)))))
       (when state
-        (if redo (push (snapshot app) (past app)) (push (snapshot app) (future app)))
+        (let ((now (snapshot app (third state))))
+          (if redo (push now (past app)) (push now (future app))))
+        (when (third state)
+          (setf (ui-value (widget app :name)) (third state) (target app) nil))
         (install-graph app (first state) (second state) :fit t)
         (message-line app (if redo "Redone." "Undone."))))))
+
+(defun arrange-board (app)
+  ;; Each inlet has at most one source, so a column is simply the
+  ;; upstream depth. Start separate rows for siblings and orphan modules.
+  (with-feedback (app)
+    (require-stopped app)
+    (let* ((copy (copy-graph (parts app)))
+           (rows (make-array +max-parts+ :initial-element 0)))
+      (dolist (node (graph-order copy))
+        (let* ((up (by-id copy (part-from node)))
+               (depth (if up (1+ (floor (part-x up) 178)) 0)))
+          (setf (part-x node) (* depth 178)
+                (part-y node) (+ (* (aref rows depth) 204) (if (oddp depth) 92 0)))
+          (incf (aref rows depth))))
+      (change-graph app copy (selected app))
+      (fit-board (board app)))))
 
 (defun change-param (app)
   (with-feedback (app)

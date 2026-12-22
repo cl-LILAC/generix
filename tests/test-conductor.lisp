@@ -163,6 +163,12 @@
            (not (search "25CABA" (uiop:read-file-string (document-path "Play a Color"))))))
     (click s win :new)
     (check "New starts with a clear board" (null (parts app)))
+    (click s win :undo)
+    (check "Undo New restores layout and document name"
+      (and (equalp original (parts app)) (equal (ui-value (widget app :name)) "Play a Color")))
+    (click s win :redo)
+    (check "Redo New restores the blank draft"
+      (and (not (parts app)) (equal (ui-value (widget app :name)) "Untitled")))
     (click s win :open)
     (press s #xff54)
     (press s #xff0d)
@@ -220,6 +226,10 @@
     (press s 105)
     (check "Arrow selection and O/I wire a board from the keyboard"
       (eql (part-id (by-op (nodes b) :swatch)) (part-from (by-op (nodes b) :notify))))
+    (click s win :arrange)
+    (check "Arrange places connected modules in dependency order"
+      (< (part-x (by-op (nodes b) :pin)) (part-x (by-op (nodes b) :swatch))
+         (part-x (by-op (nodes b) :notify))))
     (click s win :test)
     (check "The authored patch runs" (= 3 (length (run-records (current-run app)))))))
 
@@ -309,6 +319,15 @@
                           (* (getf descriptor :max) (swatch-hue #x25cabaff)))) .0001)
                (equalp snapshot (generix.afterimage::draft-state studio))))
         (invoke-command 'session:close-window-without-parking (win:window-entry other)))
+      (let* ((competitor (new-window)) (second-app (win:native-window-app competitor))
+             (fresh (find :hue (generix.afterimage:live-targets) :key (lambda (d) (getf d :id)))))
+        (bind-target second-app fresh)
+        (check "Competing boards cannot arm the same knob"
+          (and (rejects (arm-patch second-app)) (not (armed second-app))
+               (eq handle (cdr (assoc :hue (generix.afterimage::live-drivers view))))))
+        (check "A handoff returns to the active owner even if another board picked the same knob"
+          (eq win (open-for-target fresh)))
+        (invoke-command 'session:close-window-without-parking (win:window-entry competitor)))
       (session:reveal-window win)
       (pump s)
       (generix.test-helpers:capture-session-png s "build/conductor-live.png")
@@ -348,6 +367,10 @@
       (let ((next (find :hue (generix.afterimage:live-targets) :key (lambda (d) (getf d :id)))))
         (bind-target app next)
         (arm-patch app)
+        (sh:pin-item s (sh:describe-item 42))
+        (pin-turquoise s)
+        (check "A replacement responds only after explicit binding and re-arm"
+          (and (armed app) (generix.afterimage::live-drivers view)))
         (invoke-command 'session:close-window-without-parking (win:window-entry dst))
         (pump s)
         (check "Closing the target disarms without retargeting" (not (or (armed app) (target app)))))
