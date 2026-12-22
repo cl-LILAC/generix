@@ -133,8 +133,8 @@
 (defstruct live-port id label picture op lo hi hue-p)
 (defstruct (live-handle (:copier nil))
   window port
-  (value 0f0 :type single-float) (from 0f0 :type single-float)
-  (delta 0f0 :type single-float) (to 0f0 :type single-float)
+  (value 0f0 :type single-float) (level 0f0 :type single-float)
+  (from 0f0 :type single-float) (delta 0f0 :type single-float) (to 0f0 :type single-float)
   (started 0 :type integer) (duration 0 :type integer))
 
 (defmethod print-object ((handle live-handle) stream)
