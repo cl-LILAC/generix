@@ -3,6 +3,9 @@
 
 (defclass afterimage-app (ui-window-app)
   ((patch :accessor current-patch)
+   (port-choice :initform nil :accessor port-choice)
+   (parents :initform nil :accessor parents)
+   (path-line :initform (make-instance 'ui-hstack :gap 5 :padding 0) :reader path-line)
    (editing :initform nil :accessor editing-picture)
    (clock :accessor audio-clock)
    (reader :initform nil :accessor audio-reader)
@@ -32,6 +35,7 @@
 
 (declaim (ftype function make-library-pane browse-library close-library update-library
                 mark-clean save-thumbnail restore-factory confirm-switch request-save
+                inlet-p instrument-bar enter-instrument leave-instrument insert-instrument collapse-selection
                 board-scene remember-edit start-empty bins make-board-page board-layout reset-board clear-pending record-routing))
 
 (defun running-graph (app)
@@ -108,6 +112,7 @@
   ;; Copy, then release the mutex before calling any UI or GPU function.
   (let ((clock (audio-clock app)) (bank (scopes app)) (view (preview app)))
     (sb-thread:with-mutex ((clock-lock clock))
+      (sync-instruments (links view))
       (loop for u across (graph-nodes (clock-graph clock)) for pair in (signals view)
             do (setf (cdr pair) (unit-value u)))
       (when (member (ui-selected-index (deck app)) '(0 3))
@@ -190,7 +195,8 @@
          (extent (max span (abs (mapping-depth link))))
          (base (ui-lbl (format nil "~,3F" (mapping-base link)) :font :mono-small :min-w 45))
          (drive (ui-lbl (format nil "~,2@F" (mapping-depth link)) :font :mono-small :min-w 43))
-         (source (make-instance 'ui-cycle-button :options choices :min-w 78
+         (source (make-instance 'ui-cycle-button :options
+                   (if (instrument-link-p link) (cons '(nil "Inside") (rest choices)) choices) :min-w 78
                    :value (mapping-source link) :hint "Source | Right-click to cycle back"
                    :on-change (lambda (node value)
                                 (declare (ignore node))
@@ -215,9 +221,11 @@
                              collect (list (unit-id u) (string-capitalize (unit-id u)))))))
     (let ((p (focused-picture app)))
       (ui-rebuild-children (controls app)
-        (cond (p (cons (ui-lbl (format nil "~A  |  ~A" (picture-id p) (picture-op p)) :font :mono-bold)
-                       (loop for (name . m) in (picture-links (current-patch app) p)
-                             collect (make-control app m choices name))))
+        (cond (p (append
+                  (if (instrument-p p) (instrument-bar app p)
+                      (list (ui-lbl (format nil "~A  |  ~A" (picture-id p) (picture-op p)) :font :mono-bold)))
+                  (loop for (name . m) in (picture-links (current-patch app) p)
+                        collect (make-control app m choices name))))
               ((composition-p (current-patch app))
                (list (ui-lbl "Use + Modules to add your first picture.")))
               (t (loop for link in (links (preview app)) collect (make-control app link choices))))))))
@@ -229,7 +237,8 @@
   ;; A shader-only recompile retains the actual running envelope and phase.
   (let* ((previous (and (slot-boundp app 'patch) (current-patch app)))
          (graph (patch-graph patch))
-         (keep (and previous (equal (graph-forms graph) (graph-forms (patch-graph previous))))))
+         (keep (and previous (not (or (rack-p previous) (rack-p patch)))
+                    (equal (graph-forms graph) (graph-forms (patch-graph previous))))))
     (when keep (setf (patch-graph patch) (patch-graph previous)))
     (configure-view (preview app) patch)
     (setf (current-patch app) patch)
@@ -237,6 +246,8 @@
       (if previous
           (let ((clock (audio-clock app)))
             (sb-thread:with-mutex ((clock-lock clock))
+              (when (and keep-history (or (rack-p previous) (rack-p patch)))
+                (continue-instruments previous patch))
               (setf (clock-graph clock) graph (clock-cursor clock) 0)
               (loop for hist across (clock-traces clock) do (fill hist 0f0))))
           (setf (audio-clock app) (make-clock graph)))
@@ -259,7 +270,9 @@
 
 (defun editing-source (app)
   (let ((patch (current-patch app)) (pic (focused-picture app)))
-    (cond (pic (picture-text pic))
+    (cond ((inlet-p pic) ";; Input from the parent. Return with Up to edit the source.")
+          ((instrument-p pic) ";; Double-click this instrument on Cables to edit its GLisp inside.")
+          (pic (picture-text pic))
           ((composition-p patch) ";; Add a generator in Modules, then select it to edit its GLisp.")
           (t (patch-text patch)))))
 
@@ -285,7 +298,9 @@
          (data (patch-source patch)))
     (if (composition-p patch)
         (let ((p (assoc (editing-picture app) (third data))))
-          (cond (p (setf (third p) text) data)
+          (cond ((and p (member (second p) '(:inlet-a :inlet-b :instrument)))
+                 (if (glisp-dirty-p app) (list :draft text) data))
+                (p (setf (third p) text) data)
                 ((glisp-dirty-p app) (list :draft text))
                 (t data)))
         text)))
@@ -296,7 +311,9 @@
              (source (draft-source app))
              (old (current-patch app))
              (forms (read-data (editor-text (graph-editor app))))
-             (patch (compile-source forms source (link-settings old))))
+             (patch (if (and (consp source) (eq (first source) :draft))
+                        (error "Open an instrument or add a picture before editing its source.")
+                        (compile-source forms source (link-settings old)))))
         (install-patch app patch :keep-history t)
         (when (and before (not (and (equal forms (graph-forms (patch-graph old)))
                                     (equal source (patch-source old)))))
@@ -357,6 +374,9 @@
                  :buffer (ed:make-editor-buffer :name name :syntax :lisp)))
 
 (defun switch-tab (app index)
+  (when (and (= index 2) (instrument-p (focused-picture app)))
+    (handler-case (enter-instrument app (editing-picture app))
+      (error (c) (message-line app (princ-to-string c)) (return-from switch-tab))))
   (when (board app) (clear-pending (board app)))
   (setf (ui-selected-index (deck app)) index)
   (snapshot app)
@@ -399,6 +419,11 @@
                   :children
                   (list (row (ui-lbl "Output" :font :ui-bold)
                              (monitor app)
+                             (ui-btn "Clear" (lambda ()
+                                               (when (last-frame (preview app))
+                                                 (canvas-clear (last-frame (preview app)) #x000000ff)
+                                                 (shader-view-mark-dirty (preview app))))
+                                     :id :clear-echo :hint "Clear feedback history")
                              (ui-btn "Pause / Run" (lambda () (toggle-pause app)) :id :pause
                                      :active-fn (lambda () (paused-p app))))
                         (preview app)
@@ -415,6 +440,7 @@
                  (ui-btn "Gallery" (lambda () (browse-library app :patches)) :id :gallery
                          :hint "Browse saved and factory patches")
                  (ui-btn "Factory" (lambda () (restore-factory app)) :hint "Restore the Corona patch"))
+            (path-line app)
             (make-instance 'ui-split-pane :orientation :horizontal :ratio .55 :preserve-ratio-p t
                            :weight 1 :children (list left right))
             (notice app)))))
@@ -487,7 +513,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.4.0")
+  "0.5.0")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."

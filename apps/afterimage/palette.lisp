@@ -163,6 +163,20 @@
    (composite-brush :crossfade "Crossfade" "Blend A / B" "(mix a b amount)" 0.5)
    (composite-brush :layer "Layer" "Key out black" "(mix a b (* amount (smoothstep 0.05 0.45 (length b))))")))
 
+(defparameter *feedback-brush*
+  (brush :feedback "Feedback" :effect "Previous frame"
+         '((:decay 0.89 0 0.999) (:turn 0.035 -0.32 0.32) (:zoom 1.02 0.72 1.3))
+         "(let* ((p (* (- uv 0.5) u-resolution))
+         (q (+ 0.5 (/ (* (rot2 turn) p) (* zoom u-resolution))))
+         (inside (- 1.0 (smoothstep 0.47 0.5 (max (abs (- (.x q) 0.5)) (abs (- (.y q) 0.5))))))
+         (last (.rgb (sample feedback (clamp q 0.0 1.0))))
+         (now (.rgb (input uv)))
+         (echo (* inside decay last)))
+    (vec4 (+ now (* (- 1.0 (clamp now 0.0 1.0)) echo)) 1.0))" t))
+(pushnew *feedback-brush* *effects* :key #'brush-op)
+(setf *generators* (append *generators*
+  (list (brush :previous "Previous" :generator "Output return"
+               '((:level 0.9 0 1)) "(vec4 (* level (.rgb (sample feedback uv))) 1.0)" t))))
 (setf *brushes* (append *generators* *transforms* *effects* *blends*))
 
 (defun brush-node (id op &optional input layer)
@@ -177,7 +191,11 @@
     (compile-composition nil (list :pictures :example nodes) nil)))
 
 (defparameter *picture-presets*
-  '(("Cathedral" "Plasma / folds"
+  '(("Loopback" "Self-patched LFO"
+     ((:delay :past :spin 0.14) (:sine :spin (:mod 0.2 :past 1.8)))
+     ((:light :rings) (:echo :feedback :light))
+     ((:light :hue 0.12 :spin 4.5) (:echo :decay 0.78 :spin 0.19) (:echo :turn -0.02 :spin 0.045)))
+    ("Cathedral" "Plasma / folds"
      ((:sine :drift 0.09)) ((:silk :plasma) (:prism :kaleido :silk) (:split :chroma :prism))
      ((:prism :offset -0.04 :drift 0.28) (:split :amount 0.004 nil 0.02)))
     ("Parallax" "Star tunnel"
@@ -201,3 +219,26 @@
                                (loop for item in nodes collect (apply #'brush-node item)))
                          (loop for (id key base source depth) in routes
                                collect (list (local-control id key) base source depth)))))
+
+(defun portable-shader-form (form)
+  ;; Quoted examples at a Listener must load without the original package.
+  (cond ((consp form) (cons (portable-shader-form (car form)) (portable-shader-form (cdr form))))
+        ((and (symbolp form) (not (keywordp form))) (intern (symbol-name form) :cl-user))
+        (t form)))
+
+(defun define-visual-module (id name source &key (group :generator) (hint "Custom GLisp"))
+  "Add a visual card to Modules. ID is a keyword, NAME and HINT are captions.
+SOURCE is GLisp text or a quoted shader form. GROUP is :GENERATOR,
+:TRANSFORM, :EFFECT or :BLEND. Existing instances retain their own source."
+  (unless (and (valid-id-p id) (<= (length (symbol-name id)) 20)
+               (not (member id '(:instrument :inlet-a :inlet-b :glisp :delay :audio :fft :band :constant
+                                 :sine :onset :envelope :smooth :scale :clamp :offset :mix)))
+               (member group '(:generator :transform :effect :blend))
+               (stringp name) (plusp (length name)) (stringp hint))
+    (error "Invalid module name, label or group"))
+  (let* ((brush (make-brush :op id :name name :group group :hint hint
+                            :text (if (stringp source) source (code-string (portable-shader-form source) t))))
+         (item (list :test id (brush-text brush) nil nil)))
+    (compile-composition nil (list :pictures :test (list item)) nil)
+    (setf *brushes* (append (remove id *brushes* :key #'brush-op) (list brush)))
+    id))

@@ -46,6 +46,8 @@
 
 (defstruct mapping id spec base source depth lo hi)
 (defstruct patch graph program text mappings)
+(defstruct (instrument-link (:include mapping))
+  voices (motion 0f0 :type single-float))
 (defun clamp-to (value lo hi) (min hi (max lo value)))
 
 (defun make-links (program graph settings)
@@ -110,7 +112,7 @@
 
 (defun graph-text (graph)
   (with-output-to-string (out)
-    (format out ";; 48 kHz stereo | 512 frames per hop~%;; Link each input to an earlier name.~%(")
+    (format out ";; 48 kHz stereo | 512 frames per hop~%;; Only Delay can record a later output.~%(")
     (loop for (form . tail) on (graph-forms graph) do
       (let ((*print-case* :downcase)) (prin1 form out))
       (when tail (format out "~% ")))
@@ -167,7 +169,8 @@
 
 (defun current-value (view m)
   (let ((src (mapping-source m)))
-    (clamp-to (+ (mapping-base m) (if src (* (mapping-depth m) (cdr (assoc src (signals view)))) 0f0))
+    (clamp-to (+ (mapping-base m) (if src (* (mapping-depth m) (cdr (assoc src (signals view)))) 0f0)
+                 (if (instrument-link-p m) (instrument-link-motion m) 0f0))
               (mapping-lo m) (mapping-hi m))))
 
 (defun uniforms (view program theme)

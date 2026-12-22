@@ -4,6 +4,12 @@
 (in-package #:generix.afterimage)
 
 (defstruct (composition (:include patch)) nodes output extras)
+(defstruct (rack (:include composition)) parts)
+(defvar *inline-inputs* nil)
+(defvar *nesting* 0)
+(defvar *module-count* 0)
+(declaim (ftype function expand-instrument bind-parts port-name compile-rack))
+
 (defstruct picture id op text input layer meta forms bindings ports)
 (defstruct brush op name group hint text)
 (defvar *brushes* nil)
@@ -12,7 +18,7 @@
   (when (composition-p patch) (find id (composition-nodes patch) :key #'picture-id)))
 
 (defun picture-data (p)
-  (list (picture-id p) (picture-op p) (picture-text p)
+  (list (picture-id p) (picture-op p) (unless (eq :instrument (picture-op p)) (picture-text p))
         (picture-input p) (picture-layer p) (picture-meta p)))
 
 (defun patch-source (patch)
@@ -79,8 +85,9 @@
               (nreverse uniforms)))))
 
 (defun picture-links (patch p)
-  (loop for (name alias) in (picture-bindings p)
-        collect (cons name (find alias (patch-mappings patch) :key #'mapping-id))))
+  (loop for (key alias) in (picture-bindings p)
+        for name = (if (eq (picture-op p) :instrument) (port-name p key) key)
+        when name collect (cons name (find alias (patch-mappings patch) :key #'mapping-id))))
 
 (defun check-pictures (nodes output graph)
   (let ((done nil) (stack nil))
@@ -113,6 +120,8 @@
                  (if (null p) '(:vec4 0.012 0.017 0.038 1.0)
                      (progn
                        (setf remaining (delete p remaining))
+                       (when (and *inline-inputs* (member (picture-op p) '(:inlet-a :inlet-b)))
+                         (return-from emit (list (if (eq (picture-op p) :inlet-a) :input :layer) uv)))
                        (let* ((forms (mapcar (lambda (v) (expand v p)) (picture-forms p)))
                               (body (if (picture-bindings p)
                                         (list (list* 'let
@@ -137,10 +146,21 @@
                   collect (program (picture-id p)))))))
 
 (defun compile-composition (forms data settings)
+  (let ((*module-count* 0))
+    (compile-rack forms data settings)))
+
+(defun compile-rack (forms data settings)
   (destructuring-bind (tag output items &optional extras) data
     (unless (and (eq tag :pictures) (<= (length items) 40)) (error "Use up to 40 picture modules"))
-    (let ((graph (compile-graph forms)) (nodes nil) (specs nil) (names nil))
+    (when (> *nesting* 6) (error "Use at most six levels of instruments"))
+    (when (> (incf *module-count* (+ (length items) (length forms))) 256)
+      (error "The complete patch exceeds 256 modules"))
+    (let ((graph (compile-graph forms)) (nodes nil) (specs nil) (names nil) (parts nil))
       (dolist (item items)
+        (when (eq :instrument (second item))
+          (multiple-value-bind (expanded child) (expand-instrument item)
+            (push (cons (first expanded) child) parts)
+            (setf item expanded)))
         (multiple-value-bind (node uniforms) (parse-picture item)
           (push node nodes)
           (dolist (spec uniforms)
@@ -155,9 +175,7 @@
       (let* ((programs (picture-programs nodes output (nreverse specs)))
              (live (compile-program graph (car programs) settings)))
         (dolist (other (rest programs)) (compile-program graph other settings))
-        (make-composition :nodes nodes :output output :extras extras :graph graph
-                          :mappings (patch-mappings live) :program (patch-program live)
-                          :text (patch-text live))))))
+        (bind-parts live nodes output extras parts)))))
 
 (defun compile-source (forms data settings)
   (if (stringp data) (compile-patch forms data settings)
@@ -184,25 +202,30 @@
                                :prefix ".afterimage-" :type "tmp" :external-format :utf-8)
       (with-standard-io-syntax
         (let ((*print-readably* nil) (*print-pretty* nil))
-          (write (list :afterimage (if (composition-p patch) 3 2) (graph-forms (patch-graph patch))
+          (write (list :afterimage (cond ((or (rack-p patch) (and (composition-p patch) (composition-extras patch))
+                                          (some #'adjustable-p (graph-nodes (patch-graph patch)))) 4)
+                                     ((composition-p patch) 3) (t 2)) (graph-forms (patch-graph patch))
                        (patch-source patch) (link-settings patch) layout) :stream out)))
       (finish-output out)
       (when (> (file-length out) 524288) (error "Patch exceeds 512 KiB"))
       (close out)
       (uiop:rename-file-overwriting-target tmp path))))
 
+(defun check-layout (layout)
+  (unless (and (<= (length layout) 105)
+               (every (lambda (entry)
+                        (destructuring-bind (id x y) entry
+                          (and (or (null id) (valid-id-p id))
+                               (typep x '(integer -65536 65536))
+                               (typep y '(integer -65536 65536)))))
+                      layout))
+    (error "Invalid module positions")))
+
 (defun load-patch (name)
   (with-open-file (in (patch-path name) :external-format :utf-8)
     (when (> (file-length in) 524288) (error "Patch exceeds 512 KiB"))
     (destructuring-bind (tag version graph text links &optional layout)
         (read-data (uiop:slurp-stream-string in))
-      (unless (and (eq tag :afterimage) (case version ((1 2) (stringp text)) (3 (consp text)))) (error "Unknown patch format"))
-      (unless (and (<= (length layout) 105)
-                   (every (lambda (entry)
-                            (destructuring-bind (id x y) entry
-                              (and (or (null id) (valid-id-p id))
-                                   (typep x '(integer -65536 65536))
-                                   (typep y '(integer -65536 65536)))))
-                          layout))
-        (error "Invalid module positions"))
+      (unless (and (eq tag :afterimage) (case version ((1 2) (stringp text)) (3 (consp text)) (4 (or (stringp text) (consp text))))) (error "Unknown patch format"))
+      (check-layout layout)
       (values (compile-source graph text links) layout))))

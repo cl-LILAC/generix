@@ -7,7 +7,7 @@
                     (#:amp #:generix.lispamp) (#:json #:generix.json))
   (:export #:afterimage #:afterimage-app #:open-afterimage #:afterimage-package-version
            #:afterimage-package-self-check #:compile-graph #:process-block #:signal-value
-           #:corona-graph #:running-graph #:signal-nodes #:find-signal))
+           #:define-visual-module #:corona-graph #:running-graph #:signal-nodes #:find-signal))
 (in-package #:generix.afterimage)
 
 (defconstant +hop+ 512)
@@ -90,6 +90,8 @@
 (defstruct (graph (:constructor %graph (nodes forms fft)))
   (nodes #() :type simple-vector) forms fft)
 
+(defstruct (ensemble (:include graph)) (parts #() :type simple-vector))
+
 (defun signal-nodes (graph)
   "Return the signal graph's live objects in processing order for inspection."
   (graph-nodes graph))
@@ -117,16 +119,96 @@
   (and (keywordp id) (<= 1 (length (symbol-name id)) 24)
        (every (lambda (c) (or (alphanumericp c) (find c "-_"))) (symbol-name id))))
 
+;;;; Ordinary units stay compact. Patched parameters are resolved to
+;;;; direct unit references once, before installing a graph on the clock.
+(defstruct (adjustable (:include unit)) modulation)
+(defstruct (delay-line (:include adjustable))
+  (ring (floats 256) :type samples)
+  (cursor 0 :type fixnum))
+(defstruct modulator
+  (slot 0 :type fixnum) (source nil :type (or unit null))
+  (base 0f0 :type single-float) (depth 0f0 :type single-float)
+  (low 0f0 :type single-float) (high 1f0 :type single-float))
+
+(defun modulated-p (value)
+  (and (consp value) (eq :mod (car value))))
+
+(defun param-base (value)
+  (if (modulated-p value) (second value) value))
+
+(defun mod-values (op slot)
+  (case op
+    (:sine (values 0 40))
+    (:band (if (= slot 5) (values 0 1000) (values 0 24000)))
+    ((:smooth :envelope) (values .001 60))
+    (:onset (values 0 (if (= slot 3) 1 100)))
+    (:mix (values 0 1))
+    (:delay (values 0 2.7))
+    (t (values -1000 1000))))
+
+(defun unit-for-form (id op args)
+  (cond ((eq op :delay) (make-delay-line :id id :op op))
+        ((some #'modulated-p args) (make-adjustable :id id :op op))
+        (t (unit id op))))
+
+(defun wire-parameters (u arguments seen)
+  (loop for entry in arguments for slot from 2 when (modulated-p entry) do
+    (destructuring-bind (tag base source depth) entry
+      (declare (ignore tag))
+      (let ((src (find source seen :key #'unit-id)))
+        (unless (and src (not (member (unit-op src) '(:audio :fft))))
+          (error "A parameter on ~A needs an earlier scalar signal, got ~S" (unit-id u) source))
+        (multiple-value-bind (lo hi) (mod-values (unit-op u) slot)
+          (push (make-modulator :slot slot :base (number-in base lo hi) :source src
+                                :depth (number-in depth -100000 100000)
+                                :low (float lo 1f0) :high (float hi 1f0))
+                (adjustable-modulation u)))))))
+
+(defun apply-parameters (u)
+  (declare (type adjustable u) (optimize (speed 3)))
+  (dolist (m (adjustable-modulation u))
+    (let* ((slot (modulator-slot m))
+           (raw (+ (modulator-base m) (* (modulator-depth m) (unit-value (modulator-source m)))))
+           (v (max (modulator-low m) (min (modulator-high m) raw))))
+      (declare (single-float raw v))
+      (case (unit-op u)
+        (:sine (setf (unit-a u) (* +dt+ v)))
+        (:band
+         (case slot
+           (3 (setf (unit-lo u) (max 1 (ceiling (* v +size+) +rate+))))
+           (4 (setf (unit-hi u) (min 1024 (ceiling (* v +size+) +rate+))))
+           (5 (setf (unit-a u) v))))
+        (:smooth (setf (unit-a u) (exp (/ (- +dt+) v)) (unit-b u) (unit-a u)))
+        (:envelope (if (= slot 3) (setf (unit-a u) (exp (/ (- +dt+) v)))
+                       (setf (unit-b u) (exp (/ (- +dt+) v)))))
+        (:offset (setf (unit-b u) v))
+        ((:onset :scale :clamp) (if (= slot 3) (setf (unit-a u) v) (setf (unit-b u) v)))
+        (otherwise (setf (unit-a u) v))))))
+
+(defun read-delay (u)
+  (declare (type delay-line u) (optimize (speed 3)))
+  (let ((hops (max 1 (min 255 (round (unit-a u) +dt+)))))
+    (setf (unit-value u) (aref (delay-line-ring u) (logand 255 (- (delay-line-cursor u) hops))))))
+
+(defun write-delay (u)
+  (declare (type delay-line u) (optimize (speed 3)))
+  (setf (aref (delay-line-ring u) (delay-line-cursor u)) (unit-value (unit-left u))
+        (delay-line-cursor u) (logand 255 (1+ (delay-line-cursor u)))))
+
+
 (defun link-units (forms)
   ;; Validation and coefficient calculation also serve the canvas slider.
   ;; Scrubbing a parameter does not require building an FFT plan.
   (unless (and (listp forms) (<= (length forms) 64)) (error "Supply at most 64 nodes"))
-  (let ((seen nil) (fft nil))
+  (let ((seen nil) (fft nil) (delayed nil))
     (dolist (form forms)
       (destructuring-bind (op id &rest args) form
         (unless (and (valid-id-p id) (not (find id seen :key #'unit-id)))
           (error "Invalid or repeated signal name ~S" id))
-        (let ((u (unit id op)))
+        (let ((u (unit-for-form id op args)))
+          (when (adjustable-p u)
+            (wire-parameters u args seen)
+            (setf args (mapcar #'param-base args)))
           (labels ((take () (unless args (error "Missing input for ~S" id)) (pop args))
                    (param (&optional (low -1000) (high 1000)) (number-in (take) low high))
                    (link (&optional type)
@@ -145,6 +227,9 @@
                        (unit-hi u) (ceiling (* hi +size+) +rate+)
                        (unit-a u) (param 0 1000))
                  (unless (< (unit-lo u) (unit-hi u)) (error "No FFT bins in ~S" id))))
+              (:delay
+               (push (cons u (take)) delayed)
+               (setf (unit-a u) (param 0 2.7)))
               (:constant (setf (unit-a u) (param)))
               (:sine (setf (unit-a u) (* +dt+ (param 0 40))))
               (otherwise
@@ -161,11 +246,19 @@
                  (t (error "Unknown operation ~S" op)))))
             (when args (error "Extra parameters for ~S" id))
             (push u seen)))))
+    ;; The time-delayed edge is the only forward reference in the language.
+    ;; Its input is sampled after all current values have been produced.
+    (loop for (u . key) in delayed for src = (find key seen :key #'unit-id) do
+      (unless (and src (not (member (unit-op src) '(:audio :fft))))
+        (error "Delay ~A needs a scalar input" (unit-id u)))
+      (setf (unit-left u) src))
     (values (coerce (nreverse seen) 'vector) fft)))
 
 (defun compile-graph (forms)
   "Validate and link a list of (operation id inputs... parameters...) forms.
-Inputs must refer to earlier nodes. The result owns its DSP state."
+A parameter can be (:MOD base earlier-signal depth). A :DELAY reads
+its scalar input at the end of each hop, permitting a feedback loop.
+Other inputs must refer to earlier nodes. The result owns its DSP state."
   (multiple-value-bind (nodes fft) (link-units forms)
     (%graph nodes (copy-tree forms) (when fft (make-spectrum)))))
 
@@ -176,6 +269,7 @@ Inputs must refer to earlier nodes. The result owns its DSP state."
          (v (unit-value u)) (state (unit-memory u)))
     (setf (unit-value u)
           (case op
+            (:delay (read-delay u))
             ((:audio :fft) 0f0)
             (:constant a)
             (:band
@@ -203,5 +297,10 @@ Inputs must refer to earlier nodes. The result owns its DSP state."
   (declare (type graph graph) (type samples stereo))
   (unless (= (length stereo) 1024) (error "Expected 512 stereo frames"))
   (when (graph-fft graph) (analyze (graph-fft graph) stereo))
-  (loop for u across (graph-nodes graph) do (step-unit u (graph-fft graph)))
+  (loop for u across (graph-nodes graph) do
+    (when (adjustable-p u) (apply-parameters u))
+    (step-unit u (graph-fft graph)))
+  (loop for u across (graph-nodes graph) when (delay-line-p u) do (write-delay u))
+  (when (ensemble-p graph)
+    (loop for part across (ensemble-parts graph) do (process-block part stereo)))
   graph)

@@ -32,6 +32,9 @@
   (setf (clean-state app) (draft-state app) (pending-confirmation app) nil))
 
 (defun confirm-switch (app action &optional overwrite)
+  (when (and (parents app) (not (eq action :discard-inside)))
+    (message-line app "Use Up to finish this instrument before changing patches.")
+    (return-from confirm-switch nil))
   ;; A second click authorizes only the very same action on the same draft.
   (let* ((state (draft-state app)) (request (list action state)))
     (cond ((or (and (not overwrite) (equal state (clean-state app)))
@@ -45,6 +48,11 @@
              nil))))
 
 (defun request-save (app)
+  (when (parents app)
+    (unless (with-board-errors ((board app))
+              (loop while (parents app) do (leave-instrument app))
+              t)
+      (return-from request-save nil)))
   (let ((name (ui-value (patch-name app))))
     (when (or (not (ignore-errors (probe-file (patch-path name))))
               (equal name (loaded-name app))
@@ -103,7 +111,10 @@
             (c (+ 0.5 (* 0.5 (cos (+ hue (* 2.0 d) x (vec3 0.0 4.1 2.0)))))))
         (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")))
 
+(declaim (ftype function instrument-example))
+
 (defun preset-patch (name)
+  (when (string= name "Reflections") (return-from preset-patch (instrument-example)))
   (let ((spec (assoc name *picture-presets* :test #'string=)))
     (when spec (return-from preset-patch (build-example spec))))
   (let* ((preset (or (assoc name *studio-presets* :test #'string=) (error "No preset named ~A" name)))
@@ -211,7 +222,7 @@
 
 (defparameter *module-hints*
   '((:sine "Slow oscillator" :kw) (:envelope "Attack & release" :num)
-    (:smooth "Soften motion" :kw) (:scale "Gain & offset" :ok)
+    (:delay "Feedback loop" :num) (:smooth "Soften motion" :kw) (:scale "Gain & offset" :ok)
     (:mix "Blend two signals" :def) (:onset "Catch transients" :warn)
     (:offset "Shift level" :str) (:clamp "Limit range" :str)
     (:constant "Fixed value" :accent) (:band "Frequency level" :ok)
@@ -228,7 +239,7 @@
         (setf level (+ (* .82f0 level) (* .18f0 peak))
               (aref v i)
               (case op
-                (:sine wave) (:constant .45f0) (:envelope (exp (* -4f0 s)))
+                (:sine wave) (:delay (if (< .28f0 s .42f0) 1f0 0f0)) (:constant .45f0) (:envelope (exp (* -4f0 s)))
                 (:smooth level) (:mix (* .6f0 (+ wave (* .6f0 level))))
                 (:onset peak) (:offset (+ .4f0 (* .55f0 wave))) (:scale (* .6f0 wave))
                 (:clamp (clamp-to wave .28f0 .72f0))
@@ -241,6 +252,11 @@
    (loop for brush in *brushes* for op = (brush-op brush) for group = (brush-group brush)
          collect (make-entry :id op :key (cons :brush op) :name (brush-name brush) :kind group
                              :subtitle (brush-hint brush) :role (group-role group)))
+   (loop for path in (uiop:directory-files (patch-directory) "*.sexp")
+         for name = (pathname-name path)
+         when (ignore-errors (patch-path name))
+           collect (make-entry :id name :key (cons :saved name) :name name :kind :instrument
+                               :subtitle "Saved module" :role :def))
    (loop for (id name) in *module-types*
          for spec = (assoc id *module-hints*)
          collect (make-entry :id id :name name :kind :signal :subtitle (second spec)
@@ -252,7 +268,7 @@
                 when (ignore-errors (patch-path name))
                   collect (make-entry :id name :key (cons :saved name) :name name :kind :saved
                                       :subtitle "Saved" :role :ok))
-          (loop for (name hint) in (append *picture-presets* *studio-presets*)
+          (loop for (name hint) in (append '(("Reflections" "Two instruments")) *picture-presets* *studio-presets*)
                 collect (make-entry :id name :key (cons :factory name) :name name :kind :factory
                                     :subtitle hint :role :kw))))
 
@@ -274,7 +290,7 @@
               (setf (gethash key cache)
                     (ignore-errors
                       (case (entry-kind entry)
-                        (:saved (read-thumbnail (entry-name entry)))
+                        ((:saved :instrument) (read-thumbnail (entry-name entry)))
                         (:factory (patch-picture (preset-patch (entry-name entry))))
                         (t (patch-picture (example-picture (brush-for (entry-id entry))))))))))))
 
@@ -325,7 +341,7 @@
 
 (defun module-drop (lib entry x y)
   (let* ((app (catalog-app lib)) (b (board app)))
-    (add-module b (entry-id entry)
+    (funcall (if (eq :instrument (entry-kind entry)) #'insert-instrument #'add-module) b (entry-id entry)
                 (and x (- (units b (- x (ui-x b) (origin-x b))) (floor +tile-width+ 2)))
                 (and y (- (units b (- y (ui-y b) (origin-y b))) (floor +tile-height+ 2))))))
 
@@ -345,6 +361,7 @@
              (ui-focus (ui-app-root app) b)
              (message-line app (case (entry-kind entry)
                                  (:signal "Drag the right socket to a round input to use this signal.")
+                                 (:instrument "Inserted an independent copy. Double-click the module to edit inside.")
                                  (:generator "Now showing this picture. Add an effect or a second generator and a blend.")
                                  (:blend "Connect pictures to A and B. Click Controls to adjust the mix.")
                                  (t "Click Controls to adjust the effect. Edit GLisp opens its source."))))))))))
@@ -430,7 +447,8 @@
          (cw (floor w cols)) (ch (floor h (ash n -1))))
     (canvas-fill-rect c x y w h (theme-well-base theme))
     (if (zerop (length (items lib)))
-        (canvas-draw-text c "No matches. Try a shorter name." (+ x 13) (+ y 14)
+        (canvas-draw-text c (if (eq :instrument (catalog-group lib))
+                                "Save a patch, then find its name here." "No matches. Try a shorter name.") (+ x 13) (+ y 14)
                           (theme-semantic-fg theme :muted) :font :mono)
         (loop for i from (page-start lib) below (min (length (items lib)) (+ n (page-start lib)))
               for cell from 0
@@ -507,6 +525,15 @@
                                       (1 (graph-editor app)) (2 (glisp-editor app)) (3 (board app)))))
       (ui-invalidate (ui-app-root app) :layout t))))
 
+(defun browse-parts (app)
+  (browse-library app :modules)
+  (let ((lib (library-pane app))
+        (filter (ui-find-node (ui-app-root app) :filter)))
+    (when filter (setf (ui-value filter) :instrument))
+    (setf (catalog-group lib) :instrument)
+    (filter-entries lib)
+    (message-line app "Choose a saved patch to insert a copy. Double-click the new part to edit inside.")))
+
 (defun make-library-pane (app)
   (let* ((lib (make-instance 'catalog :app app))
          (field (make-instance 'catalog-query :catalog lib :id :search :weight 1 :value ""))
@@ -529,10 +556,14 @@
       (make-instance 'ui-vstack :weight 4 :padding 0 :gap 4
                      :children (list (row (tab "Controls" :controls) (tab "Modules" :modules)
                                           (tab "Patches" :patches)
+                                          (ui-btn "Parts" (lambda () (browse-parts app))
+                                                  :id :parts :hint "Insert a saved patch as a module"
+                                                  :active-fn (lambda () (and (eq (catalog-mode lib) :modules)
+                                                                             (eq (catalog-group lib) :instrument))))
                                           (make-instance 'ui-cycle-button :id :filter :value :all
                                             :options '((:all "All modules") (:generator "Generators")
                                                        (:transform "Transforms") (:effect "Effects")
-                                                       (:blend "Blends") (:signal "Signals"))
+                                                       (:blend "Blends") (:signal "Signals") (:instrument "Saved parts"))
                                             :hint "Filter modules by group | Right-click to go back"
                                             :on-change (lambda (node value)
                                                          (browse-library app :modules)
