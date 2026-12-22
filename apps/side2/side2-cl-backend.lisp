@@ -595,6 +595,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
                   (setf (side2-agent-state agent) new-state
                         (side2-agent-question-pending-p agent) asking
                         (side2-agent-harness agent) (if (string-equal harness "shell") "" harness)
+                        (side2-agent-external-session-id agent) (cl-side2:session-external-id s)
                         (side2-agent-detail agent) detail
                         (side2-agent-source agent) "cl-side2")
                   (when new-p

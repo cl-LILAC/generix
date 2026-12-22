@@ -168,6 +168,9 @@ opened a prompt gets the prompt toast only."
    ;; Terminal
    (observed-terminal :initform nil :accessor observed-terminal)
    (term-choice :initform nil :accessor term-choice)
+   ;; Retain the choice separately while the hub rebuilds the peer's list.
+   ;; It is never a target for input, resize, subscriptions or prompt replies.
+   (reconnect-choice :initform nil :accessor reconnect-choice)
    (term-note :initform "" :accessor term-note)
    (term-claim :initform nil :accessor term-claim)
    (term-claim-restore :initform nil :accessor term-claim-restore)
@@ -3357,15 +3360,55 @@ Returns (VALUES target line col suffix) or NIL."
 (defun all-terminals ()
   (loop for daemon in (side2-daemons) append (side2-daemon-terminals daemon)))
 
+(defun reconnect-terminal (app previous terminals)
+  "Rebind a surviving agent only after a verified match on its own endpoint.
+Return a second true value while explicit selection or fresh metadata is needed."
+  (let* ((old (side2-object-daemon previous))
+         (ep (side2-daemon-endpoint old))
+         (agent (side2-terminal-agent previous)))
+    (when (and ep (not (side2-daemon-live-p old)) (member ep (side2-endpoints))
+               agent (plusp (length (side2-agent-harness agent)))
+               (plusp (length (side2-agent-external-session-id agent))))
+      (let* ((daemon (endpoint-daemon ep))
+             (candidate (and daemon (side2-daemon-live-p daemon)
+                             (side2-find-terminal daemon (side2-object-id previous))))
+             (current (and candidate (member candidate terminals)
+                           (side2-terminal-alive-p candidate)
+                           (side2-terminal-agent candidate))))
+        (unless (and current
+                     (equal (side2-agent-harness agent) (side2-agent-harness current))
+                     (equal (side2-agent-external-session-id agent)
+                            (side2-agent-external-session-id current)))
+          (return-from reconnect-terminal (values nil t)))
+        ;; Keep the new daemon's own prompt objects, subscriptions and grid.
+        (flet ((retarget (object)
+                 (cond ((eq object previous) candidate)
+                       ((eq object agent) current)
+                       ((and (typep object 'side2-pane)
+                             (eq (side2-pane-terminal object) previous))
+                        (or (side2-terminal-pane candidate) candidate))
+                       (t object))))
+          (setf (prompt-target app) (retarget (prompt-target app))
+                (layout-target app) (retarget (layout-target app))))
+        candidate))))
+
 (defun choose-terminal (app)
-  "The terminal the user picked while it exists, else the first live one."
-  (let ((terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
-                       (funcall 'scoped-terminals (detach-scope app))
-                       (all-terminals))))
+  "Prefer a user pick, then a verified reconnect, then the first live terminal."
+  (let* ((terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
+                        (funcall 'scoped-terminals (detach-scope app))
+                        (all-terminals)))
+         (previous (or (term-choice app) (reconnect-choice app)))
+         (selected (and previous (side2-daemon-live-p (side2-object-daemon previous))
+                        (find previous terminals))))
+    (setf (reconnect-choice app) nil)
+    (when (and previous (not selected))
+      (multiple-value-bind (fresh wait) (reconnect-terminal app previous terminals)
+        (when wait
+          (setf (reconnect-choice app) previous (term-choice app) nil)
+          (return-from choose-terminal nil))
+        (setf selected fresh)))
     (setf (term-choice app)
-          (or (find (term-choice app) terminals)
-              (find-if #'side2-terminal-alive-p terminals)
-              (first terminals)))))
+          (or selected (find-if #'side2-terminal-alive-p terminals) (first terminals)))))
 
 (defun terminal-name (terminal)
   (or (and (fboundp 'side2-terminal-custom-name)
@@ -4016,8 +4059,8 @@ gets back any size claimed for it."
               (if terminal
                   (format nil "~A  (~D/~D)" (terminal-name terminal)
                           (1+ (or (position terminal terminals) 0)) (length terminals))
-                  "NO TERMINAL"))
-    (set-enabled (widget app :term-session) (cdr terminals))
+                  (if (and terminals (reconnect-choice app)) "SELECT A SHELL" "NO TERMINAL")))
+    (set-enabled (widget app :term-session) (if terminal (cdr terminals) terminals))
     (when (widget app :term-zoom-reset)
       (set-text (widget app :term-zoom-reset) (%zoom-reset-label)))
     (let ((strip (widget app :term-chips))
@@ -5108,7 +5151,8 @@ collapses are theirs to keep."
 another space or tab. Keep the outer boundary of a detached window intact."
   (let* ((tv (and (terminal-shown-p app) (widget app :terminal-view)))
          (term (and tv (term-terminal tv))))
-    (cond ((null term) (effective-scope app))
+    (cond ((and tv (reconnect-choice app)) :detach-unavailable)
+          ((null term) (effective-scope app))
           ((null (detach-scope app)) term)
           ((and (fboundp 'scoped-terminals)
                 (member term (funcall 'scoped-terminals (detach-scope app)))) term)

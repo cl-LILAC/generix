@@ -532,6 +532,87 @@ claims PTY size, unfocused duplicate stays observer, and switching focus transfe
       (side2-disconnect ep)
       (dismiss-notification :all))))
 
+(defun reconnect-choice-tests ()
+  "A daemon replacement changes object identity, even for a surviving PTY."
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (other (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "return" :transport tr))
+         (peer (side2-connect :name "other" :transport other)))
+    (labels ((welcome (transport name id harness external)
+               (let ((msg (make-workspace-welcome
+                           name id '((10 "Main" ((20 "Test" (30 31)))))
+                           (list '(30 "shell" "unknown" "") (list 31 harness "working" "")))))
+                 (setf (gethash "external_session_id" (aref (gethash "terminals" msg) 1)) external)
+                 (deliver transport msg)))
+             (term (endpoint id) (side2-find-terminal (endpoint-daemon endpoint) id)))
+      (unwind-protect
+           (progn
+             (welcome tr "return" 811 "codex" "thread-a")
+             (welcome other "other" 812 "codex" "thread-a")
+             (let* ((old (term ep 31))
+                    (scope (mc:make-side2-detach-scope :kind :host :endpoint-name "return" :daemon-id 811))
+                    (app (make-instance 'mc:mission-control-app :detach-scope scope))
+                    (full (make-instance 'mc:mission-control-app)))
+               (dolist (view (list app full))
+                 (setf (ui-selected-index (mc::widget view :tabs)) mc::*terminal-tab*
+                       (mc::term-choice view) old
+                       (mc::layout-target view) old
+                       (mc::prompt-target view) (side2-terminal-agent old)))
+               (setf (endpoint-state ep) :disconnected)
+               (check "Both views keep a disconnected agent out of the input path"
+                 (and (null (mc::choose-terminal app)) (null (mc::term-choice app))
+                      (null (mc::choose-terminal full)) (null (mc::term-choice full))
+                      (eq old (mc::reconnect-choice app))))
+               (deliver other (cl-side2:jhash
+                               "type" "event" "event" "prompt.created"
+                               "payload" (cl-side2:jhash "session_id" "31" "prompt_id" "60"
+                                                         "prompt_epoch" "1" "question" "Other host?"
+                                                         "options" #("Wait"))))
+               (setf (mc::prompt-target full) nil)
+               (check "While waiting for a new list the matching number on another host cannot offer its question"
+                 (and (side2-session-prompt (term peer 31)) (null (mc::current-prompt full))))
+               (welcome tr "return" 813 "codex" "thread-a")
+               (let ((new (term ep 31)))
+                 (check "The same host, terminal and agent thread restore both detached and full views"
+                   (and (not (eq old new)) (eq new (mc::choose-terminal app))
+                        (eq new (mc::choose-terminal full))
+                        (eq new (mc::layout-target app))
+                        (eq (side2-terminal-agent new) (mc::prompt-target app))
+                        (not (eq new (term peer 31)))))
+                 (deliver tr (cl-side2:jhash
+                              "type" "event" "event" "prompt.created"
+                              "payload" (cl-side2:jhash "session_id" "31" "prompt_id" "60"
+                                                        "prompt_epoch" "1" "question" "Restored?"
+                                                        "options" #("Continue"))))
+                 (mc::show-terminal app new)
+                 (check "Only the restored session owns the prompt dock, including a reused ID and epoch"
+                   (and (side2-session-prompt new)
+                        (eq (side2-session-prompt new) (mc::current-prompt app))
+                        (eq :blocked (mc:side2-node-status-dot new))))
+                 (welcome tr "return" 814 "codex" "different")
+                 (check "A reused number cannot silently redirect input to another thread or host"
+                   (and (null (mc::choose-terminal app)) (null (mc::choose-terminal full))
+                        (null (mc::term-choice app)) (null (mc::term-choice full))))
+                 (mc::show-terminal app nil)
+                 (welcome tr "return" 815 "claude" "thread-a")
+                 (check "The same external ID under a different harness is not a match"
+                   (null (mc::choose-terminal app)))
+                 (setf (mc::term-choice full) (term peer 30))
+                 (welcome tr "return" 816 "codex" "thread-a")
+                 (check "An explicit choice during resync wins over the former session"
+                   (and (eq (term peer 30) (mc::choose-terminal full))
+                        (null (mc::reconnect-choice full))
+                        (eq (term ep 31) (mc::choose-terminal app))))
+                 (setf (mc::detach-scope app)
+                       (mc:make-side2-detach-scope :kind :agent :endpoint-name "return"
+                                                   :daemon-id 816 :terminal-id 30))
+                 (welcome tr "return" 817 "codex" "thread-a")
+                 (check "A surviving shell outside the detached scope cannot be restored"
+                   (not (eq (term ep 31) (mc::choose-terminal app)))))))
+        (side2-disconnect ep)
+        (side2-disconnect peer)
+        (dismiss-notification :all)))))
+
 (defun graceful-disconnect-and-removal-tests ()
   "Verify graceful status banners (no crash) when scoped host disconnects or space/tab/agent is removed."
   (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
@@ -676,6 +757,7 @@ using SETTLED-HEAP-BYTES."
                 (progn
                   (scoped-detach-tests)
                   (focus-wins-pty-resize-tests)
+                  (reconnect-choice-tests)
                   (graceful-disconnect-and-removal-tests)
                   (idle-zero-alloc-tests))
              (destroy-desktop-session *session*))))
