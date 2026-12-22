@@ -505,10 +505,12 @@ protocol pane_name.")
 (defun side2-endpoints () (copy-list *endpoints*))
 (defun side2-model-generation () *model-generation*)
 (defun side2-daemons ()
-  "Distinct daemons in order of their first configured endpoint."
-  (delete-duplicates (loop for endpoint in *endpoints*
-                           when (endpoint-daemon endpoint) collect (endpoint-daemon endpoint))
-                     :from-end t :test #'eq))
+  "Return each interned daemon once, in first endpoint order.
+A direct connection and one or more fleet aliases can share the same model."
+  (let ((daemons nil))
+    (dolist (endpoint *endpoints* (nreverse daemons))
+      (let ((daemon (endpoint-daemon endpoint)))
+        (when daemon (pushnew daemon daemons :test #'eq))))))
 
 (defun side2-daemon-live-p (daemon)
   (let ((endpoint (side2-daemon-endpoint daemon)))
