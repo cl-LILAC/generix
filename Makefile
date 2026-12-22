@@ -541,6 +541,11 @@ test-input-power: mock wlroots font
 test-lispcalc: wlroots font
 	$(TEST_SBCL) --load tests/test-lispcalc.lisp
 
+.PHONY: test-conductor
+test-all: test-conductor
+test-conductor: mock wlroots shader font pty term side2
+	$(TEST_SBCL) --load tests/test-conductor.lisp
+
 test-afterimage: wlroots font
 	$(TEST_SBCL) --load tests/test-afterimage.lisp
 

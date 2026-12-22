@@ -333,6 +333,14 @@
                  (:file "remix")
                  (:file "workspace")))))
 
+(asdf:defsystem "generix/conductor"
+  :description "Conductor visual desktop patches and live studio controls"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components ((:module "apps/conductor" :serial t
+                :components ((:file "graph") (:file "documents") (:file "runtime")
+                             (:file "board") (:file "conductor")))))
+
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"
   :version "0.7.0"
@@ -713,6 +721,7 @@
                "generix/lispcalc"
                "generix/lispamp"
                "generix/afterimage"
+               "generix/conductor"
                "generix/chroma"
                "generix/solitaire"
                "generix/mahjong"

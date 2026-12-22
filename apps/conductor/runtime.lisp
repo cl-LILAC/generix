@@ -1,0 +1,174 @@
+;;;; Window lifetime is the permission boundary. Opening a patch never arms
+;;;; it, and the runner doesn't retain an object or resolve a pin.
+(in-package #:generix.conductor)
+
+(defclass conductor-app (ui-window-app)
+  ((parts :initform (play-a-color) :accessor parts)
+   (board :accessor board)
+   (selected :initform 3 :accessor selected)
+   (undo :initform nil :accessor past) (redo :initform nil :accessor future)
+   (confirm :initform nil :accessor confirm)
+   (target :initform nil :accessor target)
+   (armed :initform nil :accessor armed)
+   (run :initform nil :accessor current-run)
+   (busy :initform nil :accessor dispatching-p)
+   (closed :initform nil :accessor closed-p))
+  (:default-initargs :title "Conductor")
+  (:documentation "A visual desktop patch with its own trace and explicit Arm switch."))
+
+(declaim (ftype function refresh clear-gesture fit-board))
+
+(defun widget (app id) (ui-find-node (ui-app-root app) id))
+
+(defun message-line (app text)
+  (setf (ui-label-text (widget app :message)) text))
+
+(defmacro with-feedback ((app) &body body)
+  `(handler-case (progn ,@body)
+     (error (condition) (message-line ,app (princ-to-string condition)) nil)))
+
+(defun studio-call (name &rest args)
+  ;; Resolve at use time. Conductor can run standalone, including with an
+  ;; older Afterimage package active in the session.
+  (let* ((pkg (find-package :generix.afterimage))
+         (fn (and pkg (find-symbol name pkg))))
+    (unless (and fn (fboundp fn))
+      (error "Live controls unavailable. Open Afterimage on a compatible desktop."))
+    (apply fn args)))
+
+(defun valid-target-p (descriptor)
+  (and descriptor (ignore-errors
+                    (studio-call "LIVE-TARGET-VALID-P" (getf descriptor :handle)))))
+
+(defun target-text (descriptor)
+  (if descriptor
+      (format nil "~A / ~A  [window ~D]" (getf descriptor :patch)
+              (getf descriptor :label) (getf descriptor :window-id))
+      "Choose an Afterimage control"))
+
+(defun require-stopped (app)
+  (when (armed app) (error "Click Stop before changing or testing this patch.")))
+
+(defun disarm (app)
+  (when (armed app)
+    (setf (armed app) nil)
+    (when (target app)
+      (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (getf (target app) :handle))))))
+
+(defun stop-patch (app &key forget)
+  (disarm app)
+  (when forget (setf (target app) nil))
+  (setf (current-run app) nil (confirm app) nil)
+  (clear-gesture (board app))
+  (refresh app))
+
+(defun bind-target (app descriptor)
+  (require-stopped app)
+  (unless (and (not (closed-p app)) (sh:available-p session:*active-session*)
+               (valid-target-p descriptor))
+    (error "That patch is no longer open. Choose a live control."))
+  (setf (target app) descriptor)
+  (refresh app)
+  (message-line app "Target selected. Arm to accept new pins."))
+
+(defun reveal-target (app)
+  (with-feedback (app)
+    (unless (and (valid-target-p (target app))
+                 (studio-call "REVEAL-LIVE-TARGET" (getf (target app) :handle)))
+      (error "Choose a live Afterimage control first."))))
+
+(defun arm-patch (app)
+  (require-stopped app)
+  (unless (and (not (closed-p app)) (sh:available-p session:*active-session*))
+    (error "The Shelf is unavailable."))
+  (let ((plan (graph-order (parts app) :complete t)))
+    (when (and (by-op plan :afterimage) (not (valid-target-p (target app))))
+      (error "Choose a live control before arming Afterimage."))
+    (stop-patch app)
+    (setf (armed app) plan)
+    (refresh app)
+    (message-line app "Listening for new pins. Pin a swatch on the Shelf to play it.")))
+
+(defun act (app record)
+  (case (part-op (reading-node record))
+    (:notify
+     (generix.notifications:push-notification :app-name "Conductor"
+       :summary (format nil "Pinned swatch ~A" (reading-label record))))
+    (:afterimage
+     (multiple-value-bind (ok why)
+         (studio-call "DRIVE-LIVE-TARGET" (getf (target app) :handle)
+                      (reading-value record) :glide-ms (reading-ms record))
+       (unless ok (error "~A" (or why "The target is no longer available.")))))))
+
+(defun trace-status (run live)
+  (let* ((last (first (run-records run)))
+         (mode (if live "Live" "Test")))
+    (cond
+      ((null last) "No event.")
+      ((filtered-p last)
+       (format nil "~A stopped at ~A - ~A." mode (title (reading-node last)) (reading-label last)))
+      ((run-remaining run)
+       (format nil "~A / ~A   ~A    Step to continue." mode (title (reading-node last)) (reading-label last)))
+      (live "Pin delivered. Listening for the next one.")
+      (t "Test finished. No actions sent."))))
+
+(defun preview-patch (app sample &key single)
+  (require-stopped app)
+  (unless (and single (current-run app) (run-remaining (current-run app))
+               (eql sample (run-sample (current-run app))))
+    (setf (current-run app) (start-run (graph-order (parts app) :complete t) sample)))
+  (let ((run (current-run app)))
+    (if single
+        (let ((r (step-run run))) (when r (setf (selected app) (part-id (reading-node r)))))
+        (loop while (step-run run)))
+    (refresh app)
+    (message-line app (trace-status run nil))))
+
+(defun dispatch-pin (app item)
+  (when (and (armed app) (not (dispatching-p app)) (not (closed-p app)))
+    (setf (dispatching-p app) t)
+    (unwind-protect
+         (handler-case
+             (let* ((rgba (sh:item-color item))
+                    (sample (if (typep rgba '(unsigned-byte 32)) rgba :other))
+                    (run (start-run (armed app) sample)))
+               (setf (current-run app) run)
+               (loop for record = (step-run run) while record do (act app record))
+               (refresh app)
+               (message-line app (trace-status run t)))
+           (error (e)
+             ;; A stale or occupied target stops only this board. Never route
+             ;; to a replacement window or let a receiver break pinning.
+             (stop-patch app :forget t)
+             (message-line app (format nil "Stopped. ~A" e))))
+      (setf (dispatching-p app) nil))))
+
+(defmacro do-studios ((app session &optional (window (gensym "WINDOW"))) &body body)
+  `(dolist (,window (session:session-native-windows ,session))
+     (let ((,app (win:native-window-app ,window)))
+       (when (and (typep ,app 'conductor-app) (not (closed-p ,app))) ,@body))))
+
+(defmethod sh:item-pinned :after ((session session:desktop-session) item)
+  (do-studios (app session) (dispatch-pin app item)))
+
+(defun clear-private-state (session)
+  (do-studios (app session)
+    (stop-patch app :forget t)
+    (message-line app "Stopped. Choose a target again after unlocking.")))
+
+(defun check-targets (session)
+  ;; Only validate already bound handles. Never poll the Shelf or enumerate
+  ;; new controls on idle ticks.
+  (do-studios (app session)
+    (when (and (target app) (not (valid-target-p (target app))))
+      (stop-patch app :forget t)
+      (message-line app "Target closed or replaced. Choose a control again."))))
+
+(defmethod win:app-window-closing :before ((app conductor-app) window)
+  (declare (ignore window))
+  (setf (closed-p app) t)
+  (disarm app)
+  (setf (current-run app) nil (target app) nil))
+
+(pushnew 'clear-private-state session::*privacy-hooks*)
+(session:register-session-poller :conductor 'check-targets)
