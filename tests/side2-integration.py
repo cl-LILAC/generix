@@ -36,7 +36,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", choices=("mock", "wlroots"),
                         help="Measure embedded PTY switching on a headless backend")
+    parser.add_argument("--ptys", type=int, help="Workspace size for --bench (default 22)")
     options = parser.parse_args()
+    if options.ptys is not None and (not options.bench or options.ptys < 3):
+        parser.error("--ptys requires --bench and at least three PTYs")
     exe = Path(os.environ.get("SIDE2D", "../side2d/build/side2d")).resolve()
     if not exe.is_file():
         if options.bench or "SIDE2D" in os.environ or os.environ.get("CI"):
@@ -51,7 +54,8 @@ def main():
                    SIDE2_WS_SOCKET=str(ws), SIDE2_TEST_ROOT=td, SIDE2D=str(exe))
         command = ["sbcl", "--noinform", "--non-interactive", "--load", "tests/side2-integration.lisp"]
         if options.bench:
-            env.update(SIDE2_BENCH=options.bench, XDG_STATE_HOME=td, XDG_DATA_HOME=td)
+            env.update(SIDE2_BENCH=options.bench, SIDE2_BENCH_PTYS=str(options.ptys or 22),
+                       XDG_STATE_HOME=td, XDG_DATA_HOME=td)
             with running(exe, root, env):
                 subprocess.run(command, env=env, timeout=120, check=True)
             return

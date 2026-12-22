@@ -1,6 +1,6 @@
 ;;;; Opt-in only, loaded by side2-integration.lisp after the private socket check.
 ;;;; SIDE2D=/path/to/side2d python3 tests/side2-integration.py --bench mock
-;;;; Use --bench wlroots for headless compositor and texture upload costs.
+;;;; Use --bench wlroots --ptys 46 for a larger workspace with real texture uploads.
 (defpackage #:generix.side2-switch-bench
   (:use #:cl #:generix.ui #:generix.session #:generix.windows #:generix.side2)
   (:local-nicknames (#:hal #:generix.hal) (#:mc #:generix.side2-ui)
@@ -25,7 +25,7 @@
   ;; Keep an ordinary canonical-mode PTY alive for the one-character echo test.
   (let ((space (s::ask side2-create-space s::*ep* "Bench" :cwd s::*dir*)))
     (prog1
-        (loop for i below 22
+        (loop for i below (parse-integer (uiop:getenv "SIDE2_BENCH_PTYS"))
               for command = (format nil "printf 'session ~D\\n'; printf '%075d\\n' {1..29}; read -t 90 line" i)
               for tab = (s::ask side2-create-tab space :title (format nil "Tab ~D" i)
                                 :argv (list "/bin/bash" "-c" command))
@@ -46,6 +46,7 @@
          (paints (mc::term-full-paints node))
          (*uploads* 0) (*pixels* 0)
          (first nil) (ready nil)
+         (bytes (sb-ext:get-bytes-consed))
          (start (now-us)))
     (if echo-p
         (assert (side2-send-terminal-text term "x"))
@@ -70,13 +71,13 @@
                     (setf ready (- (now-us) start)))))))
     ;; Count follow-up paints without including them in the latency sample.
     (dotimes (i 6) (session-step session :timeout-ms 0))
-    (list first ready *uploads* *pixels*)))
+    (list first ready *uploads* *pixels* (- (sb-ext:get-bytes-consed) bytes))))
 
 (defun report (name samples)
   (format t "~&~A (~D samples, median/p95)~%" name (length samples))
   (loop for label in (if (eq name :echo)
-                         '("echo painted (ms)" nil "uploads" "pixels")
-                         '("first live (ms)" "size confirmed (ms)" "uploads" "pixels"))
+                         '("echo painted (ms)" nil "uploads" "pixels" "bytes consed")
+                         '("first live (ms)" "size confirmed (ms)" "uploads" "pixels" "bytes consed"))
         for index from 0
         for sorted = (sort (mapcar (lambda (row) (nth index row)) samples) #'<)
         for n = (length sorted) for divisor = (if (< index 2) 1000 1)
