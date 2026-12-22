@@ -4114,26 +4114,22 @@ gets back any size claimed for it."
 (defun refresh-terminal (app)
   (let* ((node (widget app :terminal-view)) (terminal (choose-terminal app))
          (shown (terminal-shown-p app))
+         (attach-p (and shown terminal (not (side2-terminal-attached-p terminal))))
          (terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
                         (funcall 'scoped-terminals (detach-scope app))
                         (all-terminals))))
-    (show-terminal app terminal)
-    ;; Only a terminal the user is looking at is attached.
-    (when terminal
-      (cond (shown
-             (when (fboundp 'side2-mark-terminal-viewed)
-               (when (funcall 'side2-mark-terminal-viewed terminal)
-                 (if (fboundp 'side2-refresh-tree-rows)
-                     (funcall 'side2-refresh-tree-rows app)
-                     (when (widget app :tree) (ui-invalidate (widget app :tree))))))
+    ;; Subscriptions are per session. Start the new observer before the
+    ;; daemon has to resize the old PTY back and detach its last reader.
+    (multiple-value-bind (attached problem) (when attach-p (side2-attach-terminal terminal))
+      (show-terminal app terminal)
+      (cond ((and shown terminal)
              (unless (eq terminal (observed-terminal app))
                (incf (gethash terminal *terminal-readers* 0))
                (setf (observed-terminal app) terminal))
-             (unless (side2-terminal-attached-p terminal)
-               (multiple-value-bind (attached problem) (side2-attach-terminal terminal)
-                 (setf (term-note app) (if attached "" (or problem "")))
-                 (fill (term-key node) -1)
-                 (ui-invalidate node)))
+             (when attach-p
+               (setf (term-note app) (if attached "" (or problem "")))
+               (fill (term-key node) -1)
+               (ui-invalidate node))
              (when (and (auto-claim-p app) (fboundp 'maybe-auto-claim-terminal))
                (funcall 'maybe-auto-claim-terminal app)))
             (t (release-observed-terminal app))))

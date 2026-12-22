@@ -3146,13 +3146,13 @@ theme sweep, and exported docstring audit."
            (progn
              (mc:set-side2-compact-chrome app nil)
              (sent)
-             (check "Full chrome attaches the clicked shell before waiting for a workspace edit"
+             (check "Full chrome requests the new observer before old cleanup and workspace edits"
                (and (pick second)
-                    (equal (sent) '("terminal.detach" "terminal.attach" "tab.select_shell"))))
+                    (equal (sent) '("terminal.attach" "terminal.detach" "tab.select_shell"))))
              (sent)
              (check "Returning to an already active shell needs no daemon event or edit"
                (and (pick first) (not (side2-terminal-attached-p second))
-                    (equal (sent) '("terminal.detach" "terminal.attach"))))
+                    (equal (sent) '("terminal.attach" "terminal.detach"))))
              (sent)
              (check "Picking the same shell twice keeps its observer"
                (and (pick first) (null (sent))))
@@ -3167,7 +3167,7 @@ theme sweep, and exported docstring audit."
              (sent)
              (check "An active shell in another tab needs only the tab selection"
                (and (pick other-tab)
-                    (equal (sent) '("terminal.detach" "terminal.attach" "tab.select"))))
+                    (equal (sent) '("terminal.attach" "terminal.detach" "tab.select"))))
              (switch-paint-tests view app other-tab)
              (mc:set-side2-active-view app :agents)
              (sent)
