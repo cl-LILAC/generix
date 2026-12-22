@@ -22,15 +22,50 @@
     (assert (= +plate+ (generix.image:image-width img) (generix.image:image-height img)))
     (generix.image:image-rgba img)))
 
+(defstruct glide from current start duration)
 (defstruct studio
-  canvas root year mix (fit (lens 0.0 0.0 1.0)) camera (cut #(0.0 0.0))
+  canvas (view-width 0) (view-height 0) root year mix (fit (lens 0.0 0.0 1.0)) camera glide (cut #(0.0 0.0))
   (pot (decode *pot*)) (wood (octets (* 4 +plate+ +plate+)))
   (buds (octets (* 4 2048 3))) (grid (octets (* 4 256 1024)))
-  blades programs textures targets issue)
+  blades programs textures targets proof issue)
 
-(defun camera (r) (or (studio-camera r) (studio-fit r)))
+(defun destination (r) (or (studio-camera r) (studio-fit r)))
+
+(defun camera (r)
+  (if (studio-glide r) (glide-current (studio-glide r)) (destination r)))
+
+;; The lens spans the middle square. Extend the painting past its edges
+;; without changing the scale of the maple or the shape of the moon.
+(defun print-side (r)
+  (let ((c (studio-canvas r))) (min (canvas-width c) (canvas-height c))))
+
+(defun print-offset (r)
+  (let ((c (studio-canvas r)) (side (print-side r)))
+    (complex (* .5 (- (canvas-width c) side)) (* .5 (- (canvas-height c) side)))))
+
+(defun pixel (r p)
+  (+ (print-offset r) (* (/ (print-side r) 1000.0) (project (camera r) p))))
+
+(defun resize-print (r w h)
+  ;; W and H are backing pixels, including the display scale. Keep both
+  ;; leaf passes across resizes. Bound the cost of the final readback.
+  (when (and (studio-canvas r) (plusp w) (plusp h)
+             (or (/= w (studio-view-width r)) (/= h (studio-view-height r))))
+    (let* ((factor (min 1.0 (/ 2560.0 (max w h)) (sqrt (/ 2100000.0 (* w h)))))
+           (width (max 1 (round (* w factor)))) (height (max 1 (round (* h factor))))
+           (old (studio-canvas r)))
+      (setf (studio-view-width r) w (studio-view-height r) h)
+      (unless (and (= width (canvas-width old)) (= height (canvas-height old)))
+        (setf (studio-canvas r) (make-rgba-canvas width height))
+        (destroy-rgba-canvas old))
+      (egl:egl-target-destroy (shiftf (studio-proof r) nil))
+      (let ((samples (min 2.0 (/ 2560.0 (max w h)) (sqrt (/ 1440000.0 (* w h))))))
+        (when (and (> samples 1.05) (not (studio-issue r)))
+          (setf (studio-proof r) (egl:egl-target-create (round (* w samples)) (round (* h samples))))))
+      t)))
 
 (defun release-studio (r)
+  (egl:egl-target-destroy (shiftf (studio-proof r) nil))
   (mapc #'egl:egl-destroy-program (shiftf (studio-programs r) nil))
   (mapc #'egl:egl-target-destroy (shiftf (studio-targets r) nil))
   (mapc #'egl:egl-destroy-texture (shiftf (studio-textures r) nil))
@@ -42,7 +77,7 @@
     (handler-case
         (progn
           (unless (egl:egl-gles3-p) (error "OpenGL ES 3 unavailable"))
-          (dolist (pass '(garden-pass foliage-pass pose-pass))
+          (dolist (pass '(resolve-pass garden-pass foliage-pass pose-pass))
             (multiple-value-bind (program issue) (egl:egl-compile (funcall pass))
               (unless program (error "Garden shader ~A: ~A" pass issue))
               (push program (studio-programs r))))
@@ -53,7 +88,7 @@
                                (list (decode *atlas*) +plate+ +plate+)))
             (push (or (apply #'egl:egl-upload-octets image) (error "Texture unavailable"))
                   (studio-textures r)))
-          (push (or (egl:egl-target-create +size+ +size+) (error "Canopy unavailable"))
+          (push (or (egl:egl-target-create 1152 1152) (error "Canopy unavailable"))
                 (studio-targets r))
           (push (or (egl:egl-target-create 2048 3 :filter :nearest) (error "Pose unavailable"))
                 (studio-targets r)))
@@ -81,6 +116,19 @@
     (egl:normalize-uniform name :vec3
       (vector (realpart p) (imagpart p) (/ (lens-scale to) (lens-scale from))))))
 
+(defun leaf-region (r cam fit)
+  ;; Crop the square leaf target to visible material as we zoom. Include
+  ;; the offscreen leaves that still cast a shadow into the image.
+  (let* ((c (studio-canvas r))
+         (ratio (/ (lens-scale fit) (lens-scale cam)))
+         (extent (* ratio (/ (float (max (canvas-width c) (canvas-height c))) (print-side r))))
+         (border (* .16 (lens-scale fit)))
+         (width (min 1.0 (+ extent border)))
+         (centre (/ (project fit (unproject cam #c(500 500))) 1000.0)))
+    (flet ((start (n) (clamp (- n (* .5 width)) 0.0 (- 1.0 width))))
+      (egl:normalize-uniform :u-leaves :vec3
+        (vector (start (realpart centre)) (start (imagpart centre)) width)))))
+
 (defun cut-position (r)
   (let ((c (studio-cut r)))
     (if (equalp c #(0.0 0.0)) c
@@ -96,7 +144,7 @@
             (+ wet (* f (- next wet))) (/ (tree-moss tree) 100.0))))
 
 (defun gpu-print (r tree phase paint clock turn)
-  (destructuring-bind (pose foliage garden) (studio-programs r)
+  (destructuring-bind (pose foliage garden resolve) (studio-programs r)
     (destructuring-bind (atlas wood buds grid pot) (studio-textures r)
       (destructuring-bind (angles canopy) (studio-targets r)
         (destructuring-bind (ink sun night grain) (or (studio-mix r) (rest (aref *paints* paint)))
@@ -106,24 +154,30 @@
                    (dusk (clamp (min (* .55 (- hour 9)) (* .5 (- 16 hour))) 0.0 1.0))
                    (world (mapping :u-world cam (lens 0.0 0.0 1.0)))
                    (sheet (mapping :u-map cam fit))
+                   (leaves (leaf-region r cam fit))
+                   (w (canvas-width (studio-canvas r))) (h (canvas-height (studio-canvas r)))
                    (weather (egl:normalize-uniform :u-weather :vec3 (weather tree phase)))
                    (cut (egl:normalize-uniform :u-cut :vec2 (cut-position r)))
                    (pigment (num :u-season (pigment-season phase))) (air (num :u-wind .66))
                    (seed (num :u-seed (mod (* turn 1.672) 6.28)))
-                   (index (num :u-turn (float turn))))
+                   (index (num :u-turn (float turn)))
+                   (proof (studio-proof r))
+                   (colours (list sheet leaves world weather (tex :u-pot pot)
+                                  (tex :u-wood wood) (tex :u-leaf (egl:egl-target-texture canopy))
+                                  pigment (num :u-ink ink) (num :u-light sun)
+                                  (num :u-night (+ night (* dusk .53 (- 1.0 night))))
+                                  air (num :u-air .67) seed (num :u-grain grain))))
               (and (egl:egl-render-to-target pose angles clock 1.0 :uniforms
                      (list cut (tex :u-buds buds) pigment air index seed
                            (mapping :u-pot-map (lens 0.0 0.0 1.0) fit)))
                    (egl:egl-render-to-target foliage canopy clock 1.0 :uniforms
-                     (list cut sheet (tex :u-pose (egl:egl-target-texture angles))
+                     (list cut leaves (tex :u-pose (egl:egl-target-texture angles))
                            (tex :u-atlas atlas) (tex :u-bins grid) index pigment))
-                   (egl:egl-render-to-sap garden (canvas-sap (studio-canvas r))
-                     +size+ +size+ (* +size+ 4) clock 1.0
-                     :uniforms (list sheet world weather (tex :u-pot pot)
-                                     (tex :u-wood wood) (tex :u-leaf (egl:egl-target-texture canopy))
-                                     pigment (num :u-ink ink) (num :u-light sun)
-                                     (num :u-night (+ night (* dusk .53 (- 1.0 night))))
-                                     air (num :u-air .67) seed (num :u-grain grain)))))))))))
+                   (or (not proof) (egl:egl-render-to-target garden proof clock 1.0 :uniforms colours))
+                   (egl:egl-render-to-sap (if proof resolve garden) (canvas-sap (studio-canvas r))
+                     w h (* w 4) clock 1.0
+                     :uniforms (if proof (list (tex :u-print (egl:egl-target-texture proof)))
+                                   colours))))))))))
 
 ;; In the absence of GLES, keep the same geometry, hit targets, seasons
 ;; and pruning controls. Paint flat pigments only when the specimen changes.
@@ -134,12 +188,12 @@
     (dolist (layer (list (cons (studio-pot r) (lens 0.0 0.0 1.0))
                          (cons src (studio-fit r))))
       (let* ((sheet (cdr layer)) (pixels (car layer))
-             (offset (* 1.44 (project sheet (origin (camera r)))))
-             (step (/ (* +plate+ (lens-scale sheet)) (* +size+ (lens-scale (camera r))))))
-        (dotimes (y +size+)
+             (step (/ (* +plate+ (lens-scale sheet)) (* (print-side r) (lens-scale (camera r)))))
+             (offset (- (* 1.44 (project sheet (origin (camera r)))) (* step (print-offset r)))))
+        (dotimes (y (canvas-height c))
           (let ((j (floor (+ (imagpart offset) (* y step)))))
             (when (<= 0 j (1- +plate+))
-              (dotimes (x +size+)
+              (dotimes (x (canvas-width c))
                 (let ((u (floor (+ (realpart offset) (* x step)))))
                   (when (<= 0 u (1- +plate+))
                     (let ((i (* 4 (+ u (* +plate+ j)))))
@@ -156,11 +210,12 @@
                                     (t #xa21b14ff))
                               #xffcf42ff (/ (blade-tone blade) 340.0))))
           (dotimes (j 7)
-            (let* ((v (* .88 (project (camera r) (+ p (* (blade-size blade) (cis a) .46)))))
-                   (z (+ v (* .88 (lens-scale (camera r)) (blade-size blade) (cis (+ a (* .63 (- j 3))))))))
+            (let* ((v (pixel r (+ p (* (blade-size blade) (cis a) .46))))
+                   (size (* (/ (print-side r) 1000.0) (lens-scale (camera r)) (blade-size blade)))
+                   (z (+ v (* size (cis (+ a (* .63 (- j 3))))))))
               (canvas-draw-line c (round (realpart v)) (round (imagpart v))
                                (round (realpart z)) (round (imagpart z)) col)
-              (canvas-fill-disc c (round (realpart v)) (round (imagpart v)) 8 col))))))))
+              (canvas-fill-disc c (round (realpart v)) (round (imagpart v)) (max 1 (round (* .3 size))) col))))))))
 
 (defun paint-maple (r tree phase paint clock turn &optional opening)
   ;; Renew the tips during the bare part of winter, before the leaves open.

@@ -12,6 +12,9 @@
    (sound :initarg :sound :accessor sound)
    (audio :initform nil :accessor audio)
    (future :initform nil :accessor future)
+   (exposure-time :initform nil :accessor exposure-time)
+   (exposure-clock :initform 0.0 :accessor exposure-clock)
+   (extension :initform nil :accessor exposure-opening)
    (marks :initform nil :accessor marks)
    (pointer :initform #c(500 500) :accessor cursor-point)
    (drag :initform nil :accessor grip)
@@ -55,7 +58,9 @@
 (defun pick (v x y)
   (let* ((size (max 1 (side v)))
          (lens (camera (studio v)))
-         (p (unproject lens (screen-point v x y)))
+         (q (unproject lens (screen-point v x y)))
+         ;; Follow the shader's inverse bend when picking a moving twig.
+         (p (if (gust v) (- (* 2 q) (moving-point (studio v) q (exposure-clock v) (gust-turn v))) q))
          (px (realpart p)) (py (imagpart p))
          (best (expt (/ (max 28.0 (/ 13000.0 size)) (lens-scale lens)) 2)) which)
     (dolist (m (marks v) which)
@@ -65,19 +70,24 @@
           (when (< d best) (setf best d which (mark-id m))))))))
 
 (defun draw-mark (v m c x y)
-  (let* ((cam (camera (studio v))) (scale (* (side v) (lens-scale cam) .001))
-         (left (+ x (round (* scale (- (aref (mark-xs m) 0) (lens-x cam))))))
-         (top (+ y (round (* scale (- (aref (mark-ys m) 0) (lens-y cam))))))
-         (last-x left) (last-y top))
-    (loop for i from 1 to 11
-          for px = (+ x (round (* scale (- (aref (mark-xs m) i) (lens-x cam)))))
-          for py = (+ y (round (* scale (- (aref (mark-ys m) i) (lens-y cam)))))
-          do (canvas-draw-line c last-x last-y px py #xffeb9bff :thickness 2)
-             (setf last-x px last-y py))
-    (canvas-fill-disc c left top 8 #x432720ff)
-    (canvas-fill-disc c left top 7 #xfff5d9ff)
-    (canvas-fill-disc c left top 5 (if (selected v) #xb6321cff #xb27529ff))
-    (canvas-draw-line c (- left 3) top (+ left 3) top #xfff5d9ff :thickness 2)))
+  (let* ((r (studio v)) (cam (camera r)) (scale (* (side v) (lens-scale cam) .001)))
+    (flet ((handle (i)
+             (let ((a (aref (mark-xs m) i)) (b (aref (mark-ys m) i)))
+               (when (gust v)
+                 (let ((q (moving-point r (complex a b) (exposure-clock v) (gust-turn v))))
+                   (setf a (realpart q) b (imagpart q))))
+               (values (+ x (round (* scale (- a (lens-x cam)))))
+                       (+ y (round (* scale (- b (lens-y cam)))))))))
+      (multiple-value-bind (left top) (handle 0)
+        (let ((last-x left) (last-y top))
+          (loop for i from 1 to 11 do
+            (multiple-value-bind (px py) (handle i)
+              (canvas-draw-line c last-x last-y px py #xffeb9bff :thickness 2)
+              (setf last-x px last-y py))))
+        (canvas-fill-disc c left top 8 #x432720ff)
+        (canvas-fill-disc c left top 7 #xfff5d9ff)
+        (canvas-fill-disc c left top 5 (if (selected v) #xb6321cff #xb27529ff))
+        (canvas-draw-line c (- left 3) top (+ left 3) top #xfff5d9ff :thickness 2)))))
 
 (defmethod ui-measure ((v print-view) w h)
   (declare (ignore w h)) (values 150 150))
@@ -91,17 +101,20 @@
 
 (defmethod ui-render ((v print-view) c theme root)
   (let* ((x (ui-draw-x v root)) (y (ui-draw-y v root))
-         (dx (+ x (inset-x v))) (dy (+ y (inset-y v))) (size (side v))
+         (dx (+ x (inset-x v))) (dy (+ y (inset-y v)))
          (id (or (selected v) (when (eq v (ui-hovered-node root)) (hover v)))))
+    (let ((scale (canvas-scale-fp c)))
+      (when (resize-print (studio v) (canvas-scale-px (ui-w v) scale)
+                                    (canvas-scale-px (ui-h v) scale))
+        (refresh-print v nil)))
     (with-widget-clip (c x y (ui-w v) (ui-h v))
-      (canvas-fill-rect c x y (ui-w v) (ui-h v) (theme-well-dim-bg theme))
-      (blit-bgra-canvas-scaled c (studio-canvas (studio v)) dx dy size size)
+      (blit-bgra-canvas-scaled c (studio-canvas (studio v)) x y (ui-w v) (ui-h v))
       (when (and id (not (future v)))
         (let ((m (find id (marks v) :key #'mark-id)))
-          (when m (with-widget-clip (c dx dy size size) (draw-mark v m c dx dy)))))
+          (when m (draw-mark v m c dx dy))))
       (when (future v)
-        (canvas-fill-rect c dx (+ dy size -4) size 4 #x32231eff)
-        (canvas-fill-rect c dx (+ dy size -4) (floor (* size (forecast-day (future v))) +year+) 4
+        (canvas-fill-rect c x (+ y (ui-h v) -4) (ui-w v) 4 #x32231eff)
+        (canvas-fill-rect c x (+ y (ui-h v) -4) (floor (* (ui-w v) (forecast-day (future v))) +year+) 4
                           #xffd78bff))
       (when (panel v)
         (let* ((panel (panel v)) (px (ui-draw-x panel root)) (py (ui-draw-y panel root))
@@ -131,7 +144,7 @@
           ((selected v) "Hold Space to look ahead. Prune cuts this branch.")
           ((hover v) "Hold Space to preview this cut. Click to select.")
           ((studio-issue (studio v)) "Still print. Hold Space to preview a year.")
-          (t "Space previews a year. Arrow keys step an hour. Scroll to zoom.")))
+          (t "Space for a year. Arrows for an hour. Scroll to zoom.")))
   (ui-invalidate v))
 
 (defun dismiss (v)
@@ -142,21 +155,23 @@
 (defun show-panel (v title &rest items)
   (dismiss v)
   (ui-attach v
-    (apply #'ui-col :padding 12 :gap 9
-           (ui-row :padding 0 (ui-lbl title :weight 1 :font :ui-bold :shrink-p t)
-                   (ui-btn "Close" (lambda () (dismiss v)) :tooltip "Escape"))
-           (make-instance 'ui-divider) items))
+    (ui-col :padding 12 :gap 9
+      (ui-row :padding 0 (ui-lbl title :weight 1 :font :ui-bold :shrink-p t)
+              (ui-btn "Close" (lambda () (dismiss v)) :tooltip "Escape"))
+      (make-instance 'ui-divider)
+      (ui-scroll (apply #'ui-col :padding 0 :gap 7 items) :auto-hide-p t)))
   (update-action v))
 
 (defun words (text) (make-instance 'ui-wrapped-label :text text))
 
 (defun guide (v)
   (show-panel v "Japanese maple"
-    (words "Each real day brings four seasons. The maple keeps growing while you are away. Nothing needs watering.")
-    (words "Hold Space over the sky to watch a year. Try it over a branch to see how the tree would grow without it. Release to return.")
-    (words "Click a branch to select it. Prune removes it and every shoot beyond it permanently. Escape clears the mark.")
-    (words "Use Left and Right to explore the coming year an hour at a time. Look for a silk moth, from pearl eggs to empty cocoon. Escape returns to today.")
-    (words "Scroll to zoom, drag to pan. Double-click the pot or press F to fit. Right-click to inspect. G sends a breeze, M toggles sound and L changes the light.")))
+    (words "Each day brings four seasons. Your maple grows while you are away. Nothing needs watering.")
+    (words "Widen the window to see the hills. Scroll over a bud to zoom in. Drag to pan. Press F or double-click the pot to fit the tree.")
+    (words "Hold Space over the sky to watch a year. Try it over a branch to see the tree grow without it. Release to return.")
+    (words "Click to mark a branch. Prune cuts it and every shoot beyond it permanently. Right-click to inspect.")
+    (words "Step an hour with Left or Right. Follow the silk moth from pearl eggs to empty cocoon. Escape returns to today or clears a mark.")
+    (words "G sends a breeze, M toggles sound and L changes the light. Choose Still print under Light for instant zoom and previews.")))
 
 (defun study-branch (v id)
   (let* ((root (tree-root (living v))) (s (find-shoot root id))
@@ -177,20 +192,50 @@
        (ui-btn "Growth rule" (lambda () (invoke-command 'edit-source 'grow-to)))))))
 
 ;; Keep camera gestures entirely outside the simulation and save file.
-(defun frame-print (v &optional target (scale 1.0))
-  (let* ((r (studio v)) (fit (studio-fit r)) (width (/ 1000.0 (lens-scale fit))))
+(defun advance-camera (r now)
+  ;; Interpolate the world rectangle. Linear interpolation of magnification
+  ;; would cause the point below the cursor to wander during a zoom.
+  (let* ((move (studio-glide r))
+         (progress (/ (- now (glide-start move)) (glide-duration move))))
+    (if (>= progress 1.0)
+        (setf (studio-glide r) nil)
+        (let* ((from (glide-from move)) (to (destination r))
+               (f (if (studio-camera r)
+                      (- 1.0 (* .86 (expt (- 1.0 progress) 3)))
+                      (smooth 0.0 1.0 progress)))
+               (width (+ (/ (- 1.0 f) (lens-scale from)) (/ f (lens-scale to))))
+               (p (+ (origin from) (* f (- (origin to) (origin from))))))
+          (setf (glide-current move) (lens (realpart p) (imagpart p) (/ width)))))))
+
+(defun catch-camera (r)
+  ;; Grabbing a moving view should pick up exactly where the fingers land.
+  (when (studio-glide r)
+    (setf (studio-camera r) (camera r) (studio-glide r) nil)))
+
+(defun frame-print (v &optional target (scale 1.0) (ease t))
+  (let* ((r (studio v)) (from (camera r)) (fit (studio-fit r))
+         (width (/ 1000.0 (lens-scale fit))) (now (get-internal-real-time)))
     (flet ((limit (p start)
              (clamp p (- start (/ 850.0 scale)) (- (+ start width) (/ 150.0 scale)))))
       (setf (studio-camera r)
             (when target (lens (limit (realpart target) (lens-x fit))
                                (limit (imagpart target) (lens-y fit)) scale))
-            (hover v) nil)
+            (studio-glide r) nil)
+      ;; The bud stays under the pointer on a wheel zoom. Keep its Space
+      ;; preview available unless the pan limit broke that anchor.
+      (unless (and target ease (= target (origin (destination r)))) (setf (hover v) nil))
+      (when (and ease (motion v) (not (studio-issue r)) (not (equalp from (destination r))))
+        (setf (studio-glide r)
+              (make-glide :from from :current from :start now
+                          :duration (* internal-time-units-per-second (if target .16 .32)))
+              (next-frame v) 0)
+        (advance-camera r now))
       (refresh-print v)
       (update-action v))))
 
 (defun zoom-print (v factor)
   (let* ((r (studio v)) (p (cursor-point v)) (cam (camera r))
-         (scale (clamp (* factor (lens-scale cam)) (* .6 (lens-scale (studio-fit r))) 5.0)))
+         (scale (clamp (* factor (lens-scale (destination r))) (* .6 (lens-scale (studio-fit r))) 5.0)))
     (frame-print v (- (unproject cam p) (/ p scale)) scale)))
 
 (defmethod ui-handle-scroll ((v print-view) dx dy discrete)
@@ -204,7 +249,7 @@
   (let* ((g (grip v)) (d (- p (drag-anchor g))) (cam (drag-camera g)))
     (when (or (drag-moved g) (> (* (abs d) (side v)) 4000))
       (setf (drag-moved g) t (selected v) (drag-selected g) (pot-click v) nil)
-      (frame-print v (- (origin cam) (/ d (lens-scale cam))) (lens-scale cam)))))
+      (frame-print v (- (origin cam) (/ d (lens-scale cam))) (lens-scale cam) nil))))
 
 (defun on-pot (v p)
   (let ((q (unproject (camera (studio v)) p)))
@@ -220,6 +265,7 @@
               (let ((id (pick v x y)))
                 (unless (eql id (hover v)) (setf (hover v) id) (update-action v))))))
       (:press
+       (catch-camera (studio v))
        (let ((id (unless (future v) (pick v x y))) (now (get-internal-real-time)))
          (cond ((panel v) (dismiss v))
                ((and id (= button 273)) (study-branch v id))
@@ -236,7 +282,11 @@
                          (setf (hover v) nil (selected v) (unless (eql id (selected v)) id))
                          (update-action v))
                        (return-from ui-handle-pointer (values t v))))))))
-      ((:release :cancel) (setf (grip v) nil))))
+      (:release (setf (grip v) nil))
+      (:cancel
+       (when (grip v)
+         (setf (selected v) (drag-selected (grip v)) (grip v) nil (pot-click v) nil)
+         (update-action v)))))
   t)
 
 (defmethod ui-mouse-doc ((v print-view))

@@ -133,33 +133,60 @@
     (let ((bytes (g::octets (file-length f))))
       (read-sequence bytes f) bytes)))
 
+(defun camera-step (v &optional (fraction 1))
+  ;; Exercise the actual frame hook, independently of render time and machine speed.
+  (let ((move (g::studio-glide (g::studio v))))
+    (when move
+      (g::tick v (+ (g::glide-start move) (ceiling (* fraction (g::glide-duration move))))))))
+
 (defun test-camera (win engine v original path bytes)
   (let* ((r (g::studio v)) (x (+ (ui-x v) (g::inset-x v)))
          (y (+ (ui-y v) (g::inset-y v)))
          (px (+ x (round (* .51 (g::side v))))) (py (+ y (round (* .435 (g::side v))))))
     (point-at v :motion 0)
-    (ui-handle-scroll v 0 -1 -1)
-    (run-check "Wheel zoom keeps the branch under the pointer"
-      (and (> (g::lens-scale (g::camera r)) 1) (eql 10 (g::pick v px py))))
-    (point-at v :press 272)
+    (let* ((cursor (g::screen-point v px py)) (bud (g::unproject (g::camera r) cursor)))
+      (ui-handle-scroll v 0 -1 -1)
+      (camera-step v .45)
+      (run-check "Wheel zoom keeps the branch under the pointer during the glide"
+        (and (g::studio-glide r) (< 1 (g::lens-scale (g::camera r)) 1.2)
+             (< (abs (- bud (g::unproject (g::camera r) cursor))) .001)
+             (eql 10 (g::pick v px py)) (eql 10 (g::hover v))))
+      (let ((midway (g::camera r)))
+        (point-at v :press 272)
+        (run-check "Grabbing the moving view stops at the visible frame"
+          (and (not (g::studio-glide r)) (eq midway (g::camera r))))))
     (ui-handle-pointer v :motion (+ px 75) (+ py 54) 272 0)
     (ui-handle-pointer v :release (+ px 75) (+ py 54) 272 0)
     (run-check "Dragging moves hit testing and releases the tentative selection"
       (and (null (g::selected v)) (eql 10 (g::pick v (+ px 75) (+ py 54)))))
     (window-handle-key win engine 33 #x66 0 1)
-    (run-check "F returns to the fitted view" (null (g::studio-camera r)))
+    (camera-step v .5)
+    (run-check "F glides back from the drag" (and (g::animating v) (null (g::studio-camera r))))
+    (camera-step v)
+    (run-check "F returns to the fitted view and stops scheduling frames"
+      (and (eq (g::camera r) (g::studio-fit r)) (not (g::animating v))))
     (ui-handle-scroll v 0 1 1)
+    (camera-step v)
     (let ((pot-x (+ x (round (* .5 (g::side v))))) (pot-y (+ y (round (* .807 (g::side v))))))
       (dotimes (i 2)
         (ui-handle-pointer v :press pot-x pot-y 272 0)
         (ui-handle-pointer v :release pot-x pot-y 272 0)))
-    (run-check "Double-clicking the pot fits the tree" (null (g::studio-camera r)))
+    (camera-step v)
+    (run-check "Double-clicking the pot fits the tree" (eq (g::camera r) (g::studio-fit r)))
     (point-at v :motion 0)
     (window-handle-key win engine 105 #xff51 0 1)
     (run-check "Left from today shows the last hour in a quiet preview"
       (and (not (g::animating v)) (= 23 (g::tree-hour (g::forecast-tree (g::future v))))))
     (run-check "Resting the pointer on a creature never implies pruning in the hour preview"
       (and (g::hover v) (null (g::forecast-id (g::future v)))))
+    (let ((tree (g::forecast-tree (g::future v))) (instant (g::exposure-clock v)))
+      (ui-handle-scroll v 0 -1 -1)
+      (camera-step v)
+      (run-check "Zoom preserves the exact hour and wind pose in a paused preview"
+        (and (not (g::animating v)) (eq tree (g::forecast-tree (g::future v)))
+             (= instant (g::exposure-clock v))))
+      (window-handle-key win engine 33 #x66 0 1)
+      (camera-step v))
     (window-handle-key win engine 106 #xff53 0 1)
     (run-check "The hour preview shares the growth model"
       (equalp (g:grow-to original (+ (g::tree-planted original) 86400))
@@ -168,6 +195,86 @@
     (ui-handle-pointer v :motion (+ x 10) (+ y 10) 0 0)
     (run-check "Exploration leaves the living maple and its file untouched"
       (and (null (g::future v)) (eq original (g::living v)) (equalp bytes (contents path))))))
+
+(defun test-formats (s win v)
+  (let* ((engine (session-engine s)) (id (surface-entry-id (window-entry win)))
+         (r (g::studio v)) (tree (g::living v)) (path (g::save-path v)) (save (contents path)))
+    (flet ((resize (w h name)
+             (engine-set-floating engine id t :x 30 :y 50 :width w :height h)
+             (pump s) (capture-session-png s (format nil "build/garden-~A.png" name))
+             (let* ((print (g::studio-canvas r)) (sw (generix.canvas:canvas-width print))
+                    (sh (generix.canvas:canvas-height print)))
+               (run-check (format nil "Full ~A canvas with the window's aspect ratio" name)
+                 (and (= (ui-w v) (g::studio-view-width r)) (= (ui-h v) (g::studio-view-height r))
+                      (< (abs (- (* (ui-w v) sh) (* (ui-h v) sw))) (max w h))
+                      (cond ((> w h) (> sw (* 2 sh)))
+                            ((> h (* 1.5 w)) (> sh sw))
+                            (t (< .8 (/ sw sh) 1.2))))))))
+      (resize 850 425 "wide")
+      (let ((root (ui-root-of v)))
+        (click root "Guide") (pump s)
+        (let ((body (find-if (lambda (item) (typep item 'ui-scroll-view)) (ui-children (g::panel v)))))
+          (run-check "The last guide paragraph is reachable in a shallow window"
+            (and body (ui-handle-scroll body 0 1 1) (plusp (ui-scroll-y body)))))
+        (click root "Close") (pump s))
+      ;; Drag a real shoot into the extra space on the left.
+      (let* ((m (first (g::marks v)))
+             (twig (complex (aref (g::mark-xs m) 6) (aref (g::mark-ys m) 6)))
+             (p (g::project (g::camera r) twig))
+             (x (+ (ui-x v) (g::inset-x v) (round (* (realpart p) .001 (g::side v)))))
+             (y (+ (ui-y v) (g::inset-y v) (round (* (imagpart p) .001 (g::side v)))))
+             (left (- (+ (ui-x v) (g::inset-x v)) 32)) (shoot (g::pick v x y)))
+        (ui-handle-pointer v :press x y 272 0)
+        (ui-handle-pointer v :motion left y 272 0)
+        (ui-handle-pointer v :release left y 272 0)
+        (let ((centre (g::pixel r twig)) (c (g::studio-canvas r)))
+          (run-check "An inhabitant and its selectable twig stay together beyond the old square"
+            (and shoot (eql shoot (g::pick v left y))
+                 (< (abs (- left (ui-x v) (* (realpart centre) (/ (ui-w v) (generix.canvas:canvas-width c))))) 1)
+                 (< (abs (- y (ui-y v) (* (imagpart centre) (/ (ui-h v) (generix.canvas:canvas-height c))))) 1))))
+        (pump s) (capture-session-png s "build/garden-pan.png"))
+      (ui-handle-scroll v 0 -1 -1)
+      (run-check "Still print moves directly to the zoomed view"
+        (and (not (g::animating v)) (g::studio-camera r)))
+      (window-handle-key win engine 33 #x66 0 1)
+      (resize 395 680 "tall")
+      (run-check "Composing the view keeps the tree and its file untouched"
+        (and (eq tree (g::living v)) (equalp save (contents path))
+             (eq (g::camera r) (g::studio-fit r)) (not (g::animating v))))
+      (resize 390 460 "small")
+      (run-check "New growth is selectable in the small window"
+        (and (<= (ui-w v) 390)
+             (loop for m in (g::marks v)
+                   for tip = (g::pixel r (complex (aref (g::mark-xs m) 11) (aref (g::mark-ys m) 11)))
+                   thereis (and (>= (g::mark-id m) 100)
+                                (eql (g::mark-id m) (g::pick v (+ (ui-x v) (round (realpart tip)))
+                                                            (+ (ui-y v) (round (imagpart tip)))))))))
+      (let* ((root (ui-root-of v)) (scale #x18000)
+             (canvas (generix.canvas:make-rgba-canvas (ui-w root) (ui-h root) :scale-fp scale)))
+        (unwind-protect
+             (progn
+               (ui-render root canvas (active-theme) root)
+               (run-check "A change of monitor scale refreshes the retained print"
+                 (and (= (generix.canvas:canvas-width (g::studio-canvas r))
+                         (generix.canvas:canvas-scale-px (ui-w v) scale))
+                      (= (generix.canvas:canvas-height (g::studio-canvas r))
+                         (generix.canvas:canvas-scale-px (ui-h v) scale)))))
+          (generix.canvas:destroy-rgba-canvas canvas)))
+      (g::resize-print r 5120 1440)
+      (let ((c (g::studio-canvas r)))
+        (run-check "An ultrawide display stays within the readback budget"
+          (and (<= (generix.canvas:canvas-width c) 2560)
+               (<= (* (generix.canvas:canvas-width c) (generix.canvas:canvas-height c)) 2100000)
+               (not (g::studio-proof r)))))
+      ;; No further GL work in this window. Check the software path too.
+      (setf (g::studio-issue r) "Exercise the still print")
+      (resize 788 434 "fallback")
+      (let* ((canvas (g::studio-canvas r)) (w (generix.canvas:canvas-width canvas))
+             (p (g::pixel r #c(500 860))))
+        (run-check "The celadon pot is under the roots in the software print"
+          (flet ((pixel-at (x y)
+                   (sb-sys:sap-ref-32 (generix.canvas:canvas-sap canvas) (* 4 (+ x (* y w))))))
+            (/= (pixel-at 0 0) (pixel-at (round (realpart p)) (round (imagpart p))))))))))
 
 (defun desktop (dir)
   (let* ((generix.front-panel:*front-panel-async-probes-p* nil)
@@ -185,7 +292,7 @@
            (switch-theme :litho-stone)
            (pump s)
            (run-check "Single living window" (eq win (invoke-command 'g:open-garden nil)))
-           (run-check "All three GLisp passes drew the sapling"
+           (run-check "GLisp drew the sapling at window resolution"
              (or (not (glisp.egl:egl-gles3-p)) (not (g::studio-issue (g::studio v)))))
            (capture-session-png s "build/garden.png")
            (g::quiet v)
@@ -225,6 +332,7 @@
            (pump s)
            (run-check "Selection alone never prunes" (and (= 10 (g::selected v)) (eq original (g::living v))))
            (capture-session-png s "build/garden-select.png")
+           (idle s root)
            (click root "Prune") (pump s)
            (run-check "Explicit cut saves immediately"
              (and (equalp (g:prune original 10) (g::read-maple path))
@@ -259,7 +367,8 @@
            (window-handle-key win engine 57 32 0 0)
            (invoke-command 'close-window (window-entry win)) (pump s)
            (run-check "Close releases the print and the GPU objects"
-             (and (not (g::studio-canvas (g::studio v))) (not (g::studio-targets (g::studio v)))))
+             (and (not (g::studio-canvas (g::studio v))) (not (g::studio-targets (g::studio v)))
+                  (not (g::studio-proof (g::studio v)))))
            (incf time 86400)
            (let* ((new (invoke-command 'g:open-garden nil))
                   (v2 (g::view (native-window-app new))))
@@ -267,11 +376,7 @@
              (run-check "After a full day away the living maple matches the preview"
                (and (equalp expected (g::living v2)) (= (g::palette v2) 2)
                     (= .99 (third (g::studio-mix (g::studio v2))))))
-             (engine-set-floating engine (surface-entry-id (window-entry new)) t
-                                  :x 30 :y 50 :width 390 :height 460)
-             (pump s) (capture-session-png s "build/garden-small.png")
-             (run-check "New growth is selectable in the small window"
-               (and (<= (ui-w v2) 390) (g::marks v2)))
+             (test-formats s new v2)
              (invoke-command 'close-window (window-entry new)) (pump s))
            (with-open-file (out path :direction :output :if-exists :supersede
                                      :element-type '(unsigned-byte 8))

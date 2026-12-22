@@ -3,11 +3,9 @@
 
 (defparameter *wildlife* (generix.games:load-sheet (embedded-png "wildlife.png") 4 4 :half-size t))
 
-(defun pixel (r p) (* (/ +size+ 1000.0) (project (camera r) p)))
-
 (defun creature (r tile p width)
   (let* ((q (pixel r p))
-         (size (max 3 (round (* width (lens-scale (camera r)) (/ +size+ 1000.0)))))
+         (size (max 3 (round (* width (lens-scale (camera r)) (/ (print-side r) 1000.0)))))
          (half (floor size 2)))
     (generix.games:paint-sprite (studio-canvas r) *wildlife* tile
                                (- (round (realpart q)) half) (- (round (imagpart q)) half) size size)))
@@ -22,7 +20,7 @@
 
 (defun moving-point (r p seconds turn)
   ;; Sample the same wind as garden-gust and garden-bough at a silk
-  ;; attachment. Only the few occupied twigs need this on the CPU.
+  ;; attachment, a cut mark or the pointer. The rest stays on the GPU.
   (let* ((sheet (/ (project (studio-fit r) p) 1000.0))
          (age (- seconds (* 1.42 (realpart sheet)) (* .29 (imagpart sheet)))))
     (if (or (studio-issue r) (not (< 0 age 6.4))) p

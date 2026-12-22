@@ -25,24 +25,35 @@
       (unless (eq (tree-root old) (tree-root new)) (refresh-marks v))
       (persist v))))
 
-(defun repaint (v time seconds &optional (tree (living v)) opening)
-  (let* ((age (max 0 (- time (tree-planted tree))))
+(defun subject (v)
+  (if (future v) (forecast-tree (future v)) (living v)))
+
+(defun refresh-print (v &optional (invalidate t))
+  ;; Frame the very same instant, including wind and opening buds. Resizing
+  ;; during a paint needs no second invalidation or new date label.
+  (let* ((tree (subject v)) (phase (season-at tree (exposure-time v))))
+    (paint-maple (studio v) tree phase (palette v) (exposure-clock v) (gust-turn v) (exposure-opening v))
+    (paint-wildlife (studio v) tree (exposure-clock v) (gust-turn v))
+    (when invalidate (ui-invalidate v))))
+
+(defun repaint (v time seconds &optional opening)
+  (let* ((tree (subject v))
+         (age (max 0 (- time (tree-planted tree))))
          (phase (season-at tree time))
          (season (aref #("Spring" "Summer" "Autumn" "Winter") (floor phase)))
          (label (format nil "~AYear ~D  /  ~A" (if (future v) "Preview   " "")
                         (1+ (floor age +year+)) season)))
     (unless (equal label (ui-label-text (date-label v)))
       (setf (ui-label-text (date-label v)) label))
-    (paint-maple (studio v) tree phase (palette v) seconds (gust-turn v) opening)
-    (paint-wildlife (studio v) tree seconds (gust-turn v))
-    (ui-invalidate v)))
+    (setf (exposure-time v) time (exposure-clock v) seconds (exposure-opening v) opening)
+    (refresh-print v)))
 
 (defun elapsed (now start)
   (/ (float (- now start)) internal-time-units-per-second))
 
 (defun quiet (v)
   (hush (audio v))
-  (setf (studio-cut (studio v)) #(0.0 0.0)
+  (setf (studio-glide (studio v)) nil (studio-cut (studio v)) #(0.0 0.0)
         (audio v) nil (gust v) nil
         (rest-until v) (+ (get-internal-real-time) (* 28 internal-time-units-per-second))))
 
@@ -71,17 +82,9 @@
         (setf (forecast-sprouting f) day))
       (setf (forecast-day f) day (forecast-tree f) new)
       (let ((age (and (forecast-sprouting f) (- day (forecast-sprouting f)))))
-        (repaint v time (if (motion v) (* 10.0 (/ (float day) +year+)) 0.0) new
+        (repaint v time (if (motion v) (* 10.0 (/ (float day) +year+)) 0.0)
                  (when (and age (< age 4800) (< day +year+))
                    (max .08 (/ age 4800.0))))))))
-
-(defun refresh-print (v)
-  (let ((f (future v)))
-    (if f
-        (repaint v (+ (forecast-time f) (forecast-day f))
-                 (if (and (motion v) (forecast-paused f)) 2.5 0.0) (forecast-tree f))
-        (repaint v (funcall *clock*)
-                 (if (gust v) (min 10.0 (elapsed (get-internal-real-time) (gust v))) 0.0)))))
 
 (defun step-hour (v direction)
   ;; Rewind from the same persistent root, never from a future tree.
@@ -96,7 +99,7 @@
     (setf (forecast-day f) (* 3600 hour) (forecast-paused f) t
           (forecast-tree f) (grow-to (if id (prune base id) base)
                                      (+ (forecast-time f) (forecast-day f))))
-    (refresh-print v)
+    (repaint v (+ (forecast-time f) (forecast-day f)) (if (motion v) 2.5 0.0))
     (update-action v)))
 
 (defun look-ahead (v &optional (time (funcall *clock*)))
@@ -138,7 +141,7 @@
     (setf (palette v) index (studio-mix (studio v)) nil)
     (persist v)
     (dismiss v)
-    (repaint v (funcall *clock*) 0.0)
+    (refresh-print v)
     (message-line v (first (aref *paints* index)))))
 
 (defun mix-panel (v)
@@ -152,7 +155,7 @@
                  :action (lambda (node)
                            (setf (nth i values) (/ (ui-value node) 100.0)
                                  (studio-mix r) values)
-                           (repaint v (funcall *clock*) 0.0))
+                           (refresh-print v))
                  :on-commit (lambda (node value) (declare (ignore node value)) (persist v))))))
       (show-panel v "Mix pigments"
                   (control "Ink" 0) (control "Sunlight" 1)
@@ -187,10 +190,11 @@
         (progn (hush (audio v)) (setf (audio v) nil)))
     (message-line v (if (sound v) "Sound on." "Sound off."))))
 
+(defun playing-preview (v)
+  (and (future v) (not (forecast-paused (future v))) (< (forecast-day (future v)) +year+)))
+
 (defun animating (v)
-  (if (future v)
-      (and (not (forecast-paused (future v))) (< (forecast-day (future v)) +year+))
-      (gust v)))
+  (or (studio-glide (studio v)) (playing-preview v) (gust v)))
 
 (defun tick (v now)
   ;; A sleeping garden polls the wall clock once a minute. A season or a
@@ -198,26 +202,26 @@
   (when (and (audio v) (voice-issue (audio v)))
     (setf (audio v) nil (sound v) nil (ui-button-latched-p (sound-button v)) nil)
     (message-line v "Audio unavailable. Check PipeWire and try Sound again."))
-  (cond ((future v)
-         (when (and (animating v) (>= now (next-frame v)))
-           (setf (next-frame v) (+ now (floor internal-time-units-per-second 24)))
-           (forecast-frame v now)))
-        (t
-         (let ((due (>= now (next-check v))))
-           (when due
-             (setf (next-check v) (+ now (* 60 internal-time-units-per-second)))
-             (advance v (funcall *clock*)))
-           (when (and (motion v) (not (gust v)) (>= now (rest-until v))
-                      (not (studio-issue (studio v))) (not (panel v)))
-             (breeze v))
-           (when (or due (and (gust v) (>= now (next-frame v))))
+  (let ((due (and (not (future v)) (>= now (next-check v))))
+        (move (studio-glide (studio v))))
+    (when due
+      (setf (next-check v) (+ now (* 60 internal-time-units-per-second)))
+      (advance v (funcall *clock*)))
+    (when (and (motion v) (not (future v)) (not (gust v)) (>= now (rest-until v))
+               (not (studio-issue (studio v))) (not (panel v)))
+      (breeze v))
+    (when (or due (and (>= now (next-frame v)) (animating v)))
+      (setf (next-frame v) (+ now (floor internal-time-units-per-second (if move 60 24))))
+      (when move (advance-camera (studio v) now))
+      (cond ((playing-preview v) (forecast-frame v now))
+            ((or due (gust v))
              (let ((seconds (if (gust v) (elapsed now (gust v)) 0.0)))
-               (setf (next-frame v) (+ now (floor internal-time-units-per-second 24)))
                (when (>= seconds 10)
                  (setf (gust v) nil (studio-cut (studio v)) #(0.0 0.0)
                        (rest-until v) (+ now (* (+ 28 (mod (* 17 (gust-turn v)) 47))
                                                 internal-time-units-per-second))))
-               (repaint v (funcall *clock*) (min 10.0 seconds))))))))
+               (repaint v (funcall *clock*) (min 10.0 seconds))))
+            (move (refresh-print v))))))
 
 (defmethod initialize-instance :after ((app garden-app) &key)
   (let* ((path (garden-file app)) (now (funcall *clock*))
@@ -321,10 +325,12 @@
          (win (session:open-session-tool 'garden :existing old)))
     (when (and win (not (eq win old)))
       (let* ((engine (session:session-engine session:*active-session*))
-             (size (max 210 (min 700 (- (wm:engine-output-width engine) 44)
-                                      (- (wm:engine-output-height engine) 192)))))
+             (room (- (wm:engine-output-width engine) 44))
+             (size (max 210 (min 700 room (- (wm:engine-output-height engine) 192))))
+             (width (max size (min room (round (* size 16) 9)))))
+        ;; Allow for the window frame, toolbar and status below the print.
         (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
-                                :width (+ size 8) :height (+ size 84) :y 24)))
+                                :width (+ width 4) :height (+ size 96) :y 24)))
     (setf *garden-window* win)))
 
 (session:register-session-poller :garden 'poll-gardens)

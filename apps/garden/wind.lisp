@@ -110,9 +110,9 @@
 ;; back order. The one travelling blade may cross arbitrary cell boundaries.
 (defpass :foliage
   (:title "Breeze / blades" :kind :effect :animated-p t
-   :uniforms ((u-map :vec3) (u-pose :sampler2d) (u-cut :vec2) (u-atlas :sampler2d) (u-bins :sampler2d)
+   :uniforms ((u-leaves :vec3) (u-pose :sampler2d) (u-cut :vec2) (u-atlas :sampler2d) (u-bins :sampler2d)
               (u-turn :float :default 0.0) (u-season :float :default 2.0)))
-  (let* ((sheet (+ (.xy u-map) (* uv (.z u-map))))
+  (let* ((sheet (+ (.xy u-leaves) (* uv (.z u-leaves))))
          (cell (ivec2 (* (clamp sheet 0.0 0.99999) 32.0))) (bin (+ (.x cell) (* 32 (.y cell))))
          (active-id (int (mod u-turn 8.0)))
          (cutting (and (> (.x u-cut) 0.0) (< u-time 6.0)))
