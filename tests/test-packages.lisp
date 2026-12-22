@@ -71,8 +71,7 @@
 
            ;; Prepare a real sealed Calendar v0.1.1 overlay directory (with a new feature!)
            (ensure-directories-exist v011-dir)
-           (let* ((ics-text (%read-text (merge-pathnames "ics.lisp" cal-src)))
-                  (cal-text (%read-text (merge-pathnames "calendar.lisp" cal-src)))
+           (let* ((cal-text (%read-text (merge-pathnames "calendar.lisp" cal-src)))
                   (asd-text (%read-text (merge-pathnames "generix-pkg-calendar.asd" cal-src)))
                   (pos (search "(defun calendar-package-version ()" cal-text))
                   (cal-v011
@@ -89,8 +88,10 @@
           :version (calendar-package-version)
           :feature (calendar-iso-week-marker))))
 " vtest-ver vtest-ver))))
+             (dolist (src (uiop:directory-files cal-src "*.lisp"))
+               (unless (string-equal "calendar.lisp" (file-namestring src))
+                 (%write-text (format nil "~A~A" v011-dir (file-namestring src)) (%read-text src))))
              (%write-text (format nil "~Agenerix-pkg-calendar.asd" v011-dir) asd-text)
-             (%write-text (format nil "~Aics.lisp" v011-dir) ics-text)
              (%write-text (format nil "~Acalendar.lisp" v011-dir) cal-v011)
              (%write-text (format nil "~Apackage.sexp" v011-dir)
                           (format nil "(:format 1 :slot :pkg :id \"calendar\" :version ~S :arch :any :generix-api 1 :systems (\"generix-pkg-calendar\") :entry-asd \"generix-pkg-calendar.asd\" :reload-mode :hot :check-fn \"generix.calendar:calendar-package-self-check\" :files ())" vtest-ver)))

@@ -20,7 +20,9 @@
    #:backend-delete-series
    #:backend-sync
    #:*calendar-directory*
+   #:*calendar-display-time-zone*
    #:resolve-calendar-directory
+   #:resolve-calendar-mirrors-directory
    ;; Date/time & RRULE structures
    #:ics-datetime
    #:make-ics-datetime
@@ -33,6 +35,7 @@
    #:ics-datetime-all-day-p
    #:ics-datetime-utc-p
    #:ics-datetime-tzid
+   #:ics-datetime-to-local
    #:ics-datetime-date
    #:ics-datetime-time-string
    #:parse-ics-datetime
@@ -60,12 +63,31 @@
    #:event-source-file
    #:event-calendar-name
    #:event-color-role
+   #:event-read-only-p
+   #:event-mirror-recurring-p
    #:event-occurrence-date
    #:event-occurrence-start
    #:event-exdates
    #:event-all-day-p
    #:event-time-range-label
    #:generate-event-uid
+   ;; Remote read-only .ics mirror subscriptions
+   #:calendar-mirror
+   #:make-calendar-mirror
+   #:mirror-id
+   #:mirror-name
+   #:mirror-url
+   #:mirror-token-file
+   #:mirror-ca-cert
+   #:mirror-poll-seconds
+   #:*calendar-mirrors*
+   #:*calendar-mirror-fetch-fn*
+   #:configured-calendar-mirrors
+   #:calendar-mirror-cache-path
+   #:fetch-calendar-mirror
+   #:sync-calendar-mirrors
+   #:calendar-mirror-status-summary
+   #:calendar-app-sync-mirrors
    ;; RFC 5545 codec & recurrence expansion
    #:ics-unfold-lines
    #:ics-fold-line
@@ -118,6 +140,10 @@
   "Optional dynamic/test override for the local .ics calendar directory.
 When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calendars/.")
 
+(defvar *calendar-display-time-zone* nil
+  "Optional Common Lisp time-zone (hours west of UTC) for converting UTC timestamps to display time.
+When NIL, uses the host local time zone with automatic daylight saving rules.")
+
 (define-setting :calendar-directory (or null string pathname) nil
   "Directory containing local RFC 5545 .ics calendar files (defaults to ~/.local/share/generix/calendars/).")
 
@@ -131,6 +157,10 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
         (merge-pathnames "generix/calendars/"
                          (uiop:ensure-directory-pathname (uiop:getenvp "XDG_DATA_HOME"))))
        (t (merge-pathnames ".local/share/generix/calendars/" (user-homedir-pathname)))))))
+
+(defun resolve-calendar-mirrors-directory (&optional (base-dir (resolve-calendar-directory)))
+  "Return the read-only mirror cache directory under BASE-DIR (mirrors/)."
+  (merge-pathnames "mirrors/" (uiop:ensure-directory-pathname base-dir)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. RFC 5545 Date-Time & RRULE Structures
@@ -157,15 +187,37 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                       :utc-p (and (not all-day-p) (not (null utc-p)))
                       :tzid (and (not all-day-p) tzid)))
 
+(defun ics-datetime-to-local (dt &key (time-zone *calendar-display-time-zone*))
+  "Convert a UTC ICS-DATETIME to local time (or TIME-ZONE hours west of UTC).
+Non-UTC and all-day values are returned unchanged."
+  (if (or (null dt) (ics-datetime-all-day-p dt) (not (ics-datetime-utc-p dt)))
+      dt
+      (handler-case
+          (let ((ut (encode-universal-time (ics-datetime-second dt)
+                                           (ics-datetime-minute dt)
+                                           (ics-datetime-hour dt)
+                                           (ics-datetime-day dt)
+                                           (ics-datetime-month dt)
+                                           (ics-datetime-year dt)
+                                           0)))
+            (multiple-value-bind (sec min hr day month year)
+                (if time-zone
+                    (decode-universal-time ut time-zone)
+                    (decode-universal-time ut))
+              (make-ics-datetime year month day :hour hr :minute min :second sec
+                                 :all-day-p nil :utc-p nil)))
+        (error () dt))))
+
 (defun ics-datetime-date (dt)
   "Return the CALENDAR-DATE portion of DT."
   (make-calendar-date (ics-datetime-year dt) (ics-datetime-month dt) (ics-datetime-day dt)))
 
 (defun ics-datetime-time-string (dt)
-  "Return HH:MM string for timed DT, or \"All day\" when ALL-DAY-P."
-  (if (ics-datetime-all-day-p dt)
-      "All day"
-      (format nil "~2,'0D:~2,'0D" (ics-datetime-hour dt) (ics-datetime-minute dt))))
+  "Return HH:MM string in local display time for timed DT, or \"All day\" when ALL-DAY-P."
+  (let ((local (ics-datetime-to-local dt)))
+    (if (ics-datetime-all-day-p local)
+        "All day"
+        (format nil "~2,'0D:~2,'0D" (ics-datetime-hour local) (ics-datetime-minute local)))))
 
 (defun %parse-uint-slice (str start end)
   (when (and (<= 0 start) (<= end (length str)) (< start end))
@@ -320,9 +372,18 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
    (source-file :initarg :source-file :initform nil :accessor event-source-file)
    (calendar-name :initarg :calendar-name :initform "personal" :accessor event-calendar-name)
    (color-role :initarg :color-role :initform nil :accessor event-color-role)
+   (read-only-p :initarg :read-only-p :initform nil :accessor event-read-only-p
+                :documentation "True when this event came from a read-only mirrored calendar.")
+   (mirror-recurring-p :initarg :mirror-recurring-p :initform nil :accessor event-mirror-recurring-p
+                       :documentation "True when a flat mirrored occurrence came from a recurring series.")
    (occurrence-start :initarg :occurrence-start :initform nil :reader event-occurrence-start
                      :documentation "First day of this occurrence, including for a row on a later day.")
    (occurrence-date :initarg :occurrence-date :initform nil :accessor event-occurrence-date)))
+
+(setf (documentation 'event-read-only-p 'function)
+      "Return true when EVENT originates from a read-only mirrored calendar."
+      (documentation 'event-mirror-recurring-p 'function)
+      "Return true when a flat mirrored EVENT came from a recurring series.")
 
 (defun %derive-event-color-role (calendar-name categories)
   (let ((joined (string-downcase
@@ -331,12 +392,14 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
       ((or (search "urgent" joined) (search "deadline" joined) (search "alert" joined)) :err)
       ((or (search "work" joined) (search "meeting" joined) (search "standup" joined)) :kw)
       ((or (search "travel" joined) (search "reminder" joined) (search "birthday" joined)) :warn)
+      ((or (search "google" joined) (search "mirror" joined)) :num)
       ((or (search "personal" joined) (search "home" joined)) :ok)
       (t :num))))
 
 (defun make-calendar-event (&key uid (summary "Untitled Event") dtstart dtend
                                  (description "") (location "") categories rrule exdates
-                                 source-text source-file (calendar-name "personal") color-role occurrence-date)
+                                 source-text source-file (calendar-name "personal") color-role
+                                 read-only-p mirror-recurring-p occurrence-date)
   (let* ((start (or dtstart
                     (let ((td (calendar-date-today)))
                       (make-ics-datetime (calendar-date-year td) (calendar-date-month td)
@@ -364,7 +427,9 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
       :source-file source-file
       :calendar-name (or calendar-name "personal")
       :color-role role
-      :occurrence-date (or occurrence-date (ics-datetime-date start)))))
+      :read-only-p (not (null read-only-p))
+      :mirror-recurring-p (not (null mirror-recurring-p))
+      :occurrence-date (or occurrence-date (ics-datetime-date (ics-datetime-to-local start))))))
 
 (defun event-all-day-p (ev)
   (and (event-dtstart ev) (ics-datetime-all-day-p (event-dtstart ev))))
@@ -506,23 +571,29 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
       (when (plusp (length tail)) (push tail parts)))
     (remove-if (lambda (s) (zerop (length s))) (nreverse parts))))
 
-(defun parse-ics-string (text &key source-file (calendar-name "personal"))
+(defun parse-ics-string (text &key source-file (calendar-name "personal") read-only-p)
   "Parse an RFC 5545 iCalendar string and return a list of CALENDAR-EVENT objects."
   (let ((events nil)
         (stack nil)
-        (cur nil))
+        (cur nil)
+        (cal-display-name nil))
     (dolist (line (ics-unfold-lines text))
       (when (plusp (length line))
         (multiple-value-bind (name params val) (%parse-content-line line)
           (when name
             (cond
+              ((and (equal stack '("VCALENDAR")) (string= name "X-WR-CALNAME"))
+               (let ((trimmed (string-trim '(#\Space #\Tab) (ics-unescape-text val))))
+                 (when (plusp (length trimmed))
+                   (setf cal-display-name trimmed))))
               ((string= name "BEGIN")
                (let ((comp (string-upcase (string-trim '(#\Space #\Tab) val))))
                  (push comp stack)
                  (when (and (string= comp "VEVENT")
                             (not (member "VALARM" (rest stack) :test #'string=)))
                    (setf cur (list :uid nil :summary nil :dtstart nil :dtend nil
-                                   :description "" :location "" :categories nil :rrule nil)))))
+                                   :description "" :location "" :categories nil :rrule nil
+                                   :mirror-recurring-p nil)))))
               ((string= name "END")
                (let ((comp (string-upcase (string-trim '(#\Space #\Tab) val))))
                  (when (and (string= comp "VEVENT") (string= (first stack) "VEVENT") cur)
@@ -539,7 +610,11 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                             :exdates (nreverse (getf cur :exdates))
                             :source-text (and source-file text)
                             :source-file source-file
-                            :calendar-name calendar-name)
+                            :calendar-name (if (and read-only-p cal-display-name)
+                                               cal-display-name
+                                               calendar-name)
+                            :read-only-p read-only-p
+                            :mirror-recurring-p (getf cur :mirror-recurring-p))
                            events))
                    (setf cur nil))
                  (when (and stack (string= (first stack) comp))
@@ -558,16 +633,19 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
                   (dolist (value (%split-char val #\,))
                     (let ((dt (parse-ics-datetime value params)))
                       (when dt (push dt (getf cur :exdates))))))
-                 ((string= name "RRULE") (setf (getf cur :rrule) (parse-ics-rrule val))))))))))
+                 ((string= name "RRULE") (setf (getf cur :rrule) (parse-ics-rrule val)))
+                 ((string= name "X-CAL-MIRROR-RECURRING")
+                  (setf (getf cur :mirror-recurring-p)
+                        (string-equal "TRUE" (string-trim '(#\Space #\Tab) val)))))))))))
     (nreverse events)))
 
-(defun parse-ics-file (pathname)
+(defun parse-ics-file (pathname &key read-only-p calendar-name)
   "Read and parse an RFC 5545 .ics file into a list of CALENDAR-EVENT objects."
   (let* ((p (pathname pathname))
-         (cname (or (pathname-name p) "personal")))
+         (cname (or calendar-name (pathname-name p) "personal")))
     (when (probe-file p)
       (parse-ics-string (uiop:read-file-string p :external-format :utf-8)
-                        :source-file p :calendar-name cname))))
+                        :source-file p :calendar-name cname :read-only-p read-only-p))))
 
 (defun %write-crlf-line (out line)
   (write-string (ics-fold-line line) out)
@@ -648,9 +726,9 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
 ;;; ---------------------------------------------------------------------------
 
 (defun %event-span-days (ev)
-  "Return the inclusive number of calendar days covered by one occurrence of EV."
-  (let ((s (event-dtstart ev))
-        (e (event-dtend ev)))
+  "Return the inclusive number of local calendar days covered by one occurrence of EV."
+  (let ((s (ics-datetime-to-local (event-dtstart ev)))
+        (e (ics-datetime-to-local (event-dtend ev))))
     (if (or (null s) (null e))
         1
         (let ((diff (calendar-date-diff (ics-datetime-date e) (ics-datetime-date s))))
@@ -687,21 +765,25 @@ When NIL, uses the :CALENDAR-DIRECTORY setting or ~/.local/share/generix/calenda
     :source-file (event-source-file ev)
     :calendar-name (event-calendar-name ev)
     :color-role (event-color-role ev)
+    :read-only-p (event-read-only-p ev)
+    :mirror-recurring-p (event-mirror-recurring-p ev)
     :occurrence-date occ-date))
 
 (defun %collect-span-occurrences (ev occ-start span-days range-start range-end acc)
   ;; RRULE has already consumed this candidate (including COUNT). Excluding
   ;; its start suppresses all days of the occurrence without extending the rule.
-  (when (and (event-exdates ev)
-             (member (%occurrence-datetime ev occ-start) (event-exdates ev) :test #'equalp))
-    (return-from %collect-span-occurrences acc))
-  (let* ((occ-end (calendar-date-shift occ-start (1- span-days)))
-         (lo (if (>= (calendar-date-diff occ-start range-start) 0) occ-start range-start))
-         (hi (if (<= (calendar-date-diff occ-end range-end) 0) occ-end range-end)))
-    (when (<= (calendar-date-diff lo hi) 0)
-      (loop for offset from 0 to (calendar-date-diff hi lo)
-            for d = (calendar-date-shift lo offset) do
-              (push (%clone-occurrence ev d occ-start) acc))))
+  (let ((occ-dt (%occurrence-datetime ev occ-start)))
+    (when (and (event-exdates ev)
+               (member occ-dt (event-exdates ev) :test #'equalp))
+      (return-from %collect-span-occurrences acc))
+    (let* ((local-start (ics-datetime-date (ics-datetime-to-local occ-dt)))
+           (occ-end (calendar-date-shift local-start (1- span-days)))
+           (lo (if (>= (calendar-date-diff local-start range-start) 0) local-start range-start))
+           (hi (if (<= (calendar-date-diff occ-end range-end) 0) occ-end range-end)))
+      (when (<= (calendar-date-diff lo hi) 0)
+        (loop for offset from 0 to (calendar-date-diff hi lo)
+              for d = (calendar-date-shift lo offset) do
+                (push (%clone-occurrence ev d occ-start) acc)))))
   acc)
 
 (defun expand-event-occurrences (ev range-start range-end)
@@ -730,7 +812,7 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
                  (when (and max-count (>= emitted max-count))
                    (return-from accept-occ :stop))
                  (incf emitted)
-                 (when (> (calendar-date-diff d range-end) 0)
+                 (when (> (calendar-date-diff d (calendar-date-shift range-end 1)) 0)
                    (return-from accept-occ :stop))
                  (setf acc (%collect-span-occurrences ev d span range-start range-end acc))
                  :continue))
@@ -845,17 +927,22 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
 
 (defmethod backend-load-events ((backend local-ics-backend))
   (let* ((dir (%effective-backend-dir backend))
+         (mirrors-dir (resolve-calendar-mirrors-directory dir))
          (all nil))
     (dolist (file (%list-ics-files dir))
       (handler-case
-          (setf all (nconc all (parse-ics-file file)))
+          (setf all (nconc all (parse-ics-file file :read-only-p (backend-read-only-p backend))))
+        (error () nil)))
+    (dolist (file (%list-ics-files mirrors-dir))
+      (handler-case
+          (setf all (nconc all (parse-ics-file file :read-only-p t)))
         (error () nil)))
     (setf (%backend-cached-events backend) all
           (%backend-loaded-p backend) t)
     all))
 
 (defun %event-sort-key (ev)
-  (let ((dt (event-dtstart ev)))
+  (let ((dt (ics-datetime-to-local (event-dtstart ev))))
     (if (or (null dt) (ics-datetime-all-day-p dt))
         -1
         (+ (* (ics-datetime-hour dt) 60) (ics-datetime-minute dt)))))
@@ -952,6 +1039,7 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
 
 (defmethod backend-save-event ((backend local-ics-backend) (ev calendar-event))
   (when (backend-read-only-p backend) (error "Calendar is read-only."))
+  (when (event-read-only-p ev) (error "Mirrored calendar event is read-only."))
   (let* ((target (or (event-source-file ev) (%default-ics-path backend)))
          (cname (or (pathname-name target) "personal"))
          (original (%read-calendar-text target)))
@@ -986,6 +1074,7 @@ Returns a list of CALENDAR-EVENT occurrences with EVENT-OCCURRENCE-DATE set."
              (path (and event (event-source-file event)))
              (text (and event (%event-source-text event))))
         (when (backend-read-only-p backend) (error "Calendar is read-only."))
+        (when (and event (event-read-only-p event)) (error "Mirrored calendar event is read-only."))
         (unless (and text (member path files :test #'equal))
           (error "Event unavailable. Reload and select it again."))
         (multiple-value-bind (start body end recurring) (%event-region text (event-uid event))

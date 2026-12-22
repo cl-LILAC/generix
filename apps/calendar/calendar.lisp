@@ -308,8 +308,9 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
           (format nil "Categories: ~A" (if (event-categories ev)
                                            (format nil "~{~A~^, ~}" (event-categories ev))
                                            "(none)"))
-          (format nil "Calendar: ~A (~A)" (event-calendar-name ev)
-                  (or (and (event-source-file ev) (namestring (event-source-file ev))) "(in-memory)"))
+          (format nil "Calendar: ~A (~A)~@[ [read-only mirror]~]" (event-calendar-name ev)
+                  (or (and (event-source-file ev) (namestring (event-source-file ev))) "(in-memory)")
+                  (event-read-only-p ev))
           (format nil "Notes: ~A" (if (plusp (length (event-description ev))) (event-description ev) "(none)")))))
 
 (define-presentation-type calendar-store (presentation-object)
@@ -352,6 +353,7 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
               "Location" (and (plusp (length (event-location ev))) (event-location ev))
               "Recurrence" (and (event-rrule ev) (format-ics-rrule (event-rrule ev)))
               "Calendar" (event-calendar-name ev)
+              "Read-Only" (and (event-read-only-p ev) "yes (mirror)")
               "Categories" (and (event-categories ev) (format nil "~{~A~^, ~}" (event-categories ev)))
               "UID" (event-uid ev))
      :body body)))
@@ -441,24 +443,31 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
 
 (defun %update-event-detail (app)
   (let* ((ev (calendar-app-selected-event app))
-         (recurring (and (typep ev 'calendar-event) (event-rrule ev)))
+         (read-only (and (typep ev 'calendar-event) (event-read-only-p ev)))
+         (recurring (and (typep ev 'calendar-event) (not read-only) (event-rrule ev)))
          (root (ui-app-root app))
+         (del-btn (ui-find-node root :btn-delete-event))
          (series (ui-find-node root :btn-delete-series)))
+    (when del-btn
+      (setf (ui-visible-p del-btn) (not read-only)
+            (ui-label-text del-btn) (if recurring "Skip once [d]" "Delete [d]")))
     (when series
-      (setf (ui-visible-p series) (not (null recurring))
-            (ui-label-text (ui-find-node root :btn-delete-event))
-            (if recurring "Skip once [d]" "Delete [d]")))
+      (setf (ui-visible-p series) (not (null recurring))))
     (if (typep ev 'calendar-event)
         (setf (ui-label-text (%cal-detail-summary app)) (event-summary ev)
               (ui-label-text (%cal-detail-time app))
               (format nil "~A  |  ~A~@[  |  ~A~]"
-                      (calendar-date-iso (or (event-occurrence-date ev) (ics-datetime-date (event-dtstart ev))))
+                      (calendar-date-iso (or (event-occurrence-date ev)
+                                             (ics-datetime-date (ics-datetime-to-local (event-dtstart ev)))))
                       (event-time-range-label ev)
-                      (and (event-rrule ev) (format-ics-rrule (event-rrule ev))))
+                      (cond ((event-rrule ev) (format-ics-rrule (event-rrule ev)))
+                            ((event-mirror-recurring-p ev) "Recurring (mirror)")
+                            (t nil)))
               (ui-label-text (%cal-detail-meta app))
-              (format nil "Loc: ~A  |  Cal: ~A~@[  |  Tags: ~{~A~^, ~}~]"
-                      (if (plusp (length (event-location ev))) (event-location ev) "—")
+              (format nil "Loc: ~A  |  Cal: ~A~@[ (mirror)~]~@[  |  Tags: ~{~A~^, ~}~]"
+                      (if (plusp (length (event-location ev))) (event-location ev) "-")
                       (event-calendar-name ev)
+                      read-only
                       (event-categories ev))
               (ui-label-text (%cal-detail-notes app))
               (if (plusp (length (event-description ev)))
@@ -521,10 +530,10 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
           (mapcar (lambda (ev)
                     (list ev
                           (event-time-range-label ev)
-                          (if (event-rrule ev)
+                          (if (or (event-rrule ev) (event-mirror-recurring-p ev))
                               (concatenate 'string (event-summary ev) " [R]")
                               (event-summary ev))
-                          (if (plusp (length (event-location ev))) (event-location ev) "—")
+                          (if (plusp (length (event-location ev))) (event-location ev) "-")
                           (event-calendar-name ev)))
                   evs))
     (setf (ui-value tbl)
@@ -538,11 +547,23 @@ Returns (VALUES PATHNAME CREATED-P EDITOR-RESULT)."
     (backend-load-events (calendar-app-backend app)))
   (%rebuild-month-markers app)
   (%refresh-day-agenda app)
-  (let ((count (length (%backend-cached-events (calendar-app-backend app)))))
+  (let ((count (length (%backend-cached-events (calendar-app-backend app))))
+        (mirror-msg (calendar-mirror-status-summary)))
     (setf (ui-label-text (%cal-status-label app))
-          (format nil "Store: ~A  (~D base event~:P)"
-                  (backend-name (calendar-app-backend app)) count)))
+          (format nil "Store: ~A  (~D base event~:P)~@[  |  ~A~]"
+                  (backend-name (calendar-app-backend app)) count mirror-msg)))
   app)
+
+(defun calendar-app-sync-mirrors (app)
+  "Trigger an asynchronous refresh of configured read-only remote .ics mirrors for APP."
+  (let* ((backend (calendar-app-backend app))
+         (dir (if (typep backend 'local-ics-backend)
+                  (%effective-backend-dir backend)
+                  (resolve-calendar-directory)))
+         (state (sync-calendar-mirrors :async t :directory dir)))
+    (when (eq state :started)
+      (setf (ui-label-text (%cal-status-label app)) "Syncing calendar mirrors..."))
+    state))
 
 (defun calendar-app-select-date (app date)
   "Select DATE in APP's calendar grid and refresh the agenda."
@@ -633,6 +654,9 @@ With CONFIRM, ask first and reject a selection change while the banner is open."
     (unless (and (typep ev 'calendar-event) (or (not series-p) (event-rrule ev)))
       (setf (ui-label-text status) (if series-p "Select a recurring event." "No event selected."))
       (return-from calendar-app-delete-selected-event nil))
+    (when (event-read-only-p ev)
+      (setf (ui-label-text status) "Mirrored event is read-only.")
+      (return-from calendar-app-delete-selected-event nil))
     (let* ((what (cond (series-p "entire series")
                        ((event-rrule ev) (format nil "occurrence on ~A"
                                                 (calendar-date-iso (event-occurrence-start ev))))
@@ -686,24 +710,53 @@ With CONFIRM, ask first and reject a selection change while the banner is open."
       (invoke-command 'inspect-anything target)
       target)))
 
+(defun %mark-live-calendars-dirty (session &key reload)
+  (let ((wins (generix.session:session-native-windows session)))
+    (dolist (app *active-calendars*)
+      (when reload
+        (calendar-app-refresh app :reload t))
+      (dolist (w wins)
+        (when (and (eq app (generix.windows:native-window-app w))
+                   (generix.windows:native-window-live-p w))
+          (setf (generix.windows:native-window-dirty-p w) t)
+          (return))))))
+
 (defun poll-calendar-clocks (session)
-  "Throttled session poller updating Calendar World Clocks in interactive sessions only.
+  "Throttled session poller updating Calendar World Clocks and async mirror syncs in interactive sessions.
 Allocates 0 B in headless tests and on non-tick frames."
-  (when (and *active-calendars* generix.settings:*auto-save-config-p*)
-    (let ((ut (get-universal-time))
-          (wins (generix.session:session-native-windows session)))
-      (let ((minute-bucket (floor ut 60)))
-        (dolist (app *active-calendars*)
-          (let ((wc (%cal-world-clocks app)))
-            (when (and wc (/= minute-bucket (%wc-last-minute wc)))
-              (let ((live-win nil))
-                (dolist (w wins)
-                  (when (eq app (generix.windows:native-window-app w))
-                    (setf live-win w)
-                    (return)))
-                (when (and live-win (generix.windows:native-window-live-p live-win))
-                  (world-clocks-refresh wc :universal-time ut)
-                  (setf (generix.windows:native-window-dirty-p live-win) t))))))))))
+  (when *active-calendars*
+    (let ((replies (generix.async:channel-drain *mirror-sync-channel*)))
+      (when replies
+        (setf *mirror-sync-in-flight-p* nil)
+        (dolist (reply replies)
+          (if (eq (car reply) :ok)
+              (destructuring-bind (ok-count changed-p err-msg) (cdr reply)
+                (declare (ignore changed-p))
+                (%update-mirror-status-label ok-count err-msg))
+              (%update-mirror-status-label 0 "sync error")))
+        (%mark-live-calendars-dirty session :reload t)))
+    (when generix.settings:*auto-save-config-p*
+      (let ((ut (get-universal-time))
+            (wins (generix.session:session-native-windows session))
+            (minute-ticked nil))
+        (let ((minute-bucket (floor ut 60)))
+          (dolist (app *active-calendars*)
+            (let ((wc (%cal-world-clocks app)))
+              (when (and wc (/= minute-bucket (%wc-last-minute wc)))
+                (setf minute-ticked t)
+                (let ((live-win nil))
+                  (dolist (w wins)
+                    (when (eq app (generix.windows:native-window-app w))
+                      (setf live-win w)
+                      (return)))
+                  (when (and live-win (generix.windows:native-window-live-p live-win))
+                    (world-clocks-refresh wc :universal-time ut)
+                    (setf (generix.windows:native-window-dirty-p live-win) t)))))))
+        (when (and minute-ticked
+                   (not *mirror-sync-in-flight-p*)
+                   (or *calendar-mirrors* (setting-value :calendar-mirrors))
+                   (%calendar-mirror-poll-due-p ut))
+          (sync-calendar-mirrors :async t))))))
 
 (defmethod generix.windows:app-window-closing :after ((app calendar-app) win)
   (setf *active-calendars* (remove app *active-calendars*))
@@ -804,9 +857,10 @@ Allocates 0 B in headless tests and on non-tick frames."
                                          :on-click (lambda ()
                                                      (calendar-go-today grid)))
                           (make-instance 'ui-button :id :btn-reload :text "Reload .ics"
-                                         :hint "Reload local .ics files [r]"
+                                         :hint "Reload local .ics files and sync mirrors [r]"
                                          :on-click (lambda ()
-                                                     (calendar-app-refresh app :reload t)))
+                                                     (calendar-app-refresh app :reload t)
+                                                     (calendar-app-sync-mirrors app)))
                           (make-instance 'ui-readout-strip :padding 2 :gap 4 :weight 1
                             :children (list status-lbl)))))
          (left-pane (make-instance 'ui-vstack :gap 6 :padding 6 :min-w 304
@@ -865,7 +919,11 @@ Allocates 0 B in headless tests and on non-tick frames."
     (ui-attach (ui-app-root app) root-stack)
     (pushnew app *active-calendars*)
     (generix.session:register-session-poller :calendar-clocks 'poll-calendar-clocks)
-    (calendar-app-refresh app :reload t)))
+    (calendar-app-refresh app :reload t)
+    (when (and generix.settings:*auto-save-config-p*
+               (or *calendar-mirrors* (setting-value :calendar-mirrors))
+               (%calendar-mirror-poll-due-p (get-universal-time)))
+      (calendar-app-sync-mirrors app))))
 
 (defmethod generix.windows:app-handle-key ((app calendar-app) win eng kc ks mods state)
   (let* ((root (ui-app-root app))
@@ -898,8 +956,9 @@ Allocates 0 B in headless tests and on non-tick frames."
         ((= ks #x74) ;; 't' -> Jump to today
          (calendar-go-today (calendar-app-grid app))
          (return-from generix.windows:app-handle-key t))
-        ((= ks #x72) ;; 'r' -> Reload .ics store
+        ((= ks #x72) ;; 'r' -> Reload .ics store (and sync mirrors if configured)
          (calendar-app-refresh app :reload t)
+         (calendar-app-sync-mirrors app)
          (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))
         ((= ks #x69) ;; 'i' -> Inspect selected event or date
@@ -949,7 +1008,7 @@ Allocates 0 B in headless tests and on non-tick frames."
 
 (defun calendar-package-version ()
   "Return the active Calendar package version string."
-  "0.1.1")
+  "0.2.0")
 
 (defun calendar-package-self-check ()
   "Verify Calendar app instantiation and date/ICS primitives for Tier 2 worker precompile checks."

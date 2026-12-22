@@ -419,7 +419,85 @@ END:VCALENDAR")))
     ;; Desktop Menu Applications drawer entry
     (check "Desktop Menu Applications drawer registers Calendar & Agenda -> OPEN-CALENDAR"
       (let ((item (dm:find-desktop-menu-item :calendar)))
-        (and item (string-equal "OPEN-CALENDAR" (dm:desktop-menu-item-command item)))))))
+        (and item (string-equal "OPEN-CALENDAR" (dm:desktop-menu-item-command item)))))
+
+    ;; UTC -> local conversion (including cross-midnight date shift)
+    (let* ((cal:*calendar-display-time-zone* 5) ; UTC-5 (EST)
+           (utc-ics (concatenate 'string
+                      "BEGIN:VCALENDAR" #(#\Return #\Newline)
+                      "VERSION:2.0" #(#\Return #\Newline)
+                      "X-WR-CALNAME:Google Personal" #(#\Return #\Newline)
+                      "BEGIN:VEVENT" #(#\Return #\Newline)
+                      "UID:late-evening@google.com#20261223T010000Z" #(#\Return #\Newline)
+                      "DTSTART:20261223T010000Z" #(#\Return #\Newline)
+                      "DTEND:20261223T023000Z" #(#\Return #\Newline)
+                      "SUMMARY:Evening Sync" #(#\Return #\Newline)
+                      "X-CAL-MIRROR-RECURRING:TRUE" #(#\Return #\Newline)
+                      "END:VEVENT" #(#\Return #\Newline)
+                      "END:VCALENDAR" #(#\Return #\Newline)))
+           (ev-utc (first (cal:parse-ics-string utc-ics :calendar-name "google" :read-only-p t)))
+           (occs (cal:expand-event-occurrences ev-utc
+                                               (make-calendar-date 2026 12 22)
+                                               (make-calendar-date 2026 12 23))))
+      (check "UTC timestamps convert to local display time and cross-midnight date cleanly"
+        (and (= 1 (length occs))
+             (string= "2026-12-22" (calendar-date-iso (cal:event-occurrence-date (first occs))))
+             (string= "20:00-21:30" (cal:event-time-range-label (first occs)))
+             (cal:event-read-only-p (first occs))
+             (cal:event-mirror-recurring-p (first occs))
+             (string= "Google Personal" (cal:event-calendar-name (first occs))))))
+
+    ;; Read-only remote mirror fetch, ETag 304, offline cache preservation, and write refusal
+    (let* ((m-dir (merge-pathnames "mirror-store/" dir))
+           (m-backend (cal:make-local-ics-backend :directory m-dir))
+           (mirror (cal:make-calendar-mirror "google" "https://cal.example.test/calendars/personal.ics"
+                                             :name "Google Personal" :poll-seconds 300))
+           (cal:*calendar-mirrors* (list mirror))
+           (cal:*calendar-display-time-zone* 5)
+           (calls 0)
+           (mode :ok)
+           (sample-mirror-ics (concatenate 'string
+                                "BEGIN:VCALENDAR" #(#\Return #\Newline)
+                                "VERSION:2.0" #(#\Return #\Newline)
+                                "X-WR-CALNAME:Google Personal" #(#\Return #\Newline)
+                                "BEGIN:VEVENT" #(#\Return #\Newline)
+                                "UID:mir-1@google.com" #(#\Return #\Newline)
+                                "DTSTART:20261222T190000Z" #(#\Return #\Newline)
+                                "DTEND:20261222T200000Z" #(#\Return #\Newline)
+                                "SUMMARY:Mirrored Dentist" #(#\Return #\Newline)
+                                "END:VEVENT" #(#\Return #\Newline)
+                                "END:VCALENDAR" #(#\Return #\Newline)))
+           (cal:*calendar-mirror-fetch-fn*
+             (lambda (m etag)
+               (declare (ignore m))
+               (incf calls)
+               (cond
+                 ((eq mode :offline) (values 0 nil nil "network error"))
+                 ((and etag (string= etag "\"etag-v1\"")) (values 304 nil "\"etag-v1\"" nil))
+                 (t (values 200 sample-mirror-ics "\"etag-v1\"" nil))))))
+      (multiple-value-bind (ok1 changed1 err1) (cal:sync-calendar-mirrors :directory m-dir)
+        (check "Mirror sync fetches 200, writes atomic cache under mirrors/, and loads read-only events"
+          (and (= ok1 1) changed1 (null err1)
+               (probe-file (cal:calendar-mirror-cache-path mirror :directory m-dir))
+               (let ((loaded (cal:backend-load-events m-backend)))
+                 (and (= 1 (length loaded))
+                      (cal:event-read-only-p (first loaded))
+                      (string= "Mirrored Dentist" (cal:event-summary (first loaded)))
+                      (string= "14:00-15:00" (cal:event-time-range-label (first loaded))))))))
+      (multiple-value-bind (ok2 changed2 err2) (cal:sync-calendar-mirrors :directory m-dir)
+        (check "Second mirror sync sends cached ETag and honors 304 Not Modified"
+          (and (= ok2 1) (not changed2) (null err2) (= calls 2))))
+      (setf mode :offline)
+      (multiple-value-bind (ok3 changed3 err3) (cal:sync-calendar-mirrors :directory m-dir)
+        (check "Offline mirror sync preserves cached .ics file and reports sanitized error"
+          (and (= ok3 0) (not changed3) (stringp err3)
+               (= 1 (length (cal:backend-load-events m-backend))))))
+      (let ((mir-ev (first (cal:backend-load-events m-backend))))
+        (check "Mirrored events refuse local deletion and saving"
+          (and (not (cal:backend-delete-event m-backend mir-ev))
+               (not (cal:backend-delete-series m-backend mir-ev))
+               (handler-case (progn (cal:backend-save-event m-backend mir-ev) nil)
+                 (error () t))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Headless wlroots Compositor UI, Front Panel Clock, Preview PNG & 0 B Gate

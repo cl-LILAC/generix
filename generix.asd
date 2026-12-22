@@ -422,6 +422,7 @@
   ((:module "apps/calendar"
     :serial t
     :components ((:file "ics")
+                 (:file "mirrors")
                  (:file "calendar")))))
 
 (asdf:defsystem "generix/relay"
