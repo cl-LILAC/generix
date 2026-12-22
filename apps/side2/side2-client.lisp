@@ -503,9 +503,10 @@ protocol pane_name.")
 (defun side2-endpoints () (copy-list *endpoints*))
 (defun side2-model-generation () *model-generation*)
 (defun side2-daemons ()
-  "Daemons of the configured endpoints, in endpoint order."
-  (loop for endpoint in *endpoints*
-        when (endpoint-daemon endpoint) collect (endpoint-daemon endpoint)))
+  "Distinct daemons in order of their first configured endpoint."
+  (delete-duplicates (loop for endpoint in *endpoints*
+                           when (endpoint-daemon endpoint) collect (endpoint-daemon endpoint))
+                     :from-end t :test #'eq))
 
 (defun side2-daemon-live-p (daemon)
   (let ((endpoint (side2-daemon-endpoint daemon)))
@@ -1232,12 +1233,22 @@ via targeted WebSocket requests (no client-side ssh -L tunnel)."
                                       :backoff-max-ms backoff-max-ms)
           ep))))
 
+(defun %fleet-self-route-p (parent daemon-id)
+  "Match the hub by daemon identity, independent of peer names and addresses."
+  (let ((hub (and parent (endpoint-daemon parent))))
+    (and hub (eql daemon-id (side2-daemon-id hub)) (plusp daemon-id))))
+
 (defun %sync-fleet-peer-endpoints (endpoint)
   "Keep SIDE2-FLEET-ENDPOINT children synchronized with ENDPOINT-FLEET-PEERS."
   (when (and *side2-auto-bind-fleet-peers-p*
              (not (typep endpoint 'side2-fleet-endpoint))
              (side2-fleet-mesh-available-p))
-    (let ((peers (endpoint-fleet-peers endpoint)))
+    ;; Keep the complete list for fleet administration. Connecting back
+    ;; to the hub would duplicate events and redirect its interned daemon
+    ;; (including terminal subscriptions) away from the direct socket.
+    (let ((peers (remove-if (lambda (peer)
+                              (%fleet-self-route-p endpoint (fleet-peer-daemon-id peer)))
+                            (endpoint-fleet-peers endpoint))))
       (dolist (peer peers)
         (let ((ep (%find-fleet-endpoint endpoint (fleet-peer-id peer))))
           (cond

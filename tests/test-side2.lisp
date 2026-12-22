@@ -1007,6 +1007,7 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                               (rows (mc::tree-rows)))
                           (check "Duplicate daemon endpoints deduplicate chips and tree rows cleanly"
                             (and (eq daemon (endpoint-daemon ep2))
+                                 (= 1 (count daemon (side2-daemons)))
                                  (= 1 (count daemon chips :key #'ui-object :test #'eq))
                                  (= 1 (count daemon rows :key #'first :test #'eq))))))
                    (side2-disconnect ep2)))))
@@ -1367,6 +1368,53 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                  (quiet-p term))))
         (side2-disconnect ep)
         (dismiss-notification :all)))))
+
+(defun fleet-loopback-tests ()
+  "A renamed host can appear as its own non-local peer in fleet.status."
+  (let* ((*side2-auto-bind-fleet-peers-p* t)
+         (tr (cl-side2:make-mock-transport))
+         (ep (side2-connect :name "hub" :transport tr))
+         (child (make-instance 'side2-fleet-endpoint :name "alias" :peer-id "alias"
+                               :parent ep :socket-path (socket-path "hub"))))
+    (labels ((welcome (transport)
+               (cl-side2:mock-transport-inject-text
+                transport
+                (cl-side2:json-stringify
+                 (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "hub"
+                                 "epoch" "1" "daemon_id" "175"
+                                 "hosts" (vector (cl-side2:jhash "id" "hub" "state" "connected"
+                                                                 "daemon_id" "175")
+                                                 (cl-side2:jhash "id" "alias" "state" "connected"
+                                                                 "daemon_id" "175")))))
+               (side2-poll))
+             (status (id)
+               (generix.side2::%apply-fleet-peers
+                ep (list :full t :peers (list (list :id "alias" :label "Hub" :state :connected
+                                                  :ssh "" :daemon-id id))))))
+      (unwind-protect
+           (progn
+             (welcome tr)
+             ;; The child socket may learn its effective identity before
+             ;; the parent receives the next fleet list.
+             (let ((other (cl-side2:make-mock-transport)))
+               (side2-connect :endpoint child :transport other)
+               (welcome other)
+               (check "A peer welcome cannot redirect the hub's terminal subscriptions to itself"
+                 (and (eq ep (side2-daemon-endpoint (endpoint-daemon ep)))
+                      (null (endpoint-daemon child))
+                      (null (cl-side2:mock-transport-pop-sent other)))))
+             (status 175)
+             (check "A self route stays in fleet settings without an automatic child socket"
+               (and (equal '("alias") (mapcar #'fleet-peer-id (side2-fleet-peers ep)))
+                    (null (generix.side2::%find-fleet-endpoint ep "alias"))
+                    (not (member child (side2-endpoints)))))
+             (status 176)
+             (check "A different daemon under the same name is still bound"
+               (generix.side2::%find-fleet-endpoint ep "alias"))
+             (status 175)
+             (check "A peer now pointing back to the parent retires its redundant connection"
+               (null (generix.side2::%find-fleet-endpoint ep "alias"))))
+        (side2-disconnect ep)))))
 
 (defun late-fleet-welcome-tests ()
   "The local socket can reconnect before the hub's outgoing SSH route."
@@ -3270,6 +3318,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (prompt-v2-rich-qa-tests)
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
+                  (fleet-loopback-tests)
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
                   (delete-shell-tests)
