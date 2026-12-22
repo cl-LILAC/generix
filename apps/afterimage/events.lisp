@@ -76,7 +76,8 @@ NIL (most recent workspace) is also accepted. Return the number of receivers."
 (defun live-editor (window)
   (when (and window (win:native-window-live-p window))
     (let ((app (win:native-window-app window)))
-      (and (typep app 'afterimage-app) (not (closed-p app)) app))))
+      (and (typep app 'afterimage-app) (not (closed-p app))
+           (slot-exists-p app 'live-ports) app))))
 
 (defun target-descriptor (window app port)
   (list :handle (make-live-handle :window (sb-ext:make-weak-pointer window) :port port)
@@ -88,7 +89,14 @@ NIL (most recent workspace) is also accepted. Return the number of receivers."
 (defun live-targets ()
   "On the desktop UI thread list exposed Afterimage controls as fresh plists.
 Each has :PATCH, :WINDOW-ID, :ID, :LABEL, :MIN, :MAX and an opaque :HANDLE.
-Retain the chosen handle through release. Never save it or search by name alone."
+Retain the chosen handle through release. Never save it or search by name alone.
+An older live package can disable the interface. In that case return NIL and a reason."
+  ;; Loading a pre-Conductor app over the desktop leaves this function
+  ;; bound, but redefines the editor class without its slot and reader.
+  ;; Check before the caller opens a window, without relying on a version.
+  (unless (find-method #'live-ports nil (list (find-class 'afterimage-app)) nil)
+    (return-from live-targets
+      (values nil "Older Afterimage active. For live controls use the desktop's bundled Afterimage in Epoch.")))
   (when session:*active-session*
     (loop for window in (session:session-native-windows session:*active-session*)
           for app = (live-editor window)

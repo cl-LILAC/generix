@@ -271,14 +271,51 @@
     (dolist (key '(104 117 101)) (press s key))
     (press s #xff0d)))
 
-(defun pin-turquoise (s)
+(defun pin-turquoise (s &key menu)
   (let ((swatch (generix.image-studio::viewer-record-swatch
                  (make-instance 'generix.image-studio:image-viewer-app) 15 16 37 202 186 255)))
-    (sh:pin-item s (sh:describe-item swatch))))
+    (if menu
+        (let* ((shelf (sh:session-shelf s))
+               (row (find #x25cabaff (sh:shelf-items shelf :recent) :key #'sh:item-color)))
+          (assert row)
+          (sh:show-actions s row)
+          (pump s)
+          (multiple-value-bind (x y w h)
+              (generix.presentation-menu:presentation-menu-item-rect
+               (session:session-presentation-menu s) :pin)
+            (assert x)
+            (generix.hal:hal-inject-pointer-motion
+             (session:session-backend s) (float (+ x (floor w 2)) 1f0) (float (+ y (floor h 2)) 1f0))
+            (pump s)
+            (button s 1) (button s 0))
+          (check "Clicking Pin to Shelf promotes the exact sample and sends the live event"
+            (and (eq row (first (sh:shelf-items shelf :pins))) (sh:item-pinned-p row))))
+        (sh:pin-item s (sh:describe-item swatch)))))
+
+(defun test-older-studio (s app)
+  ;; An old live app redefines the class, removing its generated reader
+  ;; without unbinding the desktop's public functions. Restore it even if
+  ;; the check fails, before any Afterimage windows are opened.
+  (let* ((reader #'generix.afterimage::live-ports)
+         (method (find-method reader nil (list (find-class 'generix.afterimage:afterimage-app))))
+         (windows (copy-list (session:session-native-windows s))))
+    (unwind-protect
+         (progn
+           (remove-method reader method)
+           (choose-target app)
+           (check "Older Afterimage reports the bundled option without opening an unusable window"
+             (and (equal windows (session:session-native-windows s))
+                  (search "bundled Afterimage" (ui-label-text (widget app :message)))
+                  (not (or (armed app) (target app)))))
+           (test-sample app nil)
+           (check "Desktop patches still work while the older studio is active"
+             (record-for (current-run app) 5)))
+      (add-method reader method))))
 
 (defun test-live-control (s)
   (let* ((win (invoke-command 'open-conductor nil)) (app (win:native-window-app win)))
     (pump s)
+    (test-older-studio s app)
     (click s win :target)
     (pick-hue s)
     (let* ((descriptor (target app)) (handle (getf descriptor :handle))
@@ -300,7 +337,7 @@
              (other-app (win:native-window-app other)))
         (generix.afterimage::toggle-pause other-app)
         (pump s)
-        (pin-turquoise s)
+        (pin-turquoise s :menu t)
         (check "The pin drives only the selected Corona even with a newer window open"
           (and (eq handle (cdr (assoc :hue (generix.afterimage::live-drivers view))))
                (generix.afterimage::gliding-p view)
@@ -371,11 +408,19 @@
         (pin-turquoise s)
         (check "A replacement responds only after explicit binding and re-arm"
           (and (armed app) (generix.afterimage::live-drivers view)))
-        (invoke-command 'session:close-window-without-parking (win:window-entry dst))
+        (invoke-command 'session:close-window-without-parking (win:window-entry win))
         (pump s)
-        (check "Closing the target disarms without retargeting" (not (or (armed app) (target app)))))
-      (invoke-command 'session:close-window-without-parking (win:window-entry win))
-      (pump s))))
+        (check "Closing Conductor mid-glide releases the knob and stops the transition"
+          (not (or (armed app) (target app) (generix.afterimage::live-drivers view)
+                   (generix.afterimage::gliding-p view))))
+        (let* ((replacement (open-for-target next)) (owner (win:native-window-app replacement)))
+          (arm-patch owner)
+          (invoke-command 'session:close-window-without-parking (win:window-entry dst))
+          (pump s)
+          (check "Closing the target disarms without retargeting"
+            (not (or (armed owner) (target owner))))
+          (invoke-command 'session:close-window-without-parking (win:window-entry replacement))
+          (pump s))))))
 
 
 (generix.test-helpers:with-checks ("Conductor")

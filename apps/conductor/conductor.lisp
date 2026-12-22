@@ -38,7 +38,8 @@
 (defun choose-target (app)
   (with-feedback (app)
     (require-stopped app)
-    (let ((targets (studio-call "LIVE-TARGETS")))
+    (multiple-value-bind (targets unavailable) (studio-call "LIVE-TARGETS")
+      (when unavailable (error "~A" unavailable))
       (unless targets
         (let ((open (find-symbol "OPEN-AFTERIMAGE" :generix.afterimage)))
           (when open (invoke-command open nil)))
