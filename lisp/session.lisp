@@ -460,13 +460,25 @@ leaving unrelated windows across all Activities untouched."
                                  :key #'palette-item-object)))
             (when index (setf (meta-run-selected-index app) index))))))))
 
+(define-command toggle-shelf-history ((object presentation-object)) ()
+  "Pause or resume automatic Object Shelf history. Manual pins stay available."
+  (declare (ignore object))
+  (when (generix.shelf:available-p *active-session*)
+    (push-notification :app-name "Object Shelf"
+                       :summary (if (generix.shelf:toggle-history *active-session*)
+                                    "Recent paused" "Recent resumed"))))
+
 (defun clear-shelf-history (session)
+  (when (generix.shelf:external-p session)
+    (generix.shelf:set-external-history session nil))
   (let ((picker (shelf-picker-window)))
     (when picker (meta-run-close-if-open (native-window-app picker))))
   (generix.shelf:clear-recent session)
   (dolist (win (session-native-windows session))
     (let ((app (native-window-app win)))
       (when (and (typep app 'object-inspector-app) (generix.apps::inspector-layout app))
+        (let ((warning (generix.ui:ui-find-node (generix.apps::inspector-layout app) :shelf-warning)))
+          (when warning (setf (generix.ui:ui-visible-p warning) nil)))
         (setf (generix.apps::shelf-expanded app) nil)
         (generix.apps::forget-shelf-selection app)
         (generix.apps::refresh-shelf app (generix.shelf:session-shelf session))))))
@@ -3006,6 +3018,7 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (engine-drain-events eng)
     (%session-drain-eval-queue session)
     (%tick-key-repeat session)
+    (generix.shelf:drain-external-history session)
     (%step-session-motions session)
     (unless (session-screensaver session) (%step-overview session))
     (%step-screensaver session)

@@ -628,6 +628,7 @@ void hal_destroy(hal_ctx_t *ctx) {
     ctx->retained_quad_count = 0;
     ctx->retained_quad_cap = 0;
 
+    hal_clipboard_watch_external(ctx, 0);
     pthread_mutex_lock(&ctx->clip_lock);
     hal_priv_clear_clip_locked(ctx);
     pthread_mutex_unlock(&ctx->clip_lock);

@@ -128,9 +128,9 @@
 ;;; Shared Helpers (Clipboard, Listener Splice, Agentic, Dark LCD Panel)
 ;;; ---------------------------------------------------------------------------
 
-(defun copy-text-to-clipboard (text)
+(defun copy-text-to-clipboard (text &key (history :native))
   (let ((s generix.session:*active-session*))
-    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
+    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text :history history)))
 
 (defun inspect-target (obj)
   (when obj
@@ -152,7 +152,7 @@
 (define-command copy-swatch-hex ((swatch color-swatch)) ()
   "Copy this swatch's #RRGGBB string. Return the string on acceptance or NIL on failure."
   (let ((hex (swatch-hex swatch)))
-    (when (copy-text-to-clipboard hex)
+    (when (copy-text-to-clipboard hex :history nil)
       (generix.shelf:remember-object swatch)
       (ui-play-sound :click)
       hex)))

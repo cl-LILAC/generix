@@ -248,7 +248,7 @@ widget placements use the unified zone ordering, including multi-zone items."
     (sync-input-grab session)
     t))
 
-(defun open-presentation-menu (session x y object ptype &key label validate)
+(defun open-presentation-menu (session x y object ptype &key label validate shelf-entry)
   "Open the compositor Presentation Action Menu at screen (X, Y) for live CLOS OBJECT of type PTYPE."
   (let* ((engine (session-engine session))
          (output (or (find-if (lambda (o)
@@ -273,13 +273,22 @@ widget placements use the unified zone ordering, including multi-zone items."
        :screen-x (output-entry-x output)
        :screen-y (output-entry-y output)
        :on-inspect (lambda (obj pt lbl)
-                     (%presentation-action session obj pt lbl :inspect))
+                     ;; Keep a text preview tied to its Shelf row. Removing
+                     ;; the row must also forget the preview, including on lock.
+                     (if (and shelf-entry (stringp obj))
+                         (let* ((*active-session* session)
+                                (win (invoke-command 'open-inspector nil)))
+                           (when win
+                             (generix.apps::select-shelf-entry (native-window-app win) shelf-entry)))
+                         (%presentation-action session obj pt lbl :inspect)))
        :on-splice (lambda (obj pt lbl)
                     (%presentation-action session obj pt lbl :splice))
        :on-copy (lambda (text obj pt lbl)
                   (declare (ignore pt lbl))
-                  (generix.shelf:record-use obj session)
-                  (copy-clipboard-text (session-backend session) text)
+                  ;; Keep typed items once, without a second lossy text row.
+                  (when (copy-clipboard-text (session-backend session) text
+                                             :history (when (stringp obj) :native))
+                    (generix.shelf:record-use obj session))
                   (let ((fp (session-front-panel session)))
                     (when fp
                       (front-panel-set-mouse-doc fp (format nil "Copied: ~A" (truncate-text text 48))
@@ -2511,4 +2520,4 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                                 (or x (+ (output-entry-x out) (floor (output-entry-width out) 2)))
                                 (or y (+ (output-entry-y out) (floor (output-entry-height out) 2)))
                                 object (or (present-object object) 'presentation-object)
-                                :label (generix.shelf:item-label item) :validate #'current)))))
+                                :label (generix.shelf:item-label item) :shelf-entry item :validate #'current)))))

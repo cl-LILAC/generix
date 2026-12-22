@@ -474,7 +474,7 @@ Never evaluates code or interns symbols from the wire."
              (text (second event)))
          (if (zerop (length text))
              (when backend (ignore-errors (generix.hal:backend-clipboard-set backend text)))
-             (unless (generix.hal:copy-clipboard-text backend text)
+             (unless (generix.hal:copy-clipboard-text backend text :history :external)
                (setf *message* "Nyxt clipboard copy failed")))))
       ((equal tag "open-desk")
        (invoke-command 'open-nyxt-bridge nil))

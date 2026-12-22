@@ -157,10 +157,12 @@ after revealing its live window. A lost target during reveal cancels the load."
                 (list (ui-lbl "Press Enter to open in CHROMA Studio"
                               :font :mono-small :color-role :muted :shrink-p t)))))))
 
-(defun copy-path-to-clipboard (path &optional status)
-  (let* ((s generix.session:*active-session*)
+(defun copy-path-to-clipboard (entry &optional status)
+  (let* ((path (entry-path entry))
+         (s generix.session:*active-session*)
          (text (and path (ignore-errors (sb-ext:native-namestring path))))
-         (copied (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
+         (copied (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text :history nil)))
+    (when copied (generix.shelf:remember-object entry))
     (when status
       (setf (ui-label-text status) (if copied (format nil "Copied ~A" text) "Path copy failed")))
     copied))
@@ -713,8 +715,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                             (entry-btn "Copy Path"
                                        (lambda (n)
                                          (declare (ignore n))
-                                         (generix.shelf:remember-object entry)
-                                         (copy-path-to-clipboard (entry-path entry) (status-label app))
+                                         (copy-path-to-clipboard entry (status-label app))
                                          (ui-play-sound :click))
                                        entry :hint "Copy full path to clipboard (y)")
                             (entry-btn "Agent"
@@ -1080,8 +1081,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (#x72 (refresh-directory app) (ui-play-sound :click) (return-from generix.windows:app-handle-key t))
           (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
           (#x79 (when (browser-selection app)
-                  (generix.shelf:remember-object (browser-selection app))
-                  (copy-path-to-clipboard (entry-path (browser-selection app)) (status-label app))
+                  (copy-path-to-clipboard (browser-selection app) (status-label app))
                   (ui-play-sound :click))
            (return-from generix.windows:app-handle-key t))
           (#x69 (when (browser-selection app)

@@ -1,11 +1,12 @@
-;;;; Bounded, session-owned typed objects. No clipboard reads or serialization.
+;;;; Session-owned typed objects and consent-controlled clipboard history.
 (defpackage #:generix.shelf
   (:use #:cl #:generix.protocol)
   (:export #:session-shelf #:describe-item #:value-item #:live-item #:resolve-item
            #:pin-object #:remember-object #:shelf-items #:remove-item #:clear-recent
            #:item-label #:item-detail #:item-kind #:item-folder #:shelf-generation #:shelf-changed
            #:make-shelf #:pin-item #:item-pinned-p #:item-color #:available-p
-           #:show-actions #:record-use #:item-p))
+           #:show-actions #:record-use #:item-p
+           #:paused-p #:external-p #:set-external-history #:toggle-history #:drain-external-history))
 (in-package #:generix.shelf)
 
 (defvar generix.session:*active-session* nil)
@@ -14,7 +15,8 @@
   (:documentation "Return the Object Shelf owned by desktop SESSION."))
 
 (defstruct (shelf (:constructor make-shelf ()))
-  (pins nil) (recent nil) (generation 0))
+  (pins nil) (recent nil) (generation 0)
+  (owner sb-thread:*current-thread*) (paused-p nil) (external-p nil) (buffer nil))
 (setf (documentation 'make-shelf 'function) "Make an empty session-local Object Shelf."
       (documentation 'shelf-generation 'function) "Return the revision used to invalidate retained Shelf views.")
 
@@ -137,10 +139,14 @@ VALUE on access and returns the current object, or NIL and a reason string."
                                                 (t "This object cannot be pinned.")))
       pinned)))
 
+(defun paused-p (session)
+  "True when this session has paused automatic additions to Recent."
+  (shelf-paused-p (session-shelf session)))
+
 (defun remember-object (object &key folder (session generix.session:*active-session*))
   "Remember a supported user action. FOLDER groups consecutive file previews.
 A deliberate use promotes a preview. Unrelated browsing never evicts a pin."
-  (when (available-p session)
+  (when (and (available-p session) (not (paused-p session)))
     (let* ((shelf (session-shelf session)) (item (describe-item object)))
       (when (and item (not (find item (shelf-pins shelf) :test #'same-item-p)))
         (let* ((recent (shelf-recent shelf))
@@ -165,8 +171,69 @@ A deliberate use promotes a preview. Unrelated browsing never evicts a pin."
             (item-pinned-p item) nil)
       (changed session))))
 
+(defun external-p (session)
+  "True if the user opted into external clipboard history since the last lock."
+  (shelf-external-p (session-shelf session)))
+
+(defun set-external-history (session enabled)
+  "Start a fresh interval of external text history after consent, or stop it.
+Previously copied text and offers already in flight are never imported."
+  (let ((shelf (session-shelf session)))
+    (when (and enabled (or (not (available-p session)) (paused-p session)))
+      (return-from set-external-history nil))
+    (let ((ok (generix.hal:backend-watch-external-clipboard
+               (generix.session:session-backend session) enabled)))
+      (setf (shelf-external-p shelf) (and enabled ok)
+            (shelf-buffer shelf) (when (shelf-external-p shelf)
+                                   (make-array 65536 :element-type '(unsigned-byte 8))))
+      (changed session)
+      (when (and enabled (not ok))
+        (generix.notifications:push-notification
+         :app-name "Object Shelf" :summary "External history unavailable on this backend"))
+      (shelf-external-p shelf))))
+
+(defun toggle-history (session)
+  "Pause or resume automatic history in SESSION. Explicit pins remain available."
+  (when (available-p session)
+    (let ((shelf (session-shelf session)))
+      (setf (shelf-paused-p shelf) (not (shelf-paused-p shelf)))
+      (when (shelf-external-p shelf)
+        (unless (generix.hal:backend-watch-external-clipboard
+                 (generix.session:session-backend session) (not (shelf-paused-p shelf)))
+          (setf (shelf-external-p shelf) nil (shelf-buffer shelf) nil)))
+      (changed session)
+      (shelf-paused-p shelf))))
+
+(defun record-clipboard-copy (backend text source)
+  ;; An app can make private writes to the same backend. Never read it back.
+  (let ((session generix.session:*active-session*))
+    (when (and session (eq backend (generix.session:session-backend session))
+               (eq sb-thread:*current-thread* (shelf-owner (session-shelf session)))
+               (or (eq source :native) (and (eq source :external) (external-p session))))
+      (remember-object text :session session))))
+
+(setf generix.hal::*clipboard-copy-hook* 'record-clipboard-copy)
+
+(defun drain-external-history (session)
+  "Consume a bounded batch of completed Wayland text offers on the desktop thread."
+  (let ((buffer (shelf-buffer (session-shelf session))))
+    (when (and buffer (not (paused-p session)) (available-p session))
+      (loop repeat 8
+            for n = (generix.hal:backend-take-external-clipboard
+                     (generix.session:session-backend session) buffer)
+            while (plusp n) do
+              (unwind-protect
+                   (let ((text (handler-case
+                                   (sb-ext:octets-to-string buffer :end n :external-format :utf-8)
+                                 (sb-int:character-decoding-error () nil))))
+                     (when text (remember-object text :session session)))
+                (fill buffer 0 :end n))))))
+
 (defun clear-recent (session)
   "Forget all unpinned objects in SESSION."
+  ;; Also discard pending and in-flight offers even when the list is empty.
+  (when (and (external-p session) (not (paused-p session)) (available-p session))
+    (generix.hal:backend-watch-external-clipboard (generix.session:session-backend session) t))
   (let ((shelf (session-shelf session)))
     (when (shelf-recent shelf)
       (setf (shelf-recent shelf) nil)

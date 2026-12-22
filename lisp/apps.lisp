@@ -574,15 +574,14 @@
 (defun shelf-table (app)
   (ui-find-node (inspector-layout app) :shelf-table))
 
-(defun select-shelf-row (app table)
+(defun select-shelf-entry (app entry)
   ;; Following a row is a preview within this Inspector, never a new event.
-  (let ((entry (ui-value table)))
-    (when (generix.shelf:item-p entry)
-      (multiple-value-bind (obj failure) (generix.shelf:resolve-item entry)
-        (setf (inspector-app-target app) obj
-              (inspector-app-target-type app) (when obj (or (present-object obj) 'presentation-object))
-              (shelf-selection app) entry
-              (shelf-failure app) failure)))))
+  (when (generix.shelf:item-p entry)
+    (multiple-value-bind (obj failure) (generix.shelf:resolve-item entry)
+      (setf (inspector-app-target app) obj
+            (inspector-app-target-type app) (when obj (or (present-object obj) 'presentation-object))
+            (shelf-selection app) entry
+            (shelf-failure app) failure))))
 
 (defun activate-shelf-row (app table entry)
   (cond ((preview-group-p entry)
@@ -600,8 +599,46 @@
           (inspector-chosen-p app) nil (list-model (inspector-body app)) nil)
     (ui-rebuild-children (inspector-body app) nil)))
 
+(defun shelf-consent-panel ()
+  (let ((panel (ui-col :visible-p nil :id :shelf-warning :padding 5 :gap 4 :well-p t)))
+    (ui-attach panel
+               (make-instance 'ui-wrapped-label
+                 :text "Keep text copied in external apps until lock? Unmarked passwords and other secrets can appear in Recent. Pause stops new entries. Clear Recent removes existing ones."))
+    (ui-attach panel
+               (ui-row :gap 4
+                 (ui-btn "Enable until lock"
+                         (lambda ()
+                           (setf (ui-visible-p panel) nil)
+                           (generix.shelf:set-external-history generix.session:*active-session* t))
+                         :id :shelf-enable-external)
+                 (ui-btn "Cancel" (lambda () (setf (ui-visible-p panel) nil))
+                         :id :shelf-cancel-external)))
+    panel))
+
+(defun shelf-history-controls (warning)
+  (ui-row :gap 3
+    (ui-btn "Pause"
+            (lambda () (invoke-command 'generix.session:toggle-shelf-history nil))
+            :id :shelf-pause :hint "Pause or resume all automatic additions to Recent")
+    (ui-btn "External..."
+            (lambda ()
+              (let ((session generix.session:*active-session*))
+                (if (generix.shelf:external-p session)
+                    (generix.shelf:set-external-history session nil)
+                    (setf (ui-visible-p warning) (not (ui-visible-p warning))))))
+            :id :shelf-external :hint "Review external clipboard history or turn it off")))
+
+(defun sync-shelf-controls (layout session)
+  (let ((paused (generix.shelf:paused-p session)) (enabled (generix.shelf:external-p session)))
+    (setf (ui-label-text (ui-find-node layout :shelf-pause)) (if paused "Resume" "Pause")
+          (ui-label-text (ui-find-node layout :shelf-external)) (if enabled "External on" "External...")
+          (ui-enabled-p (ui-find-node layout :shelf-external)) (or enabled (not paused)))
+    (when (or paused enabled)
+      (setf (ui-visible-p (ui-find-node layout :shelf-warning)) nil))))
+
 (defun refresh-shelf (app shelf)
   (unless (= (shelf-revision app) (generix.shelf:shelf-generation shelf))
+    (sync-shelf-controls (inspector-layout app) generix.session:*active-session*)
     (let* ((table (shelf-table app))
            (old (ui-value table))
            (rows (shelf-rows app shelf)))
@@ -636,30 +673,35 @@
 (defun make-inspector-layout (app)
   (let* ((table (make-instance 'ui-table :id :shelf-table :fit-viewport-p t :virtualize-p nil
                                :column-widths #(50 68) :cell-renderer #'paint-shelf-cell
-                               :action (lambda (table) (select-shelf-row app table))
+                               :action (lambda (table) (select-shelf-entry app (ui-value table)))
                                :on-row-activate (lambda (table entry col)
                                                   (declare (ignore col))
                                                   (activate-shelf-row app table entry))))
+         (warning (shelf-consent-panel))
          (panel (make-instance 'shelf-panel :id :shelf-panel :well-p t :padding 3 :gap 3
                                :children
                                (list (ui-lbl "OBJECT SHELF  /  SESSION" :font :mono-small)
+                                     (shelf-history-controls warning)
                                      (make-instance 'list-viewport :children (list table))
                                      (ui-row :gap 3
                                        (ui-btn "Remove" (lambda () (remove-shelf-selection app))
                                                :hint "Forget the selected entry (Delete)")
                                        (ui-btn "Clear Recent"
                                                (lambda () (generix.shelf:clear-recent generix.session:*active-session*))
+                                               :id :shelf-clear
                                                :hint "Keep pinned objects only"))))))
     (ui-col :gap 2
       (ui-toolbar
        (ui-btn "Shelf" (lambda ()
                          (setf (ui-visible-p panel) (not (ui-visible-p panel)))
+                         (setf (ui-visible-p warning) nil)
                          (when (ui-visible-p panel) (ui-focus (ui-app-root app) table)))
                :id :toggle-shelf :active-fn (lambda () (ui-visible-p panel)) :hint "Show or hide the Object Shelf")
        (ui-btn "Pin to Shelf" (lambda () (pin-inspector-target app))
                :id :pin-shelf :hint "Keep the inspected object for this session")
        (ui-btn "Find..." (lambda () (invoke-command 'generix.session:open-object-shelf nil))
                :hint "Search this Shelf in Meta-Run (Super+Shift+V)"))
+      warning
       (ui-row :weight 1 :gap 4 :id :inspector-panes panel (inspector-view app)))))
 
 (defun prepare-inspector-layout (app tripped)
