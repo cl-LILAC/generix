@@ -41,9 +41,10 @@
           do (push (second port) taken) (push (third port) used)
           collect port)))
 
-(defun instrument-node (id name patch layout &key a b ports)
+(defun instrument-node (id name patch layout &key a b ports score)
   (list id :instrument nil a b
-        (list :name name :patch (document-data patch layout) :ports (make-ports patch ports))))
+        (list* :name name :patch (document-data patch layout) :ports (make-ports patch ports)
+               (when (written-score score) (list :score (written-score score))))))
 
 (defun child-code (patch ports)
   (let* ((links (patch-mappings patch))
@@ -80,6 +81,7 @@
         (check-layout layout)
         (let ((child (if (stringp source) (compile-patch forms source links)
                          (compile-rack forms source links))))
+          (when (getf meta :score) (checked-score (getf meta :score) child))
           (unless (and (= (length ports) (length (patch-mappings child)))
                        (every (lambda (m) (assoc (mapping-id m) ports)) (patch-mappings child)))
             (error "The interface of ~A does not match its contents" name))

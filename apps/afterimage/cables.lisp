@@ -10,6 +10,10 @@
 (defstruct gesture what origin x y before)
 (defstruct scene forms text layout routes selection)
 (defstruct (studio-scene (:include scene)) data settings focus)
+(defstruct (perform-scene (:include studio-scene)) mix)
+(defun scene-score (state)
+  (and (perform-scene-p state) (perform-scene-mix state)))
+
 (defclass patch-board (ui-node)
   ((app :initarg :app :reader owner)
    (synced :initform nil :accessor synced-text)
@@ -260,7 +264,7 @@
 
 (defun board-scene (b)
   (let* ((app (owner b)) (p (current-patch app)))
-    (make-studio-scene :forms (board-forms b) :layout (board-layout b) :selection (selected-id b)
+    (make-perform-scene :mix (written-score (performance app)) :forms (board-forms b) :layout (board-layout b) :selection (selected-id b)
                        :text (synced-text b) :focus (editing-picture app)
                        :data (patch-source p) :settings (link-settings p))))
 
@@ -323,6 +327,7 @@
         (setf (clock-graph clock) g)))
     (setf (patch-graph (current-patch app)) g (lanes (scopes app)) lanes
           (signals view) pairs)
+    (activate-score app (resolve-score app (current-patch app) (current-patch app) nil) t)
     (ui-invalidate (scopes app) :layout t)))
 
 (defun apply-scene (b state)
@@ -347,6 +352,8 @@
        (unless (equal (scene-forms state) (board-forms b))
          (swap-graph b (scene-forms state) (scene-text state)))
        (loop for m in (links view) for src in (scene-routes state) do (setf (mapping-source m) src))))
+    (activate-score app (inherit-clock (checked-score (scene-score state) (current-patch app))
+                                        (performance app)))
     (setf (selected-id b) (scene-selection state))
     (sync-tiles b (scene-layout state))
     (rebuild-links app)
@@ -384,7 +391,7 @@
     (ui-invalidate (ui-app-root app) :layout t)
     (message-line app "Updated Patch. Ctrl+Z undoes this edit on the canvas.")))
 
-(defun edit-composition (b data settings id &key adding drop-x drop-y)
+(defun edit-composition (b data settings id &key adding drop-x drop-y remap)
   (let* ((app (owner b)) (before (board-scene b))
          (layout (unless (and adding (not drop-x) (auto-layout-p b)) (scene-layout before))))
     (require-clean-source b)
@@ -396,7 +403,7 @@
           (push (list id (clamp-to drop-x -65536 65536) (clamp-to drop-y -65536 65536)) layout))
         (setf (fit-p b) (not drop-x)))
       (setf (selected-id b) id)
-      (install-patch app patch :keep-history t :focus (or id :auto))
+      (install-patch app patch :keep-history t :remap remap :focus (or id :auto))
       (sync-tiles b layout)
       (remember-edit b before)
       (message-line app "Picture updated. Ctrl+Z undoes the last edit.")

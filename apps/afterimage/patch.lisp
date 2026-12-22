@@ -130,6 +130,8 @@
 
 (defclass display-view (ui-shader-view)
   ((links :initform nil :accessor links)
+   (biases :initform nil :accessor biases)
+   (mirror :initform nil :accessor mirror)
    (signals :initform nil :accessor signals)
    (frame :initform nil :accessor last-frame)
    (texture :initform nil :accessor texture)
@@ -169,7 +171,8 @@
 
 (defun current-value (view m)
   (let ((src (mapping-source m)))
-    (clamp-to (+ (mapping-base m) (if src (* (mapping-depth m) (cdr (assoc src (signals view)))) 0f0)
+    (clamp-to (+ (mapping-base m) (or (cdr (assoc (mapping-id m) (biases view))) 0f0)
+                 (if src (* (mapping-depth m) (cdr (assoc src (signals view)))) 0f0)
                  (if (instrument-link-p m) (instrument-link-motion m) 0f0))
               (mapping-lo m) (mapping-hi m))))
 
@@ -191,7 +194,7 @@
   (let ((gpu (gx.shader-hal:egl-shader-available-p)) (program (patch-program patch)))
     (release-view view)
     (setf (shader-view-shader view) program
-          (links view) (patch-mappings patch)
+          (links view) (patch-mappings patch) (biases view) nil
           (signals view) (loop for u across (signal-nodes (patch-graph patch))
                                collect (cons (unit-id u) 0f0))
           (shader-view-prefer-tier0-p view)

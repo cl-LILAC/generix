@@ -191,7 +191,14 @@
     (compile-composition nil (list :pictures :example nodes) nil)))
 
 (defparameter *picture-presets*
-  '(("Loopback" "Self-patched LFO"
+  '(("Nightshift" "Morph / steps"
+     ((:audio :in) (:fft :bins :in) (:band :bass :bins 32 195 3.0)
+      (:onset :kick :bass 0.08 4.6) (:envelope :pulse :kick 0.004 0.24))
+     ((:dusk :plasma) (:tide :rings) (:veil :crossfade :dusk :tide)
+      (:glass :kaleido :veil) (:light :feedback :glass))
+     ((:glass :offset 0.015 :pulse 0.13) (:light :decay 0.53 :pulse 0.22)
+      (:light :turn 0.024 nil 0.08) (:light :zoom 1.032 nil 0.15)))
+    ("Loopback" "Self-patched LFO"
      ((:delay :past :spin 0.14) (:sine :spin (:mod 0.2 :past 1.8)))
      ((:light :rings) (:echo :feedback :light))
      ((:light :hue 0.12 :spin 4.5) (:echo :decay 0.78 :spin 0.19) (:echo :turn -0.02 :spin 0.045)))

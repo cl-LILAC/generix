@@ -1,5 +1,6 @@
 ;;;; Native Afterimage tests. No external player or audio server is required.
 (require :asdf)
+(require :sb-posix)
 (asdf:load-asd (truename "generix.asd"))
 (asdf:load-system "generix/lispamp")
 ;; Match the package worker's reader even when a previous test cached FASLs.
@@ -560,6 +561,178 @@
       (funcall step-ui))))
 
 
+(defun test-transport ()
+  (let* ((s (make-score :bpm 120 :beats 8)) (lane (aref (score-strips s) 1)))
+    (setf (strip-mode lane) :sweep)
+    (drive-score s 0 0f0)
+    (drive-score s 187 0f0)
+    (generix.test-helpers:run-check "An eight-beat sweep reaches B after two seconds at 120 BPM"
+      (> (strip-live lane) .999f0))
+    (drive-score s 375 0f0)
+    (generix.test-helpers:run-check "Clock skips to the right step after missed frames"
+      (and (zerop (score-step s)) (< (strip-live lane) .0001f0)))
+    (let ((bad (score-form s)))
+      (setf (fourth bad) -1)
+      (generix.test-helpers:run-check "Reject invalid performance data before installing a patch"
+        (fails-p (lambda () (checked-score bad (factory-patch)))))))
+  (let* ((g (compile-graph '((:constant :hit 0)))) (unit (find-signal g :hit))
+         (clock (make-performance-clock g)) (counter (make-pulse-counter :unit unit)) (pcm (floats 1024)))
+    (setf (performance-clock-counters clock) (list counter))
+    (dolist (level '(.45f0 .49f0 .32f0 .48f0 .08f0 .86f0 .1f0))
+      (setf (unit-a unit) level) (feed clock pcm))
+    (generix.test-helpers:run-check "Detect two short pulses between frames and debounce a noisy peak"
+      (= (pulse-counter-pulses counter) 2))
+    (dotimes (i 64) (feed clock pcm))
+    (let ((before (sb-ext:get-bytes-consed)))
+      (dotimes (i 4096) (feed clock pcm))
+      (generix.test-helpers:run-check "The performance pulse clock allocates 0 B over 4096 hops"
+        (= before (sb-ext:get-bytes-consed))))))
+
+(defun test-performance (app step-ui)
+  (let* ((view (preview app)) (root (ui-app-root app)) (b (board app)))
+    (labels ((control (id) (find id (links view) :key #'mapping-id))
+             (button (id) (generix.ui::activate (ui-find-node root id)))
+             (slide (id value)
+               (let ((n (ui-find-node root id)))
+                 (generix.ui::set-slider n value)
+                 (generix.ui::commit-slider n))))
+      (install-patch app (factory-patch) :replace-text t)
+      (switch-tab app 4)
+      (funcall step-ui)
+      (button :take-a)
+      (setf (mapping-base (control :hue)) 4f0 (mapping-base (control :radius)) .12f0)
+      (button :take-b)
+      (slide :fade 200)
+      (generix.test-helpers:run-check "Morph moves base values while leaving routing, depth and the hand setting intact"
+        (and (= (current-value view (control :hue)) 2f0) (= (mapping-base (control :hue)) 4f0)
+             (eq :punch (mapping-source (control :radius))) (= .085f0 (mapping-depth (control :radius)))))
+      (button :go-a)
+      (generix.test-helpers:run-check "Recall A without editing the stored hand positions"
+        (= (current-value view (control :hue)) 0f0))
+      (button :go-b)
+      (button :macro-1)
+      (button :radius)
+      (button :hue)
+      (slide :amount 100)
+      (slide :fader1 400)
+      (let ((hue (control :hue)))
+        (generix.test-helpers:run-check "One macro can raise one control and lower another"
+          (and (= 2 (length (strip-targets (current-strip app))))
+               (< (abs (- (current-value view hue) (- 4f0 (* .5f0 (mapping-hi hue))))) .0001f0)
+               (> (control-offset (performance app) (control :radius)) 0))))
+      (setf (ui-value (ui-find-node root :macro-name)) "Orbit")
+      (button :rename-macro)
+      (let* ((curve (ui-find-node root :pattern)) (old (written-score (performance app))))
+        (ui-layout curve 0 0 400 100)
+        (ui-handle-pointer curve :press 26 4 272 0)
+        (ui-handle-pointer curve :motion 170 98 0 0)
+        (ui-handle-pointer curve :release 170 98 272 0)
+        (generix.test-helpers:run-check "Drawing a pattern immediately enables Steps"
+          (and (eq :steps (strip-mode (current-strip app)))
+               (= 1f0 (aref (strip-pattern (current-strip app)) 0))
+               (= 0f0 (aref (strip-pattern (current-strip app)) 3))))
+        (history-step b nil)
+        (generix.test-helpers:run-check "A whole automation gesture undoes in one step"
+          (equal old (written-score (performance app))))
+        (history-step b t))
+      (tap-tempo app 1)
+      (tap-tempo app (1+ (floor internal-time-units-per-second 2)))
+      (generix.test-helpers:run-check "Tap tempo measures the interval and resets phase"
+        (and (= 120 (score-bpm (performance app))) (zerop (score-beat (performance app)))))
+      (let ((original (written-score (performance app))))
+        (set-patch-name app "Performance")
+        (request-save app)
+        (generix.test-helpers:run-check "Saved takes, named macros and step automation round-trip"
+          (and (= 5 (second (read-data (uiop:read-file-string (patch-path "Performance")))))
+               (equal original (written-score (nth-value 2 (load-patch "Performance"))))))
+        (add-module b :feedback)
+        (generix.test-helpers:run-check "Turning a shader into a picture preserves its macro routes"
+          (and (= 2 (length (strip-targets (current-strip app))))
+               (assoc (local-control :glisp1 :hue) (strip-targets (current-strip app)))))
+        (history-step b nil)
+        (start-empty app)
+        (insert-instrument b "Performance")
+        (generix.test-helpers:run-check "A part carries its own performance and applies it on the parent"
+          (and (= 2 (length (performers app)))
+               (equal original (written-score (conductor-score (second (performers app)))))
+               (let* ((info (picture-meta (picture-for (current-patch app) :part1)))
+                      (key (second (assoc :hue (getf info :ports)))))
+                 (minusp (cdr (assoc (local-control :part1 key) (biases view)))))))
+        (enter-instrument app :part1)
+        (generix.test-helpers:run-check "Enter the part to see its original score"
+          (equal original (written-score (performance app))))
+        (leave-instrument app))
+      (install-patch app (factory-patch) :replace-text t)
+      (open-preset app "Nightshift")
+      (funcall step-ui)
+      (generix.test-helpers:run-check "Nightshift opens on a playable set of four macro assignments"
+        (and (= 4 (ui-selected-index (deck app))) (score-b (performance app))
+             (every #'strip-targets (subseq (score-strips (performance app)) 1))
+             (not (shader-view-last-error view))))
+      (setf (selected-id b) :glass)
+      (collapse-selection b)
+      (generix.test-helpers:run-check "Grouping a picture reroutes its macro through the new part"
+        (and (part-of (current-patch app) :part1)
+             (assoc (local-control :part1 :k1) (strip-targets (current-strip app 2)))))
+      (history-step b nil)
+      (switch-tab app 4)
+      (funcall step-ui))))
+
+(defun test-outputs (s app window step-ui)
+  (let* ((*output-directory* (merge-pathnames "renders/" *patch-directory*))
+         (view (preview app)) (engine (session:session-engine s))
+         (reader (audio-reader app)) (projected (open-projector app))
+         (screen (win:native-window-app projected)) (source (win:window-entry window))
+         (dest (win:window-entry projected)))
+    (funcall step-ui)
+    (generix.test-helpers:run-check "Projector uses the second output, one shader frame and one reader"
+      (and (mirror view) (eq reader (audio-reader app))
+           (= 2 (length (wm:engine-list-outputs engine)))
+           (/= (wm:surface-entry-output-id source) (wm:surface-entry-output-id dest))
+           (= 16/9 (/ (canvas-pixel-width (shader-view-canvas view)) (canvas-pixel-height (shader-view-canvas view))))))
+    (win:app-handle-key screen projected engine 0 #x66 0 1)
+    (funcall step-ui)
+    (generix.test-helpers:run-check "Fullscreen leaves the editor presented on the other display"
+      (and (full-projector-p projected engine) (wm:engine-surface-presented-p engine source)))
+    (win:app-handle-key screen projected engine 0 #xff1b 0 1)
+    (win:app-handle-key screen projected engine 0 #x6d 0 1)
+    (generix.test-helpers:run-check "Escape restores the window, M moves it between outputs"
+      (and (not (full-projector-p projected engine))
+           (= (wm:surface-entry-output-id source) (wm:surface-entry-output-id dest))))
+    (move-projector app)
+    (let ((file (save-still app)))
+      (generix.test-helpers:run-check "Still saves the visible picture in RGBA without interface chrome"
+        (let ((image (generix.image:load-image-file file)))
+          (and (= (canvas-pixel-width (shader-view-canvas view)) (generix.image:image-width image))
+               (= (canvas-pixel-height (shader-view-canvas view)) (generix.image:image-height image))
+               (= (aref (generix.image:image-rgba image) 0)
+                  (sb-sys:sap-ref-8 (canvas-sap (shader-view-canvas view)) 2))))))
+    (multiple-value-bind (code frag settings) (export-program app)
+      (generix.test-helpers:run-check "Export includes a compilable GLisp program, GLSL and live controls"
+        (and (equal (patch-text (current-patch app)) (uiop:read-file-string code))
+             (compile-program (compile-graph nil) (uiop:read-file-string code) nil)
+             (search "#version 300 es" (uiop:read-file-string frag))
+             (assoc :feedback (getf (read-data (uiop:read-file-string settings)) :uniforms)))))
+    (close-stage app)
+    (funcall step-ui)
+    (generix.test-helpers:run-check "Closing the projector releases the mirror without stopping the patch"
+      (and (not (win:native-window-live-p projected)) (not (mirror view)) (not (stage app))
+           (eq reader (audio-reader app)) (null (shader-view-last-error view))))
+    (let ((*video-encoder* "/missing/afterimage-ffmpeg"))
+      (generix.test-helpers:run-check "Missing FFmpeg leaves a usable preview"
+        (and (fails-p (lambda () (start-recording app))) (not (or (recording app) (stage app))))))
+    (when (uiop:getenv "AFTERIMAGE_TEST_FFMPEG")
+      (let ((job (start-recording app)))
+        (funcall step-ui)
+        (funcall step-ui)
+        (finish-recording app)
+        (sb-thread:join-thread (reel-thread job) :timeout 8)
+        (check-recording app)
+        (generix.test-helpers:run-check "Optional FFmpeg integration writes multiple frames and releases its buffers"
+          (and (null (reel-issue job)) (> (reel-frames job) 1) (probe-file (reel-path job))
+               (not (stage app)) (not (recording app))))))))
+
+
 (defun test-visuals (s window app)
   (let ((root (ui-app-root app)) (view (preview app)))
     (flet ((step-ui ()
@@ -628,7 +801,17 @@
         (install-patch app patch)
         (generix.test-helpers:run-check "Swapping out feedback releases its texture and canvas"
           (not (or (texture view) (last-frame view)))))
+      (test-transport)
+      (test-performance app #'step-ui)
+      (test-outputs s app window #'step-ui)
       (toggle-pause app)
+      (step-ui)
+      (let ((canvas (win:native-window-canvas window)) (theme (active-theme)))
+        (dotimes (i 6) (ui-render root canvas theme root))
+        (let ((before (sb-ext:get-bytes-consed)))
+          (dotimes (i 100) (ui-render root canvas theme root))
+          (generix.test-helpers:run-check "100 paused Perform renders allocate 0 B"
+            (= before (sb-ext:get-bytes-consed)))))
       (switch-tab app 3)
       (generix.notifications:dismiss-notification :all)
       (step-ui)
@@ -688,11 +871,12 @@
           (generix.test-helpers:run-check "100 paused renders with nested instruments and controls allocate 0 B"
             (= before (sb-ext:get-bytes-consed)))))
       (toggle-pause app)
-      (let ((reader (audio-reader app)))
+      (let ((reader (audio-reader app)) (screen (open-projector app)))
         (invoke-command 'close-window (win:window-entry window))
         (step-ui)
         (generix.test-helpers:run-check "Closing stops the worker and frees the view"
-          (and (closed-p app) (not (sb-thread:thread-alive-p (reader-thread reader)))
+          (and (closed-p app) (not (win:native-window-live-p screen)) (null (stage app))
+               (not (sb-thread:thread-alive-p (reader-thread reader)))
                (null (shader-view-canvas view))))))))
 
 (generix.test-helpers:with-checks ("Afterimage")
@@ -702,8 +886,14 @@
   (generix.test-helpers:run-check "Package self-check" (getf (afterimage-package-self-check) :ok))
   (generix.test-helpers:with-temp-dir (dir "afterimage-" :in "build/")
     (let* ((*patch-directory* dir)
-           (s (session:make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil
-                :headless-p t :width 1220 :height 800 :launch-listener-p nil :launch-inspector-p nil)))
+           (s (let ((prior (uiop:getenv "GENERIX_HEADLESS_OUTPUTS")))
+                (unwind-protect
+                     (progn
+                       (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" "2" 1)
+                       (session:make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil
+                :headless-p t :width 1220 :height 800 :launch-listener-p nil :launch-inspector-p nil))
+                  (if prior (sb-posix:setenv "GENERIX_HEADLESS_OUTPUTS" prior 1)
+                      (sb-posix:unsetenv "GENERIX_HEADLESS_OUTPUTS"))))))
       (unwind-protect
            (let ((win (invoke-command 'open-afterimage nil)))
              (test-visuals s win (win:native-window-app win)))

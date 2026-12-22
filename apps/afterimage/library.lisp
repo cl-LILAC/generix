@@ -25,8 +25,9 @@
 (declaim (ftype function browse-library filter-entries warm-page stop-mini))
 
 (defun draft-state (app)
-  (list (editor-text (graph-editor app)) (draft-source app)
-        (link-settings (current-patch app)) (board-layout (board app))))
+  (let ((mix (written-score (performance app))))
+    (list* (editor-text (graph-editor app)) (draft-source app)
+           (link-settings (current-patch app)) (board-layout (board app)) (when mix (list mix)))))
 
 (defun mark-clean (app)
   (setf (clean-state app) (draft-state app) (pending-confirmation app) nil))
@@ -111,7 +112,7 @@
             (c (+ 0.5 (* 0.5 (cos (+ hue (* 2.0 d) x (vec3 0.0 4.1 2.0)))))))
         (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")))
 
-(declaim (ftype function instrument-example))
+(declaim (ftype function instrument-example nightshift))
 
 (defun preset-patch (name)
   (when (string= name "Reflections") (return-from preset-patch (instrument-example)))
@@ -128,9 +129,15 @@
 
 (defun open-preset (app name)
   (when (confirm-switch app (list :factory name))
-    (install-patch app (preset-patch name) :replace-text t)
-    (set-patch-name app name)
-    (message-line app (format nil "~A | Change any connection or open GLisp to edit the picture." name))
+    (let ((mix (and (string= name "Nightshift") (nightshift))))
+      (setf (selected-strip app) 1 (selected-control app) nil)
+      (install-patch app (preset-patch name) :replace-text t :score mix)
+      (set-patch-name app name)
+      (cond ((and mix (performance-ui app))
+             (switch-tab app 4)
+             (message-line app "Nightshift | Drag Folds and Drift. Draw a new Orbit pattern below."))
+            (mix (message-line app "Nightshift is running. Open a new Afterimage window for the Perform tab."))
+            (t (message-line app (format nil "~A | Change any connection or open GLisp to edit the picture." name)))))
     t))
 
 (defun restore-factory (app)

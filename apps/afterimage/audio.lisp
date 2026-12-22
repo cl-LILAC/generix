@@ -9,10 +9,23 @@
   (traces (make-array 64 :initial-contents
                       (loop repeat 64 collect (floats +trace-length+))) :type simple-vector))
 
+(defstruct pulse-counter unit (pulses 0 :type fixnum) high-p)
+(defstruct (performance-clock (:include clock) (:constructor make-performance-clock (graph))) counters)
+
+(defun count-pulse (counter)
+  ;; Sample every hop, even if two peaks arrive between video frames.
+  (let ((value (unit-value (pulse-counter-unit counter))))
+    (cond ((< value .15f0) (setf (pulse-counter-high-p counter) nil))
+          ((and (> value .4f0) (not (pulse-counter-high-p counter)))
+           (setf (pulse-counter-high-p counter) t)
+           (incf (pulse-counter-pulses counter))))))
+
 (defun feed (clock block)
   (sb-thread:with-mutex ((clock-lock clock))
     (let ((graph (clock-graph clock)) (i (clock-cursor clock)))
       (process-block graph block)
+      (when (performance-clock-p clock)
+        (dolist (counter (performance-clock-counters clock)) (count-pulse counter)))
       (loop for unit across (graph-nodes graph) for hist across (clock-traces clock)
             do (setf (aref (the samples hist) i) (unit-value unit)))
       (setf (clock-cursor clock) (mod (1+ i) +trace-length+))
