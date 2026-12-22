@@ -142,7 +142,25 @@ open(sys.argv[2], 'wb').write(png)"
                         (give-focus child answer))
                    (stop child)))
                (check "Disconnecting the foreign source withdraws its text"
-                 (null (backend-clipboard-get backend))))
+                 (null (backend-clipboard-get backend)))
+               (let* ((shelf (generix.shelf:session-shelf session))
+                      (answer (format nil "Opted in~%λ")))
+                 (check "Foreign clipboard reads do not populate Recent by default"
+                   (equal text (generix.shelf:resolve-item
+                                (first (generix.shelf:shelf-items shelf :recent)))))
+                 (generix.shelf:set-external-history session t)
+                 (let ((child (start "/usr/bin/wl-copy"
+                                     (list "--foreground" "--type" "text/plain;charset=utf-8" answer))))
+                   (unwind-protect
+                        (progn
+                          (give-focus child answer)
+                          (pump session 2)
+                          (check "An opted-in external copy reaches Recent exactly once"
+                            (let ((entries (generix.shelf:shelf-items shelf :recent)))
+                              (and (equal answer (generix.shelf:resolve-item (first entries)))
+                                   (= 1 (count answer entries :key #'generix.shelf:resolve-item :test #'equal))))))
+                     (stop child)
+                     (generix.shelf:set-external-history session nil)))))
           (backend-clipboard-set backend before)
           (pump session 2))))))
 

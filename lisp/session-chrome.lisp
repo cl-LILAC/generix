@@ -248,7 +248,7 @@ widget placements use the unified zone ordering, including multi-zone items."
     (sync-input-grab session)
     t))
 
-(defun open-presentation-menu (session x y object ptype &key label)
+(defun open-presentation-menu (session x y object ptype &key label validate shelf-entry)
   "Open the compositor Presentation Action Menu at screen (X, Y) for live CLOS OBJECT of type PTYPE."
   (let* ((engine (session-engine session))
          (output (or (find-if (lambda (o)
@@ -266,18 +266,29 @@ widget placements use the unified zone ordering, including multi-zone items."
       (%disarm-key-repeat session)
       (generix.presentation-menu:presentation-menu-open-at
        (session-presentation-menu session) x y object ptype
+       :validate validate
        :label label
        :screen-w (output-entry-width output)
        :screen-h (output-entry-height output)
        :screen-x (output-entry-x output)
        :screen-y (output-entry-y output)
        :on-inspect (lambda (obj pt lbl)
-                     (%presentation-action session obj pt lbl :inspect))
+                     ;; Keep a text preview tied to its Shelf row. Removing
+                     ;; the row must also forget the preview, including on lock.
+                     (if (and shelf-entry (stringp obj))
+                         (let* ((*active-session* session)
+                                (win (invoke-command 'open-inspector nil)))
+                           (when win
+                             (generix.apps::select-shelf-entry (native-window-app win) shelf-entry)))
+                         (%presentation-action session obj pt lbl :inspect)))
        :on-splice (lambda (obj pt lbl)
                     (%presentation-action session obj pt lbl :splice))
        :on-copy (lambda (text obj pt lbl)
-                  (declare (ignore obj pt lbl))
-                  (copy-clipboard-text (session-backend session) text)
+                  (declare (ignore pt lbl))
+                  ;; Keep typed items once, without a second lossy text row.
+                  (when (copy-clipboard-text (session-backend session) text
+                                             :history (when (stringp obj) :native))
+                    (generix.shelf:record-use obj session))
                   (let ((fp (session-front-panel session)))
                     (when fp
                       (front-panel-set-mouse-doc fp (format nil "Copied: ~A" (truncate-text text 48))
@@ -2496,3 +2507,20 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                                    :hud hud)
                 (upload-overlay-surface backend otex c)
                 t)))))))
+
+(defmethod generix.shelf:show-actions ((session desktop-session) item &optional x y)
+  ;; Resolve again on dispatch. A file can be replaced while the menu is open.
+  (labels ((current ()
+             (when (and (generix.shelf:available-p session)
+                        (member item (generix.shelf:shelf-items (generix.shelf:session-shelf session))))
+               (multiple-value-bind (object reason) (generix.shelf:resolve-item item)
+                 (unless object
+                   (push-notification :app-name "Object Shelf" :summary reason))
+                 object))))
+    (let ((object (current)) (out (engine-panel-output (session-engine session))))
+      (when (and object out)
+        (open-presentation-menu session
+                                (or x (+ (output-entry-x out) (floor (output-entry-width out) 2)))
+                                (or y (+ (output-entry-y out) (floor (output-entry-height out) 2)))
+                                object (or (present-object object) 'presentation-object)
+                                :label (generix.shelf:item-label item) :shelf-entry item :validate #'current)))))

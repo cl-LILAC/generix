@@ -254,6 +254,8 @@ struct output_request {
     int result;
 };
 
+#define MAX_CLIP_HISTORY 8u
+
 struct hal_ctx {
     struct wl_list touchpads; /* Wayland thread only */
     _Atomic bool tap_enabled, natural_scroll_enabled, dwt_enabled;
@@ -400,6 +402,10 @@ struct hal_ctx {
     struct wl_list               clip_writes;  /* Wayland thread only */
     struct wl_listener           clip_destroy; /* foreign text source only */
     uint64_t                     clip_read_generation;
+    bool                         clip_history_enabled;
+    bool                         clip_read_collect;
+    unsigned                     clip_history_count;
+    char                        *clip_history[MAX_CLIP_HISTORY];
     char                         clip_text[65536];
     uint32_t                     clip_len;
     char                         clip_mime[128];

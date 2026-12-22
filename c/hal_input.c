@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -795,6 +796,70 @@ static void cancel_clip_reader(hal_ctx_t *ctx) {
     ctx->clip_read_len = 0;
 }
 
+/* External history is a separate opt-in feed. Never sample the shared paste
+ * buffer: it can contain private native writes, including vault secrets.
+ * All queue state and eligibility for the current pipe are under clip_lock. */
+static bool private_offer(struct wlr_data_source *source) {
+    char **mime;
+    wl_array_for_each(mime, &source->mime_types) {
+        if (!*mime) continue;
+        /* A marker can follow the preferred text MIME. Do not request the
+         * marker's payload or depend on a particular value inside it. */
+        if (!strcasecmp(*mime, "x-kde-passwordManagerHint") ||
+            !strcasecmp(*mime, "application/x-kde-passwordManagerHint") ||
+            !strcasecmp(*mime, "application/x-keepassxc") ||
+            !strcasecmp(*mime, "application/x-keepass") ||
+            !strcasecmp(*mime, "application/x-sensitive")) return true;
+    }
+    return false;
+}
+
+static void drop_history_head(hal_ctx_t *ctx) {
+    free(ctx->clip_history[0]);
+    --ctx->clip_history_count;
+    memmove(ctx->clip_history, ctx->clip_history + 1,
+            ctx->clip_history_count * sizeof(ctx->clip_history[0]));
+    ctx->clip_history[ctx->clip_history_count] = NULL;
+}
+
+int hal_clipboard_watch_external(hal_ctx_t *ctx, int enabled) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    ctx->clip_history_enabled = enabled != 0;
+    ctx->clip_read_collect = false;
+    while (ctx->clip_history_count) drop_history_head(ctx);
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return 0;
+}
+
+static void remember_external_locked(hal_ctx_t *ctx, uint32_t n) {
+    if (!ctx->clip_read_collect || !n || memchr(ctx->clip_text, 0, n)) return;
+    char *copy = strdup(ctx->clip_text);
+    if (!copy) return;
+    if (ctx->clip_history_count == MAX_CLIP_HISTORY) drop_history_head(ctx);
+    ctx->clip_history[ctx->clip_history_count++] = copy;
+    hal_wake(ctx);
+}
+
+int hal_clipboard_take_external(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
+    if (!ctx || !out_buf) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    int result = 0;
+    if (ctx->clip_history_count) {
+        const char *s = ctx->clip_history[0];
+        size_t len = strlen(s);
+        if (len <= cap) {
+            memcpy(out_buf, s, len);
+            result = (int)len;
+            drop_history_head(ctx);
+        } else {
+            result = -1;
+        }
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return result;
+}
+
 static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
     hal_ctx_t *ctx = data;
     bool eof = false;
@@ -823,6 +888,7 @@ static int on_clip_pipe_readable(int fd, uint32_t mask, void *data) {
             memcpy(ctx->clip_text, ctx->clip_read_buf, n);
             ctx->clip_text[n] = '\0';
             ctx->clip_len = n;
+            remember_external_locked(ctx, n);
         }
         pthread_mutex_unlock(&ctx->clip_lock);
     }
@@ -843,6 +909,7 @@ static void on_request_set_selection(struct wl_listener *listener, void *data) {
     pthread_mutex_lock(&ctx->clip_lock);
     hal_priv_clear_clip_locked(ctx);
     ctx->clip_read_generation = ctx->clip_generation;
+    ctx->clip_read_collect = ctx->clip_history_enabled && ev->source && !private_offer(ev->source);
     pthread_mutex_unlock(&ctx->clip_lock);
     if (!ev->source) return;
     const char *chosen_mime = NULL;

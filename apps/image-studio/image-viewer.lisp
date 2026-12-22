@@ -63,6 +63,7 @@
 (defun viewer-record-swatch (app ix iy r g b a)
   (let ((sw (make-color-swatch r g b a ix iy)))
     (setf (display-swatch (viewer-swatch-box app)) sw)
+    (generix.shelf:remember-object sw)
     (push sw (viewer-swatches app))
     (when (> (length (viewer-swatches app)) 24)
       (setf (viewer-swatches app) (subseq (viewer-swatches app) 0 24)))

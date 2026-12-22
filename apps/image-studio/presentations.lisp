@@ -89,6 +89,20 @@
 (define-presentation-type color-swatch (presentation-object)
   "A sampled RGBA color presentation compatible with generix.theme and the REPL.")
 
+(defun restore-swatch (components)
+  (apply #'make-color-swatch components))
+
+(defmethod generix.shelf:record-use ((object color-swatch) session)
+  (generix.shelf:remember-object object :session session))
+
+(defmethod generix.shelf:describe-item ((s color-swatch))
+  ;; The loupe mutates one hover swatch. Never retain it or its parent image.
+  (generix.shelf:value-item "RGB" (swatch-hex s) (swatch-rgba32 s)
+                            (list (swatch-r s) (swatch-g s) (swatch-b s) (swatch-a s)
+                                  (swatch-x s) (swatch-y s))
+                            :detail (format nil "Alpha ~D" (swatch-a s))
+                            :resolver 'restore-swatch :color (swatch-rgba32 s)))
+
 (defmethod present-object ((s color-swatch))
   (values 'color-swatch
           (format nil "~A (rgb ~D,~D,~D)" (swatch-hex s) (swatch-r s) (swatch-g s) (swatch-b s))))
@@ -114,9 +128,9 @@
 ;;; Shared Helpers (Clipboard, Listener Splice, Agentic, Dark LCD Panel)
 ;;; ---------------------------------------------------------------------------
 
-(defun copy-text-to-clipboard (text)
+(defun copy-text-to-clipboard (text &key (history :native))
   (let ((s generix.session:*active-session*))
-    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text)))
+    (generix.hal:copy-clipboard-text (and s (generix.session:session-backend s)) text :history history)))
 
 (defun inspect-target (obj)
   (when obj
@@ -138,7 +152,8 @@
 (define-command copy-swatch-hex ((swatch color-swatch)) ()
   "Copy this swatch's #RRGGBB string. Return the string on acceptance or NIL on failure."
   (let ((hex (swatch-hex swatch)))
-    (when (copy-text-to-clipboard hex)
+    (when (copy-text-to-clipboard hex :history nil)
+      (generix.shelf:remember-object swatch)
       (ui-play-sound :click)
       hex)))
 
