@@ -202,6 +202,78 @@
         (generix.test-helpers:run-check "Original saved patches open in the default arrangement"
           (and (null layout) (eq :punch (drive)) (not (tile-for b :mix1))))))))
 
+
+(defun test-library (app repaint)
+  (let ((lib (library-pane app)) (b (board app)) (root (ui-app-root app)))
+    (flet ((filter-text (s) (setf (ui-value (query-field lib)) s)))
+      (browse-library app :modules)
+      (funcall repaint)
+      (generix.test-helpers:run-check "All signal modules have searchable animated cards"
+        (and (>= (length (items lib)) 12)
+             (loop for e across (items lib) always (or (not (eq :signal (entry-kind e)))
+                                                       (= +trace-length+ (length (entry-trace e)))))))
+      (filter-text "attack")
+      (generix.test-helpers:run-check "Find the envelope by purpose"
+        (and (plusp (length (items lib))) (eq :envelope (entry-id (svref (items lib) 0)))))
+      (filter-text "sine")
+      (let* ((cx (+ (ui-x b) 87)) (cy (+ (ui-y b) 360))
+             (sx (+ (ui-x lib) 25)) (sy (+ (ui-y lib) 22)))
+        (ui-handle-pointer lib :press sx sy 272 0)
+        (ui-handle-pointer lib :motion cx cy 0 0)
+        (generix.test-helpers:run-check "Module drag shows its destination"
+          (and (drag-label b) (not (tile-for b :sine1))))
+        (ui-handle-pointer lib :release cx cy 272 0)
+        (let ((tile (tile-for b :sine1)))
+          (generix.test-helpers:run-check "Drop onto canvas and register the oscillator at the pointer"
+            (and tile (<= (abs (- (+ (screen-x b tile) (pixels b 59)) 87)) 1)
+                 (eq :sine1 (selected-id b))
+                 (find-signal (running-graph app) :sine1)))))
+      (history-step b nil)
+      (generix.test-helpers:run-check "Inspector shows both envelope times"
+        (and (ui-find-node root "Attack s") (ui-find-node root :module-value)))
+      (let* ((out (find-if #'output-p (tile-ports (tile-for b :wave))))
+             (in (first (tile-ports (tile-for b :bend))))
+             (x (floor (+ (jack-x b in) (jack-x b out)) 2))
+             (y (jack-y b in)))
+        (ui-handle-pointer b :motion (+ (ui-x b) x) (+ (ui-y b) y) 0 0)
+        (generix.test-helpers:run-check "Probe identifies a wire in empty space"
+          (and (eq in (hover-port b)) (eq :wave (port-source in))))
+        (setf (pending b) out)
+        (generix.test-helpers:run-check "A nearby compatible port attracts the pending plug"
+          (eq in (pick-socket b (- (jack-x b in) 17) (jack-y b in))))
+        (clear-pending b))
+      (browse-library app :patches)
+      (funcall repaint)
+      (generix.test-helpers:run-check "Every factory shader renders an actual thumbnail"
+        (loop for (name) in *studio-presets* always
+          (let* ((patch (preset-patch name)) (image (patch-picture patch)))
+            (when image
+              (unwind-protect
+                   (let ((p (canvas-sap image)))
+                     (loop for i from 1 below (* +thumb-w+ +thumb-h+)
+                           thereis (/= (sb-sys:sap-ref-32 p 0) (sb-sys:sap-ref-32 p (* i 4)))))
+                (destroy-rgba-canvas image))))))
+      (set-patch-name app "Loom")
+      (store-draft app)
+      (generix.test-helpers:run-check "Save caches a thumbnail independently of the patch"
+        (and (probe-file (thumb-file "Loom")) (probe-file (patch-path "Loom"))))
+      (filter-text "Meridian")
+      (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) ";; work in progress")
+      (choose-result lib)
+      (generix.test-helpers:run-check "Opening a preset asks before replacing an uncompiled draft"
+        (and (pending-confirmation app) (equal (editor-text (graph-editor app)) ";; work in progress")))
+      (choose-result lib)
+      (generix.test-helpers:run-check "Repeating the choice opens the selected preset"
+        (and (eq :controls (catalog-mode lib)) (search ":meridian" (patch-text (current-patch app)))))
+      (open-preset app "Loom")
+      (request-save app)
+      (generix.test-helpers:run-check "A preset cannot silently replace a user patch of the same name"
+        (and (pending-confirmation app) (equal (patch-text (load-patch "Loom")) *corona*)))
+      (restore-factory app)
+      (browse-library app :controls)
+      (funcall repaint))))
+
+
 (defun test-visuals (s window app)
   (let ((root (ui-app-root app)) (view (preview app)))
     (flet ((step-ui ()
@@ -214,6 +286,7 @@
       (generix.test-helpers:run-check "Native GLisp renders without a backend error"
         (and (shader-view-backend view) (null (shader-view-last-error view))))
       (generix.test-helpers:capture-session-png s "build/afterimage-cables.png")
+      (test-library app #'step-ui)
       (test-board app)
       (switch-tab app 0)
       (step-ui)
@@ -287,6 +360,17 @@
           (let ((bytes (- (sb-ext:get-bytes-consed) before)))
             (generix.test-helpers:run-check (format nil "100 paused paints allocated ~D B" bytes)
               (zerop bytes)))))
+      (dolist (mode '(:modules :patches))
+        (browse-library app mode)
+        (step-ui)
+        (let ((canvas (win:native-window-canvas window)) (theme (active-theme)))
+          (dotimes (i 6) (ui-render root canvas theme root))
+          (let ((before (sb-ext:get-bytes-consed)))
+            (dotimes (i 100) (ui-render root canvas theme root))
+            (let ((bytes (- (sb-ext:get-bytes-consed) before)))
+              (generix.test-helpers:run-check (format nil "100 paused ~A renders allocated ~D B" mode bytes)
+                (zerop bytes))))))
+      (browse-library app :controls)
       (switch-tab app 0)
       (step-ui)
       (let ((canvas (win:native-window-canvas window)) (theme (active-theme)))

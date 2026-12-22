@@ -16,6 +16,9 @@
    (tiles :initform nil :accessor tiles)
    (inspector :initform (make-instance 'ui-hstack :gap 5 :padding 0) :reader inspector)
    (selected :initform :punch :accessor selected-id)
+   (hover :initform nil :accessor hover-port)
+   (magnet :initform nil :accessor magnet)
+   (drag-label :initform nil :accessor drag-label)
    (pending :initform nil :accessor pending)
    (grip :initform nil :accessor grip)
    (mx :initform 0 :accessor mouse-x) (my :initform 0 :accessor mouse-y)
@@ -25,7 +28,7 @@
    (undo :initform nil :accessor past) (redo :initform nil :accessor future))
   (:default-initargs :id :cables :weight 1 :focusable-p t :min-h 135 :min-w 260))
 
-(declaim (ftype function inspect-tile fit-board))
+(declaim (ftype function inspect-tile fit-board probe-wire paint-probe pick-socket))
 
 (defun tile-for (b id) (find id (tiles b) :key #'tile-id))
 (defun board-forms (b) (graph-forms (running-graph (owner b))))
@@ -33,7 +36,7 @@
   (loop for tile in (tiles b) collect (list (tile-id tile) (tile-x tile) (tile-y tile))))
 
 (defun clear-pending (b)
-  (setf (pending b) nil (grip b) nil)
+  (setf (pending b) nil (grip b) nil (hover-port b) nil (magnet b) nil)
   (ui-invalidate b))
 
 (defun port-source (port)
@@ -244,7 +247,7 @@
                (setf (nth key (find target forms :key #'second)) id)
                (edit-graph b forms target)))))))
 
-;;; One strip under the canvas follows the selected module. Parameters are
+;;; Every parameter of the selected module appears below the canvas. They are
 ;;; indexed by position in the actual source form, including Mix's second input.
 (defparameter *module-types*
   '((:sine "Sine" (.14) (2 "Rate Hz" 0 2))
@@ -260,7 +263,7 @@
     (:fft "FFT" (:audio))
     (:audio "Audio" ())))
 
-(defun add-module (b op)
+(defun add-module (b op &optional drop-x drop-y)
   (with-board-errors (b)
     (let* ((nodes (signal-nodes (running-graph (owner b))))
            (src (find (selected-id b) nodes :key #'unit-id))
@@ -277,7 +280,13 @@
                                           (otherwise (find arg nodes :key #'unit-op)))))
                              (unless input (error "Add a ~A source first." (if (member arg '(:a :b)) "scalar" arg)))
                              (unit-id input))))))
-      (edit-graph b (append (board-forms b) (list (list* op id args))) id t))))
+      (edit-graph b (append (board-forms b) (list (list* op id args))) id (not drop-x))
+      (when drop-x
+        (let ((tile (tile-for b id)))
+          (setf (fit-p b) nil
+                (tile-x tile) (clamp-to drop-x -65536 65536)
+                (tile-y tile) (clamp-to drop-y -65536 65536))))
+      id)))
 
 (defun remove-module (b)
   (with-board-errors (b)
@@ -297,20 +306,20 @@
         (setf (unit-lo u) (unit-lo candidate) (unit-hi u) (unit-hi candidate)
               (unit-a u) (unit-a candidate) (unit-b u) (unit-b candidate))))))
 
-(defun parameter-controls (b form specs)
+(defun parameter-controls (b form spec primary)
   (let* ((value (ui-lbl "" :font :mono-small :min-w 67))
-         (id (second form)) (slot (caar specs)) (start 0)
+         (id (second form)) (slot (first spec)) (start 0)
          (lo 0f0) (hi 1f0) (slider nil) (draft nil))
-    (labels ((pick (index)
-               (let* ((spec (assoc index specs)) (v (float (nth index form) 1f0)))
-                 (setf slot index lo (min v (third spec)) hi (max v (fourth spec))
+    (labels ((pick ()
+               (let ((v (float (nth slot form) 1f0)))
+                 (setf lo (min v (third spec)) hi (max v (fourth spec))
                        start (round (* 1000 (- v lo)) (- hi lo))
                        (ui-value slider) start
                        (ui-label-text value) (format nil "~,3F" v))))
              (restore ()
                (when draft (tune-unit b (board-forms b) id))
                (setf draft nil)
-               (pick slot))
+               (pick))
              (scrub (node)
                (let ((n (ui-value node)))
                  (if (= start n) (restore)
@@ -334,25 +343,28 @@
                          (setf (synced-text b) (graph-text graph))
                          (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor (owner b))) (synced-text b))
                          (remember-edit b before)
-                         (pick slot)
+                         (pick)
                          t))
                    (restore)))))
-      (setf slider (make-instance 'ui-slider :weight 1 :max 1000 :id :module-value
+      (setf slider (make-instance 'ui-slider :weight 1 :max 1000
+                                  :id (if primary :module-value (second spec))
                                   :on-commit #'commit :action #'scrub))
-      (pick slot)
-      (list (if (cdr specs)
-                (make-instance 'ui-cycle-button :options specs :value slot :min-w 84
-                   :hint "Cycle parameters | Right-click to cycle back"
-                   :on-change (lambda (node index) (declare (ignore node)) (pick index)))
-                (ui-lbl (second (first specs))))
-            slider value))))
+      (pick)
+      (make-instance 'ui-hstack :weight 1 :padding 0 :gap 5
+                     :children (list (ui-lbl (second spec) :min-w 56 :font :mono-small)
+                                     slider value)))))
 
 (defun inspect-tile (b)
   (let* ((id (selected-id b)) (form (find id (board-forms b) :key #'second))
          (specs (cdddr (assoc (first form) *module-types*))))
     (ui-rebuild-children (inspector b)
-      (cons (ui-lbl (if id (symbol-name id) "GLISP") :font :mono-bold :min-w 65)
-            (if specs (parameter-controls b form specs)
+      (cons (ui-lbl (if id (symbol-name id) "GLISP") :font :mono-bold :min-w 67)
+            (if specs
+                (list (make-instance 'ui-vstack :weight 1 :padding 0 :gap 2
+                        :children (loop for (a z) on specs by #'cddr
+                                       for first = t then nil
+                                       for control = (parameter-controls b form a first)
+                                       collect (if z (row control (parameter-controls b form z nil)) control))))
                 (list (ui-lbl (case (first form)
                                 (:audio "Stereo | Select a source above.")
                                 (:fft "Hann window | 512 frames per hop")
@@ -416,7 +428,7 @@
           (return-from socket-at port))))))
 
 (defun begin-gesture (b x y)
-  (let ((port (socket-at b x y)) (tile (tile-at b x y)) (app (owner b)))
+  (let ((port (if (pending b) (pick-socket b x y) (socket-at b x y))) (tile (tile-at b x y)) (app (owner b)))
     (cond (port
            (if (pending b)
                (connect-ports b (pending b) port)
@@ -453,7 +465,7 @@
     (move-gesture b x y)
     (setf (grip b) nil)
     (cond ((eq item :wire)
-           (let ((port (socket-at b x y)))
+           (let ((port (pick-socket b x y)))
              (cond ((and port (not (eq port (pending b)))) (connect-ports b (pending b) port))
                    ((or (> (abs (- x (gesture-x g))) 5) (> (abs (- y (gesture-y g))) 5))
                     (clear-pending b) (message-line (owner b) "Cable cancelled.")))))
@@ -475,8 +487,11 @@
     (setf (mouse-x b) px (mouse-y b) py)
     (case phase
       (:press (case button (272 (begin-gesture b px py)) (273 (cancel-gesture b) t)))
-      (:motion (when (grip b) (move-gesture b px py))
-               (when (or (pending b) (grip b)) (ui-invalidate b)) t)
+      (:motion
+       (cond ((pending b) (setf (magnet b) (pick-socket b px py)) (ui-invalidate b))
+             ((grip b) (move-gesture b px py) (ui-invalidate b))
+             (t (probe-wire b px py)))
+       t)
       (:release (when (and (= button 272) (grip b)) (finish-gesture b px py)) t)
       (:cancel (cancel-gesture b) t))))
 
@@ -486,6 +501,7 @@
     (cond ((= ks #xff1b) (cancel-gesture b) t)
           ((and (logbitp 2 mods) (member ks '(90 122 121 89)))
            (history-step b (or (logbitp 0 mods) (member ks '(89 121)))) t)
+          ((member ks '(65 97)) (browse-library (owner b) :modules) t)
           ((= ks #xffff) (remove-module b) t)
           ((member ks '(70 102)) (fit-board b) t))))
 
@@ -496,13 +512,11 @@
     (fit-board b)))
 
 (defun make-board-page (app)
-  (let ((b (make-instance 'patch-board :app app))
-        (picker (make-instance 'ui-cycle-button :id :module-type :min-w 76 :value :sine
-                               :options *module-types* :hint "Select a module | Right-click cycles back")))
+  (let ((b (make-instance 'patch-board :app app)))
     (setf (board app) b)
     (make-instance 'ui-vstack :padding 0 :gap 4 :weight 1 :children
-      (list (row picker
-                 (ui-btn "+ Add" (lambda () (add-module b (ui-value picker))) :hint "Use selected output as input")
+      (list (row (ui-btn "+ Modules" (lambda () (browse-library app :modules))
+                         :id :add :primary t :hint "Search, click or drag modules | A")
                  (ui-btn "Remove" (lambda () (remove-module b)) :hint "Delete unused module")
                  (ui-btn "Undo" (lambda () (history-step b nil)) :hint "Ctrl+Z on canvas")
                  (ui-btn "Redo" (lambda () (history-step b t)) :hint "Ctrl+Y on canvas")
@@ -514,12 +528,23 @@
 
 ;;; Cable geometry uses fixed subdivisions and integer coordinates so there
 ;;; are no path objects, sampled point lists, or new strings on a repaint.
+(defvar *wire-width* 2)
+
 (defun segment (canvas x y x2 y2 ink)
+  ;; Hit testing replays the very same path with a point instead of a canvas.
+  (unless canvas
+    (let* ((dx (- x2 x)) (dy (- y2 y))
+           (px (- (mouse-x ink) x)) (py (- (mouse-y ink) y))
+           (area (max 1 (+ (* dx dx) (* dy dy))))
+           (n (clamp-to (+ (* px dx) (* py dy)) 0 area))
+           (ex (- px (round (* n dx) area))) (ey (- py (round (* n dy) area))))
+      (when (<= (+ (* ex ex) (* ey ey)) 25) (throw 'on-wire t))
+      (return-from segment nil)))
   ;; Cull long off-screen runs, including cables from panned or imported layouts.
   (when (and (>= (max x x2) -3) (>= (max y y2) -3)
              (<= (min x x2) (+ 3 (canvas-width canvas)))
              (<= (min y y2) (+ 3 (canvas-height canvas))))
-    (canvas-draw-line canvas x y x2 y2 ink :thickness 2)))
+    (canvas-draw-line canvas x y x2 y2 ink :thickness *wire-width*)))
 
 (defun cubic-coordinate (a b c d i)
   (let ((j (- 24 i)))
@@ -558,13 +583,15 @@
     (dolist (port (tile-ports tile))
       (let ((src (port-source port)))
         (when src
-          (let* ((from (tile-for b src)) (out (find-if #'output-p (tile-ports from))))
+          (let* ((from (tile-for b src)) (out (find-if #'output-p (tile-ports from)))
+                 (*wire-width* (if (eq port (hover-port b)) 4 2)))
             (draw-wire b c (+ x (jack-x b out)) (+ y (jack-y b out))
                        (+ x (jack-x b port)) (+ y (jack-y b port)) (tile-ink from theme)))))))
   (let ((port (pending b)))
     (when port
       (let ((sx (+ x (jack-x b port))) (sy (+ y (jack-y b port)))
-            (mx (+ x (mouse-x b))) (my (+ y (mouse-y b))))
+            (mx (+ x (if (magnet b) (jack-x b (magnet b)) (mouse-x b))))
+            (my (+ y (if (magnet b) (jack-y b (magnet b)) (mouse-y b)))))
         (if (output-p port)
             (draw-wire b c sx sy mx my (tile-ink (socket-tile port) theme))
             (draw-wire b c mx my sx sy (theme-well-fg theme)))))))
@@ -669,4 +696,72 @@
           (canvas-fill-rect c (+ x i) (+ y j) 2 2 (theme-well-dim-bg theme))))
       (paint-wires b c theme x y)
       (dolist (tile (tiles b)) (paint-tile b c theme tile x y))
-      (canvas-stroke-rect c x y w h 1 grid))))
+      (canvas-stroke-rect c x y w h 1 grid)
+      (paint-probe b c theme root x y w h))))
+
+(defun pick-socket (b x y)
+  ;; Keep an exact hit even when invalid, so the user gets an explanation.
+  ;; Near misses snap only to compatible endpoints.
+  (or (socket-at b x y)
+      (let ((picked nil) (best 441) (start (pending b)))
+        (when start
+          (dolist (tile (tiles b))
+            (dolist (port (tile-ports tile))
+              (when (and (not (eq tile (socket-tile start)))
+                         (eq (socket-kind start) (socket-kind port))
+                         (not (eq (output-p start) (output-p port))))
+                (let* ((dx (- (jack-x b port) x)) (dy (- (jack-y b port) y))
+                       (distance (+ (* dx dx) (* dy dy))))
+                  (when (< distance best) (setf picked port best distance)))))))
+        picked)))
+
+(defun probe-wire (b x y)
+  (let ((hit (or (socket-at b x y)
+                 (unless (tile-at b x y)
+                   (block probe
+                     (dolist (tile (tiles b))
+                       (dolist (port (tile-ports tile))
+                         (let ((src (port-source port)))
+                           (when src
+                             (let ((out (find-if #'output-p (tile-ports (tile-for b src)))))
+                               (when (catch 'on-wire
+                                       (draw-wire b nil (jack-x b out) (jack-y b out)
+                                                  (jack-x b port) (jack-y b port) b)
+                                       nil)
+                                 (return-from probe port))))))))))))
+    (when (or hit (hover-port b))
+      (setf (hover-port b) hit)
+      (ui-invalidate b))))
+
+(defun paint-probe (b c theme root x y w h)
+  (cond
+    ((drag-label b)
+     (let* ((tw (pixels b +tile-width+)) (th (pixels b +tile-height+))
+            (tx (+ x (mouse-x b) (- (floor tw 2)))) (ty (+ y (mouse-y b) (- (floor th 2))))
+            (ink (theme-semantic-fg theme :ok)))
+       (canvas-fill-rect c tx ty tw th (theme-cur-line-bg theme))
+       (canvas-stroke-rect c tx ty tw th 2 ink)
+       (canvas-draw-text c (drag-label b) (+ tx 8) (+ ty 6) ink :font :mono-bold)))
+    ((and (hover-port b) (eq b (ui-hovered-node root)) (not (pending b)))
+     (let* ((p (hover-port b)) (key (socket-key p))
+            (src (if (output-p p) (tile-id (socket-tile p)) (port-source p)))
+            (target (if (mapping-p key) (socket-label p) (tile-name (socket-tile p))))
+            (name (if src (symbol-name src) target))
+            (tx (+ x (clamp-to (+ 12 (mouse-x b)) 0 (max 0 (- w 179)))))
+            (ty (+ y (clamp-to (- (mouse-y b) 49) 0 (max 0 (- h 44)))))
+            (ink (if src (tile-ink (tile-for b src) theme) (theme-well-fg theme)))
+            (v (and src (cdr (assoc src (signals (preview (owner b))))))))
+       (canvas-fill-rect c tx ty 177 42 (theme-well-base theme))
+       (canvas-stroke-rect c tx ty 177 42 1 ink)
+       (with-widget-clip (c (+ tx 6) (+ ty 2) 100 19)
+         (canvas-draw-text c name (+ tx 7) (+ ty 4) ink :font :mono-bold))
+       (canvas-draw-text c (cond ((not src) "Manual")
+                                 ((eq :audio (socket-kind p)) "stereo")
+                                 ((eq :fft (socket-kind p)) "spectrum")
+                                 (t (decimal-label (socket-digits p) v)))
+                         (+ tx 109) (+ ty 5) ink :font :mono-small)
+       (with-widget-clip (c (+ tx 6) (+ ty 20) 165 19)
+         (canvas-draw-text c (if (output-p p) "Drag to an input" "to")
+                           (+ tx 7) (+ ty 22) (theme-well-fg theme) :font :mono-small)
+         (unless (output-p p)
+           (canvas-draw-text c target (+ tx 31) (+ ty 22) (theme-well-fg theme) :font :mono-small)))))))

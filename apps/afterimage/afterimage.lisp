@@ -12,6 +12,10 @@
    (view :initform (make-instance 'display-view :id :output :weight 5) :reader preview)
    (deck :accessor deck)
    (board :initform nil :accessor board)
+   (library :initform nil :accessor library-pane)
+   (loaded :initform nil :accessor loaded-name)
+   (clean :initform nil :accessor clean-state)
+   (confirm :initform nil :accessor pending-confirmation)
    (scopes :accessor scopes)
    (glisp :accessor glisp-editor)
    (graph :accessor graph-editor)
@@ -25,7 +29,9 @@
   (:default-initargs :title "Afterimage")
   (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
 
-(declaim (ftype function bins make-board-page board-layout reset-board clear-pending record-routing))
+(declaim (ftype function make-library-pane browse-library close-library update-library
+                mark-clean save-thumbnail restore-factory confirm-switch request-save
+                bins make-board-page board-layout reset-board clear-pending record-routing))
 
 (defun running-graph (app)
   "Return the graph currently driving APP, including the state of its processors."
@@ -112,6 +118,7 @@
     (case (ui-selected-index (deck app))
       (0 (ui-invalidate bank))
       (3 (ui-invalidate (board app))))
+    (when (library-pane app) (update-library app))
     (ui-invalidate (controls app))))
 
 (defun set-input (app source)
@@ -222,6 +229,7 @@
       (reset-board (board app) replace-text layout
                    (and keep (not replace-text) (equal (patch-text patch) (patch-text previous)))))
     (snapshot app)
+    (when replace-text (setf (loaded-name app) nil) (mark-clean app))
     (ui-invalidate (ui-app-root app) :layout t)
     patch))
 
@@ -247,6 +255,9 @@
         (when patch
           (save-patch patch name (when (board app) (board-layout (board app))))
           (refresh-names app)
+          (setf (loaded-name app) name)
+          (mark-clean app)
+          (save-thumbnail app name)
           (message-line app (format nil "Saved ~A" (namestring path)))))
     (error (c) (message-line app (format nil "Save failed | ~A" c)))))
 
@@ -257,7 +268,10 @@
           (install-patch app patch :replace-text t :layout layout))
         (setf (ui-value (patch-name app)) name)
         (ui-text-set-caret (patch-name app) (length name))
-        (message-line app (format nil "Loaded ~A" name)))
+        (setf (loaded-name app) name)
+        (save-thumbnail app name)
+        (message-line app (format nil "Loaded ~A" name))
+        t)
     (error (c) (message-line app (format nil "Load failed | ~A" c)))))
 
 (defclass patch-editor (ed:ui-editor-view)
@@ -271,7 +285,7 @@
 
 (defmethod ed:editor-ex-command ((node patch-editor) cmd arg win eng)
   (if (member cmd '("w" "wq" "write") :test #'string=)
-      (progn (store-draft (editor-app node)) t)
+      (progn (request-save (editor-app node)) t)
       (call-next-method)))
 
 (defun make-editor (app name)
@@ -320,11 +334,7 @@
                              (ui-btn "Pause / Run" (lambda () (toggle-pause app)) :id :pause
                                      :active-fn (lambda () (paused-p app))))
                         (preview app)
-                        (row (ui-lbl "Uniform" :font :ui-bold :min-w 62)
-                             (ui-lbl "Base" :weight 1) (ui-lbl "Signal" :min-w 78)
-                             (ui-lbl "Depth" :weight 1) (ui-lbl "Live" :min-w 78))
-                        (make-instance 'ui-scroll-view :weight 2 :min-h 122
-                                       :children (list (controls app)))))))
+                        (make-library-pane app)))))
     (setf (scopes app) bank (graph-editor app) graph (glisp-editor app) glisp
           (deck app) deck (saved-names app) saved)
     (make-instance 'ui-vstack :gap 5 :padding 6 :weight 1 :raised-p t
@@ -333,14 +343,10 @@
                  (input-button app "Loop" :loop) (input-button app "Firefox" :firefox)
                  (input-button app "Output mix" :output)
                  (ui-lbl "Patch" :font :ui-bold)
-                 (patch-name app) (ui-btn "Save" (lambda () (store-draft app)) :id :save)
-                 saved (ui-btn "Load" (lambda () (load-named app)) :hint "Replace the draft with the selected patch")
-                 (ui-btn "Factory" (lambda ()
-                                    (install-patch app (factory-patch) :replace-text t)
-                                    (setf (ui-value (patch-name app)) "Corona")
-                                    (ui-text-set-caret (patch-name app) 6)
-                                    (message-line app "Restored Corona"))
-                         :hint "Replace the draft with the factory patch"))
+                 (patch-name app) (ui-btn "Save" (lambda () (request-save app)) :id :save)
+                 (ui-btn "Gallery" (lambda () (browse-library app :patches)) :id :gallery
+                         :hint "Browse saved and factory patches")
+                 (ui-btn "Factory" (lambda () (restore-factory app)) :hint "Restore the Corona patch"))
             (make-instance 'ui-split-pane :orientation :horizontal :ratio .55 :preserve-ratio-p t
                            :weight 1 :children (list left right))
             (notice app)))))
@@ -351,7 +357,7 @@
   (refresh-names app)
   (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
   (set-input app :loop)
-  (message-line app "Try dragging WAVE to radius. Click a module to edit it. Drag empty space to pan."))
+  (message-line app "Try WAVE -> radius. Hover a cable to see its value. Use + Modules to add a signal."))
 
 (defun tick (app)
   (let ((now (get-internal-real-time)) (reader (audio-reader app)))
@@ -384,6 +390,7 @@
   (setf (closed-p app) t)
   (stop-reader (audio-reader app))
   (setf (audio-reader app) nil)
+  (when (library-pane app) (close-library app))
   (release-view (preview app)))
 
 (define-application afterimage (:title "Afterimage")
@@ -412,7 +419,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.2.0")
+  "0.3.0")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."
