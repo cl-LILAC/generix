@@ -3,6 +3,9 @@
 (export '(side2-nav-tree
           side2-node-status-dot
           side2-status-glyph
+          side2-node-harness-kind
+          side2-harness-sigil
+          paint-side2-harness-emblem
           *status-spinner-frames*
           *status-glyph-blocked*
           *status-glyph-done-unread*
@@ -1268,6 +1271,237 @@ Allocates 0 B."
     (:idle *status-glyph-idle*)
     (otherwise nil)))
 
+(defun %string-prefix-ci-p (prefix str)
+  "Case-insensitive prefix check with 0 B allocation."
+  (declare (type string prefix str))
+  (let ((plen (length prefix))
+        (slen (length str)))
+    (and (>= slen plen)
+         (string-equal prefix str :end2 plen))))
+
+(defun %normalize-harness-kind (harness)
+  "Normalize raw HARNESS string into :CLAUDE, :CODEX, :AGY, :OTHER, or NIL for plain shells (0 B)."
+  (when (and (stringp harness) (plusp (length harness)))
+    (cond
+      ((string-equal harness "shell") nil)
+      ((or (string-equal harness "claude")
+           (%string-prefix-ci-p "claude-" harness)
+           (%string-prefix-ci-p "claude " harness))
+       :claude)
+      ((or (string-equal harness "codex")
+           (%string-prefix-ci-p "codex-" harness)
+           (%string-prefix-ci-p "openai-codex" harness))
+       :codex)
+      ((or (string-equal harness "agy")
+           (string-equal harness "antigravity")
+           (%string-prefix-ci-p "agy-" harness)
+           (%string-prefix-ci-p "antigravity-" harness))
+       :agy)
+      (t :other))))
+
+(defun side2-node-harness-kind (object)
+  "Return the normalized agent harness keyword (:CLAUDE, :CODEX, :AGY, :OTHER, or NIL) for OBJECT.
+Resolves agent rows (SIDE2-PANE, SIDE2-UNREAD-ENTRY, SIDE2-TERMINAL, SIDE2-AGENT) with 0 B allocation;
+plain shells and container rows (hosts, spaces, tabs) return NIL."
+  (typecase object
+    (side2-agent
+     (%normalize-harness-kind (side2-agent-harness object)))
+    (side2-terminal
+     (let ((agent (side2-terminal-agent object)))
+       (when agent (%normalize-harness-kind (side2-agent-harness agent)))))
+    (side2-pane
+     (let* ((term (side2-pane-terminal object))
+            (agent (and term (side2-terminal-agent term)))
+            (from-agent (and agent (%normalize-harness-kind (side2-agent-harness agent)))))
+       (or from-agent (%normalize-harness-kind (side2-pane-harness object)))))
+    (side2-unread-entry
+     (let* ((term (unread-entry-terminal object))
+            (pane (unread-entry-pane object)))
+       (or (and term (side2-node-harness-kind term))
+           (and pane (side2-node-harness-kind pane)))))
+    (t nil)))
+
+(defun side2-harness-sigil (kind &key ascii-p)
+  "Return the compact Unicode (or ASCII when ASCII-P is true) sigil string for harness KIND.
+Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :OTHER -> \"◇\"/\"?\". Allocates 0 B."
+  (case kind
+    (:claude (if ascii-p "*" "✳"))
+    (:codex  ">_")
+    (:agy    (if ascii-p "+" "✦"))
+    (:other  (if ascii-p "?" "◇"))
+    (otherwise nil)))
+
+(defun %harness-emblem-radius ()
+  "Logical pixel radius for sidebar harness emblems scaled to the active tree font size (0 B)."
+  (max 4 (floor (* (side2-tree-font-size) 38) 100)))
+
+(defun %harness-emblem-column-advance ()
+  "Horizontal logical pixel advance reserved for the sidebar harness emblem column (0 B)."
+  (+ (* 2 (%harness-emblem-radius)) 6))
+
+(defun %harness-emblem-color (kind theme selected-p)
+  "Resolve surface-aware WCAG-contrasting RGBA color for harness KIND on THEME (0 B)."
+  (let ((surface (if selected-p :active :well)))
+    (case kind
+      (:claude (theme-semantic-fg theme :warn :surface surface))
+      (:codex  (theme-semantic-fg theme :ok :surface surface))
+      (:agy    (theme-semantic-fg theme :accent :surface surface))
+      (otherwise (theme-semantic-fg theme :muted :surface surface)))))
+
+(declaim (inline %emblem-blend-pixel %emblem-seg-dist-sq))
+
+(defun %emblem-blend-pixel (sap off sr sg sb sa)
+  "Source-over blend non-premultiplied SR,SG,SB,SA (0..255) onto BGRA pixel at SAP+OFF (0 B)."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum off)
+           (type (unsigned-byte 8) sr sg sb sa)
+           (optimize (speed 3) (safety 0)))
+  (when (> sa 0)
+    (if (>= sa 255)
+        (setf (sb-sys:sap-ref-32 sap off)
+              (logior #xFF000000 (ash sr 16) (ash sg 8) sb))
+        (let* ((dst (sb-sys:sap-ref-32 sap off))
+               (da (ldb (byte 8 24) dst))
+               (dr (ldb (byte 8 16) dst))
+               (dg (ldb (byte 8 8) dst))
+               (db (ldb (byte 8 0) dst))
+               (inv (- 255 sa))
+               (nr (ash (+ (* sr sa) (* dr inv) 128) -8))
+               (ng (ash (+ (* sg sa) (* dg inv) 128) -8))
+               (nb (ash (+ (* sb sa) (* db inv) 128) -8))
+               (na (min 255 (+ sa (ash (+ (* da inv) 128) -8)))))
+          (declare (type (unsigned-byte 32) dst)
+                   (type (unsigned-byte 8) da dr dg db inv nr ng nb na))
+          (setf (sb-sys:sap-ref-32 sap off)
+                (logior (ash na 24) (ash nr 16) (ash ng 8) nb))))))
+
+(defun %emblem-seg-dist-sq (px py ax ay bx by)
+  "Squared distance from point (PX,PY) to segment (AX,AY)-(BX,BY) in unboxed single-floats (0 B)."
+  (declare (type single-float px py ax ay bx by)
+           (optimize (speed 3) (safety 0)))
+  (let* ((abx (- bx ax))
+         (aby (- by ay))
+         (len2 (+ (* abx abx) (* aby aby))))
+    (if (<= len2 1.0f-6)
+        (let ((dx (- px ax)) (dy (- py ay)))
+          (+ (* dx dx) (* dy dy)))
+        (let* ((t0 (/ (+ (* (- px ax) abx) (* (- py ay) aby)) len2))
+               (tc (max 0.0f0 (min 1.0f0 t0)))
+               (cx (+ ax (* tc abx)))
+               (cy (+ ay (* tc aby)))
+               (dx (- px cx))
+               (dy (- py cy)))
+          (+ (* dx dx) (* dy dy))))))
+
+(defun paint-side2-harness-emblem (canvas cx-log cy-log r-log kind rgba)
+  "Render a crisp HiDPI-native vector harness emblem (:CLAUDE starburst, :CODEX >_, :AGY 4-point star,
+or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RGBA ink. Allocates 0 B."
+  (declare (type fixnum cx-log cy-log r-log)
+           (type (unsigned-byte 32) rgba)
+           (optimize (speed 3) (safety 1)))
+  (when (or (null kind) (< r-log 3))
+    (return-from paint-side2-harness-emblem nil))
+  (let* ((sfp (the fixnum (generix.canvas:canvas-scale-fp canvas)))
+         (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
+         (scale (if hi-p
+                    (/ (float sfp 1.0f0) (float generix.canvas:+canvas-scale-fp-one+ 1.0f0))
+                    1.0f0))
+         (cx (+ (* (float cx-log 1.0f0) scale) (* 0.5f0 scale)))
+         (cy (+ (* (float cy-log 1.0f0) scale) (* 0.5f0 scale)))
+         (sym-r (* (float r-log 1.0f0) scale))
+         (sym-half-w (max (* 0.75f0 scale) (* sym-r 0.17f0)))
+         (glyph-kind (case kind
+                       (:claude 1)
+                       (:codex  2)
+                       (:agy    3)
+                       (otherwise 4)))
+         (sr (ldb (byte 8 24) rgba))
+         (sg (ldb (byte 8 16) rgba))
+         (sb (ldb (byte 8 8) rgba))
+         (sa-base (ldb (byte 8 0) rgba))
+         (sap (generix.canvas:canvas-sap canvas))
+         (pw (the fixnum (generix.canvas:canvas-pixel-width canvas)))
+         (ph (the fixnum (generix.canvas:canvas-pixel-height canvas)))
+         (r-bound (+ sym-r sym-half-w 1.5f0))
+         (c60 (* sym-r 0.5f0))
+         (s60 (* sym-r 0.8660254f0))
+         (sym-w2 (* sym-half-w sym-half-w))
+         (sym-aa-hi (+ sym-half-w 1.0f0))
+         (sym-aa-hi2 (* sym-aa-hi sym-aa-hi)))
+    (declare (type single-float scale cx cy sym-r sym-half-w r-bound c60 s60 sym-w2 sym-aa-hi sym-aa-hi2)
+             (type fixnum glyph-kind sr sg sb sa-base pw ph))
+    (multiple-value-bind (cl ct cr cb)
+        (if hi-p
+            (generix.canvas::%physical-clip-bounds canvas)
+            (generix.canvas::%clip-bounds canvas))
+      (declare (type fixnum cl ct cr cb))
+      (let ((x0 (max 0 cl (the fixnum (floor (- cx r-bound)))))
+            (y0 (max 0 ct (the fixnum (floor (- cy r-bound)))))
+            (x1 (min pw cr (the fixnum (ceiling (+ cx r-bound)))))
+            (y1 (min ph cb (the fixnum (ceiling (+ cy r-bound))))))
+        (declare (type fixnum x0 y0 x1 y1))
+        (loop for py fixnum from y0 below y1
+              for dy single-float = (- (+ (float py 1.0f0) 0.5f0) cy)
+              for row-off fixnum = (* py pw 4)
+              do (loop for px fixnum from x0 below x1
+                       for dx single-float = (- (+ (float px 1.0f0) 0.5f0) cx)
+                       do (let ((cov 0.0f0))
+                            (declare (type single-float cov))
+                            (case glyph-kind
+                              ;; Claude: 6-ray Anthropic starburst (0, 60, 120 deg)
+                              (1
+                               (let* ((d1 (%emblem-seg-dist-sq dx dy (- sym-r) 0.0f0 sym-r 0.0f0))
+                                      (d2 (%emblem-seg-dist-sq dx dy (- c60) (- s60) c60 s60))
+                                      (d3 (%emblem-seg-dist-sq dx dy c60 (- s60) (- c60) s60))
+                                      (md2 (min d1 (min d2 d3))))
+                                 (declare (type single-float d1 d2 d3 md2))
+                                 (when (< md2 sym-aa-hi2)
+                                   (setf cov (if (<= md2 sym-w2)
+                                                 1.0f0
+                                                 (max 0.0f0 (min 1.0f0 (- sym-aa-hi (sqrt (the (single-float 0.0f0) (max 0.0f0 md2)))))))))))
+                              ;; Codex: crisp >_ terminal prompt mark
+                              (2
+                               (let* ((gx0 (* sym-r -0.82f0))
+                                      (gx1 (* sym-r -0.04f0))
+                                      (gy  (* sym-r 0.58f0))
+                                      (ux0 (* sym-r 0.14f0))
+                                      (ux1 (* sym-r 0.88f0))
+                                      (uy  (* sym-r 0.56f0))
+                                      (d1 (%emblem-seg-dist-sq dx dy gx0 (- gy) gx1 0.0f0))
+                                      (d2 (%emblem-seg-dist-sq dx dy gx1 0.0f0 gx0 gy))
+                                      (d3 (%emblem-seg-dist-sq dx dy ux0 uy ux1 uy))
+                                      (md2 (min d1 (min d2 d3))))
+                                 (declare (type single-float gx0 gx1 gy ux0 ux1 uy d1 d2 d3 md2))
+                                 (when (< md2 sym-aa-hi2)
+                                   (setf cov (if (<= md2 sym-w2)
+                                                 1.0f0
+                                                 (max 0.0f0 (min 1.0f0 (- sym-aa-hi (sqrt (the (single-float 0.0f0) (max 0.0f0 md2)))))))))))
+                              ;; Antigravity / Gemini: 4-point concave diamond star
+                              (3
+                               (let* ((ax (max 0.0f0 (/ (abs dx) (max 0.5f0 (* sym-r 1.12f0)))))
+                                      (ay (max 0.0f0 (/ (abs dy) (max 0.5f0 (* sym-r 1.12f0)))))
+                                      (val (+ (sqrt (the (single-float 0.0f0) ax))
+                                              (sqrt (the (single-float 0.0f0) ay))))
+                                      (edge (* (- 1.08f0 val) (* sym-r 1.25f0))))
+                                 (declare (type single-float ax ay val edge))
+                                 (when (> edge 0.0f0)
+                                   (setf cov (min 1.0f0 edge)))))
+                              ;; Other non-shell harness: crisp hollow diamond
+                              (otherwise
+                               (let* ((man (+ (abs dx) (abs dy)))
+                                      (d (abs (- man (* sym-r 0.78f0)))))
+                                 (declare (type single-float man d))
+                                 (when (< d sym-aa-hi)
+                                   (setf cov (if (<= d sym-half-w)
+                                                 1.0f0
+                                                 (max 0.0f0 (min 1.0f0 (- sym-aa-hi d)))))))))
+                            (when (> cov 0.0f0)
+                              (let ((alpha (the fixnum (truncate (+ (* (float sa-base 1.0f0) cov) 0.5f0)))))
+                                (declare (type fixnum alpha))
+                                (%emblem-blend-pixel sap (+ row-off (the fixnum (* px 4)))
+                                                     sr sg sb alpha)))))))))
+  nil)
+
 (defun side2-tick-status-spinner (app &optional now)
   "Advance the Braille spinner for :WORKING agents when *STATUS-SPINNER-INTERVAL-MS* elapses
 and invalidate APP's nav tree (and Moshi chat header if visible) so it repaints smoothly.
@@ -1316,6 +1550,9 @@ Allocates 0 B on steady ticks."
 (defvar *side2-tree-age-cell-h* 13
   "Cached pixel line height of *SIDE2-TREE-AGE-FONT*.")
 
+(defvar *side2-tree-font-ascent* 11
+  "Cached pixel ascent of *SIDE2-TREE-FONT-NORMAL* for optical emblem alignment.")
+
 (defun side2-tree-font-size ()
   "Effective pixel font size for side2-nav-tree rows (0 B)."
   (if (integerp *side2-tree-font-size*)
@@ -1338,10 +1575,11 @@ Allocates 0 B on steady ticks."
             (cdr *side2-tree-glyph-font*) (max 12 (- px 1))
             (cdr *side2-tree-age-font*) (max 10 (- px 3))
             *side2-tree-font-cache-px* px)
-      (multiple-value-bind (_cw ch _asc)
+      (multiple-value-bind (_cw ch asc)
           (generix.canvas:font-metrics :font *side2-tree-font-normal*)
-        (declare (ignore _cw _asc))
-        (setf *side2-tree-font-cell-h* (max px ch)))
+        (declare (ignore _cw))
+        (setf *side2-tree-font-cell-h* (max px ch)
+              *side2-tree-font-ascent* (max 8 (if (and (integerp asc) (plusp asc)) asc (floor ch 2)))))
       (multiple-value-bind (_gw gh _gasc)
           (generix.canvas:font-metrics :font *side2-tree-glyph-font*)
         (declare (ignore _gw _gasc))
@@ -1446,7 +1684,8 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
                       (generix.ui::table-pref-w-gen n) gen))
               (values (generix.ui::table-cached-pref-w n) total-h))
             (let ((best 100)
-                  (glyph-adv (%status-glyph-column-advance)))
+                  (glyph-adv (%status-glyph-column-advance))
+                  (emblem-adv (%harness-emblem-column-advance)))
               (dolist (row (ui-children n))
                 (let* ((obj (ui-object row))
                        (font (if (typep obj '(or side2-daemon side2-endpoint side2-space side2-unread-section))
@@ -1456,6 +1695,7 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
                        (txt (if (stringp cell) cell (princ-to-string cell))))
                   (setf best (max best (+ (* 14 (generix.ui::row-depth row))
                                           24 glyph-adv
+                                          (if (side2-node-harness-kind obj) emblem-adv 0)
                                           (measure-text txt :font font))))))
               (values best total-h))))))
 
@@ -1560,10 +1800,12 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
                  (branch-fg (if selected fg (theme-syn-kw theme)))
                  (dot-selected-p (if (and litho (not (theme-chrome-light-p theme))) nil selected))
                  (glyph (when dot (side2-status-glyph dot)))
+                 (harness-kind (side2-node-harness-kind obj))
                  (lead-x (+ x (if branch 18 8)))
                  (text-y (+ y (max 1 (floor (- rh *side2-tree-font-cell-h*) 2))))
                  (glyph-y (+ y (max 1 (floor (- rh *side2-tree-glyph-cell-h*) 2))))
-                 (text-x (if glyph (+ lead-x (%status-glyph-column-advance)) lead-x))
+                 (emblem-x (if glyph (+ lead-x (%status-glyph-column-advance)) lead-x))
+                 (text-x (if harness-kind (+ emblem-x (%harness-emblem-column-advance)) emblem-x))
                  (clip-w (max 0 (- (+ rx rw) text-x 4))))
             (canvas-fill-rect c rx y rw rh bg)
             (if litho
@@ -1587,6 +1829,16 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
             (when glyph
               (%paint-status-glyph c lead-x glyph-y glyph (%dot-color dot theme dot-selected-p)
                                    (and selected (not litho)) theme))
+            (when harness-kind
+              (let ((er (%harness-emblem-radius)))
+                (when (< (+ emblem-x (* 2 er)) (+ rx rw -4))
+                  (let ((emblem-cy (+ text-y (floor (* *side2-tree-font-ascent* 55) 100)))
+                        (emblem-fg (%harness-emblem-color harness-kind theme dot-selected-p)))
+                    (when (and selected (not litho))
+                      (paint-side2-harness-emblem c (+ emblem-x er 1) (1+ emblem-cy) er
+                                                  harness-kind (theme-well-base theme)))
+                    (paint-side2-harness-emblem c (+ emblem-x er) emblem-cy er
+                                                harness-kind emblem-fg)))))
             (multiple-value-bind (age-text age-w age-stale-p)
                 (if (fboundp 'side2-cached-row-age-badge)
                     (funcall 'side2-cached-row-age-badge obj)
