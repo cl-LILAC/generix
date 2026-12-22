@@ -285,6 +285,8 @@ test: mock
 
 test-side2: mock font side2
 	$(TEST_SBCL) --load tests/test-side2.lisp
+	$(TEST_SBCL) --load tests/test-side2-detach.lisp
+	$(TEST_SBCL) --load tests/test-side2-sort-cleanup.lisp
 	$(TEST_PREP) && $(TEST_ENV) python3 tests/side2-integration.py
 
 .PHONY: test-side2-capture

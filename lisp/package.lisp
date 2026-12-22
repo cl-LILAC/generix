@@ -1251,7 +1251,7 @@
    #:side2-agent #:side2-agent-state #:side2-agent-harness #:side2-agent-detail
    #:side2-agent-source #:side2-agent-external-session-id #:side2-agent-seq
    #:side2-agent-terminal #:side2-agent-name #:side2-find-agent #:side2-all-agents
-   #:side2-agent-summary #:agent-state-label
+   #:side2-agent-summary #:agent-state-label #:side2-session-display-state #:side2-session-prompt
    #:side2-prompt #:side2-prompt-epoch #:side2-prompt-session-id #:side2-prompt-question
    #:side2-prompt-options #:side2-prompt-status #:side2-prompt-choice #:side2-prompt-agent
    #:side2-prompt-open-p #:side2-open-prompts #:side2-send-prompt-answer

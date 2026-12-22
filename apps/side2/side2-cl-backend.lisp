@@ -506,7 +506,7 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
           (%schedule-completion due)
           (let ((agent (side2-terminal-agent term)))
             (setf (%terminal-idle-deadline term) nil)
-            (when (and agent (eq :idle (side2-agent-state agent))
+            (when (and agent (eq :idle (side2-session-display-state agent))
                        (side2-terminal-alive-p term))
               (let ((notify (eq :pending (%terminal-turn term))))
                 (setf (%terminal-turn term) :finished)

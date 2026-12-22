@@ -240,6 +240,65 @@
                         (null (mc::split-only-child (mc::widget a-agent :outer)))
                         (string= "HIDE TREE" (ui-label-text (mc::widget a-agent :detach-show-tree))))))
 
+               ;; A detail list can still be filtered to Aux after picking a
+               ;; shell in Main. The displayed session owns its prompt dock.
+               (mc::pick-tree-row a-host sp-aux)
+               (mc::pick-tree-row a-host (first (side2-tab-panes tb-build)))
+               (deliver tr-a (cl-side2:jhash
+                              "type" "event" "event" "prompt.created"
+                              "payload" (cl-side2:jhash "session_id" "301" "prompt_id" "37"
+                                                        "prompt_epoch" "1" "question" "Continue?"
+                                                        "options" #("Yes" "No"))))
+               (pump 2)
+               (let ((p (side2-session-prompt term-301)))
+                 (check "Detached host PTY shows its question despite an unrelated space filter"
+                   (and p (eq sp-aux (mc::effective-scope a-host))
+                        (eq term-301 (mc::term-terminal (mc::widget a-host :terminal-view)))
+                        (eq p (mc::selected-prompt a-host))
+                        (mc:side2-prompt-sheet-visible-p a-host)
+                        (plusp (ui-h (mc::widget a-host :card)))
+                        (search "BLK" (mc::%compact-pane-label (first (side2-tab-panes tb-build))))
+                        (eq :blocked (mc:side2-node-status-dot (first (side2-tab-panes tb-build))))
+                        (eq :blocked (mc:side2-node-status-dot sp-main))
+                        (eq :idle (mc:side2-node-status-dot sp-aux))))
+                 (mc:set-side2-terminal-view-mode a-host :chat)
+                 (pump 2)
+                 (check "Chat shows the same question and blocked status"
+                   (and (eq p (mc::selected-prompt a-host))
+                        (mc:side2-prompt-sheet-visible-p a-host)
+                        (search "BLOCKED" (mc::pill-meta (mc::widget a-host :chat-session-pill)))))
+                 (mc::pick-tree-row a-host term-302)
+                 (check "Switching shells never reuses the other shell's prompt"
+                   (and (null (mc::selected-prompt a-host))
+                        (not (mc:side2-prompt-sheet-visible-p a-host))))
+                 (mc::pick-tree-row a-host term-301)
+                 (check "Returning to the shell restores the same prompt"
+                   (eq p (mc::selected-prompt a-host))))
+               (deliver tr-a (cl-side2:jhash "type" "prompt.resolved" "prompt_id" "37" "prompt_epoch" "1"))
+               (pump 2)
+               (check "Resolving the prompt restores working in both the shell tree and Chat"
+                 (and (not (mc:side2-prompt-sheet-visible-p a-host))
+                      (eq :working (mc:side2-node-status-dot term-301))
+                      (search "WORKING" (mc::pill-meta (mc::widget a-host :chat-session-pill)))))
+               (mc:set-side2-terminal-view-mode a-host :pty)
+               (mc:clear-side2-scope a-host)
+               (pump 2)
+               (let* ((mc:*status-spinner-animate-p* t)
+                      (mc::*status-spinner-next-tick* 0)
+                      (mc::*status-spinner-frame* 0)
+                      (now (get-internal-real-time)))
+                 (check "Each visible working tree refreshes once on the same spinner tick"
+                   (and (mc:side2-tick-status-spinner a-host now)
+                        (mc:side2-tick-status-spinner a-tab now)
+                        (not (mc:side2-tick-status-spinner a-host now))
+                        (not (mc:side2-tick-status-spinner a-tab now))
+                        (= 1 mc::*status-spinner-frame*)))
+                 (let ((next mc::*status-spinner-next-tick*))
+                   (check "Reversed window polling order advances both trees together"
+                     (and (mc:side2-tick-status-spinner a-tab next)
+                          (mc:side2-tick-status-spinner a-host next)
+                          (= 2 mc::*status-spinner-frame*)))))
+
                ;; 3. Multi-window %live-mission-control-apps, %terminal-currently-viewed-p, %sync-side2
                (let ((live-apps (mc::%live-mission-control-apps)))
                  (check "%live-mission-control-apps includes all 4 live detached Side2 apps"

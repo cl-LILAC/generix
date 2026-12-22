@@ -1152,9 +1152,8 @@ Turn tracking runs in the client independently of how many views poll or render.
                                     (side2-terminal-attention-p terminal)))
                 (remhash terminal *terminal-unread-cleared*))
               (when live
-                (let ((agent (side2-terminal-agent terminal)))
-                  (when (and agent (eq (side2-agent-state agent) :working))
-                    (setf any-working t)))
+                (when (eq (side2-session-display-state terminal) :working)
+                  (setf any-working t))
                 (cond ((%terminal-currently-viewed-p terminal)
                        (side2-mark-terminal-viewed terminal))
                       ((open-session-prompt terminal)
@@ -1193,13 +1192,7 @@ Turn tracking runs in the client independently of how many views poll or render.
         (otherwise 0))))
 
 (defun %terminal-has-open-prompt-p (terminal)
-  "0 B check for an open prompt targeting TERMINAL's session id on its daemon."
-  (let ((daemon (side2-object-daemon terminal))
-        (sid (side2-object-id terminal)))
-    (when daemon
-      (dolist (p (side2-daemon-prompts daemon))
-        (when (and (side2-prompt-open-p p) (= (side2-prompt-session-id p) sid))
-          (return-from %terminal-has-open-prompt-p t))))))
+  (not (null (side2-session-prompt terminal))))
 
 (defun side2-node-status-dot (object)
   "Return the status dot keyword for OBJECT (:BLOCKED, :WORKING, :DONE-UNREAD, :IDLE, or NIL).
@@ -1209,10 +1202,9 @@ Allocates 0 B on steady frames."
   (side2-update-agent-unread-state)
   (typecase object
     (side2-terminal
-     (let* ((agent (side2-terminal-agent object))
-            (astate (and agent (side2-agent-state agent))))
+     (let ((astate (side2-session-display-state object)))
        (cond
-         ((or (%terminal-has-open-prompt-p object) (eq astate :blocked)) :blocked)
+         ((eq astate :blocked) :blocked)
          ((eq astate :working) :working)
          ((side2-terminal-done-unread-p object) :done-unread)
          ((or (side2-terminal-alive-p object) (eq astate :idle) (eq astate :exited)) :idle)
@@ -1221,7 +1213,7 @@ Allocates 0 B on steady frames."
      (let ((term (side2-agent-terminal object)))
        (if term
            (side2-node-status-dot term)
-           (case (side2-agent-state object)
+           (case (side2-session-display-state object)
              (:blocked :blocked)
              (:working :working)
              ((:idle :exited) :idle)
@@ -1274,24 +1266,29 @@ and invalidate APP's nav tree (and Moshi chat header if visible) so it repaints 
 Allocates 0 B on steady ticks."
   (side2-update-agent-unread-state)
   (when (and *any-agent-working-p* (%status-spinner-enabled-p))
-    (let* ((tree (widget app :tree))
-           (hdr (widget app :chat-header))
-           (tnow (or now (get-internal-real-time))))
-      (when (and (or (and tree (ui-visible-p tree))
-                     (and hdr (ui-visible-p hdr)))
-                 (>= (the fixnum tnow) *status-spinner-next-tick*))
+    (let ((tree (widget app :tree))
+          (tnow (or now (get-internal-real-time))))
+      ;; Share the clock, but let each window repaint once per tick. The first
+      ;; poll must not consume the other detached or embedded views' frames.
+      (when (>= (the fixnum tnow) *status-spinner-next-tick*)
         (let ((n (length *status-spinner-frames*))
               (step (max 1 (truncate (* *status-spinner-interval-ms*
                                         internal-time-units-per-second)
                                      1000))))
           (when (plusp n)
             (setf *status-spinner-frame* (mod (1+ *status-spinner-frame*) n)))
-          (setf *status-spinner-next-tick* (+ (the fixnum tnow) step))
-          (when (and tree (ui-visible-p tree))
-            (ui-invalidate tree))
-          (when (and hdr (ui-visible-p hdr) (eq (term-view-mode app) :chat))
-            (ui-invalidate hdr))
-          t)))))
+          (setf *status-spinner-next-tick* (+ (the fixnum tnow) step))))
+      (when (and tree (/= (tree-spinner-tick tree) *status-spinner-next-tick*))
+        (setf (tree-spinner-tick tree) *status-spinner-next-tick*)
+        (let ((nav (and (tree-spinner-visible-p tree) (ui-visible-p tree)
+                        (nav-open-p app) (not (term-focused-p app))))
+              (hdr (and (eq (term-view-mode app) :chat) (terminal-shown-p app)
+                        (eq :working (side2-session-display-state
+                                      (term-terminal (widget app :terminal-view))))
+                        (widget app :chat-header))))
+          (when nav (ui-invalidate tree))
+          (when (and hdr (ui-visible-p hdr)) (ui-invalidate hdr))
+          (or nav (and hdr (ui-visible-p hdr))))))))
 
 ;;; Larger, easily readable Side2 left-hand sidebar tree font & row height (0 B idle)
 
@@ -1499,6 +1496,7 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
 
 (defmethod ui-render ((n side2-nav-tree) c theme root)
   (let ((rh (side2-tree-row-height)))
+    (setf (tree-spinner-visible-p n) nil)
     (canvas-fill-rect c (ui-draw-x n root) (ui-draw-y n root) (ui-w n) (ui-h n) (theme-well-base theme))
     (dolist (child (generix.ui::ui-active-children n))
       (when (ui-visible-p child)
@@ -1565,6 +1563,7 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
                  (glyph-y (+ y (max 1 (floor (- rh *side2-tree-glyph-cell-h*) 2))))
                  (text-x (if glyph (+ lead-x (%status-glyph-column-advance)) lead-x))
                  (clip-w (max 0 (- (+ rx rw) text-x 4))))
+            (when (eq dot :working) (setf (tree-spinner-visible-p table) t))
             (canvas-fill-rect c rx y rw rh bg)
             (if litho
                 (cond (selected
@@ -2733,7 +2732,7 @@ Strictly 0 B allocation and immune to PTY output churn (never hashes *MODEL-GENE
                           ((and sel-term daemon)
                            (%marginalia-find-agent-0b daemon (side2-object-id sel-term)))
                           (t nil)))
-             (sel-status-code (%marginalia-status-code (and sel-agent (side2-agent-state sel-agent))))
+             (sel-status-code (%marginalia-status-code (side2-session-display-state sel-agent)))
              (flags (+ (if (eq (term-view-mode app) :chat) 1 0)
                        (if (term-focused-p app) 2 0)
                        (if (and sel-term (side2-terminal-alive-p sel-term)) 4 0)
@@ -2770,13 +2769,13 @@ Strictly 0 B allocation and immune to PTY output churn (never hashes *MODEL-GENE
             (dolist (ag (side2-daemon-agents daemon))
               (incf acount)
               (setf h (%marginalia-mix-fixnum h (%marginalia-obj-key ag)))
-              (setf h (%marginalia-mix-fixnum h (%marginalia-status-code (side2-agent-state ag)))))
+              (setf h (%marginalia-mix-fixnum h (%marginalia-status-code (side2-session-display-state ag)))))
             (setf h (%marginalia-mix-fixnum h (+ (ash tcount 8) acount)))))
         h)))
 
 (defun %side2-effective-status-kw (agent terminal &optional daemon)
   "Resolve a crisp status keyword for Marginalia (never :UNKNOWN or NIL)."
-  (let ((astate (and agent (side2-agent-state agent))))
+  (let ((astate (side2-session-display-state (or agent terminal))))
     (cond
       ((and astate (not (eq astate :unknown))) astate)
       ((and terminal (side2-terminal-alive-p terminal))

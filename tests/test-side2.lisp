@@ -1348,11 +1348,34 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                                       "payload" (cl-side2:jhash "session_id" "41" "prompt_id" "7"
                                                                "prompt_epoch" "2" "question" "Run?"
                                                                "options" #("Yes" "No"))))
-               (status "working" "blocked")
+               (status "working")
+               (let* ((daemon (endpoint-daemon ep))
+                      (agent (side2-terminal-agent term))
+                      (alias (make-instance 'side2-endpoint :name "alias" :socket-path "unused"))
+                      (peer (make-instance 'side2-fleet-peer :id "alias" :state :connected
+                                           :daemon-id (side2-daemon-id daemon)))
+                      (generix.side2::*endpoints* (list ep alias)))
+                 (setf (endpoint-daemon alias) daemon)
+                 (check "Self aliases reuse the hub and count a daemon, agent and prompt once"
+                   (and (eq ep (side2-connect-fleet-peer ep peer))
+                        (equal (list daemon) (side2-daemons))
+                        (equal (list agent) (side2-all-agents))
+                        (equal '(1 0 0 1) (subseq (multiple-value-list (side2-agent-summary)) 0 4))))
+                 (check "A synchronous prompt blocks every indicator without losing the active turn"
+                   (and (eq :working (side2-agent-state agent))
+                        (eq :blocked (side2-session-display-state term))
+                        (eq :blocked (mc:side2-node-status-dot term))
+                        (eq :blocked (mc::%side2-terminal-status-kw term))
+                        (eq :blocked (fp::lambda-agent-state))
+                        (string= "1 BLK" (mc:side2-workbench-badge)))))
+               (status "blocked")
                (status "working" "idle")
                (tick idle-ms)
                (check "An open prompt gets only its own question toast"
-                 (and (only-toast "asks") (not (side2-terminal-done-unread-p term))))
+                 (and (only-toast "asks") (not (side2-terminal-done-unread-p term))
+                      (eq :idle (side2-agent-state (side2-terminal-agent term)))
+                      (eq :blocked (mc:side2-node-status-dot term))
+                      (eq :blocked (mc::%side2-terminal-status-kw term))))
                (dismiss-notification :all)
                (welcome "idle")
                (let ((mc:*side2-notify-on-idle-p* nil))

@@ -337,7 +337,7 @@ BeOS / Amiga returns 94."
       (let ((daemon (generix.side2:endpoint-daemon endpoint)))
         (when (and daemon (generix.side2:side2-daemon-live-p daemon))
           (dolist (agent (generix.side2:side2-daemon-agents daemon))
-            (case (generix.side2:side2-agent-state agent)
+            (case (generix.side2:side2-session-display-state agent)
               (:blocked (return-from lambda-agent-state :blocked))
               (:working (setf state :working)))))))))
 

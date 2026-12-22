@@ -29,9 +29,10 @@
   (let ((generation (side2-model-generation)))
     (unless (= generation *badge-generation*)
       (multiple-value-bind (blocked working idle prompts link) (side2-agent-summary)
-        (declare (ignore idle prompts))
+        (declare (ignore idle))
         (let ((asking (count-if #'side2-agent-question-pending-p (side2-all-agents))))
           (setf *workbench-badge* (cond ((plusp blocked) (format nil "~D BLK" blocked))
+                                        ((plusp prompts) (format nil "~D ASK" prompts))
                                         ((plusp asking) (format nil "~D ASK" asking))
                                         ((plusp working) (format nil "~D RUN" working))
                                         ((eq link :connected) "ON")
@@ -257,7 +258,9 @@ opened a prompt gets the prompt toast only."
                           (if primary (theme-hairline theme) (theme-rule-muted theme))))))
   (call-next-method))
 
-(defclass side2-nav-tree (ui-tree) ()
+(defclass side2-nav-tree (ui-tree)
+  ((spinner-visible :initform nil :accessor tree-spinner-visible-p)
+   (spinner-tick :initform -1 :type fixnum :accessor tree-spinner-tick))
   (:documentation "Side2 navigation tree with crisp colored status dots."))
 
 (defmethod ui-render :after ((node side2-nav-tree) canvas theme root)
@@ -1030,7 +1033,7 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
          (agent (and term (side2-terminal-agent term))))
     (if custom
         (if agent
-            (format nil "~A  ~A" custom (agent-state-label (side2-agent-state agent)))
+            (format nil "~A  ~A" custom (agent-state-label (side2-session-display-state agent)))
             custom)
         (side2-pane-label pane))))
 
@@ -1042,9 +1045,9 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
     (if agent
         (format nil "~A  ~A"
                 (or custom (side2-agent-name agent))
-                (case (side2-agent-state agent)
+                (case (side2-session-display-state agent)
                   (:working "RUN")
-                  (:blocked "ASK")
+                  (:blocked "BLK")
                   (:idle "IDLE")
                   (:exited "EXIT")
                   (otherwise "")))
@@ -1210,7 +1213,7 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
         scope))))
 
 (defun agent-rank (agent)
-  (or (position (side2-agent-state agent) '(:blocked :working :idle :exited :unknown)) 5))
+  (or (position (side2-session-display-state agent) '(:blocked :working :idle :exited :unknown)) 5))
 
 (defun host-suffix (daemon)
   "With several daemons on screen, which one a row belongs to; else nothing."
@@ -1229,7 +1232,7 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
                                    (format nil "~A (~A)" custom (side2-agent-name agent))
                                    (side2-agent-name agent))))
                     (list agent (concatenate 'string base (host-suffix (side2-object-daemon agent)))
-                          (agent-state-label (side2-agent-state agent))
+                          (agent-state-label (side2-session-display-state agent))
                           (display-text (side2-agent-detail agent) 44)))))
 
 (defun terminal-rows (&optional scope)
@@ -1267,14 +1270,7 @@ unspaced tokens at character boundaries so arbitrary-length text never clips."
                                (if (side2-buffer-dirty-p buffer) "modified" "clean")))))
 
 (defun open-session-prompt (object)
-  "Find the first waiting prompt on this terminal or agent's own daemon."
-  (let ((daemon (and object (side2-object-daemon object))))
-    (when (and daemon (side2-daemon-live-p daemon))
-      (dolist (prompt (side2-daemon-prompts daemon))
-        (when (and (eq daemon (side2-object-daemon prompt))
-                   (= (side2-object-id object) (side2-prompt-session-id prompt))
-                   (side2-prompt-open-p prompt))
-          (return prompt))))))
+  (side2-session-prompt object))
 
 (defun prompt-agent-label (prompt)
   "Keep approval ownership visible even when another peer connects after render."
@@ -5073,7 +5069,7 @@ collapses are theirs to keep."
                    (append (loop for endpoint in (side2-endpoints)
                                  collect (or (endpoint-daemon endpoint) endpoint))
                            (remove-if-not (lambda (agent)
-                                            (member (side2-agent-state agent) '(:blocked :working)))
+                                            (member (side2-session-display-state agent) '(:blocked :working)))
                                           (stable-sort (side2-all-agents) #'< :key #'agent-rank))
                            (side2-open-prompts))
                    :test #'eq :from-end t))
@@ -5107,10 +5103,20 @@ collapses are theirs to keep."
             (prompt-target app)))
       (prompt-target app)))
 
-(defun current-prompt (app)
+(defun effective-prompt-scope (app)
+  "A visible PTY or Chat owns its prompt even if the detail lists still filter
+another space or tab. Keep the outer boundary of a detached window intact."
+  (let* ((tv (and (terminal-shown-p app) (widget app :terminal-view)))
+         (term (and tv (term-terminal tv))))
+    (cond ((null term) (effective-scope app))
+          ((null (detach-scope app)) term)
+          ((and (fboundp 'scoped-terminals)
+                (member term (funcall 'scoped-terminals (detach-scope app)))) term)
+          (t :detach-unavailable))))
+
+(defun current-prompt (app &optional (scope (effective-prompt-scope app)))
   ;; A target can have no prompt. Never substitute a different session in that case.
-  (let ((target (effective-prompt-target app))
-        (scope (effective-scope app)))
+  (let ((target (effective-prompt-target app)))
     (setf (selected-prompt app)
           (if target
               (and (object-in-scope-p scope target) (open-session-prompt target))
@@ -5123,9 +5129,9 @@ collapses are theirs to keep."
 (defun prompt-sheet-state (app)
   "Return (VALUES PROMPT BLOCKED) scoped strictly to APP's active session/view.
 Both REFRESH-CARD and docked prompt-sheet visibility use this single source of truth."
-  (let* ((prompt (current-prompt app))
+  (let* ((scope (effective-prompt-scope app))
+         (prompt (current-prompt app scope))
          (target (effective-prompt-target app))
-         (scope (effective-scope app))
          (viewed-pty (and (terminal-shown-p app)
                           (eq (term-view-mode app) :pty)
                           (let ((tv (widget app :terminal-view)))

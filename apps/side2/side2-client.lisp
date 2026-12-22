@@ -503,9 +503,12 @@ protocol pane_name.")
 (defun side2-endpoints () (copy-list *endpoints*))
 (defun side2-model-generation () *model-generation*)
 (defun side2-daemons ()
-  "Daemons of the configured endpoints, in endpoint order."
-  (loop for endpoint in *endpoints*
-        when (endpoint-daemon endpoint) collect (endpoint-daemon endpoint)))
+  "Return each interned daemon once, in first endpoint order.
+A direct connection and one or more fleet aliases can share the same model."
+  (let ((daemons nil))
+    (dolist (endpoint *endpoints* (nreverse daemons))
+      (let ((daemon (endpoint-daemon endpoint)))
+        (when daemon (pushnew daemon daemons :test #'eq))))))
 
 (defun side2-daemon-live-p (daemon)
   (let ((endpoint (side2-daemon-endpoint daemon)))
@@ -613,12 +616,33 @@ synthesizing a single-question entry when QUESTIONS is NIL so UI code handles v1
         when (side2-daemon-live-p daemon)
           append (remove-if-not #'side2-prompt-open-p (side2-daemon-prompts daemon))))
 
+(defun side2-session-prompt (session)
+  "First waiting prompt for this terminal or agent on its own live daemon."
+  (let ((daemon (and session (side2-object-daemon session))))
+    (when (and daemon (side2-daemon-live-p daemon))
+      (dolist (prompt (side2-daemon-prompts daemon))
+        (when (and (eq daemon (side2-object-daemon prompt))
+                   (= (side2-object-id session) (side2-prompt-session-id prompt))
+                   (side2-prompt-open-p prompt))
+          (return prompt))))))
+
+(defun side2-session-display-state (session)
+  "A synchronous SIDE2 prompt blocks its session until resolved. Preserve the
+harness activity underneath it. Inline questions have a separate indicator."
+  (let* ((agent (typecase session
+                  (side2-agent session)
+                  (side2-terminal (side2-terminal-agent session))))
+         (state (and agent (side2-agent-state agent))))
+    (if (and (not (eq state :exited)) (side2-session-prompt session))
+        :blocked
+        state)))
+
 (defun side2-agent-summary ()
   "Values: blocked, working, idle agents, open prompts, and the link state of the
 first endpoint (:none without one). Unknown and exited sessions are not counted."
   (let ((blocked 0) (working 0) (idle 0))
     (dolist (agent (side2-all-agents))
-      (case (side2-agent-state agent)
+      (case (side2-session-display-state agent)
         (:blocked (incf blocked)) (:working (incf working)) (:idle (incf idle))))
     (values blocked working idle (length (side2-open-prompts))
             (cond ((null *endpoints*) :none)
@@ -1188,7 +1212,14 @@ daemon-owned FleetMesh owns the remote host cleanly with zero duplicate tunnels.
 
 (defun side2-connect-fleet-peer (parent peer &key (backoff-min-ms 250) (backoff-max-ms 5000))
   "Open (or return) a SIDE2-FLEET-ENDPOINT bound through PARENT's side2d to PEER
-via targeted WebSocket requests (no client-side ssh -L tunnel)."
+via targeted WebSocket requests. A self alias reuses the parent connection."
+  (let* ((info (if (typep peer 'side2-fleet-peer) peer
+                   (and parent (find (string peer) (endpoint-fleet-peers parent)
+                                     :key #'fleet-peer-id :test #'string=))))
+         (id (and info (fleet-peer-daemon-id info)))
+         (daemon (and parent (endpoint-daemon parent))))
+    (when (and daemon (integerp id) (plusp id) (= id (side2-daemon-id daemon)))
+      (return-from side2-connect-fleet-peer parent)))
   (let* ((peer-id (if (typep peer 'side2-fleet-peer) (fleet-peer-id peer) (string peer)))
          (label (if (and (typep peer 'side2-fleet-peer) (plusp (length (fleet-peer-label peer))))
                     (fleet-peer-label peer)
@@ -2579,7 +2610,7 @@ characters become ?; the canvas fonts draw the rest of Unicode."
             (let ((agent (side2-terminal-agent terminal)))
               (if agent
                   (format nil "~A  ~A" (side2-agent-name agent)
-                          (agent-state-label (side2-agent-state agent)))
+                          (agent-state-label (side2-session-display-state agent)))
                   (format nil "terminal #~D" (side2-object-id terminal)))))
            (buffer (format nil "edit ~A" (file-namestring (side2-buffer-path buffer))))
            (t (format nil "~(~A~) pane" (side2-pane-kind pane))))
@@ -2667,7 +2698,7 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 (defmethod present-object ((object side2-agent))
   (values 'side2-agent
           (format nil "#<SIDE2-AGENT ~A ~A>" (side2-agent-name object)
-                  (agent-state-label (side2-agent-state object)))))
+                  (agent-state-label (side2-session-display-state object)))))
 (defmethod present-object ((object side2-prompt))
   (values 'side2-prompt
           (format nil "#<SIDE2-PROMPT ~D ~A>" (side2-object-id object)
@@ -2897,7 +2928,7 @@ characters become ?; the canvas fonts draw the rest of Unicode."
 
 (defmethod inspect-object ((object side2-agent) pane)
   (pane-text-line pane (format nil "SIDE2 AGENT  ~A" (side2-agent-name object)) :font :ui-bold)
-  (%line pane "STATE:   ~A" (agent-state-label (side2-agent-state object)))
+  (%line pane "STATE:   ~A" (agent-state-label (side2-session-display-state object)))
   (%line pane "DETAIL:  ~A" (side2-agent-detail object))
   (%line pane "SOURCE:  ~A   SEQ: ~D" (side2-agent-source object) (side2-agent-seq object))
   (when (plusp (length (side2-agent-external-session-id object)))
