@@ -689,6 +689,10 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
 (defparameter *hovered-window-bevel-ramp* (compute-bevel-ramp #xC8943EFF)
   "Cached amber bevel ramp used for hovered/probe-highlighted window frames.")
 
+(defun opaque-window-frame-p (theme)
+  "Only the built-in painters guarantee coverage of the entire native window clip."
+  (member (class-name (class-of theme)) '(motif-theme genera-beos-theme amiga-wb3-theme litho-theme)))
+
 (defmethod draw-window-frame ((theme motif-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
   "Render the full 5px chiseled Motif outer frame with 4 corner resize grip notches

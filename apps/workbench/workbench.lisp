@@ -175,6 +175,10 @@
   (:documentation "Retained desktop studio hosting editing, evaluation, notebook and documentation workspaces.")
   (:default-initargs :title "Generix Super-Workbench"))
 
+(defmethod generix.windows::%app-covers-pane-p ((app workbench-app) theme)
+  ;; UI-WINDOW-APP calls PANE-HEADER before any Workbench widgets paint.
+  (generix.theme::opaque-window-frame-p theme))
+
 (dolist (pair '((workbench-split-mode      . "Return the mode keyword mounted in APP's secondary workspace split, or NIL.")
                 (workbench-split-direction . "Return APP's secondary split direction (:RIGHT or :BELOW).")
                 (workbench-focused-split   . "Return which workspace split pane currently holds focus (:PRIMARY or :SECONDARY).")))

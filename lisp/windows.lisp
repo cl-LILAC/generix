@@ -294,7 +294,12 @@ has NOT been closed or recycled by another window (foreign or native)."
   (hovered-label nil)
   (boxes nil :type list))
 
-(defun pane-begin (win engine &key bg-rgba)
+(defgeneric %app-covers-pane-p (app theme)
+  (:documentation "True only when APP overwrites the complete pane under THEME before drawing content.")
+  (:method (app theme) nil))
+
+(defun pane-begin (win engine &key bg-rgba (clear-p t))
+  "Prepare WIN's pane. Clear the clip to BG-RGBA or the theme background unless CLEAR-P is NIL."
   (let* ((canvas (native-window-canvas win))
          (entry (window-entry win))
          (w (canvas-width canvas))
@@ -302,7 +307,7 @@ has NOT been closed or recycled by another window (foreign or native)."
          (th (active-theme))
          (cr (theme-chrome-ramp th))
          (hb (%native-window-hovered-box win)))
-    (canvas-clear canvas (or bg-rgba (bevel-ramp-base cr)))
+    (when clear-p (canvas-clear canvas (or bg-rgba (bevel-ramp-base cr))))
     (make-pane-ctx :window win
                    :engine engine
                    :canvas canvas
@@ -681,8 +686,9 @@ has NOT been closed or recycled by another window (foreign or native)."
 
 (defun repaint-native-region (win engine canvas x y width height)
   (with-canvas-clip (canvas x y width height)
-    (let ((pane (pane-begin win engine)))
-      (app-render (native-window-app win) pane)
+    (let* ((app (native-window-app win))
+           (pane (pane-begin win engine :clear-p (not (%app-covers-pane-p app (active-theme))))))
+      (app-render app pane)
       (pane-end pane)))
   (let* ((sfp (canvas-scale-fp canvas))
          (pw (canvas-pixel-width canvas))

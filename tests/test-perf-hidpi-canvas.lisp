@@ -168,6 +168,35 @@
         (destroy-rgba-canvas a)
         (destroy-rgba-canvas b)))))
 
+(defclass custom-frame-theme (generix.theme::motif-theme) ())
+
+(defun frame-coverage-tests ()
+  (let ((app (allocate-instance (find-class 'generix.workbench::workbench-app))))
+    (check "A custom painter or another app gets the ordinary pane clear"
+      (and (not (generix.windows::%app-covers-pane-p app (allocate-instance (find-class 'custom-frame-theme))))
+           (not (generix.windows::%app-covers-pane-p (make-instance 'ui-window-app) (active-theme)))))
+    (check "Workbench frames replace every pixel in the clip, with and without titlebars"
+      (loop for theme in (list-themes) always
+        (and (generix.windows::%app-covers-pane-p app theme)
+             (loop for scale in '(65536 81920 98304 114688 131072) always
+               (let ((a (make-rgba-canvas 139 91 :scale-fp scale))
+                     (b (make-rgba-canvas 139 91 :scale-fp scale)))
+                 (unwind-protect
+                      (loop for generix.theme::*show-window-titlebars* in '(nil t) always
+                        (progn
+                          (canvas-clear a #x131941ff)
+                          (canvas-clear b #x131941ff)
+                          (with-canvas-clip (a 0 1 136 90)
+                            (canvas-clear a #xff6a55ff)
+                            (draw-window-frame theme a 139 91 "A" :focused-p t))
+                          (with-canvas-clip (b 0 1 136 90)
+                            (draw-window-frame theme b 139 91 "A" :focused-p t))
+                          (loop for y below (canvas-pixel-height a) always
+                            (loop for x below (canvas-pixel-width a) always
+                              (= (phys-pixel a x y) (phys-pixel b x y))))))
+                   (destroy-rgba-canvas a)
+                   (destroy-rgba-canvas b)))))))))
+
 (defun canvas-primitive-tests ()
   (ensure-fonts-loaded)
   (icons:ensure-default-icons-loaded)
@@ -513,6 +542,7 @@
   (clipped-fill-tests)
   (text-range-tests)
   (canvas-primitive-tests)
+  (frame-coverage-tests)
   (with-temp-dir (dir "perf-hidpi-canvas-")
     (let ((old-home (uiop:getenv "HOME"))
           (old-xdg (uiop:getenv "XDG_CONFIG_HOME"))
