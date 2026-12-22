@@ -333,6 +333,8 @@ belongs to the editor the user is actually typing in."
   ((name :initform "" :accessor side2-space-name)
    (cwd :initform "" :accessor side2-space-cwd)
    (active-tab-id :initform 0 :accessor side2-space-active-tab-id)
+   ;; The most recent local choice while a view selection is in flight.
+   (pending-pane-selection :initform nil :accessor %pending-pane-selection)
    (tabs :initform nil :accessor side2-space-tabs)
    (labels :initform nil :accessor side2-space-labels)))
 

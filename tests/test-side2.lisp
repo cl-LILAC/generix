@@ -979,6 +979,60 @@ exec sh -c \"$3\"
                     (= 74 (third (first (generix.side2::saved-edits ep)))))))
         (side2-disconnect ep)))))
 
+(defun selection-update-tests ()
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "switch" :transport tr))
+         (answers nil))
+    (labels ((deliver (message)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify message))
+               (side2-poll))
+             (workspace (rev active)
+               (cl-side2:jhash
+                "workspace_rev" rev "active_space_id" "2"
+                "spaces" (vector (cl-side2:jhash "space_id" "2" "name" "demo"
+                                                 "active_tab_id" active "tab_order" #("3" "4")))
+                "tabs" (map 'vector (lambda (id)
+                                      (cl-side2:jhash "tab_id" id "space_id" "2" "title" id
+                                                      "shells" (vector (cl-side2:jhash "kind" "terminal"
+                                                                                      "session_id" id))))
+                            '("3" "4"))))
+             (project (rev active)
+               (deliver (cl-side2:jhash "type" "event" "event" "workspace.updated"
+                                        "host" "switch" "payload" (workspace rev active))))
+             (request (method)
+               (let ((req (cl-side2:json-parse (cdr (cl-side2:mock-transport-pop-sent tr)))))
+                 (assert (equal method (cl-side2:jget req "type")))
+                 (cl-side2:jget req "id")))
+             (reply (id &optional (result (cl-side2:jhash)))
+               (deliver (cl-side2:jhash "type" "response" "id" id "ok" :true "payload" result)))
+             (record-answer (value problem) (push (list value problem) answers)))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "switch"
+                                      "epoch" "1" "daemon_id" "910" "workspace" (workspace "1" "3")))
+             (cl-side2:mock-transport-clear-sent tr)
+             (let* ((d (endpoint-daemon ep)) (a (side2-find-tab d 3)) (b (side2-find-tab d 4)))
+               (side2-select-tab b #'record-answer)
+               (project "2" "4")
+               (check "A workspace update alone cannot confirm the mutation" (not answers))
+               (reply (request "tab.select"))
+               (check "A matching update plus ack confirms a selection without fetching the same workspace"
+                 (and (equal answers (list (list b nil))) (null (cl-side2:mock-transport-pop-sent tr))))
+               (side2-select-tab b #'record-answer)
+               (reply (request "tab.select"))
+               (check "An unchanged revision still needs a readback even if the tab already matched"
+                 (= 1 (length answers)))
+               (reply (request "workspace.get") (workspace "2" "4"))
+               (setf answers nil)
+               (side2-select-tab a #'record-answer)
+               (project "3" "4")
+               (reply (request "tab.select"))
+               (check "A newer unrelated workspace cannot confirm the selection" (not answers))
+               (reply (request "workspace.get") (workspace "4" "3"))
+               (check "A fallback readback returns the intended tab once"
+                 (equal answers (list (list a nil))))))
+        (side2-disconnect ep)))))
+
 (defun delete-shell-tests ()
   ;; Real projection, dialog and continuations. The transport is entirely local.
   (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
@@ -3075,10 +3129,14 @@ theme sweep, and exported docstring audit."
   "Drive a real embedded view without pumping the daemon between sidebar picks."
   (let* ((view (mc:make-side2-workbench-view :auto-connect-p nil :auto-claim-p nil))
          (app (mc::embedded-control view))
-         (node (mc::widget app :terminal-view)))
+         (node (mc::widget app :terminal-view))
+         (shell-request nil))
     (flet ((sent ()
              (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
-                   collect (cl-side2:jget (cl-side2:json-parse (cdr frame)) "type")))
+                   for req = (cl-side2:json-parse (cdr frame))
+                   for type = (cl-side2:jget req "type")
+                   when (equal type "tab.select_shell") do (setf shell-request (cl-side2:jget req "id"))
+                   collect type))
            (pick (term)
              (mc::pick-tree-row app (side2-terminal-pane term))
              (and (eq term (mc::term-terminal node))
@@ -3098,6 +3156,12 @@ theme sweep, and exported docstring audit."
              (sent)
              (check "Picking the same shell twice keeps its observer"
                (and (pick first) (null (sent))))
+             (cl-side2:mock-transport-inject-text
+              tr (cl-side2:json-stringify
+                  (cl-side2:jhash "type" "response" "id" shell-request "ok" :false
+                                  "error" (cl-side2:jhash "code" "busy" "message" "refused"))))
+             (side2-poll)
+             (check "A rejected earlier switch leaves the already active choice alone" (null (sent)))
              (ui-attach (make-instance 'ui-root) view)
              (setf (aref (mc::term-key node) mc::+tk-state+) 2)
              (sent)
@@ -3548,6 +3612,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (fleet-loopback-tests)
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
+                  (selection-update-tests)
                   (delete-shell-tests)
                   (tree-ops-and-rename-tests)
                   (transcript-window-tests)

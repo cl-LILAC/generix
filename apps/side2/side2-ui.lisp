@@ -4908,9 +4908,9 @@ user turned pairing on."
         (setf (term-choice app) term))
       (when tree
         (setf (ui-value tree) pane))
-      (when notify-daemon
-        (side2-select-shell pane :select-tab t))
       (refresh app)
+      (when notify-daemon
+        (generix.side2::%select-view-pane pane))
       (when (terminal-shown-p app)
         (if (eq (term-view-mode app) :chat)
             (focus-chat-input app)
@@ -6105,17 +6105,7 @@ In compact Master-Detail mode:
   ;; Start observing before sending workspace edits. An already active
   ;; leaf needs no tab rewrite or the accompanying workspace readback.
   (when (typep object 'side2-pane)
-    (let* ((tab (side2-pane-tab object))
-           (space (and tab (side2-tab-space tab)))
-           (daemon (and tab (side2-object-daemon tab)))
-           (ep (and daemon (side2-daemon-endpoint daemon))))
-      (when (and tab daemon (side2-object-current-p object) (side2-daemon-live-p daemon)
-                 (or (side2-cl-endpoint-p ep)
-                     (and (side2-layout-available-p) (side2-tab-editable-p tab))))
-        (cond ((not (side2-pane-active-p object))
-               (side2-select-shell object :select-tab t))
-              ((and space (not (eql (side2-object-id tab) (side2-space-active-tab-id space))))
-               (side2-select-tab tab)))))))
+    (generix.side2::%select-view-pane object)))
 
 (defmethod initialize-instance :after ((app mission-control-app)
                                        &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))

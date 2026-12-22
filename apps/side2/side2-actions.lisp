@@ -58,11 +58,12 @@
             (saved-edits ep) nil)
       (%touch))))
 
-(defun %workspace-edit (daemon continuation op args &optional lookup)
+(defun %workspace-edit (daemon continuation op args &optional lookup applied-p)
   ;; The mutation and its readback have independent outcomes. A committed
   ;; result is never reported as a rejected create, even across reconnects.
   (let* ((ep (side2-daemon-endpoint daemon))
          (client (cl-endpoint-client ep))
+         (revision (side2-daemon-workspace-rev daemon))
          (previous (find op (saved-edits ep) :key #'fourth)))
     (labels ((finish (value problem)
                (when continuation (funcall continuation value problem)))
@@ -96,9 +97,17 @@
           ;; exact owner and ID even if another item has the same name.
           (readback nil previous)
           (%request ep (lambda (result problem)
-                         (if result
-                             (readback result (%edit-identity daemon result op))
-                             (finish nil problem)))
+                         ;; side2d can send workspace.updated before the ack.
+                         ;; A newer projection on this connection can confirm
+                         ;; a selection without fetching the workspace again.
+                         (cond ((not result) (finish nil problem))
+                               ((and applied-p (null (saved-edits ep))
+                                     (eq client (cl-endpoint-client ep))
+                                     (eq daemon (endpoint-daemon ep))
+                                     (> (side2-daemon-workspace-rev daemon) revision)
+                                     (funcall applied-p))
+                                (finish (funcall lookup result) nil))
+                               (t (readback result (%edit-identity daemon result op)))))
                     op args #'identity)))))
 
 (defun side2-create-space (endpoint name &key (cwd "") continuation)
@@ -189,8 +198,10 @@
 
 (defun side2-select-tab (tab &optional continuation)
   "Activate TAB within its space."
-  (%workspace-edit (side2-object-daemon tab) continuation #'cl-side2:select-tab
-                   (list (side2-object-id (side2-tab-space tab)) (side2-object-id tab)) (constantly tab)))
+  (let ((space (side2-tab-space tab)))
+    (%workspace-edit (side2-object-daemon tab) continuation #'cl-side2:select-tab
+                     (list (side2-object-id space) (side2-object-id tab)) (constantly tab)
+                     (lambda () (and (%tab-current-p tab) (eq (side2-space-active-tab space) tab))))))
 
 (defun side2-update-tab-layout (tab layout &key active-leaf title (pinned :keep) cwd template continuation)
   "Apply a flat shell edit against the current workspace revision."
@@ -257,7 +268,32 @@
        (if term
            (list (side2-object-id tab) :session-id (side2-object-id term))
            (list (side2-object-id tab) :index (side2-pane-index pane))))
-     (constantly tab))))
+     (constantly tab)
+     (lambda () (and (%pane-current-p pane) (side2-pane-active-p pane))))))
+
+(defun %select-view-pane (pane)
+  "Sync a view change, keeping only the last queued choice in each space."
+  (let* ((tab (side2-pane-tab pane))
+         (space (and tab (side2-tab-space tab)))
+         (daemon (and tab (side2-object-daemon tab))))
+    (when (and space daemon (%pane-current-p pane) (side2-daemon-live-p daemon)
+               (or (side2-cl-endpoint-p (side2-daemon-endpoint daemon))
+                   (and (side2-layout-available-p) (side2-tab-editable-p tab))))
+      ;; Even the currently active pane must supersede an outstanding
+      ;; request. Recheck the final choice against the resulting workspace.
+      (flet ((finished (value problem)
+               (declare (ignore value problem))
+               (let ((next (shiftf (%pending-pane-selection space) nil)))
+                 (when (and next (not (eq next pane))
+                            (eq space (side2-tab-space (side2-pane-tab next))))
+                   (%select-view-pane next)))))
+        (cond ((%pending-pane-selection space) (setf (%pending-pane-selection space) pane))
+              ((not (side2-pane-active-p pane))
+               (setf (%pending-pane-selection space) pane)
+               (side2-select-shell pane :continuation #'finished))
+              ((not (eq tab (side2-space-active-tab space)))
+               (setf (%pending-pane-selection space) pane)
+               (side2-select-tab tab #'finished)))))))
 
 (defun side2-fetch-image (target path &key (cwd "") (max-bytes (* 2 1024 1024)) continuation)
   "Ask TARGET for an inline image."
