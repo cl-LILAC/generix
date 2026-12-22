@@ -8,6 +8,9 @@
                    (with-feedback (app)
                      (require-stopped app)
                      (funcall action)
+                     (let ((window (find app (session:session-native-windows session:*active-session*)
+                                         :key #'win:native-window-app)))
+                       (when window (session:reveal-window window)))
                      (ui-focus (ui-app-root app) (board app)))))))
 
 (defun signature-text (spec)

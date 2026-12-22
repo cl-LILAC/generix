@@ -9,6 +9,7 @@
    (undo :initform nil :accessor past) (redo :initform nil :accessor future)
    (confirm :initform nil :accessor confirm)
    (target :initform nil :accessor target)
+   (meter :initform nil :accessor meter)
    (armed :initform nil :accessor armed)
    (run :initform nil :accessor current-run)
    (busy :initform nil :accessor dispatching-p)
@@ -51,7 +52,7 @@
 
 (defun disarm (app)
   (when (armed app)
-    (setf (armed app) nil)
+    (setf (armed app) nil (meter app) nil)
     (when (target app)
       (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (getf (target app) :handle))))))
 
@@ -160,9 +161,18 @@
   ;; Only validate already bound handles. Never poll the Shelf or enumerate
   ;; new controls on idle ticks.
   (do-studios (app session)
-    (when (and (target app) (not (valid-target-p (target app))))
-      (stop-patch app :forget t)
-      (message-line app "Target closed or replaced. Choose a control again."))))
+    (when (target app)
+      (cond ((not (valid-target-p (target app)))
+             (stop-patch app :forget t)
+             (message-line app "Target closed or replaced. Choose a control again."))
+            ((armed app)
+             ;; Afterimage alone advances the glide. Repaint only when the
+             ;; measured knob changes by a visible fraction of the scale.
+             (let* ((level (studio-call "LIVE-TARGET-LEVEL" (getf (target app) :handle)))
+                    (mark (when level (round (* 100 level)))))
+               (unless (eql mark (meter app))
+                 (setf (meter app) mark)
+                 (ui-invalidate (board app)))))))))
 
 (defmethod win:app-window-closing :before ((app conductor-app) window)
   (declare (ignore window))

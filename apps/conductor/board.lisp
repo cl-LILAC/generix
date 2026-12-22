@@ -351,7 +351,7 @@
                      (logior (ash r 24) (ash g 16) (ash b 8) 255))))
        (loop for i below 30 collect i)))
 
-(defun paint-reading (c theme node record x y w ink)
+(defun paint-reading (c theme node record x y w ink meter)
   (let* ((value (and record (reading-value record))) (base (theme-well-base theme))
          (dim (theme-hairline theme)) (r (+ x w)))
     (case (part-op node)
@@ -382,9 +382,13 @@
          (canvas-fill-disc c cut (- y 9) 3 ink)))
       (t
        (canvas-fill-rect c x (- y 7) w 14 base)
-       (when value (canvas-fill-rect c x (- y 7) (round (* w value)) 14 ink))
-       (loop for i from 1 to 9 for at = (+ x (round (* w i) 10))
-             do (canvas-fill-rect c at (- y 7) 2 14 dim))))))
+       (let ((live (and (eq (part-op node) :afterimage) meter)))
+         (cond (live (canvas-fill-rect c x (- y 7) (round (* w live) 100) 14 ink))
+               (value (canvas-fill-rect c x (- y 7) (round (* w value)) 14 ink)))
+         (loop for i from 1 to 9 for at = (+ x (round (* w i) 10))
+               do (canvas-fill-rect c at (- y 7) 2 14 dim))
+         (when (and live value)
+           (canvas-fill-rect c (+ x (round (* w value)) -1) (- y 10) 2 20 (theme-well-fg theme))))))))
 
 (defun paint-node (b c theme node bx by run)
   (let* ((x (+ bx (left-x b node))) (y (+ by (top-y b node)))
@@ -408,7 +412,7 @@
             (center-text c (title node) x (+ y (if small 4 (px b 7))) w (theme-well-fg theme)
                          (if small :mono-small :ui-bold))
             (when (> h 65)
-              (paint-reading c theme node record (+ x 18) jack (- w 36) ink))
+              (paint-reading c theme node record (+ x 18) jack (- w 36) ink (meter (owner b))))
             (center-text c (if record (reading-label record) (cdr (assoc node (captions b))))
                          x (+ y h (if small -19 -25)) w
                          (if record ink (theme-semantic-fg theme :muted)) :mono-small))))
