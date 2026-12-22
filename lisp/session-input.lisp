@@ -1307,8 +1307,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          ((switcher-ids session)
           (cond ((and (= d +hal-key-released+) (member b '(#xffe9 #xffea))) (finish-switcher session t))
                 ((and (= d +hal-key-pressed+) (= b #xff1b)) (finish-switcher session nil))))
-         ;; Meta-Run strict modal keyboard lock: Esc always closes; only Meta-Run toggle/quit chords pass globally;
-         ;; all other keys go straight to Meta-Run so focus never leaks to background windows.
+         ;; Only the global toggle and quit chords bypass Meta-Run. It owns
+         ;; Escape so Atlas can collapse before the next Escape closes the dialog.
          ((generix.palette:meta-run-window)
           (let ((mr (generix.palette:meta-run-window)))
             (cond
@@ -1323,7 +1323,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                  ((%meta-run-allowed-global-chord-p b c)
                   (%handle-global-chord session b c))
                  ((= b #xFF1B)
-                  (generix.palette:meta-run-close-if-open (native-window-app mr))
+                  (window-handle-key mr eng a b c d)
                   (sync-input-grab session)
                   (%mark-bar-dirty session))
                  (t

@@ -65,14 +65,17 @@
           (progn (ui-layout navigation x y left h)
                  (ui-layout search (+ x left 4) y (max 0 (- w left 4)) h))))))
 
-(defun narrow-p (reader) (< (ui-w reader) (* 50 *ui-font-size*)))
+(defun narrow-p (reader &optional (width (ui-w reader)))
+  (< width (* 50 *ui-font-size*)))
 
 (defun visible (node show)
   (unless (eq (ui-visible-p node) show) (setf (ui-visible-p node) show)))
 
 (defmethod ui-layout :before ((reader reader-panel) x y w h)
   (declare (ignore x y h))
-  (let* ((narrow (narrow-p reader))
+  ;; UI-W still holds the previous width here. Choose columns before the
+  ;; reading pane consumes a pending jump at the new wrapping width.
+  (let* ((narrow (narrow-p reader w))
          (open (case (contents-mode reader) (:show t) (:hide nil) (t (not narrow))))
          (root (ui-root-of reader))
          (focused (and root (ui-focused-node root)))

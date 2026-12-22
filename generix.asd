@@ -90,7 +90,7 @@
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
      (:file "shell"              :pathname "lisp/shell"              :depends-on ("ui-widgets"))
      (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core" "notifications"))
-     (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-widgets" "editor"))
+     (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-rich-text" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
@@ -395,6 +395,16 @@
     :components ((:file "edition")
                  (:file "article")
                  (:file "handbook")))))
+
+(asdf:defsystem "generix/atlas"
+  :description "Local passage index for Meta-Run"
+  :version "0.1.0"
+  :depends-on ("generix/handbook" "generix/workbench" "generix/file-browser")
+  :serial t
+  :components ((:file "lisp/atlas-index")
+               (:file "lisp/atlas")
+               (:file "lisp/atlas-live")
+               (:file "lisp/atlas-actions")))
 
 (asdf:defsystem "generix/screensaver"
   :description "Classic Lisp animations and native screensaver settings"
@@ -708,6 +718,7 @@
                "generix/weather"
                "generix/relay"
                "generix/handbook"
+               "generix/atlas"
                "generix/signal"
                "generix/smallweb"
                "generix/irc"

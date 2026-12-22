@@ -890,6 +890,14 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
 
 (defclass candidate-viewport (ui-chooser-viewport) ())
 
+(defgeneric chooser-body (app view)
+  (:documentation "Return the results area for APP, including its retained VIEW.")
+  (:method ((app candidate-chooser) view) view))
+
+(defgeneric atlas-expanded-p (app)
+  (:documentation "Whether APP shows the Atlas preview alongside its chooser.")
+  (:method ((app candidate-chooser)) nil))
+
 (defclass empty-results-label (ui-label) ())
 (defmethod ui-render ((label empty-results-label) canvas theme root)
   (canvas-draw-text canvas (ui-label-text label) (+ 6 (ui-draw-x label root))
@@ -897,7 +905,8 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
 
 (defclass candidate-row (ui-chooser-row)
   ((app :initarg :app :reader row-app)
-   (index :initarg :index :reader row-index))
+   (index :initarg :index :reader row-index)
+   (excerpt :initarg :excerpt :initform "" :reader row-excerpt))
   (:documentation "One ranked palette/launcher/Meta-Run candidate row backed by UI-CHOOSER-ROW."))
 
 (defparameter *candidate-height* 25)
@@ -949,6 +958,48 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (:setting #'theme-well-fg)
     (otherwise #'theme-muted-fg)))
 
+(defun candidate-row-height (app)
+  (let ((base (max *candidate-height* (1+ (ui-control-height)))))
+    (if (atlas-expanded-p app)
+        (+ base 5 (nth-value 1 (font-metrics :font :ui-small)))
+        base)))
+
+(defmethod ui-measure ((row candidate-row) w h)
+  (declare (ignore w h))
+  (values 0 (candidate-row-height (row-app row))))
+
+(defmethod ui-render ((row candidate-row) canvas theme root)
+  (if (not (atlas-expanded-p (row-app row)))
+      (call-next-method)
+      (let* ((x (ui-draw-x row root)) (y (ui-draw-y row root))
+             (w (ui-w row)) (h (ui-h row))
+             (selected (chooser-row-selected-p row))
+             (ramp (theme-active-ramp theme))
+             (fg (if selected (bevel-ramp-fg ramp) (theme-well-fg theme)))
+             (badge (chooser-row-badge row))
+             (offset (max 60 (+ 16 (measure-text badge :font :mono-small)))))
+        (with-widget-clip (canvas x y w h)
+          (canvas-fill-rect canvas x y w h (if selected (bevel-ramp-base ramp) (theme-well-base theme)))
+          (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-rule-muted theme))
+          (cond (selected (canvas-fill-rect canvas x y 3 h fg))
+                ((eq row (ui-hovered-node root))
+                 (canvas-stroke-rect canvas x y w h 1 (theme-muted-fg theme))))
+          (canvas-draw-text canvas badge (+ x 8) (+ y 5)
+                            (if selected fg (funcall (chooser-row-badge-color row) theme))
+                            :font :mono-small)
+          (canvas-draw-text canvas (ui-label-text row) (+ x offset) (+ y 3) fg :font :ui)
+          (canvas-draw-text canvas (row-excerpt row) (+ x 8) (+ y (ui-control-height))
+                            (if selected fg (theme-muted-fg theme)) :font :ui-small)))))
+
+(defun candidate-excerpt (item term)
+  ;; Position the excerpt near a literal match even in a long description.
+  (cond ((vault-candidate-p item) "Private entry")
+        (t (let* ((detail (palette-item-detail item))
+                  (hit (and term (plusp (length term)) (%search-ci term detail))))
+             (if (and hit (> hit 22))
+                 (concatenate 'string "... " (subseq detail (- hit 16) (min (length detail) (+ hit 144))))
+                 detail)))))
+
 (defmethod select-candidate ((app command-palette-app) index)
   (setf (palette-selected-index app) index))
 (defmethod select-candidate ((app run-launcher-app) index)
@@ -963,7 +1014,12 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
 (defun activate-candidate (row)
   (let ((app (row-app row)))
     (select-candidate app (row-index row))
-    (execute-candidate app (generix.ui::root-window (ui-app-root app)) (chooser-engine app) nil)))
+    (if (atlas-expanded-p app)
+        (ui-focus (ui-app-root app) (chooser-field app))
+        (execute-candidate app (generix.ui::root-window (ui-app-root app)) (chooser-engine app) nil))))
+
+(defgeneric chooser-search-term (app)
+  (:method ((app candidate-chooser)) nil))
 
 (defun refresh-candidate-rows (app)
   (let* ((results (chooser-results app)) (count (length results)))
@@ -972,8 +1028,10 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
     (ui-rebuild-children
      (chooser-rows app)
      (if results
-         (loop for item in results for index from 0
+         (loop with term = (chooser-search-term app)
+               for item in results for index from 0
                collect (make-instance 'candidate-row :app app :index index
+                                      :excerpt (candidate-excerpt item term)
                                       :object item :ptype 'presentation-object
                                       :label (palette-item-label item)
                                       :badge (or (palette-item-badge item)
@@ -1014,7 +1072,7 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
 
 (defun reveal-selection (app index)
   (let* ((view (chooser-view app)) (offset (ui-scroll-y view))
-         (row-h (max *candidate-height* (1+ (ui-control-height))))
+         (row-h (candidate-row-height app))
          (height (max row-h (generix.ui::viewport-height view)))
          (y (* index row-h)))
     (setf (ui-scroll-y view) (max 0 (min y (max offset (- (+ y row-h) height)))))))
@@ -1062,7 +1120,7 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
       (make-instance (chooser-panel-class app) :padding 8 :gap 5 :children
         (append (chooser-header-nodes app)
                 (list (chooser-input-row app field)
-                      view
+                      (chooser-body app view)
                       (setf (chooser-hint-label app) (chooser-make-hint-label app))))))
     (sync-query-field app (chooser-query app))
     (refresh-candidate-rows app)
@@ -1086,7 +1144,9 @@ password, Shift+Enter copies username, Ctrl+Enter copies TOTP). Zero subprocess 
   (let ((index (position (presentation-box-object box) (chooser-results app))))
     (when index
       (select-candidate app index)
-      (execute-candidate app win eng nil))))
+      (if (atlas-expanded-p app)
+          (ui-focus (ui-app-root app) (chooser-field app))
+          (execute-candidate app win eng nil)))))
 
 (defmethod app-handle-key ((app candidate-chooser) win eng kc ks mods state)
   (when (= state +hal-key-pressed+)
@@ -1469,6 +1529,12 @@ starting with ~/."
    (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
    (category         :initform :all :reader meta-run-category)
    (picker-empty-text :initform nil :accessor picker-empty-text)
+   (atlas-navigated :initform nil :accessor atlas-navigated-p)
+   (atlas-pending :initform nil :accessor atlas-pending-p)
+   (atlas-split :initform nil :accessor atlas-split)
+   (atlas-toggle :initform nil :accessor atlas-toggle)
+   (atlas-actions :initform nil :accessor atlas-actions)
+   (atlas-compact-rect :initform nil :accessor atlas-compact-rect)
    (explicit-category :initform nil :accessor %meta-run-explicit-category)
    (header           :initform nil :accessor %meta-run-header)
    (categories-gen   :initform -1  :accessor %meta-run-categories-gen)
@@ -1518,6 +1584,213 @@ presentation Target Lighting."))
 
 (defmethod chooser-prompt ((app meta-run-app)) "Run")
 
+;;; Atlas is a second layout of the same chooser. Providers still own each
+;;; result and its activation. Never read files, print live objects or evaluate
+;;; actions just to show a preview.
+
+(defvar *atlas-search-function* nil
+  "Optional Generix/Atlas lookup. Return fresh passage rows and a pending flag.")
+
+(defvar *atlas-actions-function* nil
+  "Optional action menu for the selected Meta-Run result.")
+
+(defclass passage-item (palette-item)
+  ((key :initarg :key :reader passage-key)
+   (whole-fn :initarg :whole-fn :initform nil :reader passage-whole-fn)
+   (current-p :initarg :current-p :initform nil :reader passage-current-p)
+   (before :initarg :before :initform nil :reader passage-before)
+   (after :initarg :after :initform nil :reader passage-after)))
+
+(defclass atlas-panes (ui-split-pane)
+  ((app :initarg :app :reader atlas-app)))
+
+(defmethod chooser-search-term ((app meta-run-app))
+  (unless (eq (meta-run-category app) :picker)
+    (nth-value 1 (meta-run-parse-query (meta-run-query app)))))
+
+(defmethod atlas-expanded-p ((app meta-run-app))
+  (and (atlas-split app) (not (split-collapsed-p (atlas-split app)))))
+
+(defmethod ui-layout :before ((panes atlas-panes) x y w h)
+  (declare (ignore x y h))
+  (let ((direction (if (< w 700) :vertical :horizontal)))
+    (unless (eq direction (ui-split-orientation panes))
+      (setf (ui-split-orientation panes) direction
+            (ui-sash-position panes) nil))))
+
+(defmethod ui-layout :after ((panes atlas-panes) x y w h)
+  ;; The new viewport can be shorter, especially on a portrait output.
+  (declare (ignore x y w h))
+  (let ((app (atlas-app panes)))
+    (reveal-selection app (meta-run-selected-index app))))
+
+(defmethod chooser-body ((app meta-run-app) view)
+  (let* ((preview (make-instance 'ui-chooser-viewport :id :atlas-preview :weight 1
+                                 :auto-hide-p t :focusable-p nil))
+         (chat (make-instance 'ui-button :id :atlas-chat :visible-p nil :weight 1 :align :center
+                              :label "Show in Chat" :hint "Ctrl+Enter"
+                              :on-click
+                              (lambda ()
+                                (meta-run-execute-selected app (generix.ui::root-window (ui-app-root app))
+                                                           (chooser-engine app) :ctrl-p t))))
+         (open (make-instance 'ui-button :id :atlas-open :primary t :align :center :weight 1
+                              :label "Open" :on-click
+                              (lambda ()
+                                (execute-candidate app (generix.ui::root-window (ui-app-root app))
+                                                   (chooser-engine app) nil)))))
+    (setf (atlas-split app)
+          (make-instance 'atlas-panes :app app :weight 1 :ratio 47/100 :preserve-ratio-p t
+                         :collapsed-p t :hide-sash-when-collapsed-p t
+                         :children (list view (make-instance 'ui-vstack :padding 0
+                                                :children (list preview (ui-row open chat))))))))
+
+(defun atlas-text (text style &optional term)
+  ;; Retain the three runs so painting never splices or measures substrings.
+  (let ((hit (and term (plusp (length term)) (%search-ci term text))))
+    (make-instance 'ui-rich-text :style style
+                   :parts (if hit
+                              (let ((end (+ hit (length term))))
+                                (vector (subseq text 0 hit) (list (subseq text hit end) :mono)
+                                        (subseq text end)))
+                              (vector text)))))
+
+(defun chat-passage-p (item)
+  (and (typep item 'passage-item) (eq (palette-item-provider-id item) :side2)))
+
+(defun atlas-action-label (item)
+  (cond ((null item) "No selection")
+        ((chat-passage-p item) "Focus shell")
+        ((vault-candidate-p item) "Copy password")
+        ((parked-window-candidate-p item) "Recall here")
+        ((window-candidate-p item) "Jump to window")
+        (t (case (palette-item-kind item)
+             (:cmd "Run command")
+             ((:app :desk :bin) "Launch")
+             ((:proto :setting :keymap) "Inspect")
+             (otherwise "Open")))))
+
+(defun atlas-preview-nodes (app item)
+  (cond
+    ((null item)
+     (list (atlas-text "No selection" :heading)
+           (atlas-text (chooser-empty-text app) :body)
+           (atlas-text (if *atlas-search-function*
+                           "Type >atlas-sources to choose where Atlas searches."
+                           "Change the filter or try a different phrase.") :caption)))
+    ((vault-candidate-p item)
+     (list (atlas-text "Passwords" :heading)
+           (atlas-text "Private entry. Preview hidden." :body)))
+    (t
+     (let* ((term (chooser-search-term app))
+            (detail (palette-item-detail item))
+            (object (palette-item-object item))
+            (source (or (palette-item-provider-id item) (palette-item-kind item))))
+       (remove nil
+         (list (atlas-text (format nil "ATLAS  /  ~(~A~)     ~D of ~D"
+                                   source (1+ (meta-run-selected-index app))
+                                   (length (meta-run-results app))) :section)
+               (atlas-text (palette-item-label item) :heading term)
+               (when (and (typep item 'passage-item) (passage-before item))
+                 (atlas-text (passage-before item) :caption))
+               (when (plusp (length detail)) (atlas-text detail :body term))
+               (when (and (typep item 'passage-item) (passage-after item))
+                 (atlas-text (passage-after item) :caption))
+               (when (and (or (eq source :buffers) (member (palette-item-kind item) '(:file :doc)))
+                          (pathnamep object) (not (eq source :notes)))
+                 (atlas-text (namestring object) :caption))))))))
+
+(defun program-with-arguments-p (item term)
+  ;; PATH results match only the program name. Neither drop the arguments
+  ;; nor silently run the whole query when the user opens a preview.
+  (and item (eq :bin (palette-item-kind item)) (position #\Space term)))
+
+(defun atlas-actionable-p (app item)
+  (and *atlas-actions-function* item (not (eq :picker (meta-run-category app)))
+       (not (vault-candidate-p item))
+       (or (not (eq :bin (palette-item-kind item)))
+           (not (program-with-arguments-p item (chooser-search-term app))))))
+
+(defun show-atlas-actions (app)
+  (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+    (when (atlas-actionable-p app item)
+      (funcall *atlas-actions-function* app item))))
+
+(defun sync-atlas-preview (app)
+  (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+    (when (atlas-actions app)
+      (setf (ui-enabled-p (atlas-actions app)) (atlas-actionable-p app item)))
+    (unless (atlas-expanded-p app) (return-from sync-atlas-preview nil))
+    (let* ((args (program-with-arguments-p item (chooser-search-term app)))
+           (split (atlas-split app))
+           (preview (ui-find-node split :atlas-preview))
+           (open (ui-find-node split :atlas-open))
+           (chat (ui-find-node split :atlas-chat)))
+      (when chat (setf (ui-visible-p chat) (chat-passage-p item)))
+      (setf (ui-scroll-y preview) 0 (ui-scroll-x preview) 0
+            (ui-enabled-p open) (and item (not args))
+            (ui-label-text open) (if args "Shift+Enter to run as typed" (atlas-action-label item)))
+      (ui-rebuild-children preview
+        (list (make-instance 'ui-vstack :padding 12 :gap 7 :well-p t
+                             :children (atlas-preview-nodes app item)))))))
+
+(defmethod app-handle-scroll ((app meta-run-app) win eng dx dy discrete)
+  (when (atlas-expanded-p app)
+    (loop for node = (ui-hovered-node (ui-app-root app)) then (ui-parent node)
+          while node
+          when (eq (ui-id node) :atlas-preview)
+            do (ui-handle-scroll node dx dy discrete)
+               (return-from app-handle-scroll t)))
+  (call-next-method))
+
+(defun resize-atlas (app expanded)
+  (let* ((win (generix.ui::root-window (ui-app-root app)))
+         (eng (chooser-engine app))
+         (entry (and win (window-entry win))))
+    ;; Window rules can elect to tile Meta-Run. Respect the tile in that case.
+    (when (and eng entry (surface-entry-floating-p entry))
+      (let* ((out (engine-find-output eng (surface-entry-output-id entry)))
+             (ox (if out (output-entry-x out) 0))
+             (oy (if out (output-entry-y out) 0))
+             (ow (if out (output-entry-width out) (engine-output-width eng)))
+             (oh (if out (output-entry-height out) (engine-output-height eng)))
+             (fp (engine-front-panel-rect eng))
+             (bottom (- oh (if fp (truncate (aref fp 3)) 64)))
+             (sid (surface-entry-id entry)))
+        (cond
+          (expanded
+           (setf (atlas-compact-rect app)
+                 (list (- (surface-entry-float-x entry) ox) (- (surface-entry-float-y entry) oy)
+                       (surface-entry-float-width entry) (surface-entry-float-height entry)))
+           (let* ((width (min 1180 (max 220 (- ow 28))))
+                  (height (min 700 (max 180 (- bottom 44)))))
+             (engine-set-floating eng sid t
+                                  :x (+ ox (max 0 (floor (- ow width) 2)))
+                                  :y (+ oy (max 0 (floor (- bottom height) 2)))
+                                  :width width :height height)))
+          ((atlas-compact-rect app)
+           (destructuring-bind (x y w h) (atlas-compact-rect app)
+             (engine-set-floating eng sid t :x (+ ox (max 0 (min x (- ow w))))
+                                  :y (+ oy (max 0 (min y (- bottom h))))
+                                  :width (min w ow) :height (min h bottom)))))))))
+
+(defun toggle-atlas (app)
+  (when (and (atlas-split app) (not (eq :picker (meta-run-category app))))
+    (let* ((expanded (not (atlas-expanded-p app)))
+           (toggle (atlas-toggle app)))
+      (setf (split-collapsed-p (atlas-split app)) (not expanded)
+            (ui-label-text toggle) (if expanded "Compact F2" "Expand F2")
+            (ui-button-hint toggle) (if expanded "Return to compact Meta-Run"
+                                        "Preview the selected result in Atlas"))
+      ;; A collapsed preview must not retain a disconnected conversation.
+      (unless expanded
+        (ui-rebuild-children (ui-find-node (atlas-split app) :atlas-preview) nil))
+      (resize-atlas app expanded)
+      (unless (meta-run-results app) (refresh-candidate-rows app))
+      (sync-atlas-preview app)
+      (sync-meta-run-hint app)
+      (ui-focus (ui-app-root app) (chooser-field app))
+      (ui-invalidate (atlas-split app) :layout t))))
+
 (defmethod chooser-input-row ((app meta-run-app) field)
   (let ((prompt (make-instance 'meta-run-prompt-label :id :meta-run-prompt :text (chooser-prompt app)))
         (ctx-badge (make-instance 'meta-run-context-badge :app app :visible-p nil))
@@ -1525,7 +1798,16 @@ presentation Target Lighting."))
     (setf (%meta-run-context-badge app) ctx-badge
           (%meta-run-slot-badge app) slot-badge)
     (make-instance 'meta-run-input-strip :padding 0 :children
-      (list prompt field ctx-badge slot-badge (chooser-count-label app)))))
+      (list prompt field ctx-badge slot-badge (chooser-count-label app)
+            (setf (atlas-actions app)
+                  (make-instance 'ui-button :id :atlas-actions :label "Actions F4"
+                                 :visible-p (not (null *atlas-actions-function*))
+                                 :hint "Actions for the selected result"
+                                 :on-click (lambda () (show-atlas-actions app))))
+            (setf (atlas-toggle app)
+                  (make-instance 'ui-button :id :atlas-toggle :label "Expand F2"
+                                 :hint "Preview the selected result in Atlas"
+                                 :on-click (lambda () (toggle-atlas app))))))))
 
 (defmethod chooser-make-hint-label ((app meta-run-app))
   (make-instance 'meta-run-hint-label :app app :text (chooser-hint app)))
@@ -1537,6 +1819,26 @@ presentation Target Lighting."))
        (if (and sel (eq (palette-item-kind sel) :shelf))
            "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel"
            "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel"))
+      ((chat-passage-p sel)
+       (if (atlas-expanded-p app)
+           "Enter  Focus shell   Ctrl+Enter  Show in Chat   Esc  Compact"
+           "Enter  Focus shell   Ctrl+Enter  Show in Chat   F2  Preview"))
+      ((and (atlas-pending-p app) (not (or (vault-candidate-p sel) (window-candidate-p sel))))
+       (if (atlas-expanded-p app)
+           "Searching local text...   Arrows  Select   Esc  Compact"
+           "Searching local text...   Arrows  Select   F2  Preview"))
+      ((atlas-expanded-p app)
+       (cond ((null sel) "Edit the query   Tab  Filter   Esc  Compact")
+             ((vault-candidate-p sel)
+              (if (functionp (palette-item-ctrl-action-fn sel))
+                  "Enter  Password   Shift+Enter  Username   Ctrl+Enter  TOTP   Esc  Compact"
+                  "Enter  Password   Shift+Enter  Username   Esc  Compact"))
+             ((parked-window-candidate-p sel) "Enter  Recall here   Esc  Compact")
+             ((window-candidate-p sel) "Enter  Jump   Shift+Enter  Bring Here   Esc  Compact")
+             ((plusp (meta-run-lit-target-count app)) "Tab  Pick target   Enter  Run   Esc  Compact")
+             ((program-with-arguments-p sel (chooser-search-term app))
+              "Program name matched   Shift+Enter  Run as typed   Esc  Compact")
+             (t "Arrows  Select   Tab  Filter   Enter  Activate   Esc  Compact")))
       ((parked-window-candidate-p sel)
        "Enter  Recall here   Esc  Leave parked")
       ((litho-theme-p (active-theme))
@@ -2040,11 +2342,21 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
 
 (defmethod chooser-empty-text ((app meta-run-app))
   (or (picker-empty-text app)
-      (if (member (meta-run-category app) '(:all :apps))
+      (and (atlas-pending-p app) "Searching local text...")
+      (if (and (not (atlas-expanded-p app)) (member (meta-run-category app) '(:all :apps)))
           "Enter runs the typed command"
           "No matching candidates")))
 
-(defun %refilter-meta-run (app)
+(defun atlas-results (app category term)
+  ;; Never walk files or add the whole index to the ordinary provider list.
+  (multiple-value-bind (items pending)
+      (when (and *atlas-search-function* (member category '(:all :files :docs :wins))
+                 (>= (length term) 3))
+        (funcall *atlas-search-function* app category term))
+    (setf (atlas-pending-p app) pending)
+    (nconc items (%meta-run-all-items app))))
+
+(defun %refilter-meta-run (app &key preserve-selection)
   ;; Dedicated pickers treat prefixes as literal text and search both columns.
   (when (eq :picker (meta-run-category app))
     (setf (meta-run-results app)
@@ -2067,7 +2379,7 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
       (unless (eq category (meta-run-category app))
         (setf (slot-value app 'category) category)
         (mapc #'ui-invalidate (%meta-run-chips app)))
-      (let ((ranked (%rank-candidates (%meta-run-all-items app) term
+      (let ((ranked (%rank-candidates (atlas-results app category term) term
                                       :kinds (fourth (assoc category cats))
                                       :bonus :blend :strict-detail t :limit *meta-run-result-limit*
                                       :context-ptype (meta-run-context-ptype app)
@@ -2090,26 +2402,39 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
                                  :action-fn (lambda ()
                                               (meta-run-enter-target-pick cname :ptype pick-ptype)))))
                 (setf ranked (list* top pick-item (rest ranked)))))))
-        (setf (meta-run-results app) ranked
-              (meta-run-selected-index app) 0)))))
+        (let* ((old (and preserve-selection
+                         (nth (meta-run-selected-index app) (meta-run-results app))))
+               (position (when old
+                           (if (typep old 'passage-item)
+                               (position-if (lambda (row)
+                                              (and (typep row 'passage-item)
+                                                   (equal (passage-key row) (passage-key old))))
+                                            ranked)
+                               (position old ranked)))))
+          (setf (meta-run-results app) ranked
+                (meta-run-selected-index app) (or position 0)))))))
 
 (defmethod select-candidate ((app meta-run-app) index)
-  (setf (meta-run-selected-index app) index))
+  (setf (atlas-navigated-p app) t
+        (meta-run-selected-index app) index))
 (defmethod (setf meta-run-results) :after (items (app meta-run-app))
   "Refresh the retained rows, target lighting, and contextual keyboard hint."
   (declare (ignore items))
   (refresh-candidate-rows app)
+  (sync-atlas-preview app)
   (meta-run-update-target-lighting app)
   (sync-meta-run-hint app))
 (defmethod (setf meta-run-selected-index) :after (index (app meta-run-app))
   "Reveal the selected row, update target lighting, and refresh the keyboard hint."
   (reveal-selection app index)
+  (sync-atlas-preview app)
   (meta-run-update-target-lighting app)
   (sync-meta-run-hint app))
 (defmethod (setf meta-run-query) :after (text (app meta-run-app))
   (sync-query-field app text))
 (defmethod edit-query ((app meta-run-app) text)
-  (setf (meta-run-query app) text)
+  (setf (atlas-navigated-p app) nil
+        (meta-run-query app) text)
   (%refilter-meta-run app))
 
 (defun meta-run-set-category (app category)
@@ -2490,10 +2815,13 @@ Each provider runs under error isolation; collectors must read cached in-memory 
                      :key #'native-window-app)))
       (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*)))))
 
-(defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p)
-  "Run the highlighted candidate and close the dialog. In All and Apps, a query
-with arguments that matched only a program name, a query nothing matches, or
-FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
+(defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p selected-only-p)
+  "Run the highlighted candidate and close the dialog. In Atlas, ordinary
+Return activates only the previewed item. SELECTED-ONLY-P requests the same
+behavior in compact mode. A PATH match with arguments
+requires Shift+Return to run as typed. In compact All and Apps, a query
+with arguments that matched only a program name, a completed search with no
+matches, or FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
 connected, an unmatched query or Shift+Enter on a raw query opens or searches
 the typed text in Firefox. For a window-backed row, FORCE-RAW-P brings the
 window to the current Activity instead. For a Passwords vault row, Enter
@@ -2517,15 +2845,24 @@ nothing to run and the dialog stays open."
            (kind (and item (palette-item-kind item)))
            (window-p (window-candidate-p item))
            (vault-p (vault-candidate-p item))
+           (preview-p (or selected-only-p (and (atlas-expanded-p app) (not force-raw-p))))
            (chosen (and item
                         (or window-p vault-p (not (and force-raw-p runnable)))
-                        (or (null (position #\Space term))
-                            (not (member kind '(:app :cmd :desk :bin)))
-                            (and (not (eq kind :bin))
-                                 (%search-ci term (palette-item-label item))))
+                        (if preview-p
+                            (not (program-with-arguments-p item term))
+                            (or (null (position #\Space term))
+                                (not (member kind '(:app :cmd :desk :bin)))
+                                (and (not (eq kind :bin))
+                                     (%search-ci term (palette-item-label item)))))
                         item))
-           (raw (and (not chosen) runnable (plusp (length term)) term))
-           (web-raw (and (not chosen) web-omnibox-p term)))
+           (raw (and (not preview-p) (not chosen) runnable (plusp (length term))
+                     ;; A known program with arguments is already actionable.
+                     ;; Do not send an unresolved search phrase to the shell.
+                     (or force-raw-p (not (atlas-pending-p app))
+                         (and (eq kind :bin)
+                              (string= term (palette-item-label item) :end1 (position #\Space term))))
+                     term))
+           (web-raw (and (not preview-p) (not chosen) web-omnibox-p term)))
       (when (or chosen raw web-raw)
         ;; Capture the receiving Activity before dismissal restores focus.
         (let ((here (engine-active-activity eng))
@@ -2585,7 +2922,12 @@ nothing to run and the dialog stays open."
                (when (plusp count)
                  (select-candidate app (if wrap (mod to count) (max 0 (min (1- count) to)))))
                t))
-        (cond ((= ks #xff1b) (dismiss-meta-run win eng) t)
+        (cond ((and plain (not shift) (= ks #xffc1) *atlas-actions-function*)
+               (show-atlas-actions app) t)
+              ((and plain (not shift) (= ks #xffbf) (not (eq :picker (meta-run-category app))))
+               (toggle-atlas app) t)
+              ((= ks #xff1b)
+               (if (atlas-expanded-p app) (toggle-atlas app) (dismiss-meta-run win eng)) t)
               ((and ctrl (member ks '(#xff0d #xff8d)))
                (meta-run-execute-selected app win eng :ctrl-p t)
                t)
@@ -2708,6 +3050,8 @@ session."
                    (progn
                      (setf (chooser-engine app) eng
                            (slot-value app 'category) :picker
+                           (ui-visible-p (atlas-toggle app)) nil
+                           (ui-visible-p (atlas-actions app)) nil
                            (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
                      (ui-rebuild-children (%meta-run-header app)
                                           (list (make-instance 'ui-label :text picker-title :weight 1)))

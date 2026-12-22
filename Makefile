@@ -626,6 +626,14 @@ test-plugins: mock wlroots font pty
 test-ergonomics-phase1: mock wlroots font pty
 	$(TEST_SBCL) --load tests/test-ergonomics-phase1.lisp
 
+.PHONY: test-atlas
+test-all: test-atlas
+test-atlas: mock wlroots font pty term side2
+	$(TEST_SBCL) --load tests/test-atlas.lisp
+	$(TEST_SBCL) --load tests/test-atlas-index.lisp
+	$(TEST_SBCL) --load tests/test-atlas-live.lisp
+	$(TEST_SBCL) --load tests/test-atlas-actions.lisp
+
 .PHONY: test-object-shelf
 test-all: test-object-shelf
 test-object-shelf: mock wlroots font pty term side2
