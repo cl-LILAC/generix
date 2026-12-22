@@ -1429,7 +1429,7 @@
    #:restore-workspace-session #:move-window-left #:move-window-right #:move-window-up
    #:move-window-down #:rename-current-activity #:session-handle-gesture-swipe
    #:toggle-front-panel-reveal #:toggle-shade-window #:register-session-poller
-   #:session-desktop-menu #:session-presentation-menu #:open-presentation-menu #:close-presentation-menu
+   #:session-desktop-menu #:session-presentation-menu #:open-object-shelf #:open-presentation-menu #:close-presentation-menu
    #:session-keymap-overlay #:open-keymap-overlay #:close-keymap-overlay #:toggle-keymap-cheatsheet
    #:*screensaver-renderer* #:session-screensaver-active-p #:start-screensaver #:limit-session-wait
    #:session-overview #:toggle-mission-control

@@ -1534,7 +1534,9 @@ presentation Target Lighting."))
   (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
     (cond
       ((eq :picker (meta-run-category app))
-       "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel")
+       (if (and sel (eq (palette-item-kind sel) :shelf))
+           "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel"
+           "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel"))
       ((parked-window-candidate-p sel)
        "Enter  Recall here   Esc  Leave parked")
       ((litho-theme-p (active-theme))

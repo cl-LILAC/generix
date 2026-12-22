@@ -123,6 +123,32 @@
   (let ((n (entry-name e)))
     (and (plusp (length n)) (char= (char n 0) #\.) (not (string= n "/")))))
 
+(defun shelf-file-key (entry)
+  ;; INTERN-FS-ENTRY can refresh an existing entry in place. Snapshot identity
+  ;; independently of that cache, including the final path component.
+  (let ((stat (entry-stat entry)))
+    (list (sb-ext:native-namestring (entry-path entry))
+          (sb-posix:stat-dev stat) (sb-posix:stat-ino stat)
+          (class-name (class-of entry)))))
+
+(defun resolve-shelf-file (key)
+  (handler-case
+      (let ((current (intern-fs-entry (first key))))
+        (if (equal key (shelf-file-key current))
+            current
+            (values nil "File replaced. Review in Files and pin again.")))
+    (file-error () (values nil "File unavailable"))
+    (sb-posix:syscall-error () (values nil "File missing or inaccessible"))))
+
+(defmethod generix.shelf:record-use ((object fs-entry) session)
+  (generix.shelf:remember-object object :session session))
+
+(defmethod generix.shelf:describe-item ((entry fs-entry))
+  (when (or (typep entry 'fs-directory) (sb-posix:s-isreg (sb-posix:stat-mode (entry-stat entry))))
+    (let ((key (shelf-file-key entry)))
+      (generix.shelf:value-item (if (typep entry 'fs-directory) "DIR" "FILE")
+                                (entry-name entry) key key :detail (first key) :resolver 'resolve-shelf-file))))
+
 (defmethod present-object ((e fs-entry))
   (values (class-name (class-of e)) (entry-name e)))
 

@@ -498,6 +498,11 @@
    (chosen :initform nil :accessor inspector-chosen-p)
    (installed-method :initform nil :accessor installed-inspection-method)
    (body :initform (make-instance 'item-list) :reader inspector-body)
+   (layout :initform nil :accessor inspector-layout)
+   (revision :initform -1 :accessor shelf-revision)
+   (expanded :initform nil :accessor shelf-expanded)
+   (selection :initform nil :accessor shelf-selection)
+   (failure :initform nil :accessor shelf-failure)
    (view :initform (make-instance 'list-viewport) :reader inspector-view)
    (extension :initform (make-instance 'extension-view) :reader inspector-extension)))
 
@@ -512,8 +517,168 @@
     (ui-attach (ui-app-root app) (inspector-view app))))
 
 (defmethod (setf inspector-app-target) :after (value (app object-inspector-app))
+  (setf (shelf-selection app) nil (shelf-failure app) nil)
   (setf (installed-inspection-method app) nil (inspector-chosen-p app) t (ui-scroll-y (inspector-view app)) 0)
   (ui-invalidate (ui-app-root app)))
+
+(defclass shelf-panel (ui-vstack) ())
+
+(defmethod ui-measure ((panel shelf-panel) w h)
+  (declare (ignore h))
+  (values (min 280 (max 148 (floor w 3))) 48))
+
+(defstruct preview-group anchor)
+
+(defun shelf-rows (app shelf)
+  ;; Use the oldest preview as the anchor so adding previews to a group
+  ;; doesn't close it. Only one folder is expanded at a time.
+  (let ((pins (generix.shelf:shelf-items shelf :pins))
+        (recent (generix.shelf:shelf-items shelf :recent))
+        (expanded (shelf-expanded app))
+        (rows nil))
+    (when (and expanded (or (not (member expanded recent))
+                            (not (generix.shelf:item-folder expanded))))
+      (setf (shelf-expanded app) nil))
+    (labels ((add-entry (item)
+               (push (list item (or (generix.shelf:item-color item) (generix.shelf:item-kind item))
+                           (generix.shelf:item-label item)) rows)))
+      (push (list :pins "PIN" (format nil "Pinned (~D)" (length pins))) rows)
+      (mapc #'add-entry pins)
+      (push (list :recent "NOW" (format nil "Recent (~D)" (length recent))) rows)
+      (loop while recent
+            for folder = (generix.shelf:item-folder (first recent))
+            do (if (null folder)
+                   (add-entry (pop recent))
+                   (let* ((batch (loop while (and recent (equal folder (generix.shelf:item-folder (first recent))))
+                                       collect (pop recent)))
+                          (anchor (car (last batch)))
+                          (open (eq expanded anchor))
+                          (path (string-right-trim "/" folder))
+                          (name (if (zerop (length path)) "/"
+                                    (subseq path (1+ (or (position #\/ path :from-end t) -1))))))
+                     (if (null (cdr batch))
+                         (add-entry anchor)
+                         (progn
+                           (push (list (make-preview-group :anchor anchor) (if open "[-]" "[+]")
+                                       (format nil "~D  ~A/" (length batch) name)) rows)
+                           (when open (mapc #'add-entry batch)))))))
+      (nreverse rows))))
+
+(defun paint-shelf-cell (canvas theme x y w h cell column row selected)
+  (declare (ignore row selected))
+  (when (and (zerop column) (integerp cell))
+    (canvas-fill-rect canvas (+ x 6) (+ y 4) (- w 12) (- h 8) cell)
+    (canvas-stroke-rect canvas (+ x 6) (+ y 4) (- w 12) (- h 8) 1 (theme-well-fg theme))
+    t))
+
+(defun shelf-table (app)
+  (ui-find-node (inspector-layout app) :shelf-table))
+
+(defun select-shelf-row (app table)
+  ;; Following a row is a preview within this Inspector, never a new event.
+  (let ((entry (ui-value table)))
+    (when (generix.shelf:item-p entry)
+      (multiple-value-bind (obj failure) (generix.shelf:resolve-item entry)
+        (setf (inspector-app-target app) obj
+              (inspector-app-target-type app) (when obj (or (present-object obj) 'presentation-object))
+              (shelf-selection app) entry
+              (shelf-failure app) failure)))))
+
+(defun activate-shelf-row (app table entry)
+  (cond ((preview-group-p entry)
+         (let ((anchor (preview-group-anchor entry)))
+           (setf (shelf-expanded app) (unless (eq anchor (shelf-expanded app)) anchor)
+                 (shelf-revision app) -1)
+           (ui-focus (ui-app-root app) table)
+           (ui-invalidate (ui-app-root app))))
+        ((generix.shelf:item-p entry)
+         (generix.shelf:show-actions generix.session:*active-session* entry))))
+
+(defun forget-shelf-selection (app)
+  (when (shelf-selection app)
+    (setf (inspector-app-target app) nil (inspector-app-target-type app) nil
+          (inspector-chosen-p app) nil (list-model (inspector-body app)) nil)
+    (ui-rebuild-children (inspector-body app) nil)))
+
+(defun refresh-shelf (app shelf)
+  (unless (= (shelf-revision app) (generix.shelf:shelf-generation shelf))
+    (let* ((table (shelf-table app))
+           (old (ui-value table))
+           (rows (shelf-rows app shelf)))
+      (when (and (shelf-selection app) (not (assoc (shelf-selection app) rows)))
+        (forget-shelf-selection app))
+      (setf (ui-rows table) rows
+            (ui-value table)
+            (if (preview-group-p old)
+                (caar (member-if (lambda (row)
+                                   (and (preview-group-p (car row))
+                                        (eq (preview-group-anchor (car row)) (preview-group-anchor old))))
+                                 rows))
+                (car (assoc old rows)))
+            (shelf-revision app) (generix.shelf:shelf-generation shelf)))))
+
+(defun remove-shelf-selection (app)
+  (let ((entry (ui-value (shelf-table app))))
+    (when (generix.shelf:item-p entry)
+      (generix.shelf:remove-item generix.session:*active-session* entry))))
+
+(defun pin-inspector-target (app)
+  (when (shelf-selection app)
+    ;; A selected path might have disappeared or changed since the last paint.
+    (multiple-value-bind (obj failure) (generix.shelf:resolve-item (shelf-selection app))
+      (unless obj
+        (setf (shelf-failure app) failure)
+        (ui-invalidate (ui-app-root app))
+        (return-from pin-inspector-target nil))))
+  (when (and (inspector-chosen-p app) (not (shelf-failure app)))
+    (generix.shelf:pin-object (inspector-app-target app))))
+
+(defun make-inspector-layout (app)
+  (let* ((table (make-instance 'ui-table :id :shelf-table :fit-viewport-p t :virtualize-p nil
+                               :column-widths #(50 68) :cell-renderer #'paint-shelf-cell
+                               :action (lambda (table) (select-shelf-row app table))
+                               :on-row-activate (lambda (table entry col)
+                                                  (declare (ignore col))
+                                                  (activate-shelf-row app table entry))))
+         (panel (make-instance 'shelf-panel :id :shelf-panel :well-p t :padding 3 :gap 3
+                               :children
+                               (list (ui-lbl "OBJECT SHELF  /  SESSION" :font :mono-small)
+                                     (make-instance 'list-viewport :children (list table))
+                                     (ui-row :gap 3
+                                       (ui-btn "Remove" (lambda () (remove-shelf-selection app))
+                                               :hint "Forget the selected entry (Delete)")
+                                       (ui-btn "Clear Recent"
+                                               (lambda () (generix.shelf:clear-recent generix.session:*active-session*))
+                                               :hint "Keep pinned objects only"))))))
+    (ui-col :gap 2
+      (ui-toolbar
+       (ui-btn "Shelf" (lambda ()
+                         (setf (ui-visible-p panel) (not (ui-visible-p panel)))
+                         (when (ui-visible-p panel) (ui-focus (ui-app-root app) table)))
+               :id :toggle-shelf :active-fn (lambda () (ui-visible-p panel)) :hint "Show or hide the Object Shelf")
+       (ui-btn "Pin to Shelf" (lambda () (pin-inspector-target app))
+               :id :pin-shelf :hint "Keep the inspected object for this session")
+       (ui-btn "Find..." (lambda () (invoke-command 'generix.session:open-object-shelf nil))
+               :hint "Search this Shelf in Meta-Run (Super+Shift+V)"))
+      (ui-row :weight 1 :gap 4 :id :inspector-panes panel (inspector-view app)))))
+
+(defun prepare-inspector-layout (app tripped)
+  (let ((session generix.session:*active-session*))
+    (when (and session (not tripped))
+      (unless (inspector-layout app)
+        (ui-detach (inspector-view app))
+        (setf (inspector-layout app) (make-inspector-layout app)))
+      (refresh-shelf app (generix.shelf:session-shelf session)))))
+
+(defmethod app-handle-key ((app object-inspector-app) win eng kc ks mods state)
+  (let* ((root (ui-app-root app)) (focus (ui-focused-node root))
+         (table (and focus (ui-find-node root :shelf-table :active-only t))))
+    (when (and table (= state 1) (zerop mods)
+               (or (eq focus table) (eq (ui-parent focus) table)))
+      (case ks
+        (#xffff (remove-shelf-selection app) (return-from app-handle-key t))
+        (#xff0d (activate-shelf-row app table (ui-value table)) (return-from app-handle-key t)))))
+  (call-next-method))
 
 (defun inspector-welcome (body)
   (show-rows body
@@ -523,19 +688,32 @@
                   (length (list-settings)) (length (list-keymaps)) (length (list-themes))))))
 
 (defmethod app-render ((app object-inspector-app) context)
+  (prepare-inspector-layout app (guarded-hook-tripped-p (engine-layout-hook (app-engine app))))
   (let* ((body (inspector-body app)) (object (inspector-app-target app))
          (hook (engine-layout-hook (app-engine app))) (tripped (guarded-hook-tripped-p hook))
          (method (and (not tripped) (inspector-chosen-p app) (inspection-method object body)))
          (destination (and method (second (sb-mop:method-specializers method))))
          (legacy (eq destination (find-class t)))
          (root (ui-app-root app)) (view (if legacy (inspector-extension app) (inspector-view app))))
-    (unless (eq view (first (ui-children root))) (ui-rebuild-children root (list view)))
+    (let ((layout (unless (or legacy tripped) (inspector-layout app))))
+      (when (and layout (eq (ui-parent view) root))
+        (ui-attach (ui-find-node layout :inspector-panes) view))
+      (unless (eq (or layout view) (first (ui-children root)))
+        (ui-rebuild-children root (list (or layout view)))
+        (when (and layout (not (ui-focused-node root)))
+          (ui-focus root (shelf-table app))))
+      (when layout
+        (let ((pin (ui-find-node layout :pin-shelf))
+              (enabled (and (inspector-chosen-p app) (not (shelf-failure app)))))
+          (unless (eq enabled (ui-enabled-p pin))
+            (setf (ui-enabled-p pin) enabled)))))
     (cond (tripped
            (show-rows body
              (list "Circuit breaker tripped. Restored last good layout."
                    (format nil "Hook ~S   Faults ~D" (guarded-hook-name hook) (guarded-hook-fault-count hook))
                    (format nil "Error   ~A" (guarded-hook-last-condition-message hook))
                    (edit-source-item hook) (item "[RESET-HOOK]" hook 'presentation-object 'reset-layout-hook))))
+          ((shelf-failure app) (show-rows body (list (shelf-failure app) "Remove this entry or review its source.")))
           ((not (inspector-chosen-p app)) (inspector-welcome body))
           ((eq destination (find-class 'item-list)) (inspect-object object body))
           ((and (not legacy) (not (eq method (installed-inspection-method app))))

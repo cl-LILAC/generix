@@ -89,6 +89,7 @@
    (on-inspect     :initform nil :accessor %menu-on-inspect)
    (on-splice      :initform nil :accessor %menu-on-splice)
    (on-copy        :initform nil :accessor %menu-on-copy)
+   (validate       :initform nil :accessor %menu-validate)
    (on-stage       :initform nil :accessor %menu-on-stage))
   (:documentation "Live CLOS state for the compositor-rendered Presentation Action Menu overlay."))
 
@@ -243,6 +244,10 @@ live in the universal bottom section)."
                          :id :copy :kind :universal :label "Copy"
                          :enabled-p t)
           rows)
+    (when (generix.shelf:describe-item object)
+      (push (make-instance 'presentation-menu-item
+                           :id :pin :kind :universal :label "Pin to Shelf")
+            rows))
     (when (%agentic-stage-fn)
       (push (make-instance 'presentation-menu-item
                            :id :stage :kind :universal :label "Stage for Agent"
@@ -310,7 +315,7 @@ live in the universal bottom section)."
 (defun presentation-menu-open-at (state x y object ptype &key label
                                         (screen-w 1280) (screen-h 720)
                                         (screen-x 0) (screen-y 0)
-                                        on-inspect on-splice on-copy on-stage)
+                                        on-inspect on-splice on-copy on-stage validate)
   "Open the Presentation Action Menu at screen coordinates (X, Y) for live CLOS OBJECT
 of presentation type PTYPE, clamped within the active output rectangle."
   (let* ((resolved-ptype (presentation-menu-resolve-ptype object ptype))
@@ -327,6 +332,7 @@ of presentation type PTYPE, clamped within the active output rectangle."
           (%menu-on-inspect state) on-inspect
           (%menu-on-splice state) on-splice
           (%menu-on-copy state) on-copy
+          (%menu-validate state) validate
           (%menu-on-stage state) on-stage
           (%menu-open-p state) t
           (presentation-menu-dirty-p state) t)
@@ -349,6 +355,7 @@ of presentation type PTYPE, clamped within the active output rectangle."
           (%menu-on-inspect state) nil
           (%menu-on-splice state) nil
           (%menu-on-copy state) nil
+          (%menu-validate state) nil
           (%menu-on-stage state) nil)
     t))
 
@@ -416,12 +423,14 @@ of presentation type PTYPE, clamped within the active output rectangle."
         (on-inspect (%menu-on-inspect state))
         (on-splice (%menu-on-splice state))
         (on-copy (%menu-on-copy state))
+        (validate (%menu-validate state))
         (on-stage (%menu-on-stage state))
         (kind (presentation-menu-item-kind item))
         (id (presentation-menu-item-id item))
         (cmd (presentation-menu-item-command item)))
     (presentation-menu-close state)
     (jewel-sound :click)
+    (when (and validate (not (funcall validate))) (return-from %invoke-menu-item nil))
     (case kind
       (:command
        (when (and cmd (find-command cmd))
@@ -441,6 +450,7 @@ of presentation type PTYPE, clamped within the active output rectangle."
             (if on-copy
                 (funcall on-copy text obj ptype label)
                 text)))
+         (:pin (generix.shelf:pin-object obj))
          (:stage
           (cond
             (on-stage (funcall on-stage obj ptype label))

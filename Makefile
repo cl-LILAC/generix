@@ -613,6 +613,11 @@ test-plugins: mock wlroots font pty
 test-ergonomics-phase1: mock wlroots font pty
 	$(TEST_SBCL) --load tests/test-ergonomics-phase1.lisp
 
+.PHONY: test-object-shelf
+test-all: test-object-shelf
+test-object-shelf: mock wlroots font pty term side2
+	$(TEST_SBCL) --load tests/test-object-shelf.lisp
+
 test-ergonomics-phase2: mock wlroots font pty
 	$(TEST_SBCL) --load tests/test-ergonomics-phase2.lisp
 

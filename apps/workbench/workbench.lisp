@@ -3130,6 +3130,12 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                             (control app 'ui-presentation-chip :inspect-pin :label "PIN REF" :ptype :command
                                      :hint "Pin the inspected symbol/object into the left rail"
                                      :action (lambda (n) (declare (ignore n)) (pin-current-context app)))
+                            (control app 'ui-button :inspect-shelf :label "Shelf"
+                                     :hint "Pin this object to the session Object Shelf"
+                                     :on-click (lambda ()
+                                                 (when (inspector app)
+                                                   (generix.shelf:pin-object
+                                                    (tour:inspector-object (inspector app))))))
                             (control app 'ui-button :inspect-as-table :label "VIEW TABLE" :visible-p nil
                                      :hint "Open this tabular object in Lisp Sheet"
                                      :on-click (lambda ()

@@ -466,6 +466,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
 (defun copy-targets-to-file-clipboard (app &optional (mode :copy))
   (let ((targets (action-targets app)))
     (when targets
+      (dolist (entry targets) (generix.shelf:remember-object entry))
       (setf (browser-clipboard app) (cons mode targets))
       (ui-play-sound :click)
       (setf (ui-label-text (status-label app))
@@ -557,9 +558,11 @@ Returns IMG unchanged when it already fits within MAX-DIM."
              (lambda (node)
                (let ((e (ui-object node)))
                  (handler-case
-                     (if (eq command 'browse-directory)
-                         (navigate-directory app (entry-path e))
-                         (invoke-command command e))
+                     (progn
+                       (generix.shelf:remember-object e)
+                       (if (eq command 'browse-directory)
+                           (navigate-directory app (entry-path e))
+                           (invoke-command command e)))
                    (file-error () (setf (ui-label-text (status-label app)) "File or directory unavailable"))
                    (sb-posix:syscall-error (c) (setf (ui-label-text (status-label app)) (princ-to-string c))))))
              entry
@@ -672,6 +675,12 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                                                :color-role (when (typep k 'fs-directory) :accent))))))))
     (list (ui-scroll (apply #'ui-well :gap 2 :padding 4 lines) :weight 1 :min-h 80))))
 
+(defun preview-selected-entry (app entry)
+  ;; Sorting and model refresh also call SELECT-ENTRY. Only user input counts.
+  (when entry
+    (generix.shelf:remember-object entry :folder (namestring (browser-directory app))))
+  (select-entry app entry))
+
 (defun select-entry (app entry)
   (setf (browser-selection app) entry
         (ui-value (browser-grid app)) entry
@@ -704,6 +713,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                             (entry-btn "Copy Path"
                                        (lambda (n)
                                          (declare (ignore n))
+                                         (generix.shelf:remember-object entry)
                                          (copy-path-to-clipboard (entry-path entry) (status-label app))
                                          (ui-play-sound :click))
                                        entry :hint "Copy full path to clipboard (y)")
@@ -733,6 +743,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
 (defun open-selected-entry (app)
   (let ((e (browser-selection app)))
     (when e
+      (generix.shelf:remember-object e)
       (typecase e
         (fs-directory (navigate-directory app (entry-path e)))
         (fs-lisp-file (invoke-command 'edit-lisp-file e))
@@ -981,8 +992,8 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (ui-visible-p g-scroll) (eq (browser-view-mode app) :grid)
           (ui-visible-p t-scroll) (eq (browser-view-mode app) :list)
           (browser-bookmarks app) (default-places)
-          (ui-action grid) (lambda (n) (select-entry app (ui-value n)))
-          (ui-action tbl) (lambda (n) (select-entry app (ui-value n)))
+          (ui-action grid) (lambda (n) (preview-selected-entry app (ui-value n)))
+          (ui-action tbl) (lambda (n) (preview-selected-entry app (ui-value n)))
           (ui-action (places-table app))
           (lambda (n)
             (let ((e (ui-value n)))
@@ -1024,7 +1035,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
                 (row (or (find (ui-value view) (ui-children view) :key #'ui-object :test #'eq)
                          (first (ui-children view)))))
            (when row
-             (select-entry app (ui-object row))
+             (preview-selected-entry app (ui-object row))
              (ui-focus root row)))
          (ui-play-sound :click)
          (return-from generix.windows:app-handle-key t))))
@@ -1069,6 +1080,7 @@ Returns IMG unchanged when it already fits within MAX-DIM."
           (#x72 (refresh-directory app) (ui-play-sound :click) (return-from generix.windows:app-handle-key t))
           (#x73 (splice-selected-or-marked app) (return-from generix.windows:app-handle-key t))
           (#x79 (when (browser-selection app)
+                  (generix.shelf:remember-object (browser-selection app))
                   (copy-path-to-clipboard (entry-path (browser-selection app)) (status-label app))
                   (ui-play-sound :click))
            (return-from generix.windows:app-handle-key t))
