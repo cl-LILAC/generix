@@ -3106,6 +3106,22 @@ theme sweep, and exported docstring audit."
 
 (defun switch-paint-tests (view app term)
   "Drive the coalescing deadline without relying on how fast the test machine is."
+  (let* ((peer (make-instance 'side2-fleet-endpoint :name "fixture" :peer-id "test" :parent nil))
+         (host (make-instance 'side2-daemon :id 4242 :endpoint peer))
+         (remote (make-instance 'side2-terminal :daemon host :id 42))
+         (compact (mc::compact-chrome-p app))
+         (claim (mc::auto-claim-p app)))
+    (unwind-protect
+         (progn
+           (setf (mc::compact-chrome-p app) t (mc::auto-claim-p app) t)
+           (check "Only compact auto-claim of a local PTY gets the longer repaint window"
+             (and (= 16 (mc::terminal-switch-budget-ms app term))
+                  (= 12 (mc::terminal-switch-budget-ms app remote))
+                  (progn (setf (mc::compact-chrome-p app) nil)
+                         (= 12 (mc::terminal-switch-budget-ms app term)))
+                  (progn (setf (mc::compact-chrome-p app) t (mc::auto-claim-p app) nil)
+                         (= 12 (mc::terminal-switch-budget-ms app term))))))
+      (setf (mc::compact-chrome-p app) compact (mc::auto-claim-p app) claim)))
   (let ((grid (generix.side2::%cl-terminal-grid term))
         (mc::*mounted-controls* (list view))
         (limit (generix.session::session-wait-limit *session*)))

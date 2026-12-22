@@ -4063,7 +4063,15 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
               (focus-terminal app)))
         normalized))))
 
-(defconstant +terminal-switch-budget-ms+ 12)
+(defun terminal-switch-budget-ms (app terminal)
+  ;; Compact chrome gives the PTY more rows. In a large local workspace
+  ;; its resized frame often just misses the normal 12 ms deadline.
+  (if (and (compact-chrome-p app) (auto-claim-p app)
+           (let* ((daemon (side2-object-daemon terminal))
+                  (ep (and daemon (side2-daemon-endpoint daemon))))
+             (and (side2-cl-endpoint-p ep)
+                  (not (typep ep '(or side2-fleet-endpoint side2-forwarded-endpoint))))))
+      16 12))
 
 (defun terminal-switch-pending-p (app now)
   "Coalesce the attaching and pre-resize frames, never past the original deadline."
@@ -4092,7 +4100,7 @@ gets back any size claimed for it."
                  (eq (term-view-mode app) :pty) (terminal-shown-p app)
                  (let ((root (ui-root-of node)))
                    (and root (not (eq root (ui-app-root app)))))
-                 (+ (cl-side2:monotonic-ms) +terminal-switch-budget-ms+)))
+                 (+ (cl-side2:monotonic-ms) (terminal-switch-budget-ms app terminal))))
       (when (fboundp 'cancel-rename-terminal)
         (funcall 'cancel-rename-terminal app :focus nil))
       (when old
