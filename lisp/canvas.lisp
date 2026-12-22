@@ -732,12 +732,12 @@ STRIPE-W every STEP px in STRIPE-RGBA clipped cleanly within (X, Y, W, H) (0 B G
 ;;; ---------------------------------------------------------------------------
 
 (defun canvas-fill-bevel-rect (canvas x y w h fill-rgba hi-rgba lo-rgba &key (bevel 2) sunken-p)
-  "Draw a crisp Motif 3D beveled rectangle (raised by default, or sunken when SUNKEN-P is T)."
+  "Draw a raised or SUNKEN-P Motif bevel. NIL for FILL-RGBA paints only the edges."
   (when (and (> w 0) (> h 0))
     (let ((tl (if sunken-p lo-rgba hi-rgba))
           (br (if sunken-p hi-rgba lo-rgba))
           (b (min bevel (truncate w 2) (truncate h 2))))
-      (canvas-fill-rect canvas x y w h fill-rgba)
+      (when fill-rgba (canvas-fill-rect canvas x y w h fill-rgba))
       (when (> b 0)
         ;; Top & left bevels
         (canvas-fill-rect canvas x y w b tl)
