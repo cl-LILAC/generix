@@ -71,9 +71,14 @@
     (let* ((root (ui-app-root app))
            (page (epoch-view app)) (focus (ui-focused-node root))
            (same (eq (last-browser app) page))
+           (content (browser app))
+           (browser (if (eq page :packages)
+                        (make-instance 'package-viewport :id :browser :shrink-p t :auto-hide-p t
+                          :weight 1 :children (list content)
+                          :position (gethash (selection app) (catalog-positions (package-catalog app))))
+                        (ui-scroll content :id :browser :shrink-p t :auto-hide-p t)))
            (selected (list page (selection app) (pending-plan app) *active-approval*))
            (same-detail (equal (last-inspector app) selected))
-           (browser (ui-scroll (browser app) :id :browser :shrink-p t :auto-hide-p t))
            (details (ui-scroll (inspector app) :id :inspector :shrink-p t :auto-hide-p t)))
       (flet ((keep-offset (scroll)
                (let ((old (ui-find-node root (ui-id scroll))))
@@ -92,11 +97,13 @@
              (list
                (ui-col :gap 3 :padding 0
                  (ui-row :padding 0
-                   (ui-lbl (cdr (assoc page +pages+)) :font '(:ui-bold . 17) :shrink-p t :weight 1)
+                   (ui-lbl (cdr (assoc page +pages+)) :font '(:ui-bold . 17) :shrink-p (not (eq page :packages))
+                           :weight (if (eq page :packages) 0 1))
                    (ui-lbl (case page (:map "Select an object to inspect") (:herbarium "Signed releases")
-                                       (:packages "Live in-session updates")
+                                       (:packages (package-results app))
                                        (:transfer "Choose what travels") (:os "System-wide") (t ""))
                            :font :ui :color-role :muted :align :right :shrink-p t :weight 1))
+                 (when (eq page :packages) (package-toolbar app))
                  browser)
                (ui-col :gap 3 :padding 0
                  (ui-row :padding 0
@@ -128,8 +135,50 @@
   (setf (closed-p app) t *apps* (remove app *apps*))
   (when (eq window *epoch-window*) (setf *epoch-window* nil)))
 
+(defun package-key (app sym mods)
+  (let* ((root (ui-app-root app)) (focus (ui-focused-node root))
+         (input (ui-find-node root :pkg-search))
+         (tree (ui-find-node root :pkg-tree)))
+    (cond
+      ((or (and (= mods 4) (member sym '(#x66 #x46)))
+           (and (zerop mods) (= sym #x2f) (not (eq focus input))))
+       (ui-focus root input)
+       (ui-text-set-caret input 0)
+       (ui-text-set-caret input (length (ui-value input)) t)
+       t)
+      ((not (zerop mods)) nil)
+      ((eq focus input)
+       (cond ((and tree (member sym '(#xff0d #xff54))) (ui-focus root tree) t)
+             ((and (= sym #xff1b) (plusp (length (ui-value input))))
+              (setf (ui-value input) "") t)))
+      ((and tree (or (null focus) (eq focus tree) (eq (ui-parent focus) tree)
+                     (eq focus (ui-parent tree))))
+       (let ((item (ui-value tree)))
+         (case sym
+           ((#xff0d #x20) (choose-package app item t) t)
+           (#xff51
+            (cond ((pkg-item-version item)
+                   (choose-package app (package-group (package-catalog app) (pkg-item-id item))))
+                  ((pkg-item-open-p item) (choose-package app item t)))
+            t)
+           (#xff53
+            (when (pkg-item-children item)
+              (if (pkg-item-open-p item)
+                  (table-move-selection tree 1)
+                  (choose-package app item t)))
+            t)
+           ((#xff55 #xff56)
+            (let ((step (max 1 (1- (floor (ui-h (ui-parent tree)) (table-row-height tree))))))
+              (table-move-selection tree (if (= sym #xff55) (- step) step)))
+            t)
+           ((#xff52 #xff54 #xff50 #xff57) (ui-handle-key tree 0 sym 0 1))))))))
+
 (defmethod win:app-handle-key ((app epoch-app) window engine code sym mods state)
   (let* ((root (ui-app-root app)) (text (typep (ui-focused-node root) 'ui-text-input)))
+    (when (and (= state 1) (eq (epoch-view app) :packages)
+               (not (or *active-approval* (pending-plan app) (eq (first (selection app)) :help)))
+               (package-key app sym mods))
+      (return-from win:app-handle-key t))
     (when (and (= state 1) (zerop (logand mods #x4c)))
       (cond ((= sym #xff1b)
              (cond ((pending-plan app) (setf (pending-plan app) nil) (rebuild app))
@@ -180,7 +229,7 @@
 
 (defun epoch-package-version ()
   "Return the semantic version string of the Generix Epoch live package."
-  "0.1.0")
+  "0.2.0")
 
 (defun epoch-package-self-check ()
   "Verify Epoch app instantiation and HiDPI vector icon rendering in an isolated worker."
@@ -192,6 +241,10 @@
            (draw-epoch-icon canvas (active-theme) :package 32 32 :size 38 :surface :chrome)
            (assert (typep app 'epoch-app))
            (assert (not (null (ui-app-root app))))
+           (setf (remote-packages app)
+                 '((:id "example-1.0.0" :channel "pkg/example" :arch :any :latest-p t)))
+           (show-page app :packages)
+           (assert (= 1 (table-row-count (ui-find-node (ui-app-root app) :pkg-tree))))
            (list :ok t :app :epoch :version (epoch-package-version)))
       (destroy-rgba-canvas canvas)
       (win:app-window-closing app nil))))

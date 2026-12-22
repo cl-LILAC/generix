@@ -321,7 +321,7 @@ Degrades gracefully when offline or when host lacks `lilac-ctl pkg`."
                             (getf (pkg-ctl (append '("remote-list") (registry-options reg)) 15) :packages)
                             (herb-packages-standalone reg))))
               (setf remote-pkgs rows
-                    status (format nil "Signed packages  ·  ~A (~D)" (getf reg :name) (length rows))))
+                    status (format nil "~D signed release~:P  |  ~A" (length rows) (getf reg :name))))
           (error (c)
             (setf status (format nil "Local packages  ·  ~A unavailable (~A)"
                                  (getf reg :name) (princ-to-string c))))))
@@ -340,3 +340,137 @@ Degrades gracefully when offline or when host lacks `lilac-ctl pkg`."
     (unless (and entry (stringp (getf entry :path)))
       (error "Sealed package path not returned for ~A ~A" pkg-id version))
     entry))
+
+;;; Index the two immutable snapshots once. Keys survive refresh and distinguish
+;;; architecture-specific releases even when their entry IDs are identical.
+(defstruct pkg-item key id version local remote children latest update-p
+           title count-label detail badge role open-p)
+(defstruct catalog local remote apps (by-key (make-hash-table :test #'equal))
+           (installed 0) (updates 0) visible positions matches)
+
+(defun pkg-compatible-p (row)
+  (and (getf row :abi-compatible-p t)
+       (member (getf row :arch :any)
+               '(:any #+x86-64 :x86_64 #+arm64 :aarch64 #+x86 :i686))))
+
+(defun pkg-numeric-version-p (s)
+  ;; The store also accepts arbitrary release labels. Only infer upgrades
+  ;; when both names are dotted numeric versions.
+  (and (stringp s) (plusp (length s))
+       (digit-char-p (char s 0)) (digit-char-p (char s (1- (length s))))
+       (not (search ".." s))
+       (every (lambda (c) (or (digit-char-p c) (char= c #\.))) s)))
+
+(defun pkg-newer-p (a b)
+  (and (pkg-numeric-version-p a) (pkg-numeric-version-p b)
+       (uiop:version< b a)))
+
+(defun pkg-version-before-p (a b)
+  (let ((x (pkg-item-version a)) (y (pkg-item-version b)))
+    (if (pkg-numeric-version-p x)
+        (or (not (pkg-numeric-version-p y)) (pkg-newer-p x y))
+        (and (not (pkg-numeric-version-p y)) (string> x y)))))
+
+(defun pkg-version-labels (item active)
+  (let* ((row (pkg-item-remote item))
+         (sealed (pkg-item-local item))
+         (version (pkg-item-version item))
+         (latest (getf row :latest-p))
+         (selected (and sealed (equal version active)))
+         (arch (getf (or row sealed) :arch :any)))
+    (setf (pkg-item-title item) version
+          (pkg-item-detail item) (or (getf row :description) (getf sealed :description)
+                                     (if row "Signed release" "Installed on this account"))
+          (pkg-item-badge item)
+          (format nil "~A~A~A" (cond (selected "Active") (sealed "Sealed")
+                                     (latest "Latest") (t "Signed"))
+                  (if (and latest (or selected sealed)) " / Latest" "")
+                  (if (eq arch :any) "" (format nil " / ~(~A~)" arch)))
+          (pkg-item-role item) (cond (selected :ok) (sealed :kw) (latest :accent) (t :muted)))))
+
+(defun finish-pkg-group (group catalog)
+  (let* ((id (pkg-item-id group))
+         (local (pkg-item-local group))
+         (active (getf local :active))
+         (children (stable-sort (pkg-item-children group) #'pkg-version-before-p))
+         (latest (find-if (lambda (child)
+                            (let ((row (pkg-item-remote child)))
+                              (and (getf row :latest-p) (pkg-compatible-p row))))
+                          children))
+         (version (and latest (pkg-item-version latest)))
+         (update (pkg-newer-p version active))
+         (session (pkgs:find-live-package id))
+         (failed (and session (eq :failed (pkgs:live-package-status session))))
+         (live (and session (eq :loaded (pkgs:live-package-status session))
+                    (equal active (pkgs:live-package-version session))))
+         (count (length children)))
+    (dolist (child children) (pkg-version-labels child active))
+    (when local (incf (catalog-installed catalog)))
+    (when update (incf (catalog-updates catalog)))
+    (setf (pkg-item-children group) children
+          (pkg-item-latest group) latest
+          (pkg-item-update-p group) update
+          (pkg-item-title group) id
+          (pkg-item-count-label group) (format nil "~D version~:P" count)
+          (pkg-item-detail group) (if children (pkg-item-detail (or latest (first children)))
+                                      "Using the base generation")
+          (pkg-item-badge group)
+          (cond (failed "Failed / base")
+                (update (format nil "Update  ~A -> ~A" active version))
+                ((stringp active) (format nil "~A ~A" (if live "Live" "Active") active))
+                (local "Base")
+                (latest (format nil "Latest ~A" version))
+                (t "Releases"))
+          (pkg-item-role group) (cond (failed :err) (update :warn) (live :ok)
+                                      (local :kw) (t :muted))
+          (pkg-item-key group) (list (if local :pkg-local :pkg-app) id))
+    (setf (gethash (pkg-item-key group) (catalog-by-key catalog)) group)))
+
+(defun index-packages (local remote)
+  (let ((catalog (make-catalog :local local :remote remote))
+        (groups (make-hash-table :test #'equal))
+        (sealed (make-hash-table :test #'equal)))
+    (labels ((group (id)
+               (or (gethash id groups)
+                   (setf (gethash id groups) (make-pkg-item :id id))))
+             (add (id ver installed row key)
+               (let ((child (make-pkg-item :id id :version ver :key key
+                                           :local installed :remote row)))
+                 (push child (pkg-item-children (group id)))
+                 (setf (gethash key (catalog-by-key catalog)) child))))
+      (dolist (rec local)
+        (let ((id (getf rec :id)))
+          (setf (pkg-item-local (group id)) rec)
+          (dolist (v (getf rec :installed))
+            (setf (gethash (list id (getf v :version)) sealed) v))))
+      (dolist (row remote)
+        (let* ((channel (getf row :channel))
+               (id (pkg-id-from-channel channel))
+               (eid (getf row :id))
+               (ver (pkg-version-from-entry id eid))
+               (pair (list id ver))
+               (installed (gethash pair sealed))
+               ;; A local build can share an ID and version with a signed
+               ;; release. Never offer to activate it as that signed artifact.
+               (same (and installed
+                          (eq (getf installed :arch :any) (getf row :arch :any))
+                          (or (null (getf installed :bundle-sha256))
+                              (equal (getf installed :bundle-sha256) (getf row :sha256))))))
+          (when (and id ver)
+            (add id ver (and same installed) row (list :pkg-remote eid channel))
+            (when same (remhash pair sealed)))))
+      (maphash (lambda (pair v)
+                 (add (first pair) (second pair) v nil (cons :pkg-sealed pair)))
+               sealed)
+      (setf (catalog-apps catalog)
+            (sort (loop for group being the hash-values of groups
+                        do (finish-pkg-group group catalog) collect group)
+                  #'string-lessp :key #'pkg-item-id))
+      catalog)))
+
+(defun ensure-catalog (app)
+  (let ((index (package-catalog app)))
+    (if (and index (eq (catalog-local index) (local-packages app))
+             (eq (catalog-remote index) (remote-packages app)))
+        index
+        (setf (package-catalog app) (index-packages (local-packages app) (remote-packages app))))))

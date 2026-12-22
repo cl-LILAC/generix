@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-epoch"
   :description "Live-updatable Generix Epoch desktop, package, and OS recovery browser"
-  :version "0.1.0"
+  :version "0.2.0"
   :depends-on ("generix/service-protocol")
   :serial t
   :components ((:file "model")

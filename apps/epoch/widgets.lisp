@@ -433,3 +433,78 @@
           for end = (floor (* (1+ col) (+ w 3)) cols)
           do (ui-layout child (+ x begin) (+ y (* (floor i cols) (+ 3 (row-height n))))
                         (max 0 (- end begin 3)) (row-height n)))))
+
+(defclass package-search (ui-text-input) ())
+
+(defmethod ui-render :after ((input package-search) c theme root)
+  (when (and (zerop (length (ui-value input))) (not (eq input (ui-focused-node root))))
+    (let ((x (ui-draw-x input root)) (y (ui-draw-y input root)))
+      (with-widget-clip (c (+ x 5) y (max 0 (- (ui-w input) 10)) (ui-h input))
+        (canvas-draw-text c (if (> (ui-w input) 205) "App, version or description" "Search")
+                          (+ x 6) (+ y (floor (- (ui-h input) 13) 2))
+                          (theme-semantic-fg theme :muted) :font :mono-small)))))
+
+(defclass package-viewport (ui-scroll-view)
+  ((position :initarg :position :reader package-position)))
+
+(defmethod ui-layout :before ((view package-viewport) x y w h)
+  (declare (ignore x y w))
+  ;; The compact layout stacks the inspector below a much shorter tree.
+  ;; Reveal the selected item on layout, leaving wheel scrolling independent.
+  (when (package-position view)
+    (let* ((rh (table-row-height (first (ui-children view))))
+           (top (* rh (package-position view)))
+           (height (max rh (- h 14)))
+           (offset (ui-scroll-y view)))
+      (cond ((< top offset) (setf (ui-scroll-y view) top))
+            ((> (+ top rh) (+ offset height))
+             (setf (ui-scroll-y view) (- (+ top rh) height)))))))
+
+(defun draw-package-summary (c text x y w color)
+  ;; Draw a measured prefix without allocating a substring on each paint.
+  (if (<= (canvas-measure-text c text :font :mono-small) w)
+      (canvas-draw-text c text x y color :font :mono-small)
+      (let ((lo 0) (hi (length text))
+            (limit (- w (canvas-measure-text c "..." :font :mono-small))))
+        (loop while (> (- hi lo) 1) for mid = (floor (+ lo hi) 2)
+              do (if (<= (canvas-measure-text c text :end mid :font :mono-small) limit)
+                     (setf lo mid) (setf hi mid)))
+        (let ((width (canvas-draw-text c text x y color :end lo :font :mono-small)))
+          (canvas-draw-text c "..." (+ x width) y color :font :mono-small)))))
+
+(defun paint-package-row (c theme x y w h item selected)
+  ;; The table owns hover, hit testing, and its recycled row pool. Keep the
+  ;; tree gutter and the right-hand status visible even with long descriptions.
+  (let* ((child (pkg-item-version item))
+         (mid (+ y (floor h 2)))
+         (base (theme-well-base theme))
+         (fg (theme-well-fg theme))
+         (muted (theme-semantic-fg theme :muted))
+         (accent (theme-semantic-fg theme :accent))
+         (left (+ x (if child 75 53)))
+         (badge (pkg-item-badge item))
+         (bw (min (floor w 2) (+ 22 (canvas-measure-text c badge :font :mono-small))))
+         (bx (- (+ x w) bw 9)))
+    (when selected
+      (canvas-fill-rect c x y w h (mix-rgba base accent 0.12f0))
+      (canvas-fill-rect c x y 3 h accent)
+      (canvas-stroke-rect c x y w h 1 accent))
+    (if child
+        (progn
+          (canvas-fill-rect c (+ x 35) y 1 h (theme-hairline theme))
+          (canvas-fill-rect c (+ x 35) mid 12 1 (theme-hairline theme))
+          (canvas-fill-disc c (+ x 55) mid 3 (theme-semantic-fg theme (pkg-item-role item))))
+        (progn
+          (when (pkg-item-children item)
+            (canvas-draw-triangle c (+ x 13) mid 4 (if (pkg-item-open-p item) :down :right) accent))
+          (draw-epoch-icon c theme (if (pkg-item-local item) :package :package-remote)
+                           (+ x 35) mid :size 27 :surface :well)))
+    (with-widget-clip (c left y (max 0 (- bx left 9)) h)
+      (let ((width (canvas-draw-text c (pkg-item-title item) left (- mid 17) fg :font :ui-bold)))
+        (when (and (not child) (> (- bx left width) 95))
+          (canvas-draw-text c (pkg-item-count-label item) (+ left width 12) (- mid 16)
+                            muted :font :mono-small)))
+      (draw-package-summary c (pkg-item-detail item) left (+ mid 2) (- bx left 9) muted))
+    (multiple-value-bind (ink bg border) (%pill-colors theme (pkg-item-role item))
+      (draw-aa-pill c theme bx (- mid 10) bw 20 badge ink bg :dot-p t :border-rgba border))
+    t))

@@ -98,6 +98,11 @@
     ((:missing :different) :warn)
     (otherwise :muted)))
 
+(defun show-installed-packages (app)
+  (setf (pkg-scope app) :installed (field app :pkg-search) "")
+  (when (package-catalog app) (setf (catalog-visible (package-catalog app)) nil))
+  (show-page app :packages))
+
 (defun map-page (app)
   (let* ((row (desktop app)) (id (getf row :id)) (meta (getf row :metadata))
          (parent (getf meta :parent)) (base (or parent id)) (fork (fork-row app base))
@@ -110,7 +115,7 @@
                     "Per-user · switches at next login"
                     (when (plusp active-pkgs)
                       (ui-btn (format nil "+~D live pkg" active-pkgs)
-                              (lambda () (guarded app (lambda () (show-page app :packages))))
+                              (lambda () (guarded app (lambda () (show-installed-packages app))))
                               :id :map-live-pkgs :min-h 20 :font :mono-small
                               :hint "Inspect active Tier 2 live packages"
                               :tooltip "Inspect active Tier 2 live packages"
@@ -265,78 +270,147 @@
                 (list (paragraph (if (loading app) "Fetching release metadata…"
                                      "No verified entries. Check the channel, signing keys or connection.") :muted))))))
 
-(defun local-pkg-row (app id)
-  (find id (local-packages app) :key (lambda (p) (getf p :id)) :test #'equal))
+(defun package-query (app)
+  (string-trim '(#\Space #\Tab) (field app :pkg-search)))
 
-(defun remote-pkg-row (app entry-id)
-  (find entry-id (remote-packages app) :key (lambda (r) (getf r :id)) :test #'equal))
+(defun package-folds (app group &optional (query (package-query app)))
+  ;; Release-only hits open automatically, without disturbing the user's
+  ;; normal expansion choices when the search is cleared.
+  (if (or (zerop (length query)) (search query (pkg-item-id group) :test #'char-equal))
+      (values (pkg-folds app) nil)
+      (values (pkg-search-folds app) t)))
 
-(defun pkg-local-badge (rec)
-  (let* ((id (getf rec :id))
-         (active (getf rec :active))
-         (session-st (pkgs:find-live-package id)))
-    (cond
-      ((and session-st (eq (pkgs:live-package-status session-st) :failed))
-       (values "Failed · base" :err))
-      ((and (stringp active) session-st (eq (pkgs:live-package-status session-st) :loaded)
-            (equal active (pkgs:live-package-version session-st)))
-       (values (format nil "Live · ~A" active) :ok))
-      ((stringp active)
-       (values (format nil "Active · ~A" active) :kw))
-      (t (values "Base" :muted)))))
+(defun visible-packages (app index)
+  (or (catalog-visible index)
+      (let ((rows (make-array 32 :adjustable t :fill-pointer 0))
+            (positions (make-hash-table :test #'equal))
+            (query (package-query app)) (count 0))
+        (labels ((emit (item)
+                   (setf (gethash (pkg-item-key item) positions) (length rows))
+                   (vector-push-extend (list item (pkg-item-title item)) rows))
+                 (matches (child)
+                   (or (search query (pkg-item-version child) :test #'char-equal)
+                       (search query (getf (pkg-item-remote child) :id) :test #'char-equal)
+                       (search query (pkg-item-detail child) :test #'char-equal)
+                       (search query (getf (pkg-item-local child) :description) :test #'char-equal))))
+          (dolist (group (catalog-apps index))
+            (when (ecase (pkg-scope app)
+                    (:all t) (:installed (pkg-item-local group)) (:updates (pkg-item-update-p group)))
+              (multiple-value-bind (folds release-search) (package-folds app group query)
+                (let* ((id (pkg-item-id group))
+                       (children (pkg-item-children group))
+                       (hits (if release-search (remove-if-not #'matches children) children)))
+                  (when (or (not release-search) hits)
+                    (incf count)
+                    (setf (pkg-item-open-p group) (gethash id folds release-search))
+                    (emit group)
+                    (when (pkg-item-open-p group) (mapc #'emit hits))))))))
+        (setf (catalog-positions index) positions (catalog-matches index) count
+              (catalog-visible index) rows))))
 
-(defun pkg-remote-badge (app row)
-  (let* ((pkg-id (pkg-id-from-channel (getf row :channel)))
-         (ver (pkg-version-from-entry pkg-id (getf row :id)))
-         (local (and pkg-id (local-pkg-row app pkg-id)))
-         (active (and local (getf local :active)))
-         (installed-p (and local (find ver (getf local :installed)
-                                       :key (lambda (v) (getf v :version)) :test #'equal))))
-    (cond
-      ((and (stringp active) (equal active ver)) (values "Active" :ok))
-      (installed-p (values "Sealed" :kw))
-      ((getf row :latest-p) (values (format nil "Latest · ~(~A~)" (getf row :arch)) :accent))
-      (t (values (format nil "~(~A~)" (getf row :arch)) :muted)))))
+(defun package-filter (app query scope)
+  (setf (field app :pkg-search) query (pkg-scope app) scope
+        (catalog-visible (package-catalog app)) nil
+        (pending-plan app) nil (selection app) nil)
+  (clrhash (pkg-search-folds app))
+  (setf (ui-scroll-y (ui-find-node (ui-app-root app) :browser)) 0)
+  (rebuild app))
+
+(defun package-toolbar (app)
+  (let* ((index (package-catalog app))
+         (query (field app :pkg-search))
+         (old (ui-find-node (ui-app-root app) :pkg-search))
+         ;; Reparent the live input so typing, paste, and selection keep their caret.
+         (input (if (and old (equal (ui-value old) query)) old
+                    (make-instance 'package-search :id :pkg-search :weight 1 :min-h 28
+                       :font :mono-small :value query :tooltip "Search apps, versions and descriptions  (/)"
+                       :on-change (lambda (node text)
+                                    (declare (ignore node))
+                                    (package-filter app text (pkg-scope app)))))))
+    (flet ((scope (key title n)
+             (ui-btn (format nil "~A ~D" title n)
+                     (lambda () (package-filter app query key))
+                     :id key :latched (eq key (pkg-scope app)) :font :ui :min-h 27)))
+      (ui-row :gap 4 :padding 0 :align :center
+        (ui-lbl "Search  /" :font :ui-bold)
+        input
+        (ui-btn "Clear" (lambda () (package-filter app "" :all))
+                :id :pkg-clear :font :ui :min-h 27 :tooltip "Clear search and show all apps"
+                :enabled-p (or (plusp (length query)) (not (eq (pkg-scope app) :all))))
+        (scope :all "All" (length (catalog-apps index)))
+        (scope :installed "Installed" (catalog-installed index))
+        (scope :updates "Updates" (catalog-updates index))))))
+
+(defun package-group (index id)
+  (or (gethash (list :pkg-local id) (catalog-by-key index))
+      (gethash (list :pkg-app id) (catalog-by-key index))))
+
+(defun set-package-open (app group open)
+  (setf (gethash (pkg-item-id group) (package-folds app group)) open
+        (catalog-visible (package-catalog app)) nil))
+
+(defun choose-package (app item &optional toggle)
+  (when (and toggle (pkg-item-children item))
+    (set-package-open app item (not (pkg-item-open-p item))))
+  (setf (selection app) (pkg-item-key item) (pending-plan app) nil)
+  (rebuild app)
+  (let* ((root (ui-app-root app)) (table (ui-find-node root :pkg-tree)))
+    (when table (ui-focus root table))))
+
+(defun package-results (app)
+  (let* ((index (package-catalog app)) (n (catalog-matches index)))
+    (format nil "~D app~:P  |  ~A~A" n (or (packages-status app) "Local packages")
+            (case (packages-storage app) (:btrfs "  |  Btrfs sealed") ((nil) "") (t "  |  Dir sealed")))))
 
 (defun packages-page (app)
-  (let ((local (local-packages app))
-        (remote (remote-packages app)))
-    (ui-well :padding 8 :gap 4 :children
-      (append
-       (list (ui-row :padding 0 :gap 6
-               (ui-lbl (or (packages-status app) "LIVE PACKAGES")
-                       :font :mono-small :color-role :muted :shrink-p t :weight 1)
-               (when (packages-storage app)
-                 (ui-lbl (if (eq (packages-storage app) :btrfs) "Btrfs sealed" "Dir sealed")
-                         :font :mono-small :color-role :ok)))
-             (paragraph "Hot-load individual app updates directly into your running desktop without logging out or rebooting."
-                        :muted :mono-small)
-             (lane-heading "01  INSTALLED LIVE PACKAGES" "Per-account overlays"))
-       (if local
-           (loop for rec in local
-                 for id = (getf rec :id)
-                 for count = (length (getf rec :installed))
-                 for active = (getf rec :active)
-                 collect (multiple-value-bind (badge role) (pkg-local-badge rec)
-                           (entry app :pkg-local id :package id
-                                  (format nil "~D sealed version~:P   ·   known-good ~A"
-                                          count (or (getf rec :known-good) "base"))
-                                  badge role nil (and (stringp active) (equal active (getf rec :known-good))))))
-           (list (paragraph (if (loading app) "Reading per-account live packages…"
-                                "No overlay packages installed yet. Base desktop apps run from your active generation.")
-                            :muted)))
-       (list (lane-heading "02  HERBARIUM PACKAGES" "Signed Tier 2 releases"))
-       (if remote
-           (loop for row in remote
-                 for eid = (getf row :id)
-                 for ch = (getf row :channel)
-                 collect (multiple-value-bind (badge role) (pkg-remote-badge app row)
-                           (entry app :pkg-remote eid :package-remote eid
-                                  (format nil "~A   ·   ~A" ch (or (getf row :description) ""))
-                                  badge role)))
-           (list (paragraph (if (loading app) "Checking signed Herbarium packages…"
-                                "No signed pkg/* channels available. Configure Herbarium and press Refresh.")
-                            :muted)))))))
+  (let* ((index (ensure-catalog app))
+         (key (selection app))
+         (items (catalog-by-key index)))
+    ;; Legacy deep links specify the release ID without its channel.
+    (when (and (eq (first key) :pkg-remote) (null (third key)))
+      (let ((row (by-id (second key) (remote-packages app))))
+        (when row (setf key (list :pkg-remote (second key) (getf row :channel))))))
+    (when (member (first key) '(:pkg-local :pkg-app))
+      (let ((group (package-group index (second key))))
+        (when group (setf key (pkg-item-key group)))))
+    (let ((item (gethash key items)))
+      (when (and item (pkg-item-version item))
+        (let ((group (package-group index (pkg-item-id item))))
+          (unless (pkg-item-open-p group) (set-package-open app group t)))))
+    (let* ((rows (visible-packages app index))
+           (pos (gethash key (catalog-positions index)))
+           (first (when (plusp (length rows)) (first (aref rows 0))))
+           ;; When only a release matched, inspect that exact version.
+           (selected (cond (pos (first (aref rows pos)))
+                           ((and first (pkg-item-open-p first)
+                                 (nth-value 1 (package-folds app first)))
+                            (first (aref rows 1)))
+                           (t first))))
+      (unless (eq (first key) :help)
+        (setf (selection app) (when selected (pkg-item-key selected))))
+      (if selected
+          (let ((table
+                  (make-instance 'ui-table :id :pkg-tree :row-height 41 :fit-viewport-p t
+                    :virtualize-p t :value selected
+                    :cell-renderer (lambda (c theme x y w h cell col i active)
+                                     (declare (ignore cell col))
+                                     (paint-package-row c theme x y w h (first (aref rows i)) active))
+                    :action (lambda (table)
+                              ;; Only pointer activation sets a column. Moving
+                              ;; through the list must not open every branch.
+                              (choose-package app (ui-value table) (table-selected-column table))))))
+            (table-set-indexed-source table (length rows) (lambda (i) (aref rows i)))
+            table)
+          (ui-well :padding 12 :gap 6
+            (heading (cond ((eq (loading app) :packages) "Reading packages...")
+                           ((plusp (length (package-query app))) "No matching apps or versions")
+                           ((eq (pkg-scope app) :updates) "No updates found")
+                           ((eq (pkg-scope app) :installed) "No installed packages")
+                           (t "No packages available")))
+            (paragraph (if (catalog-apps index)
+                           "Clear the search or select All to browse every app."
+                           "Check your Herbarium registry and press Refresh to load signed releases.")
+                       :muted))))))
 
 (defun volume-icon-kind (mount)
   (cond ((equal mount "/home") :home)
@@ -527,7 +601,7 @@
               (datum "OS base" (or (metadata row :os-snapshot) "None recorded"))
               (when (and (eq taint-status :overlaid) (getf row :overlay-packages))
                 (action app :open-overlays "Inspect active packages…"
-                        (lambda () (show-page app :packages))))))
+                        (lambda () (show-installed-packages app))))))
           (cond (bad (paragraph "These files differ from the installed record. Preserve a verified recovery target." :err))
                 (pending (paragraph (format nil "Fallback  ~A   ·   ~D failed starts" good (or (ledger app :trial-failures) 0)) :warn))
                 ((getf row :unhealthy-p) (paragraph "This generation failed a prior trial. Retry only through a new trial." :warn))
@@ -1020,114 +1094,116 @@
         (paragraph "Do not type your login password in a desktop window." :warn)
         (action app :cancel-approval "Cancel request" (lambda () (cancel-approval app))))))
 
-(defun pkg-local-info (app id)
-  (let ((rec (local-pkg-row app id)))
-    (if (null rec)
-        (panel "Live Packages"
-          (paragraph "Tier 2 packages update individual Generix apps and plugins live in your running session without logging out or rebuilding the desktop core.")
-          (paragraph "Every release is built from an annotated Git tag, signed by Herbarium, sealed read-only on Btrfs, and precompiled in an isolated worker before hot-loading." :muted)
-          (action app :pkg-refresh "Refresh Packages" (lambda () (fetch-packages app :reload t)) :primary t))
-        (let* ((active (getf rec :active))
-               (kg (getf rec :known-good))
-               (prev (getf rec :previous))
-               (installed (getf rec :installed))
-               (session-st (pkgs:find-live-package id))
-               (active-entry (and (stringp active)
-                                  (find active installed :key (lambda (v) (getf v :version)) :test #'equal)))
-               (prev-entry (and (stringp prev) (not (equal prev active))
-                                (find prev installed :key (lambda (v) (getf v :version)) :test #'equal)))
-               (git (and active-entry (getf active-entry :git)))
-               (inactive (remove active installed :key (lambda (v) (getf v :version)) :test #'equal)))
-          (panel (object-heading :package "LIVE PACKAGE" id
-                                 :badge (if (stringp active) (format nil "v~A" active) "Base")
-                                 :badge-role (if (stringp active) :ok :muted))
-            (paragraph (or (and active-entry (getf active-entry :description))
-                           "Per-account live overlay package."))
-            (ui-well :gap 0
-              (datum "Active" (if (stringp active) active "Base generation")
-                     (if (stringp active) :ok :muted))
-              (datum "Session" (if session-st
-                                   (format nil "~(~A~)~@[ (~A)~]"
-                                           (pkgs:live-package-status session-st)
-                                           (pkgs:live-package-version session-st))
-                                   "Not loaded in session")
-                     (if (and session-st (eq (pkgs:live-package-status session-st) :failed)) :err :kw))
-              (datum "Known good" (or kg "Base"))
-              (when (and active-entry (getf active-entry :arch))
-                (datum "Arch" (string-downcase (symbol-name (getf active-entry :arch)))))
-              (when (and active-entry (getf active-entry :reload-mode))
-                (datum "Reload" (string-downcase (symbol-name (getf active-entry :reload-mode)))))
-              (when (and git (getf git :tag))
-                (datum "Git tag" (getf git :tag)))
-              (when (and active-entry (getf active-entry :tree-sha256))
-                (datum "Tree" (shortened (getf active-entry :tree-sha256)))))
-            (when (and session-st (pkgs:live-package-error session-st))
-              (paragraph (pkgs:live-package-error session-st) :err :mono-small))
-            (when prev-entry
-              (action app :pkg-rollback-prev
-                      (format nil "Roll back to ~A live…" (getf prev-entry :version))
-                      (lambda () (rollback-package-plan app id (getf prev-entry :version)
-                                                        (getf prev-entry :path)))
-                      :primary t))
-            (when (stringp active)
-              (action app :pkg-rollback-base "Revert to base live…"
-                      (lambda () (rollback-package-plan app id :base nil))))
-            (when active-entry
-              (action app :pkg-fork "Fork package for editing…"
-                      (lambda () (fork-package-op app id active))))
-            (when inactive
-              (ui-col :padding 0 :gap 3
-                :children
-                (cons (heading "OTHER SEALED VERSIONS")
-                      (loop for v in inactive
-                            for ver = (getf v :version)
-                            for vpath = (getf v :path)
-                            collect (ui-row :padding 0 :gap 4
-                                      (action app (intern (format nil "PKG-ACT-~A-~A" id ver) :keyword)
-                                              (format nil "Activate ~A live…" ver)
-                                              (lambda () (activate-local-package-plan app id ver vpath))
-                                              :weight 1)
-                                      (action app (intern (format nil "PKG-RM-~A-~A" id ver) :keyword)
-                                              "Remove"
-                                              (lambda () (remove-package-plan app id ver)))))))))))))
+(defun package-version-action (app item active)
+  (let* ((id (pkg-item-id item)) (ver (pkg-item-version item))
+         (row (pkg-item-remote item)) (sealed (pkg-item-local item)))
+    (cond
+      ((and sealed (equal active ver)) (paragraph "This version is active for your account." :ok))
+      (sealed
+       (action app :pkg-activate (format nil "Activate ~A live..." ver)
+               (lambda () (activate-local-package-plan app id ver (getf sealed :path))) :primary t))
+      ((find ver (getf (pkg-item-local (package-group (package-catalog app) id)) :installed)
+             :key (lambda (v) (getf v :version)) :test #'equal)
+       (paragraph "A different build of this version is installed. Inspect the sealed copy first." :warn))
+      ((not (pkg-compatible-p row))
+       (paragraph "This release is incompatible with the current desktop." :warn))
+      (t
+       (action app :pkg-install-live
+               (cond ((pkg-newer-p ver active) (format nil "Review update to ~A..." ver))
+                     ((pkg-newer-p active ver) (format nil "Review downgrade to ~A..." ver))
+                     (t (format nil "Review install of ~A..." ver)))
+               (lambda () (install-live-package-plan app row)) :primary t)))))
 
-(defun pkg-remote-info (app entry-id)
-  (let ((row (remote-pkg-row app entry-id)))
-    (if (null row)
-        (pkg-local-info app nil)
-        (let* ((ch (getf row :channel))
-               (pkg-id (pkg-id-from-channel ch))
-               (ver (pkg-version-from-entry pkg-id entry-id))
-               (local (and pkg-id (local-pkg-row app pkg-id)))
-               (active (and local (getf local :active)))
-               (is-active (and (stringp active) (equal active ver)))
-               (git (first (getf row :git)))
-               (tag (and git (getf git :tag)))
-               (sha (getf row :sha256)))
-          (panel (object-heading :package-remote "SIGNED PACKAGE" entry-id
-                                 :badge (if is-active "Active" (or ver "Release"))
-                                 :badge-role (if is-active :ok :accent))
-            (paragraph (or (getf row :description) "Signed Herbarium package release."))
-            (ui-well :gap 0
-              (datum "Package" (or pkg-id entry-id))
-              (datum "Version" (or ver "—") :ok)
-              (datum "Channel" ch)
-              (datum "Arch" (if (eq (getf row :arch) :any) "any (x86_64 + ARM64)"
-                                (string-downcase (symbol-name (getf row :arch)))) :ok)
-              (datum "Size" (format nil "~D KB" (max 1 (round (or (getf row :size-bytes) 0) 1024))))
-              (when tag (datum "Git tag" tag))
-              (datum "SHA-256" (shortened sha)))
-            (if is-active
-                (paragraph "This exact version is already active in your account." :ok)
-                (action app :pkg-install-live
-                        (if (stringp active)
-                            (format nil "Update ~A to ~A live…" pkg-id ver)
-                            (format nil "Install ~A ~A live…" pkg-id ver))
-                        (lambda () (install-live-package-plan app row))
-                        :primary t))
-            (when (and local (stringp active))
-              (action app :pkg-inspect-local "View installed package"
-                      (lambda () (select-object app :pkg-local pkg-id)))))))))
+(defun pkg-local-info (app group)
+  (let* ((id (pkg-item-id group))
+         (rec (pkg-item-local group))
+         (active (getf rec :active))
+         (prev (getf rec :previous))
+         (installed (getf rec :installed))
+         (session-st (pkgs:find-live-package id))
+         (active-entry (and (stringp active)
+                            (find active installed :key (lambda (v) (getf v :version)) :test #'equal)))
+         (prev-entry (and (stringp prev) (not (equal prev active))
+                          (find prev installed :key (lambda (v) (getf v :version)) :test #'equal)))
+         (git (getf active-entry :git))
+         (latest (pkg-item-latest group)))
+    (panel (object-heading :package "INSTALLED PACKAGE" id
+                           :badge (if (pkg-item-update-p group) "Update available"
+                                      (if (stringp active) (format nil "v~A" active) "Base"))
+                           :badge-role (pkg-item-role group))
+      (paragraph (if (pkg-item-update-p group)
+                     (format nil "New in ~A  -  ~A" (pkg-item-version latest) (pkg-item-detail group))
+                     (or (getf active-entry :description) (pkg-item-detail group))))
+      (ui-well :gap 0
+        (datum "Active" (if (stringp active) active "Base generation")
+               (if (stringp active) :ok :muted))
+        (when latest (datum "Latest" (pkg-item-version latest) :accent))
+        (datum "Session" (if session-st
+                             (format nil "~(~A~)~@[ (~A)~]" (pkgs:live-package-status session-st)
+                                     (pkgs:live-package-version session-st))
+                             "Not loaded in session")
+               (if (and session-st (eq (pkgs:live-package-status session-st) :failed)) :err :kw))
+        (datum "Known good" (or (getf rec :known-good) "Base"))
+        (when (getf active-entry :arch) (datum "Arch" (string-downcase (getf active-entry :arch))))
+        (when (getf active-entry :reload-mode)
+          (datum "Reload" (string-downcase (getf active-entry :reload-mode))))
+        (when (getf git :tag) (datum "Git tag" (getf git :tag)))
+        (when (getf active-entry :tree-sha256)
+          (datum "Tree" (shortened (getf active-entry :tree-sha256)))))
+      (when (and session-st (pkgs:live-package-error session-st))
+        (paragraph (pkgs:live-package-error session-st) :err :mono-small))
+      (when (and latest (or (pkg-item-update-p group) (not (stringp active))))
+        (package-version-action app latest active))
+      (when prev-entry
+        (action app :pkg-rollback-prev (format nil "Roll back to ~A live..." prev)
+                (lambda () (rollback-package-plan app id prev (getf prev-entry :path)))))
+      (when (stringp active)
+        (action app :pkg-rollback-base "Revert to base live..."
+                (lambda () (rollback-package-plan app id :base nil))))
+      (when active-entry
+        (action app :pkg-fork "Fork package for editing..." (lambda () (fork-package-op app id active))))
+      (when (pkg-item-children group)
+        (paragraph "Select a version to inspect its details or manage a sealed copy." :muted :mono-small)))))
+
+(defun package-version-info (app group item)
+  (let* ((id (pkg-item-id item)) (ver (pkg-item-version item))
+         (row (pkg-item-remote item)) (sealed (pkg-item-local item))
+         (local (pkg-item-local group)) (active (getf local :active))
+         (git (if row (first (getf row :git)) (getf sealed :git)))
+         (arch (getf (or row sealed) :arch :any)))
+    (panel (object-heading (if sealed :package :package-remote)
+                           (if row "SIGNED RELEASE" "INSTALLED VERSION") id
+                           :badge (pkg-item-badge item) :badge-role (pkg-item-role item))
+      (paragraph (pkg-item-detail item))
+      (ui-well :gap 0
+        (datum "Version" ver :accent)
+        (when local (datum "Active" (if (stringp active) active "Base generation")))
+        (when row (datum "Channel" (getf row :channel)))
+        (datum "Arch" (if (eq arch :any) "any (x86_64 + ARM64)" (string-downcase arch)))
+        (when row (datum "Size" (format nil "~D KB" (max 1 (round (or (getf row :size-bytes) 0) 1024)))))
+        (when (getf git :tag) (datum "Git tag" (getf git :tag)))
+        (when (getf row :sha256) (datum "SHA-256" (shortened (getf row :sha256))))
+        (when (getf sealed :tree-sha256) (datum "Local tree" (shortened (getf sealed :tree-sha256)))))
+      (package-version-action app item active)
+      (when (and sealed (not (equal active ver)))
+        (action app :pkg-remove (format nil "Remove sealed ~A..." ver)
+                (lambda () (remove-package-plan app id ver))))
+      (when local
+        (action app :pkg-inspect-local "View installed package" (lambda () (choose-package app group)))))))
+
+(defun package-info (app)
+  (let* ((index (package-catalog app))
+         (item (gethash (selection app) (catalog-by-key index))))
+    (cond
+      ((null item)
+       (panel "Live packages"
+         (paragraph "Select an app to see its releases. You can review a change and cancel before applying it.")
+         (paragraph "Refresh checks installed copies and the signed Herbarium catalog." :muted)))
+      ((pkg-item-version item)
+       (package-version-info app (package-group index (pkg-item-id item)) item))
+      ((pkg-item-local item) (pkg-local-info app item))
+      ((pkg-item-latest item) (package-version-info app item (pkg-item-latest item)))
+      (t (panel (pkg-item-id item) (paragraph "Expand this app to inspect individual releases."))))))
 
 (defun operation-log-section (app &key (limit 24))
   "Compact live log of step progress, worker output, and errors for the Details/Activity view."
@@ -1157,7 +1233,7 @@
                 (heading "Edit and save")
                 (paragraph "Fork the running desktop, save edits, then press Super+Shift+R. Record LIVE definitions from Workbench before saving a child.")
                 (heading "Live packages")
-                (paragraph "Packages update individual Generix apps live in-session: verified from Herbarium, sealed on Btrfs, precompiled in an isolated worker, and reversible to the base generation.")
+                (paragraph "Press / to find an app, version or description. Enter moves from search to results. Click an app or press Right to expand it. Left returns to the app or folds it. Select a version to review a change. Clear returns to all apps.")
                 (heading "Share or recover")
                 (paragraph "Send desktop shares saved code through Herbarium. Replicate system sends an encrypted copy of selected filesystems to a paired administrator.")
                 (paragraph "A check mark identifies a known-good generation. Desktop trials affect the next login. OS trials affect the next boot for everyone.")
@@ -1166,13 +1242,7 @@
               (panel "Changes"
                  (paragraph-lines (uiop:split-string (field app :diff) :separator '(#\Newline)) :mono-small)
                  (action app :close-diff "Back" (lambda () (select-object app :desktop (shown app))))))
-             ((eq page :packages)
-              (cond
-                ((eq kind :pkg-remote) (pkg-remote-info app id))
-                ((eq kind :pkg-local) (pkg-local-info app id))
-                ((local-packages app) (pkg-local-info app (getf (first (local-packages app)) :id)))
-                ((remote-packages app) (pkg-remote-info app (getf (first (remote-packages app)) :id)))
-                (t (pkg-local-info app nil))))
+             ((eq page :packages) (package-info app))
              ((eq page :transfer) (transfer-info app))
              ((eq page :herbarium) (release-info app (if (eq :release kind) (by-id id (releases app)) (first (releases app)))))
              ((eq page :activity)

@@ -150,7 +150,7 @@
                  (packages-status app) status
                  (packages-storage app) storage
                  (packages-loaded-p app) t)
-           (feedback app (format nil "~D installed live package~:P, ~D available on Herbarium."
+           (feedback app (format nil "~D installed package~:P, ~D signed release~:P."
                                  (length local-pkgs) (length remote-pkgs)))))
         ((eq task :config)
          (setf (registries app) result)
