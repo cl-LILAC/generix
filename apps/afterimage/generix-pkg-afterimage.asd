@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-afterimage"
   :description "Live Afterimage audiovisual patch editor"
-  :version "0.7.0"
+  :version "0.7.1"
   :depends-on ("generix/lispamp")
   :serial t
   :components ((:file "signals") (:file "audio") (:file "patch")

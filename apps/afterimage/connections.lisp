@@ -72,7 +72,7 @@
   (backup-pad app)
   (canvas-clear (plate-canvas (ensure-media (preview app))) #x000000ff)
   (media-changed app "Drawing")
-  (message-line app "Drag on the input to draw. Right-drag to erase. Pin PNG saves your output."))
+  (message-line app "Drag on the input to draw. Right-drag to erase. Save the output as a PNG below."))
 
 (defmethod ui-render ((pad drawing-pad) canvas theme root)
   (let* ((left (ui-draw-x pad root)) (top (ui-draw-y pad root))
@@ -115,36 +115,59 @@
                t))
       (error (e) (message-line app (princ-to-string e)) t))))
 
+;; Older API 1 images predate the Object Shelf. Keep every reference out
+;; of the Lisp reader, including when a newer package is compiled there.
+(defvar *shelf-package* "GENERIX.SHELF")
+
+(defun shelf-present-p ()
+  (let ((package (find-package *shelf-package*)))
+    (and package
+         (loop for name in '("AVAILABLE-P" "SESSION-SHELF" "SHELF-ITEMS" "ITEM-KIND"
+                             "ITEM-LABEL" "ITEM-COLOR" "PIN-OBJECT" "RESOLVE-ITEM")
+               for sym = (find-symbol name package)
+               always (and sym (fboundp sym))))))
+
+(defun shelf-call (operation &rest args)
+  (apply #'uiop:symbol-call *shelf-package* operation args))
+
 (defun shelf-list ()
-  (when (generix.shelf:available-p session:*active-session*)
-    (generix.shelf:shelf-items (generix.shelf:session-shelf session:*active-session*))))
+  (when (and (shelf-present-p) (shelf-call :available-p session:*active-session*))
+    (shelf-call :shelf-items (shelf-call :session-shelf session:*active-session*))))
 
 (defun pin-picture (app)
-  (unless (generix.shelf:available-p session:*active-session*) (error "The Shelf is unavailable."))
+  (unless (shelf-present-p)
+    (let ((file (save-still app)))
+      (setf (ports-last-item (source-panel app)) file)
+      (return-from pin-picture file)))
+  (unless (shelf-call :available-p session:*active-session*) (error "The Shelf is unavailable."))
   (let ((file (save-still app)))
-    (if (generix.shelf:pin-object (generix.file-browser:intern-fs-entry file))
+    (if (shelf-call :pin-object (generix.file-browser:intern-fs-entry file))
         (message-line app (format nil "Pinned ~A to the Object Shelf." (file-namestring file)))
         (message-line app (format nil "PNG saved to ~A. Shelf pin unavailable." file)))
     file))
 
 (defun use-shelf-file (app)
+  (unless (shelf-present-p)
+    (let ((file (ports-last-item (source-panel app))))
+      (unless (pathnamep file) (error "Save PNG in this window first."))
+      (return-from use-shelf-file (read-still app file))))
   ;; Only resolve candidate image entries. A stale file never falls back to
   ;; a different file at the same path. The Shelf checks the file identity.
   (let* ((panel (source-panel app))
          (files (loop for item in (shelf-list)
-                      when (and (equal "FILE" (generix.shelf:item-kind item))
+                      when (and (equal "FILE" (shelf-call :item-kind item))
                                 (member (pathname-type (sb-ext:parse-native-namestring
-                                                        (generix.shelf:item-label item)))
+                                                        (shelf-call :item-label item)))
                                         '("png" "jpg" "jpeg" "bmp" "webp" "ppm" "pgm") :test #'string-equal))
                         collect item))
          (item (or (second (member (ports-last-item panel) files)) (first files))))
     (unless item (error "Pin an image in Files or use Pin PNG first."))
     (setf (ports-last-item panel) item)
-    (multiple-value-bind (entry why) (generix.shelf:resolve-item item)
+    (multiple-value-bind (entry why) (shelf-call :resolve-item item)
       (unless (typep entry 'generix.file-browser:fs-entry) (error "~A" (or why "File unavailable.")))
       (read-still app (generix.file-browser:entry-path entry))
       (message-line app (format nil "Media from Shelf | ~A. Click Shelf image again to cycle."
-                                (generix.shelf:item-label item))))))
+                                (shelf-call :item-label item))))))
 
 (defun tint-picture (app rgba)
   ;; Shelf colors become ordinary routable RGB knobs. Reusing a tint never
@@ -191,7 +214,7 @@
 
 (defun refresh-inputs (app)
   (let* ((panel (source-panel app)) (seen nil)
-         (recent (loop for item in (shelf-list) for c = (generix.shelf:item-color item)
+         (recent (loop for item in (shelf-list) for c = (shelf-call :item-color item)
                        when (and c (not (member c seen))) collect (progn (push c seen) c)
                        until (= (length seen) 5))))
     (ensure-media (preview app))
@@ -242,7 +265,8 @@
                 :primary t :visible-p nil :hint "Close the active camera or movie input")))
 
 (defun build-source-panel (app)
-  (let* ((pad (make-instance 'drawing-pad :app app))
+  (let* ((shelf (shelf-present-p))
+         (pad (make-instance 'drawing-pad :app app))
          (status (ui-lbl "Test card" :font :mono-small :min-w 80 :shrink-p t :weight 1 :color-role :ok))
          (file (make-instance 'ui-text-input :id :media-path :weight 1 :value ""
                   :tooltip "Paste a local path to a still image or movie."))
@@ -275,8 +299,8 @@
            (list
             (row (head "MEDIA") status
                  (try "Prismatica" :try-media)
-                 (action "Shelf image" :shelf-image (lambda () (use-shelf-file app))
-                         "Cycle pinned and recent image files")
+                 (action (if shelf "Shelf image" "Use PNG") :shelf-image (lambda () (use-shelf-file app))
+                         (if shelf "Cycle pinned and recent image files" "Open the last PNG saved here"))
                  (action "Clear media" :clear-media (lambda () (clear-media app))
                          "Release the video input and replace its last frame with a test card"))
             (row pad
@@ -293,7 +317,8 @@
                                      :weight 1))))
             (row chips)
             (row (ui-lbl "Drag to paint. Right-drag erases." :font :mono-small :weight 1)
-                 (action "Refresh" :get-swatches (lambda () (refresh-inputs app)) "Fetch colors from the Object Shelf")
+                 (action "Refresh" :get-swatches (lambda () (refresh-inputs app))
+                         "Fetch colors from the Object Shelf" :visible-p shelf)
                  (action "Tint" :tint (lambda () (tint-picture app (ports-ink panel)))
                          "Apply the brush color as an Ink effect with RGB controls" :primary t))
             (row (head "AUDIO") (ui-lbl "Playing app") stream
@@ -319,8 +344,9 @@
             (row (head "OUTPUT")
                  (action "Play saved in LispAmp" :send-to-player (lambda () (send-to-player app))
                          "Load the last saved version on an open deck" :weight 1)
-                 (action "Pin PNG" :pin-picture (lambda () (pin-picture app))
-                         "Save the displayed output as a PNG and pin the file to the Shelf"))
+                 (action (if shelf "Pin PNG" "Save PNG") :pin-picture (lambda () (pin-picture app))
+                         (if shelf "Save the displayed output as a PNG and pin the file to the Shelf"
+                             "Save to Videos/Afterimage. Use PNG brings this picture back.")))
             (row (place :backdrop "Set backdrop" :apply-backdrop)
                  (place :screensaver "Set screensaver" :apply-saver))
             (note "Scenes keep time. Audio is frozen, feedback bypassed."))))))))
