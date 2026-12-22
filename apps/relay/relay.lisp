@@ -109,17 +109,27 @@
            (when (and (safe-string-p (draft app) 1024)
                       (item-action app item "reply" "text" (draft app)))
              (setf (draft app) nil (gethash "reply" data) :false (status app) "Sending reply..."))))
-    (ui-col :gap 8 :weight 1
-      (heading (or (field data "title") (field data "app")))
-      (ui-scroll (paragraph (or (field data "text") "No message body.")) :auto-hide-p t :shrink-p t)
-      (if (eq t (field data "reply"))
-          (ui-row :gap 6 (entry app :reply-text #'reply)
-                  (desk-button app "Reply" #'reply :primary t :id :reply))
-          (ui-lbl "No reply available" :color-role :muted))
-      (ui-row :gap 6
-        (desk-button app "Mute app" (lambda () (mute-app app (field data "app"))) :id :mute)
-        (desk-button app "Dismiss on phone" (lambda () (item-action app item "dismiss"))
-                     :enabled-p (eq t (field data "dismiss")) :id :dismiss)))))
+    (let ((actions (field data "actions")))
+      (ui-col :gap 8 :weight 1 :children
+        (remove nil
+          (list
+           (heading (or (field data "title") (field data "app")))
+           (ui-scroll (paragraph (or (field data "text") "No message body.")) :auto-hide-p t :shrink-p t)
+           (if (eq t (field data "reply"))
+               (ui-row :gap 6 (entry app :reply-text #'reply)
+                       (desk-button app "Reply" #'reply :primary t :id :reply))
+               (ui-lbl "No reply available" :color-role :muted))
+           (when (and (typep actions 'simple-vector) (plusp (length actions)))
+             (ui-row :gap 6 :children
+               (loop for act across actions for idx from 0
+                     collect (let ((label act))
+                               (desk-button app label
+                                            (lambda () (item-action app item "action" "text" label))
+                                            :id (intern (format nil "ACT-~D" idx) :keyword))))))
+           (ui-row :gap 6
+             (desk-button app "Mute app" (lambda () (mute-app app (field data "app"))) :id :mute)
+             (desk-button app "Dismiss on phone" (lambda () (item-action app item "dismiss"))
+                          :enabled-p (eq t (field data "dismiss")) :id :dismiss))))))))
 (defvar *lake* nil)
 (defun detail-pane (app)
   (let* ((item (selected app)) (data (details app)) (type (kind app item))
@@ -131,7 +141,7 @@
        (ui-col :gap 8 :weight 1
          (if (demo-p app)
              (make-instance 'ui-image-viewport :image (or *lake* (setf *lake* (img:load-image-file
-                       (project-file "apps/relay/alpine.png")))) :min-h 80 :weight 1 :grid-p nil)
+                       (relay-asset "alpine.png")))) :min-h 80 :weight 1 :grid-p nil)
              (ui-col :weight 1 (space-fill) (heading "Private transfer")
                      (paragraph "Held in memory for up to 10 minutes. Save only files you recognize.")
                      (space-fill)))
@@ -176,7 +186,9 @@
      (ui-col :gap 8 :children
        (loop for (key title subtitle) in
             '((:shares "Receive shares" "Links, text and files up to 16 MiB")
-              (:alerts "Notifications" "Private alerts, replies and dismissal")
+              (:alerts "Notifications" "Phone alerts, replies, actions and dismissal (syncs active alerts)")
+              (:rich-toasts "Rich desktop toasts" "Show app name and title on toasts instead of generic alerts")
+              (:forward "Forward desktop alerts" "Send Generix and SIDE2 notifications to your phone")
               (:clips "Phone clipboard" "View incoming clips without changing the desktop clipboard")
               (:media "LispAmp" "Let the phone see and control the active deck"))
              collect (let ((id key))
@@ -187,6 +199,8 @@
                          (ui-col :weight 1 :gap 0 (ui-lbl title :font :ui-bold) (paragraph subtitle))))))
      :auto-hide-p t :shrink-p t)
     (ui-row :gap 6
+      (desk-button app "Sync alerts" (lambda () (submit app "sync-alerts"))
+                   :enabled-p (and (online-p app) (enabled app :alerts) t) :id :sync-alerts)
       (desk-button app "Resume muted apps" (lambda () (setf (muted app) nil))
                    :enabled-p (not (null (muted app))) :id :resume)
       (space-fill)
@@ -322,7 +336,7 @@
       (heading (cond ((demo-p app) "Galaxy Z Fold8  /  Demo")
                      ((online-p app) "Paired phone") (t "Generix Relay")))
       (ui-lbl (if (online-p app)
-                  (format nil "Connected  ·  ~A~@[  ·  Signal ~D/4~]" (or (charge app) "Battery unknown")
+                  (format nil "Connected  |  ~A~@[  |  Signal ~D/4~]" (or (charge app) "Battery unknown")
                           (signal-level app))
                   (if (eq (state app) :offline) "Disconnected" "Pairing"))
               :font :mono-small :shrink-p t :color-role :kw))
@@ -367,13 +381,35 @@
                      (ui-lbl (status app) :weight 1 :shrink-p t :font :mono-small :color-role :muted)))))))
     (ui-rebuild-children root (list body))
     (when key (ui-focus root (ui-find-node root key)))
-    (setf *bar-text* (if (online-p app) (format nil "Phone ~A" (or (charge app) "online")) "Relay"))
-    (incf *bar-version*)))
+    (update-bar app)))
 (defmethod initialize-instance :after ((app relay-app) &key) (redraw app))
+
+(defun relay-package-version ()
+  "Return the SemVer string of the loaded Generix Relay package."
+  "0.1.0")
+
+(defun relay-package-self-check ()
+  "Run a fast headless invariant check for the Generix Relay package."
+  (assert (private-address-p "100.64.0.5"))
+  (assert (not (private-address-p "8.8.8.8")))
+  (assert (forward-excluded-app-p "Relay"))
+  (assert (forward-excluded-app-p "Passwords"))
+  (assert (not (forward-excluded-app-p "side2")))
+  (let ((app (make-instance 'relay-app)))
+    (begin app :demo)
+    (drain-events app)
+    (assert (online-p app))
+    (assert (= 4 (length (inbox app))))
+    (reset-connection app)
+    (assert (eq (state app) :offline)))
+  (list :ok t :app :relay :version (relay-package-version)))
 
 (define-application relay (:title "Generix Relay" :default-activity :dev)
   "Private Android phone inbox and sharing desk."
-  (make-instance 'relay-app))
+  (if (and *active-app* (connection *active-app*) (not (demo-p *active-app*))
+           (eq (session-ref *active-app*) session:*active-session*))
+      (progn (redraw *active-app*) *active-app*)
+      (make-instance 'relay-app)))
 (define-command open-relay ((object presentation-object)) ()
   "Open the phone companion or reveal a current phone item."
   (unless (locked-p)
@@ -397,7 +433,7 @@
     w))
 
 (let ((seen -1))
-  (generix.bar-widgets:define-bar-widget :relay :label "Relay" :zones :both :width 108
+  (generix.bar-widgets:define-bar-widget :relay :label "Relay" :zones :both :width 124
     :poll (lambda (widget now context)
             (declare (ignore widget now context))
             (unless (eql seen *bar-version*) (setf seen *bar-version*) t))

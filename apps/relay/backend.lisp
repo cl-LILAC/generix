@@ -11,7 +11,8 @@
                     (#:mb #:sb-concurrency))
   (:export #:relay #:relay-app #:open-relay #:send-to-phone
            #:phone-device #:phone-notification #:phone-transfer #:phone-link
-           #:relay-backend-protocol #:mock-relay-backend #:kde-connect-backend))
+           #:relay-backend-protocol #:mock-relay-backend #:kde-connect-backend
+           #:relay-package-version #:relay-package-self-check))
 (in-package #:generix.relay)
 
 (define-protocol relay-backend-protocol
@@ -40,13 +41,16 @@
   (async:channel-drain (events b)))
 (defmethod start-backend ((b mock-relay-backend) endpoint)
   (declare (ignore endpoint))
-  (event b "connected" "tx" #("kdeconnect.share.request" "kdeconnect.findmyphone.request"))
+  (event b "connected" "tx" #("kdeconnect.share.request" "kdeconnect.findmyphone.request"
+                              "kdeconnect.notification.request" "kdeconnect.notification.reply"
+                              "kdeconnect.notification.action" "kdeconnect.notification"))
   (event b "battery" "charge" 82 "charging" :false)
   (event b "signal" "level" 4)
   (event b "clip" "text" "Water, camera, rain shell and a trail map.")
   (event b "url" "text" "https://trails.example/north-ridge")
   (event b "notification" "token" 2 "app" "Signal" "title" "Maya Chen"
-         "text" "Meet at the trailhead at 9? I can bring the coffee." "reply" t "dismiss" t)
+         "text" "Meet at the trailhead at 9? I can bring the coffee." "reply" t "dismiss" t
+         "actions" #("Mark as read" "Snooze"))
   (event b "file" "token" 1 "name" "Alpine Lake.png" "size" 2516582))
 (defmethod submit-operation ((b mock-relay-backend) message)
   (let ((op (field message "op")) (token (field message "token")))
@@ -55,6 +59,10 @@
           ((equal op "save") (event b "saved" "token" token))
           ((equal op "dismiss") (event b "expired" "token" token))
           ((equal op "reply") (event b "replied" "token" token))
+          ((equal op "action") (event b "acted" "token" token "action" (field message "text")))
+          ((equal op "sync-alerts") (event b "notice" "message" "Demo notifications synced."))
+          ((equal op "notify")
+           (event b "forwarded" "app" (field message "app") "title" (field message "title")))
           ((member op '("url" "text" "send") :test #'equal)
            (event b "sent" "kind" "Demo share"))))
   t)
@@ -90,19 +98,28 @@
     (error () (kill-worker b))))
 
 (defvar *relay-shim-path* nil)
+(defun relay-asset (name)
+  (or (let ((pkg (ignore-errors (asdf:find-system "generix-pkg-relay" nil))))
+        (and pkg (probe-file (asdf:system-relative-pathname pkg name))))
+      (asdf:system-relative-pathname :generix (concatenate 'string "apps/relay/" name))))
 (defun project-file (name)
   (asdf:system-relative-pathname :generix name))
+(defun worker-environment ()
+  (cons (format nil "GENERIX_RELAY_ROOT=~A" (namestring (project-file "")))
+        (remove-if (lambda (entry) (eql 0 (search "GENERIX_RELAY_ROOT=" entry)))
+                   (sb-ext:posix-environ))))
 (defun run-worker (b endpoint)
   (let ((writer nil))
     (unwind-protect
          (handler-case
              (unless (closed-p b)
-               (let* ((script (truename (project-file "apps/relay/worker.lisp")))
+               (let* ((script (truename (relay-asset "worker.lisp")))
                       (shim (truename (or *relay-shim-path* (project-file "build/libgenerix_relay.so"))))
                       (p (sb-ext:run-program "sbcl"
                            (list "--noinform" "--dynamic-space-size" "192" "--disable-debugger"
                                  "--script" (namestring script) endpoint)
-                           :search t :wait nil :input :stream :output :stream :error nil :external-format :utf-8)))
+                           :search t :wait nil :input :stream :output :stream :error nil
+                           :environment (worker-environment) :external-format :utf-8)))
                  (declare (ignore shim))
                  (setf (process-of b) p)
                  (unless (closed-p b)

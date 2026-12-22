@@ -17,7 +17,8 @@ DESKTOP = "127.0.0.1"
 PHONE = "127.0.0.2"
 ID = "a" * 32
 RECV = ["kdeconnect." + name for name in ("share.request", "findmyphone.request",
-        "notification.reply", "notification.request", "mpris")]
+        "notification.reply", "notification.request", "notification.action",
+        "notification", "mpris")]
 SEND = ["kdeconnect." + name for name in ("share.request", "battery", "notification",
         "connectivity_report", "clipboard", "mpris.request")]
 PNG = Path("apps/relay/alpine.png").read_bytes()
@@ -194,16 +195,34 @@ def test():
             assert dest.read_bytes() == PNG and dest.stat().st_mode & 0o077 == 0
     print("PASS  Frozen PNG in both directions, traversal, size, bad port, truncation and duplicate save")
     alert = dict(id="chat", appName="Signal", title="Sample", text="message",
-                 requestReplyId="once", isClearable=True)
+                 requestReplyId="once", isClearable=True, actions=["Mark as read", "Archive"])
     p.sock.sendall(wire("notification", alert) + wire("battery", {"currentCharge": 55}))
     p.event("battery")
-    p.op("configure", alerts=True, clips=True, media=True)
+    p.op("notify", id="generix-0", app="side2", title="Blocked", text="Forward is off")
+    p.event("notice")
+    p.op("configure", alerts=True, clips=True, media=True, forward=True)
+    assert p.packet("notification.request")["body"] == {"request": True}
     p.op("discard-expired")
     p.event("notice")
     p.sock.sendall(wire("notification", alert) * 2)
     stale = p.event("notification")["token"]
     p.event("expired")
-    token = p.event("notification")["token"]
+    notif = p.event("notification")
+    assert notif["actions"] == ["Mark as read", "Archive"]
+    token = notif["token"]
+    p.op("action", token=token, text="Injected")
+    p.event("notice")
+    p.op("action", token=token, text="Mark as read")
+    assert p.packet("notification.action")["body"] == dict(key="chat", action="Mark as read")
+    assert p.event("acted")["action"] == "Mark as read"
+    p.op("sync-alerts")
+    assert p.packet("notification.request")["body"] == {"request": True}
+    p.op("notify", id="generix-42", app="side2", title="Agent asks", text="Ready for review")
+    fwd = p.packet("notification")["body"]
+    assert fwd["id"] == "generix-42" and fwd["appName"] == "side2"
+    assert fwd["title"] == "Agent asks" and fwd["text"] == "Ready for review"
+    assert fwd["ticker"] == "Agent asks: Ready for review" and fwd["isClearable"] is True
+    assert p.event("forwarded")["title"] == "Agent asks"
     p.op("reply", token=stale, text="old")
     p.event("notice")
     p.op("reply", token=token, text="yes")
