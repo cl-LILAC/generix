@@ -543,7 +543,16 @@ pixel-for-pixel painting, and 0 B steady-state allocation across 1,024 frames."
                    (and (eq :code (wb:workbench-mode app))
                         (equal (truename md) (generix.editor:buffer-pathname buffer))
                         (= 1 (generix.editor:buffer-cursor-line buffer))
-                        (eq (wb:workbench-code app) (ui-focused-node (ui-app-root app)))))))
+                        (eq (wb:workbench-code app) (ui-focused-node (ui-app-root app)))))
+                 (mc::%chat-open-url-or-file (concatenate 'string uri ":2:3"))
+                 (check "Local Markdown line and column are one-based and reuse the open buffer"
+                   (and (eq buffer (wb:code-buffer (wb:workbench-code app)))
+                        (= 1 (generix.editor:buffer-cursor-line buffer))
+                        (= 2 (generix.editor:buffer-cursor-col buffer))))
+                 (mc::%chat-open-url-or-file (concatenate 'string uri ":1:999"))
+                 (check "An oversized Markdown column clamps at the end of its line"
+                   (and (zerop (generix.editor:buffer-cursor-line buffer))
+                        (= 5 (generix.editor:buffer-cursor-col buffer))))))
           (window-close-request win (session-engine *session*))
           (pump 2))))))
 

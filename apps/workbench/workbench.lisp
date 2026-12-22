@@ -2728,8 +2728,8 @@ docking and drawer state. The default drop-down stows only when focused."
       (inspect-value (native-window-app win) object))
     win))
 
-(defun open-file-at-line (app path &optional line)
-  "Open PATH in its owning view and optionally jump to 1-based LINE.
+(defun open-file-at-line (app path &optional line column)
+  "Open PATH in its owning view and optionally jump to 1-based LINE and COLUMN.
 Return T and the displayed buffer. An existing local note stays in Notes."
   (let* ((b (nth-value 1 (open-document app path)))
          (view (ecase (workbench-mode app)
@@ -2738,8 +2738,12 @@ Return T and the displayed buffer. An existing local note stays in Notes."
     (unless (eq b (code-buffer view))
       (error "Document selection changed while opening ~A" path))
     (when (and (integerp line) (plusp line))
-      (setf (ed:buffer-cursor-line b) (max 0 (min (1- (length (ed:buffer-lines b))) (1- line)))
-            (ed:buffer-cursor-col b) 0))
+      (let* ((lines (ed:buffer-lines b))
+             (row (min (1- (length lines)) (1- line))))
+        (setf (ed:buffer-cursor-line b) row
+              (ed:buffer-cursor-col b) (if (and (integerp column) (plusp column))
+                                           (min (length (aref lines row)) (1- column))
+                                           0))))
     (reveal-cursor view)
     (ui-focus (ui-app-root app) view)
     (status app (if line (format nil "Opened ~A:~D" (file-namestring path) (1+ (ed:buffer-cursor-line b)))

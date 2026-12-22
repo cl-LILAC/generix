@@ -2969,8 +2969,7 @@ steady path allocates nothing."
   (not (or (logbitp 6 mods) (<= #xffe1 ks #xffee))))
 
 (defun default-side2-open-file (path &optional line col)
-  "Surface the Workbench and visit PATH at the optional 1-based LINE."
-  (declare (ignore col))
+  "Surface Workbench and visit PATH at the optional 1-based LINE and COL."
   (let ((file (sb-ext:parse-native-namestring path)))
     ;; The editor reads the full file as text. Only sample on activation,
     ;; so recognizing paths in a transcript never reads their contents.
@@ -2982,7 +2981,7 @@ steady path allocates nothing."
           (error "Cannot edit a binary file: ~A" path))))
     (let ((win (invoke-command 'open-workbench nil)))
       (when (native-window-live-p win)
-        (generix.workbench:open-file-at-line (native-window-app win) file line)))))
+        (generix.workbench:open-file-at-line (native-window-app win) file line col)))))
 
 (defun default-side2-open-url (url)
   "Use the optional Nyxt bridge for web links. Nyxt accepts local HTML on its command line."
