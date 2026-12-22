@@ -197,7 +197,16 @@
 (defun layout-checks ()
   (let ((reader (hb::make-reader)))
     (hb:reload-handbook reader "tests/fixtures/handbook/handbook.json")
-    (ui-layout reader 0 0 260 480)
+    (let ((nav (ui-find-node reader :reader-contents))
+          (pane (hb::reading-pane reader)))
+      (ui-layout reader 0 0 1160 480)
+      (run-check "A newly opened chapter wraps at its final width on the first layout"
+        (let ((first-width (ui-w pane)))
+          (and (ui-visible-p nav) (plusp first-width)
+               (progn (ui-layout reader 0 0 1160 480) (= first-width (ui-w pane))))))
+      (ui-layout reader 0 0 260 480)
+      (run-check "Resizing to one column hides Contents without a second layout"
+        (and (not (ui-visible-p nav)) (ui-visible-p pane))))
     (run-check "Search actions fit even in a 260px Workbench pane"
       (every (lambda (id) (let ((node (ui-find-node reader id)))
                             (and (plusp (ui-w node)) (<= (+ (ui-x node) (ui-w node)) 260))))
