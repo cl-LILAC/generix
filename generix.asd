@@ -90,7 +90,7 @@
      (:file "editor-view"        :pathname "lisp/editor-view"        :depends-on ("ui-core" "editor"))
      (:file "shell"              :pathname "lisp/shell"              :depends-on ("ui-widgets"))
      (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core" "notifications"))
-     (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-widgets" "editor"))
+     (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-rich-text" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
