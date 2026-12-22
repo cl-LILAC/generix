@@ -82,7 +82,10 @@
                  (setf (selected b) choice
                        (highlights b) (list (if (= a choice) other a)))
                  (setf (highlights b) (list a other)))
-             (tell b (format nil "Try ~A and ~A." (tile-name b a) (tile-name b other))))
+             (let ((first (tile-name b a)) (second (tile-name b other)))
+               (tell b (if (string= first second)
+                           (format nil "Match the two ~A tiles." first)
+                           (format nil "Try ~A and ~A." first second)))))
             (choice (tell b "No free match for that tile. Hint again for another pair."))
             (t (refresh b))))))
 

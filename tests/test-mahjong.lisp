@@ -136,6 +136,8 @@
            (capture-session-png s "build/mahjong.png")
            (click root "Hint")
            (run-check "Hints reveal just one pair" (equal (m::highlights b) '(143 44)))
+           (run-check "A hint names an identical face only once"
+             (string= "Match the two Lambda bird tiles." (ui-label-text (m::status b))))
            (press b 5 273)
            (pump s)
            (capture-session-png s "build/mahjong-inspect.png")
