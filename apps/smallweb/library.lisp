@@ -24,15 +24,21 @@
       (if exclusive (sb-posix:link tmp path) (uiop:rename-file-overwriting-target tmp path))))
   path)
 
+(defun pack-block (block)
+  ;; Old readers still see the rendered text and original menu link.
+  (let ((parts (map 'vector (lambda (run)
+                              (if (stringp run) run
+                                  (vector (car run) (second run) (or (third run) ""))))
+                    (runs block)))
+        (art (fourth block)))
+    (if art (vector (first block) parts (gopher-art-encoding art) (gopher-art-source art))
+        (vector (first block) parts))))
+
 (defun pack-doc (d)
   (required (not (private-p d)) "Private pages cannot be stored.")
   (vector (symbol-name (type-of d)) (doc-id d) (document-url d) (document-source d)
           (document-title d) (doc-date d) (fetched d) (or (lifetime d) -1)
-          (map 'vector (lambda (block)
-                         (vector (first block) (map 'vector
-                           (lambda (run) (if (stringp run) run
-                                             (vector (car run) (second run) (or (third run) ""))))
-                           (runs block)))) (blocks d))))
+          (map 'vector #'pack-block (blocks d))))
 
 (defun unpack-run (v)
   (if (stringp v) v
@@ -44,16 +50,26 @@
 (defun unpack-block (b)
   (let* ((style (required (find (aref b 0) +styles+ :test #'string-equal) "Invalid saved paragraph."))
          (parts (map 'list #'unpack-run (aref b 1))))
-    (list style (if (and (null (rest parts)) (stringp (car parts))) (car parts) parts))))
+    (let ((one (and (null (rest parts)) (car parts))))
+      (if (= 2 (length b))
+          (list style (if (stringp one) one parts))
+          (let ((encoding (find (aref b 2) '(:utf-8 :cp437) :test #'string-equal))
+                (source (aref b 3)))
+            (required (and *art-rows-left* encoding one (stringp source)
+                           (<= (length source) 1048576)) "Invalid saved Gopher art.")
+            (list style (if (stringp one) one (first one)) (when (consp one) (third one))
+                  (parse-art source encoding)))))))
 
 (defun unpack-doc (v)
   (destructuring-bind (type id url source title date time ttl body) (coerce v 'list)
     (required (and (every #'stringp (list type id url source title date))
                    (integerp time) (integerp ttl) (vectorp body) (<= (length body) 8192))
               "Invalid saved document.")
-    (make-instance (required (find type +resources+ :test #'string=) "Unknown document type.")
-                   :id id :url url :source source :title title :date date :time time
-                   :lifetime (unless (minusp ttl) ttl) :blocks (map 'list #'unpack-block body))))
+    (let* ((class (required (find type +resources+ :test #'string=) "Unknown document type."))
+           (*art-rows-left* (when (eq class 'gopher-item) (list +art-height+)))
+           (*art-controls-left* (list 65536)))
+      (make-instance class :id id :url url :source source :title title :date date :time time
+                     :lifetime (unless (minusp ttl) ttl) :blocks (map 'list #'unpack-block body)))))
 
 (defun read-records (path)
   (when (probe-file path)

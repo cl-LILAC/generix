@@ -8,23 +8,23 @@
 - **Accounts** — Simulate approving Mastodon, switch between **Home** and **Public**, then disconnect. Compare Lemmy, Hacker News and Lobsters. On narrow screens use **Services** to change the selection.
 - **Gopher** — Compare **ANSI**, **Plain** and **Escapes** on the same fictional ring. Follow the links to another station and a text log. **Fit** preserves the grid. **80 cols** keeps a readable cell size and lets you pan.
 
-## Proposed order for native work
+## Native work
 
-### 1. Gopher art
+### Phase 5. Gopher art
 
-Separate Gopher menu fields before interpreting any styling. Decode display text in [pages.lisp](../apps/smallweb/pages.lisp) before the current control-character cleanup. Never reinterpret selectors, menu types, hosts or ports as display instructions. Respect the [Gopher wire format](https://www.rfc-editor.org/rfc/rfc1436.html).
+Try **Samples → chate.io** in Folio. The native reader implements the five display controls from the study. See the [reader guide](../apps/smallweb/README.md#gopher-art) for supported sequences and limits.
 
-Use a bounded, off-screen grid for art and styled spans for menu labels. Start with SGR emphasis, foregrounds and backgrounds, carriage returns, tabs, basic cursor placement, erase and saved positions. Try 16 and 256 colors first. Keep a plain fallback and test legacy CP437 art separately from UTF-8. Plain copy and clipping should contain the rendered text without escape bytes.
+Following the [Gopher wire format](https://www.rfc-editor.org/rfc/rfc1436.html), [the decoder](../apps/smallweb/pages.lisp) separates selectors, hosts and ports before it interprets display text. [The parser](../apps/smallweb/gopher-art.lisp) uses a bounded grid and accepts a display subset of the [xterm controls](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html). [The native widget](../apps/smallweb/gopher-view.lisp) draws the cells with the desktop palette. It never starts a terminal process.
 
-The mockup exercises a display subset using fixed samples. For untrusted pages, consume unsupported control strings without acting on them, including title changes, hyperlinks, terminal queries and clipboard commands. Cap sequence length, cell count and cursor coordinates. The [xterm control reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) describes operations that belong outside a document reader. Compare [the shell’s color parser](../lisp/shell.lisp) and share reusable display code through the toolkit. Do not start a terminal process.
+## Remaining proposals
 
-### 2. Inline previews
+### Inline previews
 
 Default to metadata already supplied by the feed or server and images already available locally. Reuse the [article image widget](../lisp/ui-rich-text.lisp) used by [Folio’s sample](../apps/smallweb/reader.lisp). Preserve full-width replies and the current reading position as images appear. Show alt text on demand and when offline.
 
 A new request needs a visible destination and explicit consent. Retrieve only bounded public metadata or a single image, with no account credentials, cookies or referrer. Check redirects and address policy at each hop. Bound bytes, decoded pixels and elapsed time. Never run scripts or embed remote HTML. Keep sensitive media behind its warning and separate reveal from download.
 
-### 3. Account-aware reading
+### Account-aware reading
 
 Keep **Guest** available everywhere. Make the server and current identity visible. Open personal timelines separately from the existing opt-in Inbox. Start with sessions that expire when Folio closes. Later, evaluate durable storage separately. [Generix Passwords](../apps/passwords/README.md) currently provides a read-only vault interface.
 

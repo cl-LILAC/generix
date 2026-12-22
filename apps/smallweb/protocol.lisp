@@ -71,10 +71,11 @@
     :fields (agent:context-fields "Address" (visible-url d) "Source" (document-source d))))
 
 ;; A block is (style text [link]) or (style (text (label face target) ...)).
+;; Gopher may attach a passive grid as a fourth element. RUNS always returns plain, rendered text.
 ;; All symbolic tags have a closed vocabulary. Addresses are resolved before use.
 (defun runs (block)
-  (destructuring-bind (style text &optional link) block
-    (declare (ignore style))
+  (destructuring-bind (style text &optional link art) block
+    (declare (ignore style art))
     (cond (link (list (list text :bold link))) ((stringp text) (list text)) (t text))))
 
 (defun plain-text (doc)

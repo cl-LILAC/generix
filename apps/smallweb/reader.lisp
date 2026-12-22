@@ -30,6 +30,7 @@
            '(:code "Valley  -----  Water tower  -----  Pine Ridge")
            '(:body "Read the field report" "sample:ridge"))
       (doc 'gopher-item "chate" "chate.io" "Gopher" ""
+           (sample-broadcast)
            '(:caption "Sample menu. To visit the live site, open gopher://chate.io/1")
            '(:body "A packet from Pine Ridge.txt" "sample:ridge")
            '(:body "Network map.txt" "sample:map"))
@@ -312,17 +313,65 @@
 (defun text-block (text &optional (style :body))
   (make-instance 'ui-rich-text :style style :parts (vector text)
                  :size-adjust (case style (:title 9) (:body 2) (t 0))))
+(defun art-page-p (d)
+  (and (typep d 'gopher-item) (some #'fourth (blocks d))))
+
+(defun art-mode (app) (gethash :gopher-display (source-data app) :ansi))
+(defun art-width (app) (gethash :gopher-width (source-data app) :fit))
+
+(defmethod related-actions (app (d gopher-item))
+  (when (art-page-p d)
+    (flet ((change (id value)
+             (setf (gethash id (source-data app)) value)
+             (ui-scroll-to (widget app :scroll) :x 0)
+             (draw-page app (not (null (hints app))) (offset app))))
+      (remove nil
+        (list (make-instance 'ui-segmented-bar :id :gopher-display :weight 1
+                :options '((:ansi "ANSI") (:plain "Plain") (:escapes "Escapes"))
+                :value (art-mode app)
+                :on-change (lambda (n value) (declare (ignore n)) (change :gopher-display value)))
+              (unless (eq :escapes (art-mode app))
+                (make-instance 'ui-segmented-bar :id :gopher-width
+                  :options '((:fit "Fit") (:fixed "80 cols"))
+                  :value (art-width app)
+                  :on-change (lambda (n value) (declare (ignore n)) (change :gopher-width value)))))))))
+
 (defun article-nodes (app d show-hints)
-  (let ((links nil) (n 0) (nodes nil))
+  (let* ((links nil) (n 0) (nodes nil)
+         (art (art-page-p d))
+         (glyphs (when (and art (not (eq :escapes (art-mode app)))) (art-glyphs d))))
     (push (text-block (cat (string-upcase (document-source d))
                            (when (nonempty (doc-date d)) (cat "    |    " (doc-date d)))) :section) nodes)
     (push (text-block (document-title d) :title) nodes)
+    (when art
+      (push (text-block
+             (format nil "80 columns   /   ~A   /   ~A"
+                     (if (some (lambda (b) (and (fourth b) (eq :cp437 (gopher-art-encoding (fourth b)))))
+                               (blocks d)) "CP437 fallback" "UTF-8")
+                     (case (art-mode app)
+                       (:escapes "Visible control codes")
+                       (:plain "Plain text")
+                       (t "ANSI art"))) :caption) nodes))
     (when (equal (document-url d) "sample:ridge")
       (let ((img (ignore-errors (generix.image:load-image-file (root-path "assets/folio/ridge.png")))))
         (when img (push (make-instance 'ui-article-image :image img) nodes))))
     (dolist (block (blocks d))
-      (if (eq :anchor (first block))
-          (push (make-instance 'ui-node :id (list :anchor (second block)) :min-h 1) nodes)
+      (cond
+        ((fourth block)
+         (push (if (eq (art-mode app) :escapes)
+                   (text-block (art-escapes (fourth block)) :code)
+                   (make-instance 'gopher-grid :art (fourth block) :glyphs glyphs
+                     :plain (eq (art-mode app) :plain) :fixed (eq (art-width app) :fixed))) nodes)
+         (when (third block)
+           (let ((target (third block)))
+             (when show-hints (push target links))
+             (push (make-instance 'ui-rich-text :style :body
+                     :parts (vector (list (if show-hints (format nil "[~D] Open ~A" (incf n) target)
+                                              (cat "Open " target)) :bold target))
+                     :follow (lambda (url) (follow-link app url))) nodes))))
+        ((eq :anchor (first block))
+         (push (make-instance 'ui-node :id (list :anchor (second block))) nodes))
+        (t
           (let ((parts
                   (map 'vector
                        (lambda (r)
@@ -332,7 +381,7 @@
                              r)) (runs block))))
             (push (make-instance 'ui-rich-text :parts parts :style (first block)
                      :size-adjust (case (first block) (:heading 4) (:body 2) (t 0))
-                     :follow (lambda (url) (follow-link app url))) nodes))))
+                     :follow (lambda (url) (follow-link app url))) nodes)))))
     (setf (hints app) (nreverse links) (digits app) "")
     (nreverse nodes)))
 
@@ -378,6 +427,8 @@
     (ui-rebuild-children (widget app :scroll)
       (list
        (cond ((source app) (source-body (source app) app hinting))
+             ((art-page-p d)
+              (ui-col :id :article :padding 10 :gap 8 :children (article-nodes app d hinting)))
              (d (article-column (article-nodes app d hinting)))
              (t (article-column
                  (list (text-block "Your library" :title)

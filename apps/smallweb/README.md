@@ -163,6 +163,28 @@ update this copy. Boosts, sensitive posts and display-only results stay out.
 or polling is involved. **Saved** (`5`), **Replies** (`6`) and reading history
 remain in `mastodon.json`. Clips go to `Clippings/Mastodon/`.
 
+## Gopher art
+
+In **Samples**, open the **chate.io** bookmark to see the local Chate Radio
+menu. The live site has its own content at `gopher://chate.io/1`.
+On artwork, compare **ANSI** with **Plain** for the same cells without color
+or **Escapes** for visible control sequences. **Fit** keeps the picture
+together on a narrow screen. Choose **80 cols** and scroll horizontally for
+the regular font size. Press `f` to number the menu links.
+
+Folio groups adjacent informational lines and uses the same 80-column grid
+for styled text files and menu labels. It tries UTF-8 before CP437 on display
+fields only. The reader handles SGR emphasis, 16, 256 and RGB colors,
+DEC line drawing, cursor motion, overprinting, erasure and saved positions. Terminal queries,
+title changes, clipboard commands and embedded hyperlink commands have no
+effect. Link targets come from the menu fields. Saved copies retain the art.
+Clips contain the resulting text.
+
+A page can use up to 8,192 art rows and 65,536 control operations, including
+the cost of clearing rows. The source view shows the first 8,192 characters
+of each art block. Run `make test-smallweb` to exercise decoding, storage,
+link hints, both window sizes and the idle and paint allocation checks.
+
 ## Network reader checks
 
 Run `make test-folio-hn` for offline integration, migration, cancellation,
