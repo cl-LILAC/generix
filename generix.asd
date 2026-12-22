@@ -333,7 +333,7 @@
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"
-  :version "0.1.0"
+  :version "0.1.1"
   :depends-on ("generix/lispamp")
   :components ((:module "apps/afterimage" :serial t
                 :components ((:file "signals") (:file "audio") (:file "patch")

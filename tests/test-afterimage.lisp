@@ -1,7 +1,10 @@
 ;;;; Native Afterimage tests. No external player or audio server is required.
 (require :asdf)
 (asdf:load-asd (truename "generix.asd"))
-(asdf:load-system "generix/afterimage")
+(asdf:load-system "generix/lispamp")
+;; Match the package worker's reader even when a previous test cached FASLs.
+(let ((*read-eval* nil))
+  (asdf:load-system "generix/afterimage" :force '("generix/afterimage")))
 (load (merge-pathnames "test-helpers.lisp" *load-truename*))
 (in-package #:generix.afterimage)
 

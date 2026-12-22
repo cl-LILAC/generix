@@ -14,6 +14,10 @@
 (defconstant +rate+ 48000)
 (defconstant +size+ 2048)
 (defconstant +dt+ (/ 512f0 48000f0))
+;; The sealed package worker reads sources with *READ-EVAL* disabled.
+(defconstant +onset-gain+ (- 1f0 (exp (* -3f0 +dt+))))
+(defconstant +onset-decay+ (exp (* -12f0 +dt+)))
+(defconstant +tau+ (float (* 2 pi) 1f0))
 (deftype samples () '(simple-array single-float (*)))
 (defun floats (size) (make-array size :element-type 'single-float :initial-element 0f0))
 
@@ -176,14 +180,14 @@ Inputs must refer to earlier nodes. The result owns its DSP state."
                (min 1f0 (* a (sqrt power)))))
             (:onset
              (let ((delta (- x state)))
-               (setf (unit-memory u) (+ state (* #.(- 1f0 (exp (* -3f0 +dt+))) delta)))
-               (max (* #.(exp (* -12f0 +dt+)) v)
+               (setf (unit-memory u) (+ state (* +onset-gain+ delta)))
+               (max (* +onset-decay+ v)
                     (if (> delta a) (min 1f0 (* b (- delta a))) 0f0))))
             ((:envelope :smooth) (+ x (* (if (> x v) a b) (- v x))))
             (:sine
              (let ((next (+ a state)))
                (setf (unit-memory u) (if (>= next 1f0) (- next 1f0) next))
-               (+ .5f0 (* .5f0 (sin (* #.(float (* 2 pi) 1f0) state))))))
+               (+ .5f0 (* .5f0 (sin (* +tau+ state))))))
             ((:scale :offset) (min 1000f0 (max -1000f0 (+ b (* a x)))))
             (:clamp (min b (max a x)))
             (:mix (+ x (* a (- (unit-value (unit-right u)) x))))))))

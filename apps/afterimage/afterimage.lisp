@@ -395,7 +395,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.1.0")
+  "0.1.1")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."
