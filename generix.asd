@@ -62,6 +62,7 @@
      (:file "worker"             :pathname "lisp/worker"             :depends-on ("protocol"))
      ;; Rendering: canvas, icons, image codecs, themes, overlays & desktop menus
      (:file "canvas"             :pathname "lisp/canvas"             :depends-on ("package"))
+     (:file "patch-geometry"     :pathname "lisp/patch-geometry"     :depends-on ("canvas"))
      (:file "icons"              :pathname "lisp/icons"              :depends-on ("canvas"))
      (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
