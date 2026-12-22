@@ -1,6 +1,9 @@
 # Generix App Ideas
 
-Future native `generix.ui` desktop applications and utilities to build as Generix matures.
+Start with the [desktop app roadmap](desktop-app-roadmap.md) for the eight
+current favorites, the first experiment and the rest of the wishlist.
+The catalog below includes both earlier proposals and apps that have since shipped.
+
 All desktop apps live under `apps/<name>/` as standalone ASDF subsystems (`generix/<name>`) so they share `generix.ui`, `generix.theme`, and `generix.protocol` cleanly on Linux today and inside `lilac-os` tomorrow.
 
 ## Guiding Principles
