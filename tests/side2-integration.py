@@ -1,4 +1,5 @@
 """Run the Workbench Lisp API against a disposable local daemon and PTYs."""
+import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -32,9 +33,13 @@ def running(exe, directory, env):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", choices=("mock", "wlroots"),
+                        help="Measure embedded PTY switching on a headless backend")
+    options = parser.parse_args()
     exe = Path(os.environ.get("SIDE2D", "../side2d/build/side2d")).resolve()
     if not exe.is_file():
-        if "SIDE2D" in os.environ or os.environ.get("CI"):
+        if options.bench or "SIDE2D" in os.environ or os.environ.get("CI"):
             raise FileNotFoundError(exe)
         print("Set SIDE2D to run the optional daemon integration test.")
         return
@@ -44,6 +49,12 @@ def main():
         env = {k: v for k, v in os.environ.items() if not k.startswith("SIDE2_")}
         env.update(HOME=td, XDG_RUNTIME_DIR=td, XDG_CONFIG_HOME=td, SIDE2_FLEET_FILE="/dev/null",
                    SIDE2_WS_SOCKET=str(ws), SIDE2_TEST_ROOT=td, SIDE2D=str(exe))
+        command = ["sbcl", "--noinform", "--non-interactive", "--load", "tests/side2-integration.lisp"]
+        if options.bench:
+            env.update(SIDE2_BENCH=options.bench, XDG_STATE_HOME=td, XDG_DATA_HOME=td)
+            with running(exe, root, env):
+                subprocess.run(command, env=env, timeout=120, check=True)
+            return
         # Exercise the fleet administration API entirely within this directory.
         # The test daemon's ssh command can only reach the disposable peer.
         peer = root / "peer"
@@ -55,9 +66,7 @@ def main():
         hub_env = dict(env, PATH=td + os.pathsep + env["PATH"], TEST_EXE=str(exe),
                        TEST_IPC=str(peer / "ipc"))
         with running(exe, peer, peer_env), running(exe, root, hub_env):
-            subprocess.run(["sbcl", "--noinform", "--non-interactive",
-                            "--load", "tests/side2-integration.lisp"], env=env,
-                           timeout=120, check=True)
+            subprocess.run(command, env=env, timeout=120, check=True)
 
 
 if __name__ == "__main__":
