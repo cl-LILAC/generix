@@ -120,7 +120,7 @@
 (defun link-units (forms)
   ;; Validation and coefficient calculation also serve the canvas slider.
   ;; Scrubbing a parameter does not require building an FFT plan.
-  (unless (and (listp forms) (<= 1 (length forms) 64)) (error "Supply 1 to 64 nodes"))
+  (unless (and (listp forms) (<= (length forms) 64)) (error "Supply at most 64 nodes"))
   (let ((seen nil) (fft nil))
     (dolist (form forms)
       (destructuring-bind (op id &rest args) form

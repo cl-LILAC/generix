@@ -274,6 +274,150 @@
       (funcall repaint))))
 
 
+(defun test-picture-compiler ()
+  (generix.test-helpers:run-check "Every visual module renders and has valid GLisp on the CPU"
+    (and (>= (length *brushes*) 25)
+         (loop for brush in *brushes* always
+           (let* ((p (example-picture brush)) (image (patch-picture p)))
+             (when image
+               (unwind-protect
+                    (let ((result (multiple-value-list
+                                   (gx.shader:shader-eval-cpu (patch-program p) .43f0 .74f0 158 92))))
+                      (and (= 4 (length result)) (every #'realp result)))
+                 (destroy-rgba-canvas image)))))))
+  (generix.test-helpers:run-check "All visual gallery examples are editable compositions"
+    (loop for spec in *picture-presets* always
+      (let* ((p (build-example spec)) (image (patch-picture p)))
+        (when image
+          (unwind-protect
+               (and (composition-p p) (composition-output p) (some #'mapping-source (patch-mappings p)))
+            (destroy-rgba-canvas image))))))
+  (generix.test-helpers:run-check "Unused branches, duplicate IDs and image cycles must also validate"
+    (loop for items in (list (list (brush-node :a :rotate :b) (brush-node :b :mirror :a))
+                             (list (brush-node :a :rings) (brush-node :a :plasma))
+                             (list (brush-node :a :rotate :missing))
+                             (list (list :a :glisp "(unknown uv)" nil nil))
+                             (list (list :a :glisp "(define-shader :a () (vec4 1.0)) (junk)" nil nil))
+                             (list (list :a :glisp "#.(error 1)" nil nil)))
+          always (fails-p (lambda () (compile-composition nil (list :pictures nil items) nil)))))
+  (generix.test-helpers:run-check "A long chain of multi-tap effects fails before shader expansion exhausts memory"
+    (let ((items (list (brush-node :first :plasma))) (id :first))
+      (dotimes (i 10)
+        (let ((next (intern (format nil "B~A" i) :keyword)))
+          (push (brush-node next :bloom id) items)
+          (setf id next)))
+      (fails-p (lambda () (compile-composition nil (list :pictures id items) nil)))))
+  (let* ((p (compile-composition nil (list :pictures :mix
+                 (list (list :a :glisp "(vec4 uv 0.0 1.0)" nil nil)
+                       (list :b :glisp "(input (- 1.0 uv))" :a nil)
+                       (list :mix :glisp "(mix (input uv) (layer uv) 0.25)" :a :b))) nil))
+         (program (patch-program p)))
+    (multiple-value-bind (r g) (gx.shader:shader-eval-cpu program .2f0 .6f0 32 32)
+      (generix.test-helpers:run-check "Only the transformed branch gets reversed coordinates"
+        (and (< (abs (- r .35f0)) .0001f0) (< (abs (- g .55f0)) .0001f0))))))
+
+(defun test-picture-board (app step-ui)
+  (let* ((b (board app)) (lib (library-pane app)) (view (preview app))
+         (editor (ed:editor-view-buffer (glisp-editor app))))
+    (labels ((p () (current-patch app))
+             (picture (id) (picture-for (p) id))
+             (port (id key) (find key (tile-ports (tile-for b id)) :key #'socket-key))
+             (knob (id name) (cdr (assoc name (picture-links (p) (picture id)))))
+             (click-module (name)
+               (setf (ui-value (query-field lib)) name)
+               (let ((x (+ 15 (ui-x lib))) (y (+ 15 (ui-y lib))))
+                 (ui-handle-pointer lib :press x y 272 0)
+                 (ui-handle-pointer lib :release x y 272 0))))
+      (test-picture-compiler)
+      ;; These are the v2 fields from before promotion. Loading them alone
+      ;; must leave the original file and format intact.
+      (save-patch (factory-patch) "Legacy")
+      (install-patch app (load-patch "Legacy") :replace-text t)
+      (add-module b :rotate)
+      (generix.test-helpers:run-check "Promote v2 without changing saved source, knobs or audio routing"
+        (and (equal *corona* (picture-text (picture :glisp1)))
+             (eq :glisp1 (picture-input (picture :rotate1)))
+             (eq :punch (mapping-source (knob :glisp1 :radius)))
+             (= .085f0 (mapping-depth (knob :glisp1 :radius)))
+             (not (composition-p (load-patch "Legacy")))))
+      (history-step b nil)
+      (generix.test-helpers:run-check "Undo promotion returns to the existing GLisp and signal workspace"
+        (and (not (composition-p (p))) (equal (editor-text (glisp-editor app)) *corona*)
+             (equal (draft-state app) (clean-state app))))
+      (start-empty app)
+      (funcall step-ui)
+      (generix.test-helpers:run-check "New opens an empty patch with generator cards"
+        (and (composition-p (p)) (null (board-forms b)) (= 1 (length (tiles b)))
+             (eq :generator (entry-kind (svref (items lib) 0)))
+             (or (not (gx.shader-hal:egl-shader-available-p)) (miniature lib))))
+      (dolist (name '("Plasma" "Kaleidoscope" "Particles" "Screen")) (click-module name))
+      (funcall step-ui)
+      (generix.test-helpers:run-check "Four card clicks make two branches and wire them to the screen"
+        (and (eq :screen1 (composition-output (p))) (eq :kaleido1 (picture-input (picture :screen1)))
+             (eq :particles1 (picture-layer (picture :screen1)))
+             (eq :plasma1 (picture-input (picture :kaleido1)))
+             (eq :picture (socket-kind (port :screen1 :out)))
+             (null (shader-view-last-error view)) (auto-layout-p b)))
+      (let ((before (p)))
+        (connect-ports b (port :screen1 :out) (port :kaleido1 :input))
+        (generix.test-helpers:run-check "An undelayed picture cycle keeps the running patch"
+          (and (eq before (p)) (search "loop" (ui-label-text (notice app))))))
+      (connect-ports b (port :screen1 :layer) (port :screen1 :layer))
+      (generix.test-helpers:run-check "An unplugged image can be patched back into a different branch"
+        (and (null (picture-layer (picture :screen1)))
+             (progn (connect-ports b (port :plasma1 :out) (port :screen1 :layer))
+                    (eq :plasma1 (picture-layer (picture :screen1))))))
+      (history-step b nil) (history-step b nil)
+      (add-module b :sine)
+      (let ((m (knob :screen1 :amount)))
+        (connect-ports b (port :sine1 :out) (port :screen1 m))
+        (setf (mapping-depth m) -.4f0)
+        (generix.test-helpers:run-check "A visual knob accepts scalar signals"
+          (and (eq :sine1 (mapping-source m))
+               (progn (connect-ports b (port :screen1 :out) (port :screen1 m))
+                      (eq :sine1 (mapping-source m))))))
+      (choose-picture app :particles1)
+      (let* ((slider (find-if (lambda (node) (typep node 'ui-slider))
+                              (ui-children (second (ui-children (controls app))))))
+             (old (mapping-base (knob :particles1 :count))) (shader (shader-view-shader view)))
+        (ui-handle-key slider 0 #xff53 0 1)
+        (let ((new (mapping-base (knob :particles1 :count))))
+          (history-step b nil)
+          (generix.test-helpers:run-check "Undo a picture knob without restarting the shader"
+            (and (> new old) (= old (mapping-base (knob :particles1 :count)))
+                 (eq shader (shader-view-shader view))))))
+      (let ((before (p)) (source (editor-text (glisp-editor app))))
+        (ed:buffer-replace-text editor "(vec4")
+        (add-module b :bloom)
+        (generix.test-helpers:run-check "Uncompiled visual edits survive topology changes and compiler errors"
+          (and (not (compile-draft app)) (eq before (p)) (equal "(vec4" (editor-text (glisp-editor app)))))
+        (ed:buffer-replace-text editor "(vec4 0.0 0.8 0.7 1.0)")
+        (compile-draft app)
+        (generix.test-helpers:run-check "One GLisp edit affects just the selected picture"
+          (and (equal (picture-text (picture :particles1)) "(vec4 0.0 0.8 0.7 1.0)")
+               (equal (brush-text (brush-for :plasma)) (picture-text (picture :plasma1)))))
+        (history-step b nil)
+        (generix.test-helpers:run-check "Undo restores an entire GLisp edit"
+          (equal source (picture-text (picture :particles1)))))
+      (save-patch (p) "TwoLayers" (board-layout b))
+      (multiple-value-bind (restored layout) (load-patch "TwoLayers")
+        (generix.test-helpers:run-check "Picture graph, routes, signed depths and layout round-trip together"
+          (and (equal (patch-source restored) (patch-source (p))) (equal layout (board-layout b))
+               (equal (link-settings (p)) (link-settings restored))
+               (eq :particles1 (picture-layer (picture :screen1)))
+               (= -.4f0 (mapping-depth (knob :screen1 :amount))))))
+      (setf (selected-id b) :kaleido1)
+      (remove-module b)
+      (generix.test-helpers:run-check "Removing an effect bypasses it without unplugging its branches"
+        (and (eq :plasma1 (picture-input (picture :screen1))) (not (picture :kaleido1))))
+      (browse-library app :controls)
+      (funcall step-ui)
+      (generix.test-helpers:run-check "Switching back to controls releases the browser renderer" (not (miniature lib)))
+      (install-patch app (factory-patch) :replace-text t)
+      (set-patch-name app "Corona")
+      (funcall step-ui))))
+
+
 (defun test-visuals (s window app)
   (let ((root (ui-app-root app)) (view (preview app)))
     (flet ((step-ui ()
@@ -287,6 +431,7 @@
         (and (shader-view-backend view) (null (shader-view-last-error view))))
       (generix.test-helpers:capture-session-png s "build/afterimage-cables.png")
       (test-library app #'step-ui)
+      (test-picture-board app #'step-ui)
       (test-board app)
       (switch-tab app 0)
       (step-ui)
@@ -371,6 +516,15 @@
               (generix.test-helpers:run-check (format nil "100 paused ~A renders allocated ~D B" mode bytes)
                 (zerop bytes))))))
       (browse-library app :controls)
+      (install-patch app (preset-patch "Glasshouse") :replace-text t)
+      (switch-tab app 3)
+      (step-ui)
+      (let ((canvas (win:native-window-canvas window)) (theme (active-theme)))
+        (dotimes (i 6) (ui-render root canvas theme root))
+        (let ((before (sb-ext:get-bytes-consed)))
+          (dotimes (i 100) (ui-render root canvas theme root))
+          (generix.test-helpers:run-check "100 paused picture and cable paints allocate 0 B"
+            (= before (sb-ext:get-bytes-consed)))))
       (switch-tab app 0)
       (step-ui)
       (let ((canvas (win:native-window-canvas window)) (theme (active-theme)))

@@ -8,6 +8,9 @@
    (search :accessor query-field)
    (counter :initform (ui-lbl "" :font :mono-small :min-w 38) :reader counter)
    (mode :initform :controls :accessor catalog-mode)
+   (group :initform :all :accessor catalog-group)
+   (miniature :initform nil :accessor miniature)
+   (refresh-at :initform 0 :accessor refresh-at)
    (items :initform #() :accessor items)
    (index :initform 0 :accessor item-index)
    (start :initform 0 :accessor page-start)
@@ -19,10 +22,10 @@
   ((catalog :initarg :catalog :reader results)))
 
 (defstruct entry kind id key name subtitle role trace)
-(declaim (ftype function browse-library filter-entries warm-page))
+(declaim (ftype function browse-library filter-entries warm-page stop-mini))
 
 (defun draft-state (app)
-  (list (editor-text (graph-editor app)) (editor-text (glisp-editor app))
+  (list (editor-text (graph-editor app)) (draft-source app)
         (link-settings (current-patch app)) (board-layout (board app))))
 
 (defun mark-clean (app)
@@ -101,6 +104,8 @@
         (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")))
 
 (defun preset-patch (name)
+  (let ((spec (assoc name *picture-presets* :test #'string=)))
+    (when spec (return-from preset-patch (build-example spec))))
   (let* ((preset (or (assoc name *studio-presets* :test #'string=) (error "No preset named ~A" name)))
          (body (third preset)))
     (if body
@@ -119,6 +124,15 @@
 
 (defun restore-factory (app)
   (with-board-errors ((board app)) (open-preset app "Corona")))
+
+(defun start-empty (app)
+  (with-board-errors ((board app))
+    (when (confirm-switch app :new)
+      (install-patch app (empty-patch) :replace-text t)
+      (set-patch-name app "Untitled")
+      (browse-library app :modules)
+      (message-line app "Choose a generator like Plasma. Add Kaleidoscope, then click Controls to play.")
+      t)))
 
 ;;; Thumbnails are bounded, disposable and never used to load a patch.
 ;;; Saved files are not executed in order to display a gallery.
@@ -190,6 +204,7 @@
 (defun close-library (app)
   (let ((lib (library-pane app)))
     (when lib
+      (stop-mini lib)
       (maphash (lambda (key thumb) (declare (ignore key)) (when thumb (destroy-rgba-canvas thumb)))
                (thumbs lib))
       (clrhash (thumbs lib)))))
@@ -222,10 +237,14 @@
 
 (defun module-entries (app)
   (declare (ignore app))
-  (loop for (id name) in *module-types*
-        for spec = (assoc id *module-hints*)
-        collect (make-entry :id id :name name :kind :signal :subtitle (second spec)
-                            :role (third spec) :trace (module-trace id))))
+  (append
+   (loop for brush in *brushes* for op = (brush-op brush) for group = (brush-group brush)
+         collect (make-entry :id op :key (cons :brush op) :name (brush-name brush) :kind group
+                             :subtitle (brush-hint brush) :role (group-role group)))
+   (loop for (id name) in *module-types*
+         for spec = (assoc id *module-hints*)
+         collect (make-entry :id id :name name :kind :signal :subtitle (second spec)
+                             :role (third spec) :trace (module-trace id)))))
 
 (defun gallery-entries ()
   (append (loop for path in (uiop:directory-files (patch-directory) "*.sexp")
@@ -233,7 +252,7 @@
                 when (ignore-errors (patch-path name))
                   collect (make-entry :id name :key (cons :saved name) :name name :kind :saved
                                       :subtitle "Saved" :role :ok))
-          (loop for (name hint) in *studio-presets*
+          (loop for (name hint) in (append *picture-presets* *studio-presets*)
                 collect (make-entry :id name :key (cons :factory name) :name name :kind :factory
                                     :subtitle hint :role :kw))))
 
@@ -246,22 +265,23 @@
       (search query (symbol-name (entry-kind entry)) :test #'char-equal)))
 
 (defun warm-page (lib)
-  (when (eq (catalog-mode lib) :patches)
+  (when (member (catalog-mode lib) '(:patches :modules))
     (let ((cache (thumbs lib)))
       (when (> (hash-table-count cache) 48) (close-library (catalog-app lib)))
       (loop for i from (page-start lib) below (min (length (items lib)) (+ (page-start lib) (page-size lib)))
             for entry = (svref (items lib) i) for key = (entry-key entry)
-            unless (nth-value 1 (gethash key cache)) do
+            when (and key (not (nth-value 1 (gethash key cache)))) do
               (setf (gethash key cache)
                     (ignore-errors
-                      (if (eq (entry-kind entry) :saved)
-                          (read-thumbnail (entry-name entry))
-                          (patch-picture (preset-patch (entry-name entry))))))))))
+                      (case (entry-kind entry)
+                        (:saved (read-thumbnail (entry-name entry)))
+                        (:factory (patch-picture (preset-patch (entry-name entry))))
+                        (t (patch-picture (example-picture (brush-for (entry-id entry))))))))))))
 
 (defun select-result (lib index)
   (let* ((n (length (items lib))) (size (page-size lib))
          (i (clamp-to index 0 (max 0 (1- n)))))
-    (setf (item-index lib) i (page-start lib) (* size (floor i size))
+    (setf (refresh-at lib) 0 (item-index lib) i (page-start lib) (* size (floor i size))
           (ui-label-text (counter lib)) (if (zerop n) "0" (format nil "~D/~D" (1+ i) n)))
     (warm-page lib)
     (ui-invalidate lib)))
@@ -272,7 +292,17 @@
          (entries (case (catalog-mode lib)
                     (:modules (module-entries (catalog-app lib)))
                     (:patches (gallery-entries)))))
-    (setf (items lib) (coerce (remove-if-not (lambda (entry) (match-entry text entry)) entries) 'vector))
+    (let ((matches (remove-if-not (lambda (e)
+                                    (and (or (eq :all (catalog-group lib))
+                                             (eq (entry-kind e) (catalog-group lib)))
+                                         (match-entry text e)))
+                                  entries)))
+      ;; An exact name such as Sine beats the word in Warp's subtitle.
+      (setf (items lib)
+            (coerce (stable-sort matches #'> :key (lambda (e)
+                                                     (cond ((string-equal text (entry-name e)) 2)
+                                                           ((search text (entry-name e) :test #'char-equal) 1)
+                                                           (t 0)))) 'vector)))
     (select-result lib 0)))
 
 (defun page-by (lib direction)
@@ -313,7 +343,11 @@
            (unless (= 3 (ui-selected-index (deck app))) (switch-tab app 3))
            (when (module-drop lib entry x y)
              (ui-focus (ui-app-root app) b)
-             (message-line app "Added and selected. Drag the right socket to an input to use this module."))))))))
+             (message-line app (case (entry-kind entry)
+                                 (:signal "Drag the right socket to a round input to use this signal.")
+                                 (:generator "Now showing this picture. Add an effect or a second generator and a blend.")
+                                 (:blend "Connect pictures to A and B. Click Controls to adjust the mix.")
+                                 (t "Click Controls to adjust the effect. Edit GLisp opens its source."))))))))))
 
 (defun catalog-key (lib ks)
   (case ks
@@ -357,6 +391,9 @@
            (setf (grab lib) i)
            (values t lib))))
       (:motion
+       (when (and (not (grab lib)) (eq (catalog-mode lib) :modules))
+         (let ((i (result-at lib x y)))
+           (when (and i (/= i (item-index lib))) (select-result lib i))))
        (when (and (grab lib) (eq (catalog-mode lib) :modules))
          (setf (mouse-x b) (- x (ui-x b)) (mouse-y b) (- y (ui-y b))
                (drag-label b) (and on-board (entry-name (svref (items lib) (grab lib)))))
@@ -401,17 +438,64 @@
                              (+ x 2 (* (mod cell cols) cw)) (+ y 2 (* (floor cell cols) ch))
                              (- cw 4) (- ch 4) (= i (item-index lib)))))))
 
+(defstruct mini key view root canvas)
+
+(defun stop-mini (lib)
+  (let ((mini (miniature lib)))
+    (when mini
+      (release-view (mini-view mini))
+      (destroy-rgba-canvas (mini-canvas mini))
+      (setf (miniature lib) nil))))
+
+(defun draw-mini (lib entry target time)
+  ;; Only the highlighted visual gets a clock. Never open a saved file
+  ;; (including its GLisp or any media source) to animate the browser.
+  (unless (and (miniature lib) (equal (mini-key (miniature lib)) (entry-key entry)))
+    (stop-mini lib)
+    (let ((view (make-instance 'display-view :playing-p nil))
+          (root (make-instance 'ui-root)))
+      (setf (miniature lib)
+            (make-mini :key (entry-key entry) :view view :root root
+                       :canvas (make-rgba-canvas (+ +thumb-w+ 4) (+ +thumb-h+ 4))))
+      (configure-view view (example-picture (brush-for (entry-id entry))))
+      (setf (shader-view-prefer-tier0-p view) nil)
+      (ui-attach root view)
+      (ui-layout view 0 0 (+ +thumb-w+ 4) (+ +thumb-h+ 4))))
+  (let* ((mini (miniature lib)) (view (mini-view mini)))
+    (setf (shader-view-time view) time)
+    (shader-view-mark-dirty view)
+    (ui-render view (mini-canvas mini) (active-theme) (mini-root mini))
+    (when (and (shader-view-canvas view) (not (shader-view-last-error view)))
+      (blit-bgra-canvas-scaled target (shader-view-canvas view) 0 0 +thumb-w+ +thumb-h+))))
+
 (defun update-library (app)
   (let ((lib (library-pane app)))
-    (when (eq (catalog-mode lib) :modules) (ui-invalidate lib))))
+    (when (eq (catalog-mode lib) :modules)
+      (let ((now (get-internal-real-time)))
+        (when (and (not (paused-p app)) (gx.shader-hal:egl-shader-available-p)
+                   (> now (refresh-at lib)))
+          (setf (refresh-at lib) (+ now (floor internal-time-units-per-second 8)))
+          (let* ((i (item-index lib))
+                 (entry (and (< i (length (items lib))) (svref (items lib) i)))
+                 (target (and entry (brush-for (entry-id entry)) (gethash (entry-key entry) (thumbs lib)))))
+            (if target
+                (handler-case (draw-mini lib entry target (shader-view-time (preview app)))
+                  (error () (stop-mini lib)))
+                (stop-mini lib)))))
+      (ui-invalidate lib))))
+
 
 (defun browse-library (app mode)
   (let ((lib (library-pane app)))
     (when lib
+      (stop-mini lib)
       (setf (catalog-mode lib) mode
             (ui-selected-index (panel lib)) (if (eq mode :controls) 0 1)
             (pending-confirmation app) nil)
       (unless (eq mode :controls)
+        (setf (catalog-group lib) :all)
+        (let ((filter (ui-find-node (ui-app-root app) :filter)))
+          (when filter (setf (ui-value filter) :all)))
         (when (eq mode :modules) (switch-tab app 3))
         (setf (ui-value (query-field lib)) "")
         (ui-focus (ui-app-root app) (query-field lib))
@@ -432,7 +516,7 @@
                                         (ui-btn ">" (lambda () (page-by lib 1)) :hint "Next page"))
                                    lib)))
          (controls (make-instance 'ui-vstack :gap 2 :padding 0
-                      :children (list (row (ui-lbl "Uniform" :font :ui-bold :min-w 62)
+                      :children (list (row (ui-lbl "Knob" :font :ui-bold :min-w 62)
                                            (ui-lbl "Base" :weight 1) (ui-lbl "Signal" :min-w 78)
                                            (ui-lbl "Depth" :weight 1) (ui-lbl "Live" :min-w 78))
                                       (make-instance 'ui-scroll-view :weight 1 :min-h 118
@@ -444,7 +528,16 @@
                      :active-fn (lambda () (eq mode (catalog-mode lib))))))
       (make-instance 'ui-vstack :weight 4 :padding 0 :gap 4
                      :children (list (row (tab "Controls" :controls) (tab "Modules" :modules)
-                                          (tab "Patches" :patches))
+                                          (tab "Patches" :patches)
+                                          (make-instance 'ui-cycle-button :id :filter :value :all
+                                            :options '((:all "All modules") (:generator "Generators")
+                                                       (:transform "Transforms") (:effect "Effects")
+                                                       (:blend "Blends") (:signal "Signals"))
+                                            :hint "Filter modules by group | Right-click to go back"
+                                            :on-change (lambda (node value)
+                                                         (browse-library app :modules)
+                                                         (setf (ui-value node) value (catalog-group lib) value)
+                                                         (filter-entries lib))))
                                      (panel lib))))))
 
 (defmethod (setf ui-value) :after (value (field catalog-query))

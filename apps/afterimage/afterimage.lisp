@@ -3,6 +3,7 @@
 
 (defclass afterimage-app (ui-window-app)
   ((patch :accessor current-patch)
+   (editing :initform nil :accessor editing-picture)
    (clock :accessor audio-clock)
    (reader :initform nil :accessor audio-reader)
    (source :initform :loop :accessor input-source)
@@ -31,7 +32,7 @@
 
 (declaim (ftype function make-library-pane browse-library close-library update-library
                 mark-clean save-thumbnail restore-factory confirm-switch request-save
-                bins make-board-page board-layout reset-board clear-pending record-routing))
+                board-scene remember-edit start-empty bins make-board-page board-layout reset-board clear-pending record-routing))
 
 (defun running-graph (app)
   "Return the graph currently driving APP, including the state of its processors."
@@ -136,10 +137,22 @@
         (shader-view-playing-p (preview app)) (not (paused-p app)))
   (set-input app (input-source app)))
 
-(defun range-slider (current lo hi fn)
-  (make-instance 'ui-slider :weight 1 :max 400
-    :value (clamp-to (round (* 400 (- current lo)) (- hi lo)) 0 400)
-    :action (lambda (node) (funcall fn (+ lo (* (- hi lo) (/ (ui-value node) 400f0)))))))
+(defun range-slider (app current lo hi fn)
+  (let ((start (clamp-to (round (* 400 (- current lo)) (- hi lo)) 0 400))
+        (before nil))
+    (make-instance 'ui-slider :weight 1 :max 400 :value start
+      :action (lambda (node)
+                (let ((n (ui-value node)))
+                  (if (= n start)
+                      (progn (setf before nil) (funcall fn current))
+                      (progn
+                        (unless before (setf before (board-scene (board app))))
+                        (funcall fn (+ lo (* (- hi lo) (/ n 400f0))))))))
+      :on-commit (lambda (node n)
+                   (declare (ignore node))
+                   (when before
+                     (remember-edit (board app) before)
+                     (setf start n current (+ lo (* (- hi lo) (/ n 400f0))) before nil))))))
 
 (defclass live-meter (ui-node)
   ((view :initarg :view :reader meter-view)
@@ -172,7 +185,7 @@
       (canvas-fill-rect c x (+ y h -3) (round (* w f)) 2 ink)
       (canvas-draw-text c (decimal-label (digits meter) v) (+ x 1) (+ y 2) ink :font :mono-small))))
 
-(defun make-control (app link choices)
+(defun make-control (app link choices &optional (label (mapping-id link)))
   (let* ((lo (mapping-lo link)) (hi (mapping-hi link)) (span (- hi lo))
          (extent (max span (abs (mapping-depth link))))
          (base (ui-lbl (format nil "~,3F" (mapping-base link)) :font :mono-small :min-w 45))
@@ -184,27 +197,35 @@
                                 (when (board app) (record-routing (board app)))
                                 (setf (mapping-source link) value)
                                 (shader-view-mark-dirty (preview app))))))
-    (row (ui-lbl (string-downcase (mapping-id link)) :font :mono-bold :min-w 62)
-         (range-slider (mapping-base link) lo hi
+    (row (ui-lbl (string-downcase label) :font :mono-bold :min-w 62)
+         (range-slider app (mapping-base link) lo hi
                        (lambda (v) (setf (mapping-base link) v (ui-label-text base) (format nil "~,3F" v))
                          (shader-view-mark-dirty (preview app))))
          base source
-         (range-slider (mapping-depth link) (- extent) extent
+         (range-slider app (mapping-depth link) (- extent) extent
                        (lambda (v) (setf (mapping-depth link) v (ui-label-text drive) (format nil "~,2@F" v))
                          (shader-view-mark-dirty (preview app))))
          drive (make-instance 'live-meter :view (preview app) :mapping link))))
+
+(declaim (ftype function focused-picture edit-picture))
 
 (defun rebuild-links (app)
   (let ((choices (cons '(nil "Manual")
                        (loop for u across (signal-nodes (running-graph app)) when (scalar-p u)
                              collect (list (unit-id u) (string-capitalize (unit-id u)))))))
-    (ui-rebuild-children (controls app)
-      (loop for link in (links (preview app)) collect (make-control app link choices)))))
+    (let ((p (focused-picture app)))
+      (ui-rebuild-children (controls app)
+        (cond (p (cons (ui-lbl (format nil "~A  |  ~A" (picture-id p) (picture-op p)) :font :mono-bold)
+                       (loop for (name . m) in (picture-links (current-patch app) p)
+                             collect (make-control app m choices name))))
+              ((composition-p (current-patch app))
+               (list (ui-lbl "Use + Modules to add your first picture.")))
+              (t (loop for link in (links (preview app)) collect (make-control app link choices))))))))
 
 (defun editor-text (view)
   (ed:buffer-text (ed:editor-view-buffer view)))
 
-(defun install-patch (app patch &key replace-text layout)
+(defun install-patch (app patch &key replace-text layout keep-history focus)
   ;; A shader-only recompile retains the actual running envelope and phase.
   (let* ((previous (and (slot-boundp app 'patch) (current-patch app)))
          (graph (patch-graph patch))
@@ -221,26 +242,69 @@
           (setf (audio-clock app) (make-clock graph)))
       (setf (lanes (scopes app)) (build-lanes graph))
       (ui-invalidate (scopes app) :layout t))
+    (when (or replace-text focus) (edit-picture app focus))
     (when replace-text
-      (ed:buffer-replace-text (ed:editor-view-buffer (glisp-editor app)) (patch-text patch))
       (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) (graph-text graph)))
     (rebuild-links app)
     (when (board app)
       (reset-board (board app) replace-text layout
-                   (and keep (not replace-text) (equal (patch-text patch) (patch-text previous)))))
+                   (or keep-history (and keep (not replace-text) (equal (patch-text patch) (patch-text previous))))))
     (snapshot app)
     (when replace-text (setf (loaded-name app) nil) (mark-clean app))
     (ui-invalidate (ui-app-root app) :layout t)
     patch))
 
+(defun focused-picture (app)
+  (picture-for (current-patch app) (editing-picture app)))
+
+(defun editing-source (app)
+  (let ((patch (current-patch app)) (pic (focused-picture app)))
+    (cond (pic (picture-text pic))
+          ((composition-p patch) ";; Add a generator in Modules, then select it to edit its GLisp.")
+          (t (patch-text patch)))))
+
+(defun glisp-dirty-p (app)
+  (not (equal (editing-source app) (editor-text (glisp-editor app)))))
+
+(defun require-clean-glisp (app)
+  (when (glisp-dirty-p app) (error "GLisp has unapplied edits. Compile or undo them in GLisp first.")))
+
+(defun edit-picture (app id)
+  (let* ((patch (current-patch app))
+         (pic (and (composition-p patch)
+                   (or (picture-for patch id) (picture-for patch (composition-output patch))
+                       (first (composition-nodes patch))))))
+    (setf (editing-picture app) (and pic (picture-id pic)))
+    (let ((source (editing-source app)))
+      (unless (equal (editor-text (glisp-editor app)) source)
+        (ed:buffer-replace-text (ed:editor-view-buffer (glisp-editor app)) source)))))
+
+(defun draft-source (app)
+  ;; Just looking at another module is not an edit.
+  (let* ((patch (current-patch app)) (text (editor-text (glisp-editor app)))
+         (data (patch-source patch)))
+    (if (composition-p patch)
+        (let ((p (assoc (editing-picture app) (third data))))
+          (cond (p (setf (third p) text) data)
+                ((glisp-dirty-p app) (list :draft text))
+                (t data)))
+        text)))
+
 (defun compile-draft (app)
   (handler-case
-      (let ((patch (compile-patch (read-data (editor-text (graph-editor app)))
-                                  (editor-text (glisp-editor app)) (link-settings (current-patch app)))))
-        (install-patch app patch)
+      (let* ((before (and (board app) (board-scene (board app))))
+             (source (draft-source app))
+             (old (current-patch app))
+             (forms (read-data (editor-text (graph-editor app))))
+             (patch (compile-source forms source (link-settings old))))
+        (install-patch app patch :keep-history t)
+        (when (and before (not (and (equal forms (graph-forms (patch-graph old)))
+                                    (equal source (patch-source old)))))
+          (remember-edit (board app) before))
         (message-line app "Compiled | Each slider sets the base. Source x depth adds motion.")
         patch)
     (error (c) (message-line app (format nil "Last good patch still running | ~A" c)) nil)))
+
 
 (defun refresh-names (app)
   (let ((names (mapcar #'pathname-name (uiop:directory-files (patch-directory) "*.sexp"))))
@@ -301,7 +365,11 @@
     (ecase index
       (0 "Signal history | 2 seconds. Change a source with left or right click.")
       (1 "Edit the signal chain. Ctrl+Enter applies both editors. Band limits are Hz.")
-      (2 "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")
+      (2 (cond ((editing-picture app)
+                (format nil "Editing ~A | Ctrl+Enter to compile. Use (input uv) and (layer uv) for pictures."
+                        (editing-picture app)))
+               ((composition-p (current-patch app)) "Add a picture first, then select its tile to edit.")
+               (t "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
       (3 "Drag between sockets or click two. Drag empty space to pan. Wheel to zoom.")))
   (ui-invalidate (ui-app-root app) :layout t))
 
@@ -342,7 +410,7 @@
       (list (row (ui-lbl "Audio" :font :ui-bold)
                  (input-button app "Loop" :loop) (input-button app "Firefox" :firefox)
                  (input-button app "Output mix" :output)
-                 (ui-lbl "Patch" :font :ui-bold)
+                 (ui-btn "New" (lambda () (start-empty app)) :id :new :hint "Start with an empty canvas")
                  (patch-name app) (ui-btn "Save" (lambda () (request-save app)) :id :save)
                  (ui-btn "Gallery" (lambda () (browse-library app :patches)) :id :gallery
                          :hint "Browse saved and factory patches")
@@ -357,7 +425,7 @@
   (refresh-names app)
   (setf (paused-p app) (not play) (shader-view-playing-p (preview app)) play)
   (set-input app :loop)
-  (message-line app "Try WAVE -> radius. Hover a cable to see its value. Use + Modules to add a signal."))
+  (message-line app "Try New and choose Plasma, or add an effect to Corona in + Modules."))
 
 (defun tick (app)
   (let ((now (get-internal-real-time)) (reader (audio-reader app)))
@@ -419,7 +487,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.3.0")
+  "0.4.0")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."
@@ -427,4 +495,5 @@
     (dotimes (i 5) (process-block g (fill-loop block (* i +hop+))))
     (assert (plusp (signal-value g :kick)))
     (assert (= 4 (length (patch-mappings patch))))
+    (assert (picture-for (example-picture (brush-for :kaleido)) :example))
     (list :ok t :app :afterimage :version (afterimage-package-version))))

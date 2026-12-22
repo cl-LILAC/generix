@@ -72,15 +72,15 @@
   (loop for m in (patch-mappings patch) collect
     (list (mapping-id m) (mapping-base m) (mapping-source m) (mapping-depth m))))
 
-(defun compile-patch (forms text settings)
+(defun compile-program (graph text settings)
   ;; Never install the submitted name into the global shader library.
   ;; Link the graph, the uniforms and the GPU program before touching the view.
-  (let ((graph (compile-graph forms)) (gx.shader:*shaders* (make-hash-table :test #'eq)))
-    (unless (and (stringp text) (<= 1 (length text) 65536)) (error "Expected GLisp under 64K"))
+  (let ((gx.shader:*shaders* (make-hash-table :test #'eq)))
+    (unless (and (stringp text) (<= 1 (length text) 196608)) (error "The picture exceeds 192K of GLisp"))
     (multiple-value-bind (program ok why)
         (gx.shader:compile-shader-from-string text :name :afterimage :kind :visualizer :animated-p t)
       (unless ok (error "~A" why))
-      (when (> (length (gx.shader:shader-uniform-specs program)) 32) (error "At most 32 uniforms"))
+      (when (> (length (gx.shader:shader-uniform-specs program)) 56) (error "At most 56 controls and samplers"))
       (let ((links (make-links program graph settings)))
         (when (gx.shader-hal:egl-shader-available-p)
           (multiple-value-bind (id message)
@@ -90,9 +90,13 @@
             (gx.shader-hal:egl-shader-destroy-program id)))
         (make-patch :graph graph :text text :program program :mappings links)))))
 
+(defun compile-patch (forms text settings)
+  (unless (and (stringp text) (<= 1 (length text) 65536)) (error "Expected GLisp under 64K"))
+  (compile-program (compile-graph forms) text settings))
+
 (defun factory-patch () (compile-patch (corona-graph) *corona* *corona-links*))
 
-(defun read-data (text)
+(defun read-data (text &optional sequence)
   ;; Graphs and saved patches are data. In particular neither reader
   ;; evaluation nor constructors for arbitrary structure types are needed.
   (with-standard-io-syntax
@@ -100,7 +104,9 @@
       (set-macro-character #\# (lambda (in ch) (declare (ignore in ch))
                                  (error "Reader dispatch is disabled in patches")))
       (with-input-from-string (in text)
-        (prog1 (read in) (unless (eq (read in nil in) in) (error "Expected one patch form")))))))
+        (if sequence
+            (loop for form = (read in nil in) until (eq form in) collect form)
+            (prog1 (read in) (unless (eq (read in nil in) in) (error "Expected one patch form"))))))))
 
 (defun graph-text (graph)
   (with-output-to-string (out)
@@ -119,36 +125,6 @@
                (every (lambda (c) (or (alphanumericp c) (find c "-_"))) name))
     (error "Use 1-40 letters, digits, - or _ for the patch name"))
   (merge-pathnames (make-pathname :name name :type "sexp") (patch-directory)))
-
-(defun save-patch (patch name &optional layout)
-  (let ((path (patch-path name)))
-    (ensure-directories-exist path)
-    (uiop:with-temporary-file (:stream out :pathname tmp :directory (patch-directory)
-                               :prefix ".afterimage-" :type "tmp" :external-format :utf-8)
-      (with-standard-io-syntax
-        (let ((*print-readably* nil) (*print-pretty* nil))
-          (write (list :afterimage 2 (graph-forms (patch-graph patch))
-                       (patch-text patch) (link-settings patch) layout) :stream out)))
-      (finish-output out)
-      (when (> (file-length out) 524288) (error "Patch exceeds 512 KiB"))
-      (close out)
-      (uiop:rename-file-overwriting-target tmp path))))
-
-(defun load-patch (name)
-  (with-open-file (in (patch-path name) :external-format :utf-8)
-    (when (> (file-length in) 524288) (error "Patch exceeds 512 KiB"))
-    (destructuring-bind (tag version graph text links &optional layout)
-        (read-data (uiop:slurp-stream-string in))
-      (unless (and (eq tag :afterimage) (member version '(1 2))) (error "Unknown patch format"))
-      (unless (and (<= (length layout) 65)
-                   (every (lambda (entry)
-                            (destructuring-bind (id x y) entry
-                              (and (or (null id) (valid-id-p id))
-                                   (typep x '(integer -65536 65536))
-                                   (typep y '(integer -65536 65536)))))
-                          layout))
-        (error "Invalid module positions"))
-      (values (compile-patch graph text links) layout))))
 
 (defclass display-view (ui-shader-view)
   ((links :initform nil :accessor links)

@@ -333,10 +333,10 @@
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"
-  :version "0.3.0"
+  :version "0.4.0"
   :depends-on ("generix/lispamp")
   :components ((:module "apps/afterimage" :serial t
-                :components ((:file "signals") (:file "audio") (:file "patch")
+                :components ((:file "signals") (:file "audio") (:file "patch") (:file "pictures") (:file "palette")
                              (:file "afterimage") (:file "cables")
                              (:file "library")))))
 
