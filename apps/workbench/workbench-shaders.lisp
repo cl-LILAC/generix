@@ -968,7 +968,10 @@ Strictly 0 B allocated when paused (the default) or not active."
 
 (define-command open-shader-playground ((target presentation-object)) ()
   "Open the live CL -> GLSL ES Shader Playground in Super-Workbench."
-  (open-mode target :shaders))
+  (let ((result (open-mode target :shaders)))
+    (when (and result (keywordp target) (gx.shader:find-shader target))
+      (shader-playground-select-preset (native-window-app result) target))
+    result))
 
 (let ((*registering-builtins* t))
   (define-workbench-mode :shaders :label "Shaders" :order 55 :key-chord "Ctrl+8" :icon :shaders

@@ -319,12 +319,15 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
 ;;; ---------------------------------------------------------------------------
 
 (defvar *screensaver-renderer* nil
-  "Optional function of a canvas and elapsed milliseconds, installed by the Screensaver app.")
+  "Optional function of elapsed milliseconds returning a GLisp program, time in
+seconds, CPU uniform alist and GPU bindings for the current screensaver.")
 
 (defstruct saver
   (start (get-internal-real-time) :type fixnum)
   (next-frame 0 :type fixnum)
   (generation -1 :type fixnum)
+  (edge 1280 :type fixnum)
+  (fast-frames 0 :type fixnum)
   (outputs nil :type list))
 
 (defun session-screensaver-active-p (session)
@@ -384,29 +387,53 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
   (declare (ignore ignored))
   (when *active-session* (%start-screensaver *active-session*)))
 
-(defun %prepare-saver-outputs (session saver)
-  ;; Bound the CPU and upload cost independently of HiDPI scale. Tier 1
-  ;; stretches each backing to the logical rectangle of its own output.
+(defun %pace-saver (saver now cost)
+  ;; Reduce work promptly, recover only after a sustained run of cheap frames.
+  ;; A slower cadence also leaves time for input on software-only machines.
+  (let ((budget (round internal-time-units-per-second 30)))
+    (cond ((> cost budget)
+           (setf (saver-edge saver) (max 320 (floor (saver-edge saver) 2))
+                 (saver-fast-frames saver) 0))
+          ((< cost (floor budget 3))
+           (when (>= (incf (saver-fast-frames saver)) 60)
+             (setf (saver-edge saver) (min 1920 (+ 320 (saver-edge saver)))
+                   (saver-fast-frames saver) 0)))
+          (t (setf (saver-fast-frames saver) 0)))
+    (setf (saver-next-frame saver) (+ now (max budget (+ cost (floor budget 2)))))))
+
+(defun %draw-saver-outputs (session saver now resize)
   (let* ((eng (session-engine session))
          (backend (session-backend session))
-         (textures (getf (engine-ext eng) :screensaver-textures)))
-    (%free-output-backing-list backend (saver-outputs saver))
-    (setf (saver-outputs saver) nil)
-    (fill textures +hal-handle-null+)
-    (dotimes (i (engine-output-count eng))
-      (let ((out (svref (engine-outputs eng) i)))
-        (when (output-entry-active-p out)
-          (let* ((w (max 1 (output-entry-width out))) (h (max 1 (output-entry-height out)))
-                 (scale (max w h 1280))
-                 (ob (make-output-backing :output-id (output-entry-id out))))
-            (push ob (saver-outputs saver))
-            (multiple-value-bind (canvas tex)
-                (ensure-overlay-surface backend nil +hal-handle-null+
-                                        (max 1 (round (* 1280 w) scale))
-                                        (max 1 (round (* 1280 h) scale)))
-              (setf (ob-canvas ob) canvas (ob-texture ob) tex (aref textures i) tex)
-              (when (= tex +hal-handle-null+) (error "Could not create screensaver texture.")))))))
-    (setf (saver-generation saver) (engine-output-generation eng))))
+         (textures (getf (engine-ext eng) :screensaver-textures))
+         (edge (saver-edge saver))
+         (elapsed (floor (* 1000 (- now (saver-start saver))) internal-time-units-per-second)))
+    (when resize
+      (%free-output-backing-list backend (saver-outputs saver))
+      (setf (saver-outputs saver) nil
+            (saver-generation saver) (engine-output-generation eng))
+      (fill textures +hal-handle-null+))
+    (multiple-value-bind (shader seconds cpu gpu) (funcall *screensaver-renderer* elapsed)
+      (dotimes (i (engine-output-count eng))
+        (let ((out (svref (engine-outputs eng) i)))
+          (when (output-entry-active-p out)
+            (let* ((id (output-entry-id out))
+                   (ob (or (%find-output-backing (saver-outputs saver) id)
+                           (let ((new (make-output-backing :output-id id)))
+                             (push new (saver-outputs saver))
+                             new)))
+                   (w (output-entry-width out)) (h (output-entry-height out))
+                   (divisor (max edge w h))
+                   (rw (max 1 (round (* edge w) divisor)))
+                   (rh (max 1 (round (* edge h) divisor)))
+                   (changed (or (/= rw (ob-logical-w ob)) (/= rh (ob-logical-h ob)))))
+              (%draw-output-shader session backend ob shader rw rh 1.0f0 seconds cpu gpu changed
+                                   :cpu-limit (max 96 (floor edge 6)))
+              (when (= (ob-texture ob) +hal-handle-null+)
+                (error "Could not create screensaver texture."))
+              (setf (ob-logical-w ob) rw (ob-logical-h ob) rh
+                    (aref textures i) (ob-texture ob)))))))
+    (%pace-saver saver now (- (get-internal-real-time) now))
+    (engine-mark-dirty eng)))
 
 (defun %step-screensaver (session)
   ;; Decide only after draining input, so a queued keystroke wins a timeout race.
@@ -429,14 +456,7 @@ of managed native applications. Foreign clients stay connected. Return SESSION."
            (resize (/= (saver-generation saver) (engine-output-generation eng))))
       (when (or resize (>= now (saver-next-frame saver)))
         (handler-case
-            (progn
-              (when resize (%prepare-saver-outputs session saver))
-              (let ((elapsed (floor (* 1000 (- now (saver-start saver))) internal-time-units-per-second)))
-                (dolist (ob (saver-outputs saver))
-                  (funcall *screensaver-renderer* (ob-canvas ob) elapsed)
-                  (upload-overlay-surface (session-backend session) (ob-texture ob) (ob-canvas ob))))
-              (setf (saver-next-frame saver) (+ now (round internal-time-units-per-second 30)))
-              (engine-mark-dirty eng))
+            (%draw-saver-outputs session saver now resize)
           (error (condition)
             (%stop-screensaver session)
             (record-compositor-incident session condition)))))))

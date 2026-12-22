@@ -443,7 +443,11 @@ test-image-studio: mock wlroots font
 test-screenshot-overlay: mock wlroots font
 	$(TEST_SBCL) --load tests/test-screenshot-overlay.lisp
 
-test-screensaver: mock wlroots font
+.PHONY: bench-screensaver test-screensaver
+bench-screensaver: shader
+	$(TEST_SBCL) --load tests/bench-screensaver.lisp
+
+test-screensaver: mock wlroots font shader
 	$(TEST_SBCL) --load tests/test-screensaver.lisp
 
 .PHONY: test-mahjong
