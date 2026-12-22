@@ -550,7 +550,8 @@ canvas of their own: the rest of the desktop may call these functions directly."
                        (and (equal (sort (list :meta-run :workbench :terminal :layout :workspaces
                                               :theme :reload :quit :files :calendar :docs-examiner
                                               :sun :relay :docs-examiner :irc :llm-chat :diffusion-studio :side2 :nyxt-bridge
-                                              :displays :lispcalc :lispamp :hardware-rack :hardware-rack :epoch
+                                              :displays :sun :solitaire :mahjong
+                                              :lispcalc :lispamp :hardware-rack :hardware-rack :epoch
                                               :service-manager :passwords :process-inspector :settings) #'string<)
                                    (sort (mapcar #'first icons) #'string<))
                             (every (lambda (call) (= 16 (keyword-argument :size (nthcdr 3 call)))) icons)
