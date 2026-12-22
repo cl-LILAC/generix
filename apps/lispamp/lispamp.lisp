@@ -4,6 +4,7 @@
 
 (defclass lispamp-app (ui-window-app)
   ((backend :initarg :backend :initform (make-instance 'nyxt-ytm-backend) :accessor lispamp-backend)
+   (dormant :initform nil :accessor dormant-p)
    (sources :accessor sources)
    (fallback :initform nil :accessor discovery-fallback)
    (track :initform nil :accessor current-track)
@@ -45,7 +46,15 @@
                  (visualizer-palette . "Return the color palette used by the visualizer.")))
   (setf (documentation (car entry) 'function) (cdr entry)))
 
+(defvar *docking* nil)
+(defvar *embedded-players* (make-hash-table :test #'eq :weakness :key))
+(declaim (ftype function player-closed show-hosted-player attach-patch-feed))
+
 (defun widget (app id) (ui-widget app id))
+(defun player-root (app) (or (ui-root-of (widget app :main)) (ui-app-root app)))
+(defun hosted-deck (win)
+  (let ((owner (win:native-window-app win)))
+    (if (typep owner 'lispamp-app) owner (gethash owner *embedded-players*))))
 (defun register-widget (app id node) (ui-register-widget app id node))
 (defun shaded-p (app) (ui-visible-p (widget app :mini)))
 (defun drawer-p (app) (ui-visible-p (widget app :drawer)))
@@ -449,7 +458,7 @@
   (let* ((field (widget app :url)) (url (string-trim " " (ui-value field))))
     (cond ((not (ytm-url-p url))
            (message-line app "Paste an https://music.youtube.com/ URL and press Enter")
-           (ui-focus (ui-app-root app) field))
+           (ui-focus (player-root app) field))
           (t
            (pushnew (make-audio-bookmark :label (if (> (length url) (length *ytm-home*))
                                                    (subseq url (length *ytm-home*)) "YouTube Music")
@@ -458,13 +467,13 @@
            (setf (ui-value field) "")
            (rebuild-pins app)
            (message-line app "Pinned in this session")
-           (ui-focus (ui-app-root app) nil)))))
+           (ui-focus (player-root app) nil)))))
 
 (defun search-ytm (app)
   (let* ((field (widget app :url)) (url (ytm-search-url (ui-value field))))
     (if (and url (ytm-url-p url))
         (progn
-          (ui-focus (ui-app-root app) nil)
+          (ui-focus (player-root app) nil)
           (open-ytm app (make-audio-bookmark :url url :kind :search :label (ui-value field))))
         (message-line app "Enter a search term or a YouTube Music URL"))))
 
@@ -537,12 +546,13 @@
 
 (defun detach-tap (app)
   (when (current-tap app)
+    (when (typep (current-tap app) 'pw-tap) (setf (tap-consumer (current-tap app)) nil))
     (tap-stop (current-tap app))
     (setf (current-tap app) nil)))
 
 (defun visualizing-p (app)
   (and (playing-p (current-track app)) (not (closed-p app))
-       (or (and (not (eq :off (visualizer-mode app))) (not (shaded-p app)))
+       (or (and (not (dormant-p app)) (not (eq :off (visualizer-mode app))) (not (shaded-p app)))
            (visual-active-p app))))
 
 (defun sync-monitor (app)
@@ -554,8 +564,10 @@
                                      (zerop (browser-score (string-downcase (or (player-instance backend) "")))))
                                 nil *pw-target*)))
           (setf (current-tap app) (funcall (tap-factory app))))
+        (attach-patch-feed app)
         (tap-start (current-tap app)))
       (detach-tap app))
+  (attach-patch-feed app)
   (unless (visualizing-p app) (reset-analyzer (analyzer-of app)))
   (ui-invalidate (widget app :beat))
   (ui-invalidate (widget app :scope)))
@@ -708,14 +720,15 @@
 
 (defun poll-decks (session)
   (dolist (w (session:session-native-windows session))
-    (let ((app (win:native-window-app w)))
-      (when (and (typep app 'lispamp-app) (not (closed-p app)))
+    (let ((app (hosted-deck w)))
+      (when (and app (not (closed-p app)))
         (when (loading-key app) (publish-cover app))
         ;; A user can resume playback in the browser. Refresh once on
         ;; returning to the deck, without polling a paused player on a timer.
         (unless (demo-p app)
-          (let ((focused (= (wm:surface-entry-id (win:window-entry w))
-                            (wm:engine-focused-surface-id (session:session-engine session)))))
+          (let ((focused (and (not (dormant-p app))
+                              (= (wm:surface-entry-id (win:window-entry w))
+                                 (wm:engine-focused-surface-id (session:session-engine session))))))
             (when (and focused (not (deck-focused-p app)) (not (busy-p app))
                        (not (playing-p (current-track app))))
               (refresh-player app))
@@ -733,16 +746,18 @@
 
 (defun deck-active-p (session)
   (dolist (w (session:session-native-windows session))
-    (let ((app (win:native-window-app w)))
-      (when (and (typep app 'lispamp-app) (not (closed-p app))
+    (let ((app (hosted-deck w)))
+      (when (and app (not (closed-p app))
                  (or (busy-p app) (loading-key app) (playing-p (current-track app))))
         (return t)))))
 
 (defmethod win:app-window-closing :before ((app lispamp-app) w)
   (declare (ignore w))
-  (setf (closed-p app) t (pending app) nil)
-  (close-visuals app)
-  (detach-tap app))
+  (unless (eq app *docking*)
+    (setf (closed-p app) t (pending app) nil)
+    (close-visuals app)
+    (detach-tap app)
+    (player-closed app)))
 
 ;;; Keep the compact content exactly 28 px tall inside the current theme's
 ;;; native title bar. Restore the user's floating/tiled geometry on unshade.
@@ -891,12 +906,12 @@
 (defun volume-step (app delta)
   (request-deck app :volume (fraction (+ delta (deck-volume (lispamp-backend app))))))
 
-(defmethod win:app-handle-key ((app lispamp-app) window engine kc ks mods state)
-  (let ((root (ui-app-root app)))
+(defun deck-key (app ks mods state)
+  (let ((root (player-root app)))
     (cond
-      ((or (/= state 1) (logtest mods #x4c)) (call-next-method))
+      ((or (/= state 1) (logtest mods #x4c)) nil)
       ((eq (ui-focused-node root) (widget app :url))
-       (if (= ks #xff1b) (progn (ui-focus root nil) t) (call-next-method)))
+       (when (= ks #xff1b) (ui-focus root nil) t))
       (t (case ks
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
@@ -904,8 +919,11 @@
            (#x63 (cycle-palette app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
            ((#x2b #xffab) (volume-step app 0.05f0)) ((#x2d #xffad) (volume-step app -0.05f0))
-           (otherwise (return-from win:app-handle-key (call-next-method))))
+           (otherwise (return-from deck-key nil)))
          t))))
+
+(defmethod win:app-handle-key ((app lispamp-app) window engine kc ks mods state)
+  (or (deck-key app ks mods state) (call-next-method)))
 
 (defvar *initial-backend* nil)
 
@@ -916,10 +934,14 @@
 
 (defun active-deck (&optional (session session:*active-session*))
   (when session
-    (dolist (win (session:session-native-windows session))
-      (let ((app (win:native-window-app win)))
-        (when (and (typep app 'lispamp-app) (not (closed-p app)))
-          (return (values app win)))))))
+    ;; An explicit floating player takes priority over a hidden embedded one.
+    (let ((embedded nil) (owner nil))
+      (dolist (win (session:session-native-windows session) (values embedded owner))
+        (let ((app (hosted-deck win)))
+          (when (and app (not (closed-p app)))
+            (if (eq app (win:native-window-app win))
+                (return (values app win))
+                (setf embedded app owner win))))))))
 
 (defun open-lispamp (&key backend)
   "Open a floating audio deck. By default, try Nyxt YouTube Music, then MPRIS."
@@ -932,9 +954,11 @@
       win)))
 
 (defun toggle-lispamp ()
-  "Close the most recent deck or open one."
+  "Close the floating deck, reveal an embedded one or open a player."
   (multiple-value-bind (app win) (active-deck)
-    (if app (invoke-command 'close-window (win:window-entry win)) (open-lispamp))))
+    (cond ((not app) (open-lispamp))
+          ((eq app (win:native-window-app win)) (invoke-command 'close-window (win:window-entry win)))
+          (t (show-hosted-player win)))))
 
 ;; As in Hardware Rack, keep the keyword-based constructor separate from
 ;; the presentation-taking command used by the Apps menu.
@@ -960,7 +984,8 @@ No transport is queried. Returns NIL without an open deck."
   "Follow the active deck to its Activity, or launch LispAmp if none is open."
   (multiple-value-bind (app win) (active-deck)
     (if (and app win (win:native-window-live-p win))
-        (and (session:reveal-window win) (win:window-entry win))
+        (and (if (eq app (win:native-window-app win)) (session:reveal-window win) (show-hosted-player win))
+             (win:window-entry win))
         (open-lispamp))))
 
 (session:register-session-poller :lispamp 'poll-decks)
@@ -977,11 +1002,12 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.2.0")
+  "0.3.0")
 
 (defun lispamp-package-self-check ()
   "Check MPRIS discovery and the GLisp scene library without contacting a player."
   (check-scene-library)
+  (assert (equal "LispAmp" (generix.workbench:extension-label (generix.workbench:find-workbench-mode :shaders))))
   (let* ((deck (make-instance 'mpris-cockpit-backend
                  :runner (lambda (argv &rest options)
                            (declare (ignore options))

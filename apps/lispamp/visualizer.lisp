@@ -60,11 +60,29 @@
           (setf (aref last-x j) x (aref last-y j) y prev-x x prev-y y))))))
 
 (defstruct image-input name canvas texture sampler)
+(defstruct (patch-scene (:include scene)) key)
+(defvar *patch-library* nil)
+(defvar *patch-loader* nil)
+(defvar *patch-editor* nil)
+
 (defclass visual-view (ui-shader-view)
   ((app :initarg :app :accessor view-deck)
+   (consume :initform nil :accessor view-feed)
+   (cleanup :initform nil :accessor view-cleanup)
    (controls :initform nil :accessor view-controls)
    (inputs :initform nil :accessor view-inputs))
   (:default-initargs :playing-p t :mouse-enabled-p t :fps-cap 30))
+
+(defun patch-scenes ()
+  (when *patch-library*
+    (loop for name in (ignore-errors (funcall *patch-library*))
+          collect (make-patch-scene :title (format nil "Afterimage / ~A" name) :key name))))
+
+(defun discard-patch (view)
+  (when (and view (view-cleanup view))
+    (let ((cleanup (view-cleanup view)))
+      (setf (view-cleanup view) nil (view-feed view) nil)
+      (funcall cleanup))))
 
 (defun release-view (view)
   (when view
@@ -130,12 +148,28 @@
     (values cpu gpu)))
 
 (defun set-view-scene (view scene)
+  (when (patch-scene-p scene)
+    (unless *patch-loader* (error "Open Afterimage to load this patch"))
+    (multiple-value-bind (program uniforms rendered feed close) (funcall *patch-loader* (patch-scene-key scene))
+      (release-view view)
+      (discard-patch view)
+      (setf (shader-view-shader view) program (view-controls view) nil
+            (view-feed view) feed (view-cleanup view) close
+            (shader-view-uniform-fn view) uniforms (shader-view-on-render view) rendered
+            (shader-view-prefer-tier0-p view)
+            (not (find :sampler2d (gx.shader:shader-uniform-specs program) :key #'gx.shader:shader-uniform-type))
+            (shader-view-max-width view) (if (gx.shader-hal:egl-shader-available-p) 960 144)
+            (shader-view-max-height view) (if (gx.shader-hal:egl-shader-available-p) 640 96)
+            (shader-view-fps-cap view) (if (gx.shader-hal:egl-shader-available-p) 30 12))
+      (shader-view-mark-dirty view)
+      (return-from set-view-scene program)))
   (let* ((program (compile-scene (scene-source scene)))
          (controls (controls-for program (scene-settings scene)))
          (gpu (gx.shader-hal:egl-shader-available-p)))
     ;; The previous view survives a compile or mapping error. Samplers use
     ;; EGL's own textures, which cannot be passed to a wlroots GL context.
     (release-view view)
+    (discard-patch view)
     (setf (shader-view-shader view) program
           (view-controls view) controls
           (shader-view-uniform-fn view) #'visual-uniforms
@@ -156,16 +190,27 @@
 
 (defun screen-active-p (app)
   (let ((state (visuals-of app)))
-    (and state (or (visuals-window state) (and (not (shaded-p app)) (inline-visual-p app))))))
+    (and state (or (visuals-window state) (and (not (dormant-p app)) (not (shaded-p app)) (inline-visual-p app))))))
 
 (defun visual-active-p (app)
   (and (visuals-of app)
        (or (screen-active-p app) (visuals-preview (visuals-of app)))))
 
+(defun attach-patch-feed (app)
+  (let ((tap (current-tap app)) (state (visuals-of app)))
+    (when (typep tap 'pw-tap)
+      (setf (tap-consumer tap)
+            (and state (screen-active-p app) (visuals-view state) (view-feed (visuals-view state)))))))
+
 (defun advance-visuals (app)
   (when (visual-active-p app)
     (let ((state (visuals-of app)))
       (push-history state app)
+      (when (and (screen-active-p app) (view-feed (visuals-view state))
+                 (not (typep (current-tap app) 'pw-tap)))
+        ;; Mocks and non-streaming taps deliver one representative frame
+        ;; per display tick. A real monitor forwards all 48 kHz samples.
+        (dotimes (i 3) (funcall (view-feed (visuals-view state)) (stereo-buffer app))))
       (when (and (screen-active-p app) (shader-view-poll (visuals-view state))
                  (visuals-window state) (visual-fullscreen-p (visuals-window state))
                  (shader-view-dirty-p (visuals-view state)))
@@ -179,12 +224,13 @@
         (progn
           (when view (set-view-scene view scene))
           (setf (visuals-scene state) scene)
+          (attach-patch-feed app)
           (when view (set-text app :scene-name (scene-title scene)))
           t)
       (error (e) (message-line app (princ-to-string e)) nil))))
 
 (defun step-scene (app &optional backwards)
-  (let* ((state (rack app)) (scenes (append *factory-scenes* (visuals-saved state)))
+  (let* ((state (rack app)) (scenes (append *factory-scenes* (visuals-saved state) (patch-scenes)))
          (index (or (position (scene-title (visuals-scene state)) scenes :key #'scene-title
                               :test #'string-equal :start 0) 0)))
     (choose-scene app (nth (mod (+ index (if backwards -1 1)) (length scenes)) scenes))))
@@ -254,6 +300,7 @@
   (let ((state (visuals-of app)))
     (when state
       (release-view (visuals-view state))
+      (discard-patch (visuals-view state))
       (when (win:native-window-live-p (visuals-window state))
         (invoke-command 'close-window-without-parking (win:window-entry (visuals-window state))))
       (when (visuals-preview state)
@@ -277,6 +324,16 @@
                             :height (min 550 (wm:engine-output-height engine)))
     (session:reveal-window win)))
 
+(defun next-patch (app)
+  (handler-case
+      (let* ((patches (patch-scenes)) (scene (visuals-scene (rack app)))
+             (here (and (patch-scene-p scene) (member (patch-scene-key scene) patches
+                         :key #'patch-scene-key :test #'equal)))
+             (next (or (second here) (first patches))))
+        (if next (choose-scene app next)
+            (message-line app "Open Afterimage and save a patch first.")))
+    (error (e) (message-line app (princ-to-string e)))))
+
 (defun visual-panel (app)
   (let* ((state (rack app))
          (view (make-instance 'visual-view :id :visual-view :app app
@@ -286,6 +343,7 @@
              (row (button app :back-scene "<" (lambda () (step-scene app t)))
                   (lcd app :scene-name (scene-title (visuals-scene state)) :role :kw :font :mono-bold)
                   (button app :next-scene ">" (lambda () (step-scene app)) :hint "Next visualizer (V)")
+                  (button app :patch "Patches" (lambda () (next-patch app)) :hint "Cycle Afterimage patches")
                   (button app :edit-visual "Edit" (lambda () (edit-visual app))
                           :hint "Edit in Shader Playground")
                   (button app :pop-visual "Detach"

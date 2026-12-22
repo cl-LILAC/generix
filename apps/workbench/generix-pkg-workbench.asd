@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-workbench"
   :description "Generix Workbench feature modules"
-  :version "0.1.0"
+  :version "0.1.1"
   :depends-on ("generix/base")
   :serial t
   :components ((:file "workbench-notes")

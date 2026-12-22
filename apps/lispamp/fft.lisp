@@ -219,6 +219,7 @@
    (target :initarg :target :initform *pw-target* :reader tap-target)
    (lock :initform (sb-thread:make-mutex :name "LispAmp PCM") :reader tap-lock)
    (samples :initform (zeros +stereo-size+) :reader tap-samples)
+   (feed :initform nil :accessor tap-consumer)
    (ready :initform nil :accessor tap-ready-p)
    (thread :initform nil :accessor tap-thread)
    (process :initform nil :accessor tap-process)
@@ -248,6 +249,9 @@
                  (return-from monitor-stream nil))
                (loop while (= 4096 (read-sequence bytes stream)) do
                  (unpack-f32le bytes frame)
+                 ;; The feeder only advances signal processors. It owns no
+                 ;; UI or graphics handles and never starts another tap.
+                 (let ((consume (tap-consumer tap))) (when consume (funcall consume frame)))
                  (sb-thread:with-mutex ((tap-lock tap))
                    (when (tap-cancel-p tap) (return))
                    (replace (tap-samples tap) frame)

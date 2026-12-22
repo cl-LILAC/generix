@@ -379,7 +379,9 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
          (chords (remove nil (mapcar #'wb::extension-key-chord modes))))
     (check "Workbench registers :shaders mode (Ctrl+8) with zero key-chord collisions"
       (and spec
-           (string= "Shaders" (wb:extension-label spec))
+           (string= "LispAmp" (wb:extension-label spec))
+           (not (wb:find-workbench-mode :amp-shaders))
+           (= 1 (count "LispAmp" modes :test #'equal :key #'wb:extension-label))
            (string-equal "Ctrl+8" (wb::extension-key-chord spec))
            (= (length chords) (length (remove-duplicates chords :test #'string-equal)))))
     (check "open-shader-playground command is registered"

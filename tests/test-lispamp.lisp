@@ -249,18 +249,22 @@
   ;; never connects to PipeWire. It sleeps after delivering one stereo frame.
   (let* ((path (merge-pathnames "fake-cat" directory))
          (tap (make-instance 'amp:pw-tap :program (namestring path) :target "browser"))
+         (received nil)
          (pcm (amp::zeros 1024)))
     (with-open-file (out path :direction :output :if-exists :error)
       (format out "#!/bin/sh~%printf '\\000\\000\\200\\077'~%head -c 4092 /dev/zero~%exec sleep 5~%"))
     (sb-posix:chmod (namestring path) #o700)
     (unwind-protect
          (progn
+           (setf (amp::tap-consumer tap) (lambda (block) (setf received (copy-seq block))))
            (amp:tap-start tap)
            (run-check "Monitor publishes one complete snapshot from a fragmented pipe"
              (and (equal '("--target" "browser" "-") (last (amp::tap-argv tap) 3))
                   (loop repeat 200 thereis (amp:tap-snapshot tap pcm) do (sleep 0.005))
                   (= 1 (aref pcm 0)) (zerop (aref pcm 1023))
-                  (not (amp:tap-snapshot tap pcm)))))
+                  (not (amp:tap-snapshot tap pcm))))
+           (run-check "Afterimage receives the same complete stereo frame as the spectrum"
+             (equalp received pcm)))
       (amp:tap-stop tap))
     (run-check "Disconnect reaps the blocked monitor thread and child"
       (and (not (amp::tap-thread tap)) (not (amp::tap-process tap)) (not (amp::tap-problem tap))))))
@@ -760,7 +764,8 @@
              (buf (generix.workbench:code-buffer (amp::remix-editor r)))
              (original (amp::remix-source r)) (old (shader-view-shader preview)))
         (run-check "Right-click opens a live Playground for this deck"
-          (and (eq :amp-shaders (generix.workbench:workbench-mode wb))
+          (and (eq :shaders (generix.workbench:workbench-mode wb))
+               (eq :remix (amp::music-frame-page (gethash wb amp::*music-frames*)))
                (eq (amp::visuals-preview state) preview)
                (search "phosphor" original) (plusp (shader-view-target-width preview))))
         (labels ((find-slider (node)
@@ -803,9 +808,10 @@
         (amp::step-scene app t)
         (run-check "Previous restores the saved mapping"
           (eq :beat (amp::drive-source (first (amp::view-controls view)))))
-        (generix.workbench:select-mode wb :shaders)
-        (run-check "Leaving the editor releases its textures"
-          (and (null (amp::visuals-preview state)) (null (shader-view-canvas preview))))
+        (invoke-command 'generix.workbench:open-shader-playground wb)
+        (run-check "Opening Backdrop releases Remix textures"
+          (and (eq :backdrop (amp::music-frame-page (gethash wb amp::*music-frames*)))
+               (null (amp::visuals-preview state)) (null (shader-view-canvas preview))))
         (invoke-command 'close-window (window-entry (session-workbench-win s))))
       (invoke-command 'close-window (window-entry (amp::visuals-window state)))
       (run-check "Closing the detached window while shaded stops monitoring"
@@ -824,9 +830,89 @@
             (run-check (format nil "100 paused GLisp deck paints allocated ~D B" bytes) (zerop bytes)))))
       (invoke-command 'close-window (window-entry win)))))
 
+(defun workspace-tests (s)
+  (let* ((amp::*initial-backend* (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0)))
+         (win (invoke-command 'generix.workbench:pop-out-super-workbench nil))
+         (wb (native-window-app win)) (eng (session-engine s))
+         (frame (gethash wb amp::*music-frames*)) (root (ui-app-root wb)))
+    (when (generix.workbench:drawer-open-p wb) (generix.workbench:toggle-drawer wb))
+    (run-check "Workbench builds its tools without starting a player" (null (amp::music-frame-deck frame)))
+    (generix.workbench:select-mode wb :shaders)
+    (pump s)
+    (let* ((app (amp::music-frame-deck frame)) (tap (amp::current-tap app))
+           (transport (amp::widget app :main)) (track (amp::current-track app)))
+      (labels ((key (ch)
+                 (window-handle-key win eng 0 (char-code ch) 0 1)
+                 (pump s 2))
+               (move-player ()
+                 (generix.ui::activate (amp::music-frame-dock frame))
+                 (pump s 4)))
+        (run-check "Player mounts the full transport, shade strip and Now Playing"
+          (and app (eq (ui-root-of transport) root) (eq (ui-root-of (amp::widget app :mini)) root)
+               (eq (amp::active-deck) app) (eq :embedded (amp::player-location frame))
+               (amp:lispamp-now-playing-snapshot)))
+        (key #\l)
+        (run-check "Player keyboard focus opens its normal drawer" (amp::drawer-p app))
+        (capture s "build/afterimage-player07.png")
+        (key #\l) (key #\s)
+        (run-check "Player supports shade mode in the frame" (amp::shaded-p app))
+        (key #\s)
+        (move-player)
+        (run-check "Detach moves the same transport, backend and track into a real window"
+          (and (eq :floating (amp::player-location frame)) (eq (ui-root-of transport) (ui-app-root app))
+               (eq (amp:lispamp-backend app) amp::*initial-backend*) (eq track (amp::current-track app))
+               (eq tap (amp::current-tap app)) (native-window-live-p (amp::app-window app))))
+        (move-player)
+        (run-check "Dock retains the live player and removes only its frame"
+          (and (eq :embedded (amp::player-location frame)) (not (amp::app-window app))
+               (eq app (amp::active-deck)) (eq (ui-root-of transport) root) (not (amp::closed-p app))
+               (eq track (amp::current-track app)) (native-window-live-p win)))
+        (generix.workbench:select-mode wb :code)
+        (pump s)
+        (run-check "Hidden players stop monitoring and still accept media keys"
+          (and (amp::dormant-p app) (not (amp::visualizing-p app))
+               (amp:lispamp-handle-media-command :pause)))
+        (amp:toggle-lispamp)
+        (pump s)
+        (run-check "Toggle returns to the paused player without closing Workbench"
+          (and (native-window-live-p win) (eq :shaders (generix.workbench:workbench-mode wb))
+               (not (amp::dormant-p app)) (not (amp::playing-p (amp::current-track app)))))
+        (check-idle s root)
+        (generix.workbench:select-mode wb :code)
+        (generix.workbench:workbench-split-open wb :shaders :direction :below)
+        (pump s)
+        (run-check "A split hosts the same player alongside the editor"
+          (and (not (amp::dormant-p app)) (eq (ui-root-of transport) root)
+               (eq :embedded (amp::player-location frame))))
+        (generix.workbench:workbench-split-close wb :keep :primary)
+        (run-check "Closing only the split suspends the player" (amp::dormant-p app))
+        (generix.workbench:select-mode wb :shaders)
+        (pump s)
+        (let ((c (native-window-canvas win)) (theme (generix.theme:active-theme)))
+          (dotimes (i 3) (ui-render root c theme root))
+          (let ((start (sb-ext:get-bytes-consed)))
+            (dotimes (i 100) (ui-render root c theme root))
+            (let ((bytes (- (sb-ext:get-bytes-consed) start)))
+              (run-check (format nil "100 embedded paints allocated ~D B" bytes) (zerop bytes)))))
+        (move-player)
+        (invoke-command 'close-window (window-entry win))
+        (pump s)
+        (run-check "The detached deck outlives Workbench"
+          (and (native-window-live-p (amp::app-window app)) (not (amp::closed-p app))))
+        (let* ((newwin (invoke-command 'generix.workbench:pop-out-super-workbench nil))
+               (newwb (native-window-app newwin)) (newframe (gethash newwb amp::*music-frames*)))
+          (generix.workbench:select-mode newwb :shaders)
+          (run-check "A new Workbench offers to dock the existing player"
+            (and (eq app (amp::music-frame-deck newframe)) (eq :floating (amp::player-location newframe))))
+          (generix.ui::activate (amp::music-frame-dock newframe))
+          (invoke-command 'close-window (window-entry newwin))
+          (pump s)
+          (run-check "Closing the embedded host releases its player"
+            (and (amp::closed-p app) (not (amp::active-deck)))))))))
+
 (with-checks ("LispAmp desktop")
   (with-temp-dir (dir "lispamp-ui-" :in "build/")
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1120 :height 760 :launch-listener-p nil :launch-inspector-p nil)))
-      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (visualizer-tests s dir))
+      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (visualizer-tests s dir) (workspace-tests s))
         (destroy-desktop-session s)))))

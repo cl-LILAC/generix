@@ -966,9 +966,14 @@ Strictly 0 B allocated when paused (the default) or not active."
       (remhash app *shader-playground-states*)))
   (values))
 
+;; A mode extension can host the Playground alongside other tools. Keep
+;; explicit requests distinct from selecting the containing rail button.
+(defvar *shader-playground-requested* nil)
+
 (define-command open-shader-playground ((target presentation-object)) ()
   "Open the live CL -> GLSL ES Shader Playground in Super-Workbench."
-  (let ((result (open-mode target :shaders)))
+  (let* ((*shader-playground-requested* t)
+         (result (open-mode target :shaders)))
     (when (and result (keywordp target) (gx.shader:find-shader target))
       (shader-playground-select-preset (native-window-app result) target))
     result))

@@ -128,7 +128,7 @@
 
 (asdf:defsystem "generix/workbench"
   :description "Super-Workbench feature modules (Notes, Terminal, Logs, Pins, Quick-Jump, Settings, MCP)"
-  :version "0.1.0"
+  :version "0.1.1"
   :depends-on ("generix/base")
   :components
   ((:module "workbench"
@@ -316,7 +316,7 @@
 
 (asdf:defsystem "generix/lispamp"
   :description "LispAmp audio deck, Nyxt YouTube Music and MPRIS controls, and pure Lisp spectrum analyzer"
-  :version "0.2.0"
+  :version "0.3.0"
   :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :components
   ((:module "apps/lispamp"
@@ -329,7 +329,8 @@
                  (:file "lispamp")
                  (:file "scenes")
                  (:file "visualizer")
-                 (:file "remix")))))
+                 (:file "remix")
+                 (:file "workspace")))))
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"

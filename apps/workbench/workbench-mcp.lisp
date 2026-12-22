@@ -1108,7 +1108,7 @@ opening a second duplicate socket."
 
 (defun workbench-package-version ()
   "Return the active Workbench feature package version."
-  "0.1.0")
+  "0.1.1")
 
 (defun workbench-package-self-check ()
   "Check that a worker can enumerate Workbench tools without a desktop."

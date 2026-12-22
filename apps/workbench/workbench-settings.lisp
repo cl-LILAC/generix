@@ -756,7 +756,7 @@
                              (%setting-row "Shader Backdrop"
                                backdrop-shader-btn
                                (button "PLAYGROUND"
-                                       (lambda () (select-mode app :shaders))
+                                       (lambda () (open-shader-playground app))
                                        :id :set-backdrop-shader-open
                                        :hint "Open the live CL -> GLSL Shader Playground (Ctrl+8)"))
                              (%setting-row "Window Titlebars"

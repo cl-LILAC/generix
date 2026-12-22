@@ -157,11 +157,15 @@
       (shader-view-mark-dirty view)
       (ui-focus (ui-app-root workbench) (remix-editor r)))))
 
+(declaim (ftype function leave-workspace close-workspace edit-patch))
 (defmethod win:app-window-closing :before ((app generix.workbench:workbench-app) win)
   (declare (ignore win))
-  (when (gethash app *remixes*) (leave-remix app)))
+  (leave-workspace app)
+  (unless generix.workbench::*stowing* (close-workspace app)))
 
 (defun load-remix (workbench deck)
+  (when (patch-scene-p (visuals-scene (rack deck)))
+    (return-from load-remix (edit-patch deck)))
   (let* ((r (gethash workbench *remixes*))
          (scene (visuals-scene (rack deck))) (title (scene-title scene)))
     (leave-remix workbench)
@@ -227,24 +231,3 @@
     (when (and app (not (closed-p app)) (not (visuals-preview (rack app))))
       (enter-remix workbench)))
   nil)
-
-(defun edit-visual (app)
-  (let* ((state (rack app)) (win (visuals-window state)))
-    (when (and win (visual-fullscreen-p win)) (toggle-visual-fullscreen app))
-    (unless (generix.workbench:find-workbench-mode :amp-shaders)
-      (generix.workbench:define-workbench-mode :amp-shaders :label "LispAmp" :order 56 :icon :shaders
-        :description "LispAmp | Shader Playground with live audio"
-        :body-builder #'build-remix :header-builder #'remix-header
-        :on-enter #'enter-remix :on-leave #'leave-remix :poll-fn #'resume-remix))
-    (let* ((window (invoke-command 'generix.workbench:pop-out-super-workbench nil))
-           (workbench (and window (win:native-window-app window)))
-           (r (gethash workbench *remixes*)))
-      (when r
-        (generix.workbench:select-mode workbench :amp-shaders)
-        (if (and (remix-original r)
-                 (or (not (equal (remix-source r) (scene-source (remix-original r))))
-                     (not (equalp (settings-for (view-controls (remix-preview r)))
-                                  (scene-settings (remix-original r))))))
-            (remix-message r "Draft preserved  |  Load deck to replace it")
-            (load-remix workbench app))
-        r))))
