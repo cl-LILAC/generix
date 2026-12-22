@@ -37,9 +37,13 @@ def main():
     parser.add_argument("--bench", choices=("mock", "wlroots"),
                         help="Measure embedded PTY switching on a headless backend")
     parser.add_argument("--ptys", type=int, help="Workspace size for --bench (default 22)")
+    parser.add_argument("--inject", action="store_true",
+                        help="Inject pointer events through the display backend in --bench")
     options = parser.parse_args()
     if options.ptys is not None and (not options.bench or options.ptys < 3):
         parser.error("--ptys requires --bench and at least three PTYs")
+    if options.inject and not options.bench:
+        parser.error("--inject requires --bench")
     exe = Path(os.environ.get("SIDE2D", "../side2d/build/side2d")).resolve()
     if not exe.is_file():
         if options.bench or "SIDE2D" in os.environ or os.environ.get("CI"):
@@ -56,6 +60,8 @@ def main():
         if options.bench:
             env.update(SIDE2_BENCH=options.bench, SIDE2_BENCH_PTYS=str(options.ptys or 22),
                        XDG_STATE_HOME=td, XDG_DATA_HOME=td)
+            if options.inject:
+                env["SIDE2_BENCH_INJECT"] = "1"
             with running(exe, root, env):
                 subprocess.run(command, env=env, timeout=120, check=True)
             return

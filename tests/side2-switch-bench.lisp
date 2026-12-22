@@ -1,6 +1,6 @@
 ;;;; Opt-in only, loaded by side2-integration.lisp after the private socket check.
 ;;;; SIDE2D=/path/to/side2d python3 tests/side2-integration.py --bench mock
-;;;; Use --bench wlroots --ptys 46 for a larger workspace with real texture uploads.
+;;;; Use --bench wlroots --ptys 46 --inject for a larger workspace with display input.
 (defpackage #:generix.side2-switch-bench
   (:use #:cl #:generix.ui #:generix.session #:generix.windows #:generix.side2)
   (:local-nicknames (#:hal #:generix.hal) (#:mc #:generix.side2-ui)
@@ -10,6 +10,7 @@
 (defvar *texture* nil)
 (defvar *uploads* 0)
 (defvar *pixels* 0)
+(defvar *inject* (uiop:getenvp "SIDE2_BENCH_INJECT"))
 
 (defmethod hal:backend-upload-texture :after ((backend hal:c-hal-backend) id x y w h sap stride)
   (declare (ignore x y sap stride))
@@ -32,13 +33,23 @@
               collect (side2-pane-terminal (side2-tab-active-pane tab)))
       (s::pump))))
 
-(defun press-row (app term)
+(defun press-row (session app term)
   (let* ((tree (mc::widget app :tree))
          (row (find (side2-terminal-pane term) (ui-children tree) :key #'ui-object))
+         (root (ui-root-of row))
          (x (+ (ui-x row) 16)) (y (+ (ui-y row) 5)))
-    (assert (eq row (ui-hit-test (ui-root-of row) x y)))
-    (ui-handle-pointer row :press x y 272 0)
-    (ui-handle-pointer row :release x y 272 0)))
+    (assert (eq row (ui-hit-test root x y)))
+    (if *inject*
+        (let ((entry (window-entry (generix.ui::root-window root)))
+              (backend (session-backend session)))
+          (hal:hal-inject-pointer-motion
+           backend (float (+ (generix.tier1:surface-entry-x entry) (ui-draw-x row root) 16))
+           (float (+ (generix.tier1:surface-entry-y entry) (ui-draw-y row root) 5)))
+          (hal:hal-inject-pointer-button backend 272 1 0)
+          (hal:hal-inject-pointer-button backend 272 0 0))
+        (progn
+          (ui-handle-pointer row :press x y 272 0)
+          (ui-handle-pointer row :release x y 272 0)))))
 
 (defun sample (session app term echo-p)
   (let* ((node (mc::widget app :terminal-view))
@@ -50,7 +61,7 @@
          (start (now-us)))
     (if echo-p
         (assert (side2-send-terminal-text term "x"))
-        (press-row app term))
+        (press-row session app term))
     (loop for step from 0
           until ready do
             (session-step session :timeout-ms (if (zerop step) 0 12))
@@ -97,6 +108,7 @@
                                         :launch-listener-p nil :launch-inspector-p nil)))
   (unwind-protect
        (flet ((pump () (dotimes (i 12) (session-step session :timeout-ms 2))))
+         (format t "~&Switch input through ~A~%" (if *inject* "display backend" "row handler"))
          (setf (generix.session::next-widget-poll session) most-positive-fixnum)
          (generix.theme:set-active-theme :motif-obsidian)
          (setf (generix.protocol:setting-value :side2-sidebar-width) 290)
