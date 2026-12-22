@@ -305,11 +305,11 @@
     (values buf sap)))
 
 (defun %canvases-pixel-equal-p (c1 c2)
-  (and (= (canvas-width c1) (canvas-width c2))
-       (= (canvas-height c1) (canvas-height c2))
+  (and (= (canvas-pixel-width c1) (canvas-pixel-width c2))
+       (= (canvas-pixel-height c1) (canvas-pixel-height c2))
        (let ((s1 (canvas-sap c1))
              (s2 (canvas-sap c2))
-             (n (* (canvas-width c1) (canvas-height c1))))
+             (n (* (canvas-pixel-width c1) (canvas-pixel-height c1))))
          (loop for i below n
                always (= (sb-sys:sap-ref-32 s1 (* i 4))
                          (sb-sys:sap-ref-32 s2 (* i 4)))))))
@@ -2412,6 +2412,69 @@ theme sweep, and exported docstring audit."
       (mc::release-terminal-view node)
       (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))))
 
+(defun embedded-damage-tests (term original-frame)
+  "Compare clipped Workbench damage with a fresh full paint of the same tall PTY."
+  (let* ((grid (generix.side2::%cl-terminal-grid term))
+         (theme (generix.theme:active-theme))
+         (mc:*side2-terminal-font-size* 15)
+         (root (make-instance 'ui-root))
+         (win (make-instance 'native-lisp-window))
+         (node (make-instance 'mc::ui-side2-terminal))
+         (id (mc::term-view-id node)))
+    (flet ((frame (snapshot)
+             (let ((bytes (cl-side2:encode-s2f2-frame
+                           :session-id (side2-object-id term) :generation (if snapshot 1 2)
+                           :cols 20 :rows 80 :snapshot snapshot :cursor-visible nil
+                           :dirty-rows (unless snapshot
+                                         '((63 (:text "last in word"))
+                                           (65 (:text "next word")))))))
+               (assert (zerop (side2-grid-apply-s2f2 grid bytes)))))
+           (damage ()
+             (setf (native-window-dirty-p win) nil)
+             (mc::invalidate-embedded-terminal node root term 20 80 2)
+             (generix.windows::window-damage win)))
+      (ui-attach root node)
+      (setf (mc::term-terminal node) term
+            (generix.ui::root-origin-x root) 9 (generix.ui::root-origin-y root) 23)
+      (ui-layout root 0 0 340 480)
+      (ui-layout node 27 31 260 425)
+      (setf (generix.ui::root-window root) win (generix.ui::root-layout-dirty-p root) nil)
+      (unwind-protect
+           (dolist (percent '(100 125 150 175 200))
+             (let* ((scale (round (* percent +canvas-scale-fp-one+) 100))
+                    (canvas (make-rgba-canvas 360 510 :scale-fp scale))
+                    (expected (make-rgba-canvas 360 510 :scale-fp scale)))
+               (unwind-protect
+                    (progn
+                      (setf (native-window-canvas win) canvas)
+                      (canvas-clear canvas #x123456ff)
+                      (canvas-clear expected #x123456ff)
+                      (frame t)
+                      (ui-render root canvas theme root)
+                      (check (format nil "Clean embedded PTY skips unrelated grid updates at ~D%" percent)
+                        (and (null (damage)) (not (native-window-dirty-p win))))
+                      (when (= 100 percent)
+                        (let ((generix.side2::*grid-dirty-rows-available-p* nil))
+                          (check "Old grid libraries repaint the complete widget"
+                            (equal '(27 31 287 456) (damage)))))
+                      (frame nil)
+                      (check (format nil "Dirty bounds span two mask words without consuming rows at ~D%" percent)
+                        (and (equal '(63 66) (multiple-value-list (side2-terminal-dirty-rows term id)))
+                             (= 2 (side2-grid-dirty-count grid id))))
+                      (check (format nil "Embedded row repaint matches full PTY at ~D%" percent)
+                        (destructuring-bind (left top right bottom) (damage)
+                          (with-canvas-clip (canvas (+ 9 left) (+ 23 top) (- right left) (- bottom top))
+                            (ui-render root canvas theme root))
+                          (and (< 0 (- bottom top) 100) (zerop (side2-grid-dirty-count grid id))
+                               (progn (ui-render root expected theme root)
+                                      (%canvases-pixel-equal-p canvas expected))))))
+                 (destroy-rgba-canvas canvas)
+                 (destroy-rgba-canvas expected))))
+        (mc::release-terminal-view node)
+        (assert (zerop (side2-grid-apply-s2f2 grid original-frame))))
+      (check "A released view needs a full paint"
+        (null (side2-terminal-dirty-rows term id))))))
+
 (defun selection-tests-at-scale (term percent)
   ;; Locate the colored word in the C painter's pixels, independently of
   ;; the Lisp view key. The tall grid is bottom-aligned and partly clipped.
@@ -2751,7 +2814,8 @@ theme sweep, and exported docstring audit."
                      (and (= gc 80) (= gr 24) (= gstate 2)
                           (= 1 (side2-terminal-frames cterm))
                           (string= "cl-side2 live!" (side2-terminal-row-text cterm 0)))))
-                 (terminal-fit-tests cterm bin-frame tr))
+                 (terminal-fit-tests cterm bin-frame tr)
+                 (embedded-damage-tests cterm bin-frame))
                (selection-tests cterm)
                ;; TranscriptStream monotonic rev upsert RUNNING -> DONE in side2-chat-ui!
                (setf mc-win (invoke-command 'open-side2-mission-control nil))

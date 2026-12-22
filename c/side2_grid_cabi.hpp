@@ -49,6 +49,11 @@ int side2_grid_release_view(void *handle, uint32_t view_id);
 /* Return number of dirty rows currently pending for VIEW_ID, or -1 on error. */
 int side2_grid_dirty_count(void *handle, uint32_t view_id);
 
+/* Non-consuming [first, end) row bounds for a previously painted view.
+ * Returns 1 for damage, 0 for clean, -1 if the caller must repaint in full
+ * (e.g. the view's slot has been evicted). */
+int side2_grid_dirty_rows(void *handle, uint32_t view_id, uint32_t bounds[2]);
+
 /* Query current grid dimensions, generation, session id, and 112-byte gx_term_info. */
 int side2_grid_dims(void *handle, uint32_t *out_cols, uint32_t *out_rows);
 uint64_t side2_grid_generation(void *handle);

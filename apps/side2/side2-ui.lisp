@@ -2880,6 +2880,40 @@ The grid already maps viewport rows into scrollback for both paint and copy."
           (canvas-draw-text canvas (terminal-message terminal) (+ x 10) (+ y 10)
                             (theme-muted-fg theme) :font :mono-small)))))
 
+(defun terminal-layout-current-p (node root canvas cols rows state)
+  "Can we use the grid placement recorded by the last paint?"
+  (let ((key (term-key node)))
+    (and canvas (eq canvas (term-canvas node))
+         (= cols (aref key +tk-cols+)) (= rows (aref key +tk-rows+))
+         (= state (aref key +tk-state+))
+         (= (ui-draw-x node root) (aref key +tk-x+))
+         (= (ui-draw-y node root) (aref key +tk-y+))
+         (= (ui-w node) (aref key +tk-w+)) (= (ui-h node) (aref key +tk-h+))
+         (= (canvas-width canvas) (aref key +tk-canvas-w+))
+         (= (canvas-height canvas) (aref key +tk-canvas-h+)))))
+
+(defun invalidate-embedded-terminal (node root terminal cols rows state)
+  "Let the host composite changed rows with its own clips and overlays.
+The grid serial is process-wide, so this particular view may be clean."
+  (let* ((win (and root (generix.ui::root-window root)))
+         (canvas (and win (native-window-canvas win))))
+    (unless (and (not (term-sel-active node))
+                 (terminal-layout-current-p node root canvas cols rows state))
+      (return-from invalidate-embedded-terminal (ui-invalidate node)))
+    (multiple-value-bind (first end) (side2-terminal-dirty-rows terminal (term-view-id node))
+      (cond ((null first) (ui-invalidate node))
+            ((< first end)
+             ;; The painter rounds the grid origin and cell height separately
+             ;; in physical pixels. Round damage outwards on the way back.
+             (let* ((key (term-key node))
+                    (scale (canvas-scale-fp canvas))
+                    (y (aref key +tk-y+))
+                    (origin (canvas-scale-px (aref key +tk-grid-y+) scale))
+                    (height (canvas-scale-px (aref key +tk-cell-h+) scale)))
+               (ui-invalidate node
+                              :top (- (floor (* (+ origin (* first height)) +canvas-scale-fp-one+) scale) y)
+                              :bottom (- (ceiling (* (+ origin (* end height)) +canvas-scale-fp-one+) scale) y))))))))
+
 (defun terminal-paint-dirty (app node terminal cols rows state)
   "Paint the rows of TERMINAL that changed since they were last painted into
 the window's canvas and upload only their rectangle. A grid whose place or
@@ -2894,14 +2928,7 @@ steady path allocates nothing."
           ;; A render of the whole window is due: it paints every row.
           ((and (native-window-dirty-p win) (null (generix.windows::window-damage win))) nil)
           ((or (term-sel-active node)
-               (not (eq canvas (term-canvas node)))
-               (/= cols (aref key +tk-cols+)) (/= rows (aref key +tk-rows+))
-               (/= state (aref key +tk-state+))
-               (/= (ui-draw-x node root) (aref key +tk-x+))
-               (/= (ui-draw-y node root) (aref key +tk-y+))
-               (/= (ui-w node) (aref key +tk-w+)) (/= (ui-h node) (aref key +tk-h+))
-               (/= (canvas-width canvas) (aref key +tk-canvas-w+))
-               (/= (canvas-height canvas) (aref key +tk-canvas-h+)))
+               (not (terminal-layout-current-p node root canvas cols rows state)))
            (ui-invalidate node))
           (t
            (let* ((sap (term-view node)) (address (sb-sys:sap-int sap))
@@ -4071,9 +4098,10 @@ and no new layout this compares two counters."
                            (= offset (aref key +tk-offset+)) (= total (aref key +tk-total+)))
                 (refresh-terminal-status app)))
             ;; The host owns damage tracking and clipping for an embedded grid.
-            (if (eq (ui-root-of node) (ui-app-root app))
-                (terminal-paint-dirty app node terminal cols rows state)
-                (ui-invalidate node))))))))
+            (let ((root (ui-root-of node)))
+              (if (eq root (ui-app-root app))
+                  (terminal-paint-dirty app node terminal cols rows state)
+                  (invalidate-embedded-terminal node root terminal cols rows state)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Compact Chrome, Master-Detail View Selector & Terminal Focus

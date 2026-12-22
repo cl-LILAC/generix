@@ -31,6 +31,7 @@
           side2-grid-set-state
           side2-grid-scroll
           side2-release-terminal-view
+          side2-terminal-dirty-rows
           ;; Daemon-side TranscriptStream bridge
           side2-transcript-stream-available-p
           side2-transcript-subscribe
@@ -51,6 +52,7 @@
 (defvar *grid-library-problem* "side2 grid C ABI library not loaded"
   "Human-readable reason why libgenerix_side2_grid.so is unavailable.")
 (defvar *grid-library-lock* (sb-thread:make-mutex :name "Side2 grid C ABI library"))
+(defvar *grid-dirty-rows-available-p* nil)
 
 (sb-alien:define-alien-routine ("side2_grid_cabi_version" %grid-cabi-version) sb-alien:unsigned-int)
 (sb-alien:define-alien-routine ("side2_grid_serial_ptr" %grid-serial-ptr) sb-sys:system-area-pointer)
@@ -68,6 +70,9 @@
   (handle (sb-alien:unsigned 64)) (view-id sb-alien:unsigned-int))
 (sb-alien:define-alien-routine ("side2_grid_dirty_count" %grid-dirty-count) sb-alien:int
   (handle (sb-alien:unsigned 64)) (view-id sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("side2_grid_dirty_rows" %grid-dirty-rows) sb-alien:int
+  (handle (sb-alien:unsigned 64)) (view-id sb-alien:unsigned-int)
+  (bounds sb-sys:system-area-pointer))
 (sb-alien:define-alien-routine ("side2_grid_dims" %grid-dims) sb-alien:int
   (handle (sb-alien:unsigned 64))
   (out-cols sb-sys:system-area-pointer) (out-rows sb-sys:system-area-pointer))
@@ -115,6 +120,9 @@ Returns T when loaded and ABI version matches +SIDE2-GRID-CABI-EXPECTED-VERSION+
                           (error "side2 grid C ABI version ~D, expected ~D"
                                  ver +side2-grid-cabi-expected-version+))
                         (setf *grid-serial-sap* (%grid-serial-ptr)
+                              ;; Older ABI 1 libraries still support whole-widget damage.
+                              *grid-dirty-rows-available-p*
+                              (not (null (sb-sys:find-dynamic-foreign-symbol-address "side2_grid_dirty_rows")))
                               *grid-library-problem* nil
                               *grid-library-loaded* t)))
                   (error (c)
@@ -334,6 +342,15 @@ Each VIEW-ID maintains independent dirty-row damage tracking."
   (let ((grid (%cl-terminal-grid terminal)))
     (when grid
       (side2-grid-release-view grid view-id))))
+
+(defun side2-terminal-dirty-rows (terminal view-id)
+  "Return the first and exclusive end row pending for VIEW-ID without
+consuming damage. Return 0, 0 for a clean view or NIL if a full paint is needed."
+  (let ((grid (%cl-terminal-grid terminal)))
+    (when (and grid *grid-dirty-rows-available-p*)
+      (let ((sap (%terminal-scratch)))
+        (unless (minusp (%grid-dirty-rows (native-grid-ref-addr grid) view-id sap))
+          (values (sb-sys:sap-ref-32 sap 0) (sb-sys:sap-ref-32 sap 4)))))))
 
 (defun %cl-terminal-geometry (terminal)
   "Zero-allocation geometry query for a cl-side2 terminal (matching SIDE2-TERMINAL-GEOMETRY)."
