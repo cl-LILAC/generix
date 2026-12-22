@@ -1210,6 +1210,7 @@ Allocates 0 B on steady frames."
          ((eq astate :blocked) :blocked)
          ((eq astate :working) :working)
          ((side2-terminal-done-unread-p object) :done-unread)
+         ((and (eq astate :unknown) (nanocoder-terminal-p object)) nil)
          ((or (side2-terminal-alive-p object) (eq astate :idle) (eq astate :exited)) :idle)
          (t nil))))
     (side2-agent
@@ -1272,7 +1273,7 @@ Allocates 0 B."
          (string-equal prefix str :end2 plen))))
 
 (defun %normalize-harness-kind (harness)
-  "Normalize raw HARNESS string into :CLAUDE, :CODEX, :AGY, :OTHER, or NIL for plain shells (0 B)."
+  "Normalize raw HARNESS string into :CLAUDE, :CODEX, :AGY, :NANOCODER, :OTHER, or NIL for plain shells (0 B)."
   (when (and (stringp harness) (plusp (length harness)))
     (cond
       ((string-equal harness "shell") nil)
@@ -1289,10 +1290,11 @@ Allocates 0 B."
            (%string-prefix-ci-p "agy-" harness)
            (%string-prefix-ci-p "antigravity-" harness))
        :agy)
+      ((string-equal harness "nanocoder") :nanocoder)
       (t :other))))
 
 (defun side2-node-harness-kind (object)
-  "Return the normalized agent harness keyword (:CLAUDE, :CODEX, :AGY, :OTHER, or NIL) for OBJECT.
+  "Return the normalized agent harness keyword (:CLAUDE, :CODEX, :AGY, :NANOCODER, :OTHER, or NIL) for OBJECT.
 Resolves agent rows (SIDE2-PANE, SIDE2-UNREAD-ENTRY, SIDE2-TERMINAL, SIDE2-AGENT) with 0 B allocation;
 plain shells and container rows (hosts, spaces, tabs) return NIL."
   (typecase object
@@ -1315,11 +1317,12 @@ plain shells and container rows (hosts, spaces, tabs) return NIL."
 
 (defun side2-harness-sigil (kind &key ascii-p)
   "Return the compact Unicode (or ASCII when ASCII-P is true) sigil string for harness KIND.
-Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :OTHER -> \"◇\"/\"?\". Allocates 0 B."
+Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :NANOCODER -> \"N\", :OTHER -> \"◇\"/\"?\". Allocates 0 B."
   (case kind
     (:claude (if ascii-p "*" "✳"))
     (:codex  ">_")
     (:agy    (if ascii-p "+" "✦"))
+    (:nanocoder "N")
     (:other  (if ascii-p "?" "◇"))
     (otherwise nil)))
 
@@ -1338,6 +1341,7 @@ Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :OTHER -
       (:claude (theme-semantic-fg theme :warn :surface surface))
       (:codex  (theme-semantic-fg theme :ok :surface surface))
       (:agy    (theme-semantic-fg theme :accent :surface surface))
+      (:nanocoder (theme-semantic-fg theme :fg :surface surface))
       (otherwise (theme-semantic-fg theme :muted :surface surface)))))
 
 (declaim (inline %emblem-blend-pixel %emblem-seg-dist-sq))
@@ -1387,7 +1391,7 @@ Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :OTHER -
 
 (defun paint-side2-harness-emblem (canvas cx-log cy-log r-log kind rgba)
   "Render a crisp HiDPI-native vector harness emblem (:CLAUDE starburst, :CODEX >_, :AGY 4-point star,
-or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RGBA ink. Allocates 0 B."
+:NANOCODER letter N, or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RGBA ink. Allocates 0 B."
   (declare (type fixnum cx-log cy-log r-log)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
@@ -1406,7 +1410,8 @@ or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RG
                        (:claude 1)
                        (:codex  2)
                        (:agy    3)
-                       (otherwise 4)))
+                       (:nanocoder 4)
+                       (otherwise 5)))
          (sr (ldb (byte 8 24) rgba))
          (sg (ldb (byte 8 16) rgba))
          (sb (ldb (byte 8 8) rgba))
@@ -1478,6 +1483,17 @@ or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RG
                                  (declare (type single-float ax ay val edge))
                                  (when (> edge 0.0f0)
                                    (setf cov (min 1.0f0 edge)))))
+                              ;; Nanocoder: two uprights and a diagonal.
+                              (4
+                               (let* ((w (* sym-r 0.68f0))
+                                      (h (* sym-r 0.85f0))
+                                      (rail (%emblem-seg-dist-sq (abs dx) dy w (- h) w h))
+                                      (diag (%emblem-seg-dist-sq dx dy (- w) (- h) w h))
+                                      (d2 (min rail diag)))
+                                 (declare (type single-float w h rail diag d2))
+                                 (when (< d2 sym-aa-hi2)
+                                   (setf cov (if (<= d2 sym-w2) 1.0f0
+                                                 (max 0.0f0 (- sym-aa-hi (sqrt (max 0.0f0 d2)))))))))
                               ;; Other non-shell harness: crisp hollow diamond
                               (otherwise
                                (let* ((man (+ (abs dx) (abs dy)))

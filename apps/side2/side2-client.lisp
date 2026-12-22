@@ -189,14 +189,13 @@
 clears a terminal's unread/attention flags (e.g. read remotely in cadrlet).")
 
 (defun side2-template-argv (template)
-  "Map a starter template keyword or name (shell, claude, codex, agy) to TerminalCreate argv."
+  "Map a starter template keyword or name (shell, claude, codex, agy, nanocoder) to TerminalCreate argv."
   (let ((key (cond ((null template) "shell")
                    ((symbolp template) (string-downcase (symbol-name template)))
                    ((stringp template) (string-downcase (string-trim '(#\Space #\Tab) template)))
                    (t "shell"))))
-    (cond ((or (zerop (length key)) (string= key "shell")) nil)
-          ((member key '("claude" "codex" "agy") :test #'string=) (list key))
-          (t (list key)))))
+    (unless (or (zerop (length key)) (string= key "shell"))
+      (list key))))
 
 (defun %normalize-template-name (template)
   (let ((key (cond ((null template) nil)

@@ -4032,6 +4032,14 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
           (chat-watch-offset app) 0 (chat-pending-line app) "")
     (when term (side2-transcript-unsubscribe term))))
 
+(defun nanocoder-terminal-p (terminal)
+  "True for a Nanocoder PTY, which has no supported transcript stream."
+  (let* ((agent (and terminal (side2-terminal-agent terminal)))
+         (pane (and terminal (not agent) (side2-terminal-pane terminal))))
+    (string-equal "nanocoder" (cond (agent (side2-agent-harness agent))
+                                   (pane (side2-pane-harness pane))
+                                   (t "")))))
+
 (defun sync-chat-watch (app)
   "Subscribe to the current terminal while the chat view is visible."
   (%sync-chat-watch-ext app))
@@ -4042,7 +4050,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
          (text (and input (string-trim '(#\Space #\Tab #\Newline #\Return) (ui-value input))))
          (node (widget app :terminal-view))
          (terminal (and node (term-terminal node))))
-    (when (and input (plusp (length text)) terminal)
+    (when (and input (plusp (length text)) terminal (not (nanocoder-terminal-p terminal)))
       (multiple-value-bind (sent problem) (side2-paste-to-terminal terminal text)
         (cond
           (sent
@@ -4075,13 +4083,15 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (if app (term-view-mode app) :pty)))
 
 (defun set-side2-terminal-view-mode (target mode)
-  "Switch TARGET's Terminal tab between :PTY and :CHAT."
+  "Select :PTY or :CHAT. Nanocoder stays in :PTY because it has no transcript stream."
   (let ((app (%resolve-mc-app target)))
     (when app
-      (let ((normalized (if (eq mode :chat) :chat :pty))
-            (term-view (widget app :terminal-view))
-            (chat-pane (widget app :chat-pane))
-            (toggle (widget app :term-chat-toggle)))
+      (let* ((term-view (widget app :terminal-view))
+             (normalized (if (and (eq mode :chat)
+                                  (not (nanocoder-terminal-p (and term-view (term-terminal term-view)))))
+                             :chat :pty))
+             (chat-pane (widget app :chat-pane))
+             (toggle (widget app :term-chat-toggle)))
         (setf (term-view-mode app) normalized)
         (when (or (terminal-shown-p app) (member (active-view app) '(:terminal :chat)))
           (setf (active-view app) (if (eq normalized :chat) :chat :terminal)))
@@ -4196,7 +4206,14 @@ gets back any size claimed for it."
                      collect (make-instance 'ui-presentation-chip
                                             :object object :ptype (present-object object))))
         (ui-invalidate strip :layout t)))
-    (sync-chat-watch app)
+    ;; The foreground agent may change while the same shell is selected.
+    (let ((chat-available (not (nanocoder-terminal-p terminal))))
+      (dolist (key '(:term-chat-toggle :view-opt-chat))
+        (let ((button (widget app key)))
+          (when button (set-enabled button chat-available))))
+      (if (and (not chat-available) (eq (term-view-mode app) :chat))
+          (set-side2-terminal-view-mode app :pty)
+          (sync-chat-watch app)))
     (refresh-terminal-status app)))
 
 (defun cycle-terminal (app)
@@ -4364,9 +4381,9 @@ Visible only in compact chrome / Workbench mode."
         (refresh app)
         (apply-chrome-visibility app)
         (cond
-          ((eq view :terminal) (focus-terminal app))
-          ((eq view :chat) (focus-chat-input app)))
-        view))))
+          ((eq (active-view app) :terminal) (focus-terminal app))
+          ((eq (active-view app) :chat) (focus-chat-input app)))
+        (active-view app)))))
 
 (defun side2-scope-target (target)
   "Current Master-Detail scope object on TARGET (Space, Tab, Daemon, Endpoint, or NIL for All)."

@@ -48,7 +48,15 @@
 ;;; 1. Shared Dialog Helpers & Surface-Aware Widgets (0 B steady-state render)
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *side2-starter-templates* '("shell" "claude" "codex" "agy")
+(defparameter *side2-starter-buttons*
+  '(("shell" . :side2-ops-tpl-shell)
+    ("claude" . :side2-ops-tpl-claude)
+    ("codex" . :side2-ops-tpl-codex)
+    ("agy" . :side2-ops-tpl-agy)
+    ("nanocoder" . :side2-ops-tpl-nanocoder))
+  "Template names and widget keys for the Create picker.")
+
+(defparameter *side2-starter-templates* (mapcar #'car *side2-starter-buttons*)
   "Starter templates supported by the Side2 Create/Manage dialog.")
 
 (defclass side2-dialog-input (ui-text-input)
@@ -932,10 +940,8 @@ for TARGET's Side2 Tree Ops modal."
           ;; Starter template row: CREATE mode only
           (when tpl-row
             (setf (ui-visible-p tpl-row) (eq mode :create)))
-          (%set-btn-selected (widget app :side2-ops-tpl-shell) (string= tpl "shell"))
-          (%set-btn-selected (widget app :side2-ops-tpl-claude) (string= tpl "claude"))
-          (%set-btn-selected (widget app :side2-ops-tpl-codex) (string= tpl "codex"))
-          (%set-btn-selected (widget app :side2-ops-tpl-agy) (string= tpl "agy"))
+          (dolist (entry *side2-starter-buttons*)
+            (%set-btn-selected (widget app (cdr entry)) (string= tpl (car entry))))
           ;; Inputs row: CREATE and RENAME modes
           (when inputs-row
             (setf (ui-visible-p inputs-row) (member mode '(:create :rename))))
@@ -1031,6 +1037,8 @@ for TARGET's Side2 Tree Ops modal."
                               (:delete "Deleting on side2d...")))
                            ((not current) "Workspace changed. Reopen dialog to verify the target.")
                            ((null ep) "Connect to a side2d host first.")
+                           ((and (eq mode :create) (string= tpl "nanocoder") can-create)
+                            "Terminal only. Requires nanocoder on the host's side2d PATH.")
                            ((eq mode :create)
                             (cond
                               ((eq kind :space)
@@ -1132,19 +1140,14 @@ for TARGET's Side2 Tree Ops modal."
                                                        (side2-tree-ops-set-place-mode app :new-tab))))))
          (tpl-row
            (control app 'ui-hstack :side2-ops-tpl-row :padding 0 :gap 4
-                    :children (list (make-instance 'ui-label :text "Starter:" :font :ui-small)
-                                    (control app 'ui-button :side2-ops-tpl-shell :label "shell" :font :ui-small
-                                             :action (lambda (n) (declare (ignore n))
-                                                       (side2-tree-ops-set-template app "shell")))
-                                    (control app 'ui-button :side2-ops-tpl-claude :label "claude" :font :ui-small
-                                             :action (lambda (n) (declare (ignore n))
-                                                       (side2-tree-ops-set-template app "claude")))
-                                    (control app 'ui-button :side2-ops-tpl-codex :label "codex" :font :ui-small
-                                             :action (lambda (n) (declare (ignore n))
-                                                       (side2-tree-ops-set-template app "codex")))
-                                    (control app 'ui-button :side2-ops-tpl-agy :label "agy" :font :ui-small
-                                             :action (lambda (n) (declare (ignore n))
-                                                       (side2-tree-ops-set-template app "agy"))))))
+                    :children
+                    (cons (make-instance 'ui-label :text "Starter:" :font :ui-small)
+                          (mapcar (lambda (entry)
+                                    (control app 'ui-button (cdr entry) :label (car entry) :font :ui-small
+                                             :action (lambda (n)
+                                                       (declare (ignore n))
+                                                       (side2-tree-ops-set-template app (car entry)))))
+                                  *side2-starter-buttons*))))
          (inputs-row
            (control app 'ui-hstack :side2-ops-inputs-row :padding 0 :gap 6
                     :children (list (control app 'ui-label :side2-ops-name-lbl :text "Name:" :font :ui-small)

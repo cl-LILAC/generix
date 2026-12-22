@@ -66,15 +66,18 @@
          (t-codex (make-instance 'side2-terminal :daemon daemon :id 102))
          (t-claude (make-instance 'side2-terminal :daemon daemon :id 103))
          (t-other (make-instance 'side2-terminal :daemon daemon :id 104))
+         (t-nano (make-instance 'side2-terminal :daemon daemon :id 106))
          (t-shell (make-instance 'side2-terminal :daemon daemon :id 105))
          (a-agy (make-instance 'side2-agent :daemon daemon :id 101))
          (a-codex (make-instance 'side2-agent :daemon daemon :id 102))
          (a-claude (make-instance 'side2-agent :daemon daemon :id 103))
+         (a-nano (make-instance 'side2-agent :daemon daemon :id 106))
          (a-other (make-instance 'side2-agent :daemon daemon :id 104))
          (p-agy (make-instance 'side2-pane :daemon daemon :id 101))
          (p-codex (make-instance 'side2-pane :daemon daemon :id 102))
          (p-claude (make-instance 'side2-pane :daemon daemon :id 103))
          (p-other (make-instance 'side2-pane :daemon daemon :id 104))
+         (p-nano (make-instance 'side2-pane :daemon daemon :id 106))
          (p-shell (make-instance 'side2-pane :daemon daemon :id 105)))
     (setf (endpoint-state ep) :connected
           (endpoint-synced-p ep) t
@@ -108,24 +111,27 @@
           (side2-pane-name p-claude) "docs-fix" (side2-pane-harness p-claude) "claude"
           (side2-pane-tab p-other) tab (side2-pane-terminal p-other) t-other
           (side2-pane-name p-other) "helper" (side2-pane-harness p-other) "aider"
+          (side2-terminal-alive-p t-nano) t
+          (side2-agent-harness a-nano) "Nanocoder" (side2-agent-state a-nano) :idle
+          (side2-pane-tab p-nano) tab (side2-pane-terminal p-nano) t-nano
+          (side2-pane-name p-nano) "nanocoder" (side2-pane-harness p-nano) "nanocoder"
           (side2-pane-tab p-shell) tab (side2-pane-terminal p-shell) t-shell
           (side2-pane-name p-shell) "zsh" (side2-pane-harness p-shell) "shell"
           (side2-daemon-spaces daemon) (list space)
           (side2-space-tabs space) (list tab)
-          (side2-tab-panes tab) (list p-agy p-codex p-claude p-other p-shell)
-          (side2-daemon-terminals daemon) (list t-agy t-codex t-claude t-other t-shell)
-          (side2-daemon-agents daemon) (list a-agy a-codex a-claude a-other))
-    (dolist (obj (list space tab t-agy t-codex t-claude t-other t-shell a-agy a-codex a-claude a-other))
+          (side2-tab-panes tab) (list p-agy p-codex p-claude p-other p-nano p-shell)
+          (side2-daemon-terminals daemon) (list t-agy t-codex t-claude t-other t-nano t-shell)
+          (side2-daemon-agents daemon) (list a-agy a-codex a-claude a-nano a-other))
+    (dolist (obj (list space tab t-agy t-codex t-claude t-other t-nano t-shell a-agy a-codex a-claude a-nano a-other))
       (setf (gethash (cons (type-of obj) (side2-object-id obj))
                      (generix.side2::%daemon-tables daemon))
             obj))
-    (values daemon space tab p-agy p-codex p-claude p-other p-shell t-agy t-codex t-claude t-other t-shell)))
+    (values daemon space tab p-agy p-codex p-claude p-other p-nano p-shell t-agy t-codex t-claude t-other t-shell)))
 
 (defun run-tests ()
-  (ignore-errors
-    (generix.canvas::load-font-library
-     (namestring (merge-pathnames "build/libgenerix_font.so" (truename ".")))))
-  (setf generix.canvas::*font-fallback-available* :unknown)
+  ;; Loading the DSO alone leaves the bitmap renderer drawing question
+  ;; marks for the Unicode status glyphs in these captures.
+  (generix.canvas:ensure-fonts-loaded)
   (with-checks ("Side2 Sidebar Harness Sigils & Emblems")
     ;; 1. Docstring audit for newly exported symbols
     (let ((missing (generix.workbench:audit-exported-docstrings '(:generix.side2-ui))))
@@ -135,7 +141,7 @@
              (not (find 'paint-side2-harness-emblem missing :key #'second)))))
 
     ;; 2. Harness normalization, sigil mapping, and object resolution
-    (multiple-value-bind (daemon space tab p-agy p-codex p-claude p-other p-shell
+    (multiple-value-bind (daemon space tab p-agy p-codex p-claude p-other p-nano p-shell
                                  t-agy t-codex t-claude t-other t-shell)
         (%make-test-fixture)
       (declare (ignore t-codex t-claude t-other))
@@ -146,6 +152,7 @@
                (eq :codex (side2-node-harness-kind p-codex))
                (eq :claude (side2-node-harness-kind p-claude))
                (eq :other (side2-node-harness-kind p-other))
+               (eq :nanocoder (side2-node-harness-kind p-nano))
                (null (side2-node-harness-kind p-shell))
                (null (side2-node-harness-kind daemon))
                (null (side2-node-harness-kind space))
@@ -159,45 +166,38 @@
                (string= ">_" (side2-harness-sigil :codex :ascii-p t))
                (string= "✦" (side2-harness-sigil :agy))
                (string= "+" (side2-harness-sigil :agy :ascii-p t))
+               (string= "N" (side2-harness-sigil :nanocoder))
+               (string= "N" (side2-harness-sigil :nanocoder :ascii-p t))
                (string= "◇" (side2-harness-sigil :other))
                (null (side2-harness-sigil nil)))))
 
       ;; 3. Direct emblem rendering pixel distinctiveness + 1.0x / 1.5x HiDPI + 0 B gate
       (let* ((theme (find-theme :litho-charcoal))
              (bg (theme-well-base theme))
-             (c1 (make-rgba-canvas 64 24))
-             (c2 (make-rgba-canvas 64 24))
-             (c3 (make-rgba-canvas 64 24))
-             (c4 (make-rgba-canvas 64 24))
-             (c-hi (make-rgba-canvas 64 24 :scale-fp 384))) ; 1.5x HiDPI
-        (dolist (c (list c1 c2 c3 c4 c-hi))
-          (canvas-fill-rect c 0 0 64 24 bg))
-        (paint-side2-harness-emblem c1 16 12 5 :agy (theme-semantic-fg theme :accent :surface :well))
-        (paint-side2-harness-emblem c2 16 12 5 :codex (theme-semantic-fg theme :ok :surface :well))
-        (paint-side2-harness-emblem c3 16 12 5 :claude (theme-semantic-fg theme :warn :surface :well))
-        (paint-side2-harness-emblem c4 16 12 5 :other (theme-semantic-fg theme :muted :surface :well))
-        (paint-side2-harness-emblem c-hi 16 12 5 :agy (theme-semantic-fg theme :accent :surface :well))
-        (let ((n1 (%count-ink-pixels c1 8 4 16 16 bg))
-              (n2 (%count-ink-pixels c2 8 4 16 16 bg))
-              (n3 (%count-ink-pixels c3 8 4 16 16 bg))
-              (n4 (%count-ink-pixels c4 8 4 16 16 bg))
-              (nhi (%count-ink-pixels c-hi 12 6 24 24 bg))
-              (s1 (%region-signature c1 8 4 16 16))
-              (s2 (%region-signature c2 8 4 16 16))
-              (s3 (%region-signature c3 8 4 16 16))
-              (s4 (%region-signature c4 8 4 16 16)))
-          (run-check "All 4 vector harness emblems paint non-empty, mutually distinct silhouettes at 1x and 1.5x"
-            (and (> n1 15) (> n2 15) (> n3 15) (> n4 12) (> nhi 30)
-                 (= 4 (length (remove-duplicates (list s1 s2 s3 s4)))))))
-        (let ((bytes (%measure-alloc
-                      (lambda ()
-                        (dotimes (i 64)
-                          (paint-side2-harness-emblem c1 16 12 5 :agy #x55AAFFFF)
-                          (paint-side2-harness-emblem c2 16 12 5 :codex #x55FF88FF)
-                          (paint-side2-harness-emblem c3 16 12 5 :claude #xFFAA44FF)
-                          (paint-side2-harness-emblem c-hi 16 12 5 :agy #x55AAFFFF))))))
-          (run-check (format nil "paint-side2-harness-emblem allocates 0 B across 256 calls (got ~D B)" bytes)
-            (zerop bytes))))
+             (ink (theme-semantic-fg theme :fg :surface :well))
+             (kinds '(:agy :codex :claude :other :nanocoder)))
+        ;; Use one ink for all harnesses so color alone cannot pass the check.
+        (dolist (scale '(256 384))
+          (let* ((c (make-rgba-canvas 64 24 :scale-fp scale))
+                 (hi (= scale 384))
+                 (x (if hi 12 8)) (y (if hi 6 4)) (size (if hi 24 16))
+                 (signatures nil))
+            (dolist (kind kinds)
+              (canvas-fill-rect c 0 0 64 24 bg)
+              (paint-side2-harness-emblem c 16 12 5 kind ink)
+              (when (> (%count-ink-pixels c x y size size bg) (if hi 27 12))
+                (pushnew (%region-signature c x y size size) signatures)))
+            (run-check (format nil "All 5 vector harness emblems paint non-empty, distinct silhouettes at ~Ax"
+                               (if hi "1.5" "1"))
+              (= (length kinds) (length signatures)))
+            (let ((bytes (%measure-alloc
+                          (lambda ()
+                            (dotimes (i 64)
+                              (dolist (kind kinds)
+                                (paint-side2-harness-emblem c 16 12 5 kind ink)))))))
+              (run-check (format nil "320 emblem paints at ~Ax allocate 0 B (got ~D B)"
+                                 (if hi "1.5" "1") bytes)
+                (zerop bytes))))))
 
       ;; 4. Full side2-nav-tree render + visual PNG capture + 0 B steady-state gate on dark & light themes
       (let* ((tree (make-instance 'side2-nav-tree :fit-viewport-p t))
@@ -209,19 +209,20 @@
                                                                 (list p-codex "folio-app  IDLE")
                                                                 (list p-claude "docs-fix  ASK")
                                                                 (list p-other "helper  IDLE")
+                                                                (list p-nano "nanocoder  IDLE")
                                                                 (list p-shell "zsh"))))))))))
         (ui-attach root tree)
         (setf (generix.ui::tree-expanded tree) (list daemon space tab)
               (ui-rows tree) rows
               (ui-value tree) p-codex)
-        (ui-layout tree 0 0 280 220)
+        (ui-layout tree 0 0 280 272)
         (dolist (pair (list (cons :litho-charcoal "build/side2-harness-dark.png")
                             (cons :litho-stone "build/side2-harness-light.png")
                             (cons :motif-crimson "build/side2-harness-motif.png")))
           (let* ((theme (find-theme (car pair)))
-                 (canvas (make-rgba-canvas 280 220)))
+                 (canvas (make-rgba-canvas 280 272)))
             (ui-render tree canvas theme root)
-            (write-rgba-png (cdr pair) (%canvas->rgba-octets canvas) 280 220)
+            (write-rgba-png (cdr pair) (%canvas->rgba-octets canvas) 280 272)
             (let ((bytes (%measure-alloc
                           (lambda ()
                             (dotimes (i 64)

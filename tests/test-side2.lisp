@@ -1933,6 +1933,44 @@ cross-session isolation, Hide/Esc/Show/Ctrl+Shift+Q, 1-9 quick-pick, Cancel,
                              (not (ui-visible-p chat-bar))
                              (= (ui-h main-col) (ui-h right))))
 
+                      ;; An agent can change without changing the terminal ID.
+                      (flet ((observe (name state &optional question)
+                               (deliver (cl-side2:jhash
+                                         "type" "event" "event" "terminal.status"
+                                         "payload" (cl-side2:jhash
+                                                    "session_id" "10" "harness" name
+                                                    "agent_state" state "detail" ""
+                                                    "question_pending" (if question :true :false))))
+                               (mc::refresh app)))
+                        (observe "nanocoder" "unknown")
+                        (check "A Nanocoder process in a Chat tab switches to the PTY with no false Idle dot"
+                          (and (eq :pty (mc:side2-terminal-view-mode app))
+                               (eq :nanocoder (mc:side2-node-harness-kind term-a))
+                               (not (ui-enabled-p (mc::widget app :term-chat-toggle)))
+                               (null (mc::chat-watch-terminal app))
+                               (null (mc:side2-node-status-dot term-a))))
+                        (check "Nanocoder cannot start a transcript subscription from either view selector"
+                          (and (eq :pty (mc:set-side2-terminal-view-mode app :chat))
+                               (eq :terminal (mc:set-side2-active-view app :chat))
+                               (null (mc::chat-watch-terminal app))))
+                        (observe "nanocoder" "working")
+                        (check "Nanocoder has a Working indicator"
+                          (eq :working (mc:side2-node-status-dot term-a)))
+                        (observe "nanocoder" "blocked" t)
+                        (check "A native Nanocoder question blocks the terminal without creating a card"
+                          (and (eq :blocked (mc:side2-node-status-dot term-a))
+                               (null (mc::selected-prompt app))))
+                        (observe "nanocoder" "idle")
+                        (check "Nanocoder returns to ready after input"
+                          (eq :idle (side2-session-display-state term-a)))
+                        (observe "" "unknown")
+                        (check "Returning to the shell clears the Nanocoder emblem"
+                          (null (mc:side2-node-harness-kind term-a)))
+                        (observe "codex" "idle")
+                        (check "A later Codex session can still use Chat"
+                          (and (ui-enabled-p (mc::widget app :term-chat-toggle))
+                               (eq :chat (mc:set-side2-terminal-view-mode app :chat)))))
+
                       ;; Switching to Session B expands for B's prompt; switching back to A auto-collapses to 0 px.
                       (setf (mc::term-choice app) term-b)
                       (mc::refresh app)
@@ -3507,6 +3545,17 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                (mc:side2-tree-ops-set-kind app :shell)
                (mc:side2-tree-ops-set-place-mode app :current-tab)
                (setf (ui-value (mc::widget app :side2-ops-name)) "worker")
+               (let ((button (mc::widget app :side2-ops-tpl-nanocoder))
+                     (row (mc::widget app :side2-ops-tpl-row)))
+                 (funcall (ui-action button) button)
+                 (ui-layout (ui-app-root app) 0 0 800 600)
+                 (check "Nanocoder button fits the Create picker and selects a direct terminal command"
+                   (and (equal '("nanocoder") (side2-template-argv :nanocoder))
+                        (ui-button-primary-p button)
+                        (not (ui-button-primary-p (mc::widget app :side2-ops-tpl-codex)))
+                        (plusp (ui-w button))
+                        (<= (+ (ui-x button) (ui-w button)) (+ (ui-x row) (ui-w row)))
+                        (preview-has-p (mc:side2-tree-ops-preview-lines app) "[+ worker (nanocoder)]" :ok))))
                (mc:side2-tree-ops-set-template app "agy")
                (let ((rows (mc:side2-tree-ops-preview-lines app)))
                  (check "Preview for CREATE SHELL (Current Tab) appends [+ worker (agy)] under selected Tab"
