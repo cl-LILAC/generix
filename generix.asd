@@ -389,6 +389,16 @@
     :components ((:file "scenes")
                  (:file "screensaver")))))
 
+(asdf:defsystem "generix/solitaire"
+  :description "Klondike with the LILAC deck"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components ((:module "apps/solitaire"
+                :serial t
+                :components ((:file "klondike") (:file "history")
+                             (:static-file "lilac.png") (:file "deck")
+                             (:file "table") (:file "solitaire")))))
+
 (asdf:defsystem "generix/calendar"
   :description "Calendar, Clock & Agenda with reusable ui-calendar-grid, local RFC 5545 .ics storage, world clocks, and SilverBullet Daily Notes"
   :version "0.1.0"
@@ -661,6 +671,7 @@
                "generix/lispcalc"
                "generix/lispamp"
                "generix/chroma"
+               "generix/solitaire"
                "generix/calendar"
                "generix/screensaver"
                "generix/weather"
