@@ -148,14 +148,15 @@
   (check "Applications lists the native desks (retired Agent Desk absent)"
          (equal '("File Browser" "Calendar & Agenda" "Weather" "Generix Relay" "Handbook" "Folio" "IRC"
                   "LLM Studio" "Diffusion Studio" "Side2 Mission Control" "Browser Desk"
-                  "Display Arranger" "Screensaver" "Solitaire" "Mahjong Solitaire"
+                  "Display Arranger" "Screensaver" "Solitaire" "Mahjong Solitaire" "The Garden"
                   "LispCalc" "LispAmp" "Hardware Rack" "MicroBench"
                   "Generix Epoch" "Service Manager" "Passwords" "Process Inspector" "Settings Studio")
                 (mapcar #'desktop-menu-item-label
                         (desktop-menu-item-children (find-desktop-menu-item :applications)))))
   (check "Each game resolves to its own launcher and icon"
          (loop for (id command) in '((:solitaire generix.solitaire:open-solitaire)
-                                     (:mahjong generix.mahjong:open-mahjong))
+                                     (:mahjong generix.mahjong:open-mahjong)
+                                     (:garden generix.garden:open-garden))
                for item = (find-desktop-menu-item id)
                always (and item (eq id (desktop-menu-item-icon item))
                            (eq command (generix.desktop-menu::resolve-command

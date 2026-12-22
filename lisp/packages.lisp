@@ -63,6 +63,7 @@ Inside a built generix-desktop binary, \"generix\" triggers the fast --worker im
   '(("calendar"          . "generix/calendar")
     ("solitaire"         . "generix/solitaire")
     ("mahjong"           . "generix/mahjong")
+    ("garden"            . "generix/garden")
     ("screensaver"       . "generix/screensaver")
     ("passwords"         . "generix/passwords")
     ("file-browser"      . "generix/file-browser")

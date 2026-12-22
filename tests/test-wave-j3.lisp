@@ -550,7 +550,7 @@ canvas of their own: the rest of the desktop may call these functions directly."
                        (and (equal (sort (list :meta-run :workbench :terminal :layout :workspaces
                                               :theme :reload :quit :files :calendar :docs-examiner
                                               :sun :relay :docs-examiner :irc :llm-chat :diffusion-studio :side2 :nyxt-bridge
-                                              :displays :sun :solitaire :mahjong
+                                              :displays :sun :solitaire :mahjong :garden
                                               :lispcalc :lispamp :hardware-rack :hardware-rack :epoch
                                               :service-manager :passwords :process-inspector :settings) #'string<)
                                    (sort (mapcar #'first icons) #'string<))
