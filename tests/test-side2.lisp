@@ -1599,6 +1599,56 @@ exec sh -c \"$3\"
                (null (generix.side2::%find-fleet-endpoint ep "alias"))))
         (side2-disconnect ep)))))
 
+(defun fleet-heartbeat-tests ()
+  "Exercise both the hub notice and its separate, authoritative status reply."
+  (let* ((*side2-auto-bind-fleet-peers-p* nil)
+         (tr (cl-side2:make-mock-transport))
+         (ep (side2-connect :name "heartbeat" :transport tr)))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (peer (id rtt)
+               (cl-side2:jhash "id" id "label" id "state" "connected" "rtt_ms" rtt))
+             (notice ()
+               (deliver (cl-side2:jhash "type" "event" "event" "fleet.updated"
+                                       "host" "hub" "payload" (peer "A" 8))))
+             (reply (hosts)
+               (let ((req (loop for frame = (cl-side2:mock-transport-pop-sent tr) while frame
+                                for msg = (cl-side2:json-parse (cdr frame))
+                                when (equal (cl-side2:jget msg "type") "fleet.status") return msg)))
+                 (assert req)
+                 (deliver (cl-side2:jhash "type" "response" "id" (cl-side2:jget req "id")
+                                          "ok" :true "payload" (cl-side2:jhash "hosts" hosts))))))
+      (unwind-protect
+           (progn
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "desktop" :true
+                                      "peer_id" "hub" "epoch" "1" "daemon_id" "459"))
+             (reply (vector (peer "A" 8) (peer "B" 2)))
+             (let ((a (first (side2-fleet-peers ep))) (gen (side2-model-generation)) (calls 0))
+               (notice)
+               (reply (vector (peer "A" 8) (peer "B" 2)))
+               (check "A hub heartbeat and identical list leave retained Workbench views alone"
+                 (and (= gen (side2-model-generation)) (eq a (first (side2-fleet-peers ep)))))
+               (side2-list-fleet-peers ep (lambda (ev)
+                                            (when (eq :fleet-peers (getf ev :kind)) (incf calls))))
+               (reply (vector (peer "A" 8) (peer "B" 2)))
+               (check "An explicit unchanged listing still completes once"
+                 (and (= calls 1) (= gen (side2-model-generation))))
+               (notice)
+               (reply (vector (peer "A" 9) (peer "B" 2)))
+               (check "Changed latency updates the badge once and preserves peer identity"
+                 (and (= (1+ gen) (side2-model-generation)) (eq a (first (side2-fleet-peers ep)))
+                      (= 9 (fleet-peer-rtt-ms a))))
+               (notice)
+               (reply (vector (peer "B" 2) (peer "A" 9)))
+               (check "A change to the order alone still refreshes the fleet"
+                 (and (= (+ 2 gen) (side2-model-generation)) (eq a (second (side2-fleet-peers ep)))))
+               (notice)
+               (reply (vector (peer "A" 9)))
+               (check "A shorter list removes the missing peer"
+                 (and (= (+ 3 gen) (side2-model-generation)) (equal (list a) (side2-fleet-peers ep))))))
+        (side2-disconnect ep)))))
+
 (defun late-fleet-welcome-tests ()
   "The local socket can reconnect before the hub's outgoing SSH route."
   (let* ((tr (cl-side2:make-mock-transport))
@@ -1650,8 +1700,11 @@ exec sh -c \"$3\"
                (check "A later hub listing preserves the peer's in-flight refresh"
                  (and (hub-sees-peer) (generix.side2::refreshing ep)))
                (mapc #'reply requests))
-             (update "late" "connected" "179")
-             (update "other" "reconnecting" "178")
+             (let ((gen (side2-model-generation)))
+               (update "late" "connected" "179")
+               (update "other" "reconnecting" "178")
+               (check "A bound child ignores repeated and unrelated peer notifications"
+                 (= gen (side2-model-generation))))
              (let* ((daemon (endpoint-daemon ep))
                     (agent (side2-find-agent daemon 53)))
                (check "Duplicate route notices keep the same peer, working agent and question without more reads"
@@ -3642,6 +3695,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (lifecycle-tests)
                   ;; Keep forced-disconnect teardown outside the idle measurement.
                   (fleet-loopback-tests)
+                  (fleet-heartbeat-tests)
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
                   (selection-update-tests)

@@ -18,7 +18,11 @@
              (fail (condition) (finish nil (if raw-error-p condition (princ-to-string condition))))
              (success (&rest result)
                (handler-case
-                   (progn (finish (if project (apply project result) t) nil) (%touch))
+                   ;; A projection can report an unchanged model without
+                   ;; suppressing its caller's completion or error handling.
+                   (multiple-value-bind (value change) (if project (apply project result) t)
+                     (finish value nil)
+                     (unless (eq change :unchanged) (%touch)))
                  (error (e) (fail e)))))
       (handler-case
           (progn (apply operation client (append args (list :on-success #'success :on-error #'fail))) t)
@@ -440,8 +444,7 @@
                                  :peers (loop for h across (cl-side2:jget result "hosts")
                                               unless (cl-side2:jtruthy (cl-side2:jget h "local"))
                                                 collect (%peer-fields h)))))
-                (%apply-fleet-peers endpoint event)
-                event))))
+                (values event (unless (%apply-fleet-peers endpoint event) :unchanged))))))
 
 (defun %peer-edit (endpoint continuation args)
   (%request endpoint (%event-callback continuation) #'cl-side2:fleet-request args

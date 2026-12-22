@@ -797,6 +797,7 @@ consuming damage. Return 0, 0 for a clean view or NIL if a full paint is needed.
     daemon))
 
 (defun %cl-sync-link (endpoint client fleet)
+  "Return true when this welcome or route update establishes a binding."
   ;; The hub can accept sockets before it has reconnected to this peer.
   ;; Wait for its identity before projecting a daemon or restoring streams.
   (when (typep endpoint 'side2-fleet-endpoint)
@@ -833,7 +834,8 @@ consuming damage. Return 0, 0 for a clean view or NIL if a full paint is needed.
       (setf (endpoint-capabilities endpoint)
             (logior (endpoint-capabilities endpoint) +wire-cap-fleet-mesh+)))
     (%refresh-endpoint endpoint :initial t)
-    (%restore-subscriptions endpoint)))
+    (%restore-subscriptions endpoint)
+    t))
 
 (defun %cl-handle-event (endpoint kind payload)
   "Reducer callback registered on cl-side2:side2-client for ENDPOINT."
@@ -851,11 +853,15 @@ consuming damage. Return 0, 0 for a clean view or NIL if a full paint is needed.
       (:welcome (%cl-sync-link endpoint client fleet))
       (:resync-required (when (endpoint-synced-p endpoint) (%refresh-endpoint endpoint)))
       (:fleet-updated
-       (cond ((side2-fleet-mesh-available-p endpoint)
-              (side2-list-fleet-peers endpoint))
-             ((and (typep endpoint 'side2-fleet-endpoint)
-                   (cl-side2:client-connected-p client))
-              (%cl-sync-link endpoint client fleet))))
+       ;; Every socket hears every peer's heartbeat. The hub projects the
+       ;; authoritative list on reply. A child needs a refresh only on a
+       ;; new binding. Lost bindings notify through :disconnected.
+       (when (side2-fleet-mesh-available-p endpoint)
+         (side2-list-fleet-peers endpoint))
+       (unless (and (typep endpoint 'side2-fleet-endpoint)
+                    (cl-side2:client-connected-p client)
+                    (%cl-sync-link endpoint client fleet))
+         (return-from %cl-handle-event nil)))
       (:unknown-event
        (when (equal (car payload) "buffer.changed")
          (pushnew (cl-side2:parse-u64-id (cl-side2:jget (cdr payload) "buffer_id"))

@@ -1273,10 +1273,30 @@ via targeted WebSocket requests (no client-side ssh -L tunnel)."
             (when (member ep *endpoints*) (side2-disconnect ep))
             (setf *remote-hosts* (remove ep *remote-hosts*))))))))
 
+(defun %same-fleet-peer-p (peer item)
+  (and (equal (fleet-peer-id peer) (getf item :id))
+       (equal (fleet-peer-label peer) (getf item :label))
+       (equal (fleet-peer-ssh peer) (getf item :ssh))
+       (eq (fleet-peer-state peer) (getf item :state))
+       (equal (fleet-peer-error peer) (getf item :error))
+       (equal (fleet-peer-active-target peer) (getf item :active-target))
+       (equal (fleet-peer-transport peer) (getf item :transport))
+       (eql (fleet-peer-rtt-ms peer) (getf item :rtt-ms))
+       (eql (fleet-peer-daemon-id peer) (getf item :daemon-id))
+       (eql (fleet-peer-protocol-version peer) (getf item :protocol-version))
+       (eql (fleet-peer-capabilities peer) (getf item :capabilities))))
+
 (defun %apply-fleet-peers (endpoint event)
+  "Project a fleet reply, returning NIL for an unchanged full list."
   (let* ((items (getf event :peers))
          (full (getf event :full))
          (existing (endpoint-fleet-peers endpoint)))
+    (when (and full (= (length items) (length existing))
+               (every #'%same-fleet-peer-p existing items))
+      ;; An explicit refresh can still need to restore a closed child or
+      ;; retire a redundant tunnel even if the hub's snapshot is identical.
+      (%sync-fleet-peer-endpoints endpoint)
+      (return-from %apply-fleet-peers nil))
     (flet ((upsert-one (item)
              (let* ((id (getf item :id))
                     (peer (or (find id existing :key #'fleet-peer-id :test #'string=)
@@ -1305,7 +1325,8 @@ via targeted WebSocket requests (no client-side ssh -L tunnel)."
                     (unless (member peer existing)
                       (setf existing (append existing (list peer))
                             (endpoint-fleet-peers endpoint) existing))))))))
-    (%sync-fleet-peer-endpoints endpoint)))
+    (%sync-fleet-peer-endpoints endpoint)
+    t))
 
 (defun side2-poll ()
   "Drive nonblocking cl-side2 clients on the compositor thread."
