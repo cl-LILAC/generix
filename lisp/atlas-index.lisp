@@ -5,7 +5,8 @@
   (:local-nicknames (#:p #:generix.palette) (#:hb #:generix.handbook)
                     (#:wb #:generix.workbench) (#:ed #:generix.editor)
                     (#:fb #:generix.file-browser) (#:win #:generix.windows)
-                    (#:async #:generix.async)))
+                    (#:async #:generix.async) (#:s2 #:generix.side2)
+                    (#:mc #:generix.side2-ui) (#:cl2 #:cl-side2)))
 (in-package #:generix.atlas)
 
 (defconstant +file-limit+ (* 512 1024))

@@ -1621,7 +1621,13 @@ presentation Target Lighting."))
 (defmethod chooser-body ((app meta-run-app) view)
   (let* ((preview (make-instance 'ui-chooser-viewport :id :atlas-preview :weight 1
                                  :auto-hide-p t :focusable-p nil))
-         (open (make-instance 'ui-button :id :atlas-open :primary t :align :center
+         (chat (make-instance 'ui-button :id :atlas-chat :visible-p nil :weight 1 :align :center
+                              :label "Show in Chat" :hint "Ctrl+Enter"
+                              :on-click
+                              (lambda ()
+                                (meta-run-execute-selected app (generix.ui::root-window (ui-app-root app))
+                                                           (chooser-engine app) :ctrl-p t))))
+         (open (make-instance 'ui-button :id :atlas-open :primary t :align :center :weight 1
                               :label "Open" :on-click
                               (lambda ()
                                 (execute-candidate app (generix.ui::root-window (ui-app-root app))
@@ -1630,7 +1636,7 @@ presentation Target Lighting."))
           (make-instance 'atlas-panes :app app :weight 1 :ratio 47/100 :preserve-ratio-p t
                          :collapsed-p t :hide-sash-when-collapsed-p t
                          :children (list view (make-instance 'ui-vstack :padding 0
-                                                :children (list preview open)))))))
+                                                :children (list preview (ui-row open chat))))))))
 
 (defun atlas-text (text style &optional term)
   ;; Retain the three runs so painting never splices or measures substrings.
@@ -1642,8 +1648,12 @@ presentation Target Lighting."))
                                         (subseq text end)))
                               (vector text)))))
 
+(defun chat-passage-p (item)
+  (and (typep item 'passage-item) (eq (palette-item-provider-id item) :side2)))
+
 (defun atlas-action-label (item)
   (cond ((null item) "No selection")
+        ((chat-passage-p item) "Focus shell")
         ((vault-candidate-p item) "Copy password")
         ((parked-window-candidate-p item) "Recall here")
         ((window-candidate-p item) "Jump to window")
@@ -1679,8 +1689,8 @@ presentation Target Lighting."))
                (when (plusp (length detail)) (atlas-text detail :body term))
                (when (and (typep item 'passage-item) (passage-after item))
                  (atlas-text (passage-after item) :caption))
-               (when (and (member (palette-item-kind item) '(:file :doc)) (pathnamep object)
-                          (not (eq source :notes)))
+               (when (and (or (eq source :buffers) (member (palette-item-kind item) '(:file :doc)))
+                          (pathnamep object) (not (eq source :notes)))
                  (atlas-text (namestring object) :caption))))))))
 
 (defun program-with-arguments-p (item term)
@@ -1694,7 +1704,9 @@ presentation Target Lighting."))
            (args (program-with-arguments-p item (chooser-search-term app)))
            (split (atlas-split app))
            (preview (ui-find-node split :atlas-preview))
-           (open (ui-find-node split :atlas-open)))
+           (open (ui-find-node split :atlas-open))
+           (chat (ui-find-node split :atlas-chat)))
+      (when chat (setf (ui-visible-p chat) (chat-passage-p item)))
       (setf (ui-scroll-y preview) 0 (ui-scroll-x preview) 0
             (ui-enabled-p open) (and item (not args))
             (ui-label-text open) (if args "Shift+Enter to run as typed" (atlas-action-label item)))
@@ -1750,6 +1762,9 @@ presentation Target Lighting."))
             (ui-label-text toggle) (if expanded "Compact F2" "Expand F2")
             (ui-button-hint toggle) (if expanded "Return to compact Meta-Run"
                                         "Preview the selected result in Atlas"))
+      ;; A collapsed preview must not retain a disconnected conversation.
+      (unless expanded
+        (ui-rebuild-children (ui-find-node (atlas-split app) :atlas-preview) nil))
       (resize-atlas app expanded)
       (unless (meta-run-results app) (refresh-candidate-rows app))
       (sync-atlas-preview app)
@@ -1780,6 +1795,10 @@ presentation Target Lighting."))
        (if (and sel (eq (palette-item-kind sel) :shelf))
            "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel"
            "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel"))
+      ((chat-passage-p sel)
+       (if (atlas-expanded-p app)
+           "Enter  Focus shell   Ctrl+Enter  Show in Chat   Esc  Compact"
+           "Enter  Focus shell   Ctrl+Enter  Show in Chat   F2  Preview"))
       ((and (atlas-pending-p app) (not (or (vault-candidate-p sel) (window-candidate-p sel))))
        (if (atlas-expanded-p app)
            "Searching local text...   Arrows  Select   Esc  Compact"
@@ -2307,7 +2326,7 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
 (defun atlas-results (app category term)
   ;; Never walk files or add the whole index to the ordinary provider list.
   (multiple-value-bind (items pending)
-      (when (and *atlas-search-function* (member category '(:all :files :docs))
+      (when (and *atlas-search-function* (member category '(:all :files :docs :wins))
                  (>= (length term) 3))
         (funcall *atlas-search-function* app category term))
     (setf (atlas-pending-p app) pending)

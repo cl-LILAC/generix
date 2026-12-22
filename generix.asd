@@ -399,7 +399,8 @@
   :depends-on ("generix/handbook" "generix/workbench" "generix/file-browser")
   :serial t
   :components ((:file "lisp/atlas-index")
-               (:file "lisp/atlas")))
+               (:file "lisp/atlas")
+               (:file "lisp/atlas-live")))
 
 (asdf:defsystem "generix/screensaver"
   :description "Classic Lisp animations and native screensaver settings"

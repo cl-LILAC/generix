@@ -6,6 +6,10 @@
   "Include the installed Handbook in Meta-Run passage searches.")
 (define-setting :atlas-notes-p boolean nil
   "Include saved local Markdown pages from the Workbench Notes directory in Atlas.")
+(define-setting :atlas-buffers-p boolean t
+  "Search open editor buffers in memory, including unsaved changes.")
+(define-setting :atlas-side2-p boolean t
+  "Search user and assistant messages on connected SIDE2 agent shells in memory.")
 (define-setting :atlas-folders simple-vector #()
   "Absolute directory names explicitly included in Atlas by atlas-sources.")
 
@@ -50,7 +54,7 @@
   ;; Always resolve the live query again. Do not restore an old query,
   ;; address a closed window or send private matches into a dedicated picker.
   (let* ((win (p:meta-run-window)) (app (and win (win:native-window-app win))))
-    (when (and app (member (p:meta-run-category app) '(:all :files :docs)))
+    (when (and app (member (p:meta-run-category app) '(:all :files :docs :wins)))
       (p::%refilter-meta-run app :preserve-selection (p::atlas-navigated-p app))
       (setf (win:native-window-dirty-p win) t))))
 
@@ -142,6 +146,10 @@
                                        (wb::widget app :note-view) (wb:workbench-code app)))
                 (wb::status app (format nil "Atlas   ~A  line ~D" (document-title doc) (1+ line))))))))))))
 
+(defun excerpt (text hit length)
+  (if (> (length text) 640)
+      (subseq text (max 0 (- hit 64)) (min (length text) (+ hit length 360))) text))
+
 (defun nearby (rows i doc)
   (when (< -1 i (length rows))
     (let ((other (aref rows i)))
@@ -159,8 +167,7 @@
       :provider-id source :object location :key (list source location (passage-line row))
       :badge (ecase source (:handbook "[BOOK]") (:notes "[NOTE]") (:folders "[TEXT]"))
       :label (format nil "~A  /  line ~D" (document-title doc) (passage-line row))
-      :detail (if (> (length text) 640)
-                  (subseq text (max 0 (- hit 64)) (min (length text) (+ hit length 360))) text)
+      :detail (excerpt text hit length)
       :before (nearby rows (1- i) doc) :after (nearby rows (1+ i) doc)
       :action-fn (lambda ()
                    (when (= revision *revision*)
@@ -168,7 +175,7 @@
 
 (defconstant +match-limit+ 48)
 
-(defun index-items (index category term)
+(defun index-items (index category term &optional shadowed)
   ;; Take turns across sources so e.g. a common word in the Handbook
   ;; cannot crowd out every match in the user's own notes.
   (let* ((sources (ecase category (:all '(:handbook :notes :folders))
@@ -182,7 +189,8 @@
         (lambda (rows i hit)
           (let* ((doc (passage-document (aref rows i)))
                  (group (cdr (assoc (document-source doc) groups))))
-            (when (and group (< (length group) +match-limit+))
+            (when (and group (< (length group) +match-limit+)
+                       (not (and shadowed (gethash (document-path doc) shadowed))))
               (vector-push (cons i hit) group)
               (when (and (= +match-limit+ (length group)) (zerop (decf needed)))
                 (return-from full)))))))
@@ -197,20 +205,24 @@
                         (when (zerop (decf remaining)) (return-from index-items (nreverse items)))))
     (nreverse items)))
 
+(declaim (ftype function live-results))
+
 (defun lookup (app category term)
   (let* ((win (p:meta-run-window)) (live (and win (eq app (win:native-window-app win)))))
-    (when (and live (not *building*)
+    (when (and live (not (eq category :wins)) (not *building*)
                (>= (get-internal-real-time) *refresh-at*))
       (setf *due* (+ (get-internal-real-time) (round (* 3 internal-time-units-per-second) 20))))
-    (values (when *index* (index-items *index* category term))
-            (and live (or *due* *building*) t))))
+    (values (live-results (and live app) category term)
+            (and live (not (eq category :wins)) (or *due* *building*) t))))
 
 (defun source-row (label detail action)
   (p::make-palette-item :kind :doc :label label :badge "[ATLAS]" :detail detail :action-fn action))
 
 (defun toggle-row (key label detail)
   (source-row (format nil "~A ~A" (if (setting-value key) "Disable" "Enable") label) detail
-              (lambda () (setf (setting-value key) (not (setting-value key))) (rebuild))))
+              (lambda ()
+                (setf (setting-value key) (not (setting-value key)))
+                (unless (member key '(:atlas-buffers-p :atlas-side2-p)) (rebuild)))))
 
 (defun folder-row (folder include)
   (source-row (format nil "~A ~A" (if include "Include" "Remove")
@@ -235,7 +247,9 @@
          (items (append
                  (list (source-row "Rebuild local index" (index-status) #'rebuild)
                        (toggle-row :atlas-handbook-p "Handbook" "Installed chapters at every reading depth.")
-                       (toggle-row :atlas-notes-p "Workbench Notes" "Saved local Markdown pages only."))
+                       (toggle-row :atlas-notes-p "Workbench Notes" "Local Markdown pages only.")
+                       (toggle-row :atlas-buffers-p "Open buffers" "In memory, including unsaved changes.")
+                       (toggle-row :atlas-side2-p "SIDE2 chats" "Connected agents only, in memory."))
                  (when offer (list (folder-row name t)))
                  (loop for folder in included collect (folder-row folder nil))))
          (win (p:open-meta-run-picker "Atlas  /  Search sources" items)))
