@@ -864,6 +864,32 @@
       (setf (setting-value :screensaver-scene) saver)
       (loop for (kind . slot) in *scene-slots* do (gx.shader:remove-shader (scene-slot-name slot))))))
 
+;; The same package must also load on the earlier API 1 desktop where
+;; GENERIX.SHELF is absent from the dumped image.
+(defun test-local-png ()
+  (let* ((*shelf-package* "AFTERIMAGE-TEST-NO-SHELF")
+         (*output-directory* (merge-pathnames "local-only/" *patch-directory*))
+         (app (make-instance 'afterimage-app :play nil))
+         (root (ui-app-root app)) (panel (source-panel app)))
+    (unwind-protect
+         (progn
+           (switch-tab app 5)
+           (install-patch app (preset-patch "Prismatica") :replace-text t)
+           (generix.test-helpers:run-check "A desktop without Shelf still has paint, media and a local PNG workflow"
+             (and (null (shelf-list))
+                  (not (ui-visible-p (ui-find-node root :get-swatches)))
+                  (string= "Use PNG" (ui-label-text (ui-find-node root :shelf-image)))
+                  (string= "Save PNG" (ui-label-text (ui-find-node root :pin-picture)))
+                  (find-if (lambda (n) (typep n 'ink-chip)) (ui-children (ports-chips panel)))
+                  (fails-p (lambda () (use-shelf-file app)))))
+           (generix.ui::activate (ui-find-node root :pin-picture))
+           (generix.ui::activate (ui-find-node root :shelf-image))
+           (generix.test-helpers:run-check "Save PNG and Use PNG round trip without any Shelf calls"
+             (and (pathnamep (ports-last-item panel)) (probe-file (ports-last-item panel))
+                  (equal "Still image" (plate-label (media-input (preview app))))
+                  (not (video-reader app)))))
+      (win:app-window-closing app nil))))
+
 (defun test-input-media (s win app)
   (let* ((root (ui-app-root app)) (panel (source-panel app)) (pad (ports-pad panel))
          (view (preview app)) (*output-directory* (merge-pathnames "source-out/" *patch-directory*))
@@ -1245,6 +1271,7 @@
            (let ((win (invoke-command 'open-afterimage nil)))
              (test-visuals s win (win:native-window-app win))
              (test-deck s)
+             (test-local-png)
              (let* ((win (open-afterimage nil)) (app (win:native-window-app win)))
                (toggle-pause app)
                (test-event-inputs app)

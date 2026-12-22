@@ -427,7 +427,7 @@
                (t "Change (petals 5.0) to (petals 8.0) and press Ctrl+Enter.")))
       (3 "Drag between sockets or click two. Drag empty space to pan. Wheel to zoom.")
       (4 "Store A, change a few Base sliders, store B and play the fader. Drag across the eight steps to draw a pattern.")
-      (5 "Try Prismatica, then paint on the input. Pin PNG sends a snapshot to the Object Shelf.")))
+      (5 "Try Prismatica, then paint on the input. Save the output as a PNG to use it again.")))
   (ui-invalidate (ui-app-root app) :layout t))
 
 (defun tab-button (app text index)
@@ -567,7 +567,7 @@
 
 (defun afterimage-package-version ()
   "Return the native Afterimage package version."
-  "0.7.0")
+  "0.7.1")
 
 (defun afterimage-package-self-check ()
   "Check the bundled GLisp shader and the real-time graph without opening an audio device."
