@@ -76,6 +76,13 @@
    (inputs :initform nil :accessor view-inputs))
   (:default-initargs :playing-p t :mouse-enabled-p t :fps-cap 30))
 
+(defmethod ui-measure ((view visual-view) w h)
+  ;; Let a narrow player keep its two-row toolbar and slider on a short
+  ;; output. The picture still receives all surplus height.
+  (if (eq :visual-view (ui-id view))
+      (values (ui-min-w view) (ui-min-h view))
+      (call-next-method)))
+
 (defun patch-scenes ()
   (when *patch-library*
     (loop for name in (ignore-errors (funcall *patch-library*))
@@ -342,9 +349,7 @@
     (ui-attach (ui-app-root window) (visuals-panel state))
     (set-text app :pop-visual "Dock")
     (resize-deck app nil)
-    (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
-                            :width (min 900 (wm:engine-output-width engine))
-                            :height (min 550 (wm:engine-output-height engine)))
+    (place-deck-window engine (win:window-entry win) 900 550)
     (session:reveal-window win)))
 
 (defun next-patch (app)
@@ -420,13 +425,14 @@
   (let* ((state (visuals-of app)) (panel (and state (visuals-panel state))))
     (when (and panel (not (widget app :trim-panel)))
       (let ((view (visuals-view state)))
+        (setf (ui-min-h view) 52)
         (ui-rebuild-children panel (list (visual-tools app state) view (trim-panel app view)))
         (when (visuals-window state) (set-text app :pop-visual "Dock"))
         (when (shader-view-shader view) (prepare-trims view (visuals-scene state)))))))
 
 (defun visual-panel (app)
   (let* ((state (rack app))
-         (view (make-instance 'visual-view :id :visual-view :app app
+         (view (make-instance 'visual-view :id :visual-view :app app :min-h 52
                                            :tooltip "Right-click to edit in Remix or Afterimage")))
     (setf (visuals-view state) view
           (visuals-panel state) (make-instance 'ui-vstack :weight 1 :padding 0 :gap 3
@@ -551,7 +557,7 @@
              (setf (selected-trim view)
                    (or (second (member (selected-trim view) (view-trims view))) (first (view-trims view))))
              (show-trim view))
-            :style :caption :width 94 :weight 1 :hint "Select the next live control")
+            :style :caption :width 76 :weight 1 :hint "Select the next live control")
        (register-widget app :trim-value-slider
          (make-instance 'player-fader :app app :id :trim-value-slider :max 1000 :min-w 58
            :weight 4 :value 500 :tooltip "Add to the live value. Center restores the original mapping."
@@ -562,10 +568,10 @@
                                (* (/ (- (ui-value n) 500) 500f0) (- (trim-hi tr) (trim-lo tr))))
                          (show-trim view)
                          (shader-view-mark-dirty view))))))
-       (lcd app :trim-value "" :role nil :font :mono-bold :weight 0 :width 72)
+       (lcd app :trim-value "" :role nil :font :mono-bold :weight 0 :width 68)
        (cap app :trim-reset :repeat "Reset"
             (lambda ()
               (dolist (tr (view-trims view)) (setf (trim-amount tr) 0f0))
               (show-trim view)
               (shader-view-mark-dirty view))
-            :width 52 :style :caption :hint "Reset all live adjustments")))))
+            :width 50 :style :caption :hint "Reset all live adjustments")))))

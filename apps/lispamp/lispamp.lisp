@@ -37,7 +37,8 @@
    (busy :initform nil :accessor busy-p)
    (pending :initform nil :accessor pending)
    (shade-geometry :initform nil :accessor shade-geometry)
-   (full-height :initform nil :accessor full-height))
+   (full-height :initform nil :accessor full-height)
+   (lift :initform nil :accessor deck-lift))
   (:default-initargs :title "LispAmp")
   (:documentation "Audio deck window with transport controls and a stereo analyzer."))
 
@@ -784,6 +785,18 @@
   (let ((s session:*active-session*))
     (when s (find app (session:session-native-windows s) :key #'win:native-window-app))))
 
+(defun place-deck-window (engine entry width height &key x y)
+  ;; Use the work area of the window's own output. A fixed allowance for
+  ;; desktop chrome can hide the bottom slider behind the Front Panel.
+  (multiple-value-bind (left top w h)
+      (wm::output-work-area engine (wm:engine-find-output engine (wm:surface-entry-output-id entry)))
+    (let* ((width (min width (max 220 (- w 12))))
+           (height (min height (max 64 (- h 12))))
+           (fy (max (+ top 6) (min (or y (+ top 62)) (+ top h (- height) -6)))))
+      (wm:engine-set-floating engine (wm:surface-entry-id entry) t
+        :x (or x (+ left (floor (- w width) 2))) :y fy :width width :height height)
+      fy)))
+
 (defun resize-deck (app shade)
   (let* ((win (app-window app)) (entry (and win (win:window-entry win))))
     (when entry
@@ -797,20 +810,25 @@
                        :y (wm:surface-entry-y entry) :width width :height height)
                  (getf (wm:surface-entry-ext entry) :compact-strip) t)
            (let ((content-h (nth-value 3 (frame-content-geometry (active-theme) width height))))
-             (wm:engine-set-floating engine sid t :x (wm:surface-entry-x entry) :y (wm:surface-entry-y entry)
-                                     :width (max 480 (min width 720))
-                                     :height (+ 28 (- height content-h)))))
+             (place-deck-window engine entry (max 480 (min width 720)) (+ 28 (- height content-h))
+                                :x (wm:surface-entry-x entry) :y (wm:surface-entry-y entry))))
           ((shade-geometry app)
            (remf (wm:surface-entry-ext entry) :compact-strip)
            (apply #'wm:engine-set-floating engine sid (shade-geometry app))
            (setf (shade-geometry app) nil))
           ((wm:surface-entry-floating-p entry)
-           (when (or (drawer-p app) (inline-visual-p app))
-             (unless (full-height app) (setf (full-height app) height)))
-           (wm:engine-set-floating engine sid t :width width
-             :height (if (or (drawer-p app) (inline-visual-p app))
-                         (max height (min (if (drawer-p app) 600 720) (- (wm:engine-output-height engine) 100)))
-                         (prog1 (or (full-height app) height) (setf (full-height app) nil))))))))))
+           (let ((x (wm:surface-entry-x entry)) (y (wm:surface-entry-y entry)))
+             (if (or (drawer-p app) (inline-visual-p app))
+                 (let ((new-y (place-deck-window engine entry width
+                                (max height (if (drawer-p app) 600 720)) :x x :y y)))
+                   (unless (full-height app)
+                     (setf (full-height app) height)
+                     (unless (= new-y y) (setf (deck-lift app) (cons y new-y)))))
+                 ;; Undo an automatic lift unless the user moved the window.
+                 (let ((lift (deck-lift app)))
+                   (place-deck-window engine entry width (or (full-height app) height)
+                     :x x :y (if (and lift (= y (cdr lift))) (car lift) y))
+                   (setf (full-height app) nil (deck-lift app) nil))))))))))
 
 (defun toggle-shade (app)
   (let ((on (not (shaded-p app))))
@@ -888,10 +906,7 @@
   "Open a floating audio deck. By default, try Nyxt YouTube Music, then MPRIS."
   (let* ((*initial-backend* backend) (win (session:open-session-tool 'lispamp)))
     (when win
-      (let* ((engine (session:session-engine session:*active-session*))
-             (height 384) (width (max 320 (min 878 (- (wm:engine-output-width engine) 32)))))
-        (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
-                                :width width :height height :y 62))
+      (place-deck-window (session:session-engine session:*active-session*) (win:window-entry win) 878 384)
       win)))
 
 (defun toggle-lispamp ()

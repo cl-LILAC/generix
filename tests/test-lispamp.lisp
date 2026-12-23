@@ -657,6 +657,14 @@
                                                                (amp::sources app))))))
              (amp::set-drawer-tab app :up-next) (arrange 860 555)
              (paints "queue")
+             (amp::show-inline app)
+             (arrange 288 438)
+             (run-check "Even at 288 by 438, the picture leaves room for the complete visual controls"
+               (and (>= (ui-h (amp::visuals-view (amp::rack app))) 52)
+                    (>= (ui-h (node :trim-panel)) 26)
+                    (every #'reachable '(:back-scene :next-scene :edit-visual :full-visual :hide-visual
+                                         :trim-name :trim-value-slider))))
+             (amp::hide-inline app)
              (amp::toggle-shade app)
              (arrange 350 28)
              (run-check "Shade keeps the meter and all mini keys clickable"
@@ -901,7 +909,8 @@
   (let* ((amp::*scene-file* (merge-pathnames "test-visuals.sexp" dir))
          (win (amp:open-lispamp :backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0))))
          (app (native-window-app win)) (eng (session-engine s))
-         (key (amp::widget app :visual)) (state (amp::rack app)))
+         (key (amp::widget app :visual)) (state (amp::rack app))
+         (entry (window-entry win)) (old-y (surface-entry-y entry)) (old-h (surface-entry-height entry)))
     (pump s)
     (let ((x (+ (ui-x key) 10)) (y (+ (ui-y key) 12)))
       (ui-handle-pointer key :press x y 272 0)
@@ -909,6 +918,15 @@
     (pump s)
     (let ((view (amp::visuals-view state)))
       (run-check "Visuals opens an inline GLisp view" (and view (amp::inline-visual-p app)))
+      (multiple-value-bind (x y w h)
+          (generix.tier1::output-work-area eng (engine-find-output eng (surface-entry-output-id entry)))
+        (declare (ignore x w))
+        (let ((panel (amp::widget app :trim-panel)))
+          (run-check "Expanded visualizer and live slider fit above the Front Panel"
+            (and (<= y (surface-entry-y entry))
+                 (<= (+ (surface-entry-y entry) (surface-entry-height entry)) (+ y h))
+                 (ui-visible-p panel) (>= (ui-h panel) 22)
+                 (<= (+ (ui-y panel) (ui-h panel)) (ui-h (ui-app-root app)))))))
       (let ((first (amp::visuals-scene state)))
         (generix.ui::activate (amp::widget app :scope))
         (run-check "Clicking the small display keeps the active GLisp scene"
@@ -930,6 +948,8 @@
                  (not (shader-view-last-error view))))))
       (capture s "build/lispamp-aurora.png")
       (amp::detach-visual app)
+      (run-check "Detaching the picture restores the regular deck's position and height"
+        (and (= old-y (surface-entry-y entry)) (= old-h (surface-entry-height entry))))
       (amp::toggle-shade app)
       (pump s)
       (let ((detached (amp::visuals-window state)))

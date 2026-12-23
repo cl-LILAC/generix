@@ -86,7 +86,8 @@
           (let ((*docking* app))
             (invoke-command 'close-window-without-parking (win:window-entry win))))
         (when (win:native-window-live-p win) (error "Could not release the floating window."))
-        (setf (gethash wb *embedded-players*) app (shade-geometry app) nil (full-height app) nil)
+        (setf (gethash wb *embedded-players*) app (shade-geometry app) nil (full-height app) nil
+              (deck-lift app) nil)
         (ui-rebuild-children slot nil)
         (transfer-player app slot))
       (setf (dormant-p app) nil)
@@ -102,9 +103,8 @@
     (push win (session:session-native-windows s))
     (setf (dormant-p app) nil)
     (transfer-player app (ui-app-root app))
-    (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
-                            :width (max 320 (min 878 (- (wm:engine-output-width engine) 32)))
-                            :height (if (or (drawer-p app) (inline-visual-p app)) 650 384) :y 62)
+    (place-deck-window engine (win:window-entry win) 878 384)
+    (when (or (drawer-p app) (inline-visual-p app)) (resize-deck app nil))
     (when (shaded-p app) (resize-deck app t))
     (sync-monitor app)
     (session:reveal-window win)))
