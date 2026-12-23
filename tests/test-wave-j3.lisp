@@ -426,6 +426,14 @@ canvas of their own: the rest of the desktop may call these functions directly."
   (desktop-menu-item-icon (find-desktop-menu-item id)))
 
 (defun check-menu-icons ()
+  ;; Check the full desktop before resetting to the core menu fixtures.
+  (check "Applications launches Conductor and Afterimage alongside The Garden"
+         (let ((apps (desktop-menu-item-children (find-desktop-menu-item :applications))))
+           (loop for id in '(:conductor :afterimage :garden)
+                 for item = (find-desktop-menu-item id)
+                 always (and item (= 1 (count item apps))
+                             (equal (format nil "OPEN-~A" id) (desktop-menu-item-command item))
+                             (generix.desktop-menu::resolve-command (desktop-menu-item-command item))))))
   (desktop-menu-reset-defaults)
   (check "The stock items carry their icons: Workbench, Files, Side2, Displays and Settings"
          (equal '(:workbench :files :side2 :displays :settings)
@@ -958,15 +966,17 @@ canvas of their own: the rest of the desktop may call these functions directly."
                           (declare (ignore w))
                           (let ((call (find (list :workbench (+ x 6) (+ y (floor (- h 16) 2))) icons
                                             :key (lambda (call) (subseq call 0 3)) :test #'equal)))
-                            (and (subsetp '(:workbench :notes :sun :j3-auto) (mapcar #'first icons))
+                            (and (subsetp '(:workbench :notes) (mapcar #'first icons))
                                  call (= 16 (keyword-argument :size (nthcdr 3 call)))))))
-                 (check "The current mode's tab is a machined bevel under an accent line; the others are not"
-                        (let ((call (call-at (node-rect (first buttons) root) bevels)))
-                          (and call (= 2 (keyword-argument :bevel (nthcdr 7 call)))
+                 (check "Only the current rail button has the active ramp and mode accent"
+                        (let ((call (call-at (node-rect (first buttons) root) bevels))
+                              (notes (call-at (node-rect (third buttons) root) bevels)))
+                          (and call notes (= 2 (keyword-argument :bevel (nthcdr 7 call)))
                                (eql (wb::mode-accent-rgba :code theme)
                                     (keyword-argument :accent-top-rgba (nthcdr 7 call)))
                                (= (bevel-ramp-base (theme-active-ramp theme)) (fifth call))
-                               (null (call-at (node-rect (third buttons) root) bevels)))))
+                               (= (bevel-ramp-base (theme-chrome-ramp theme)) (fifth notes))
+                               (null (keyword-argument :accent-top-rgba (nthcdr 7 notes))))))
                  (check "The Super-Workbench header is one machined bar across the window"
                         (let ((call (call-at (node-rect header root) bevels)))
                           (and (typep header 'wb::workbench-header) call
@@ -975,9 +985,21 @@ canvas of their own: the rest of the desktop may call these functions directly."
                  (check "The rail still fits its 112 px"
                         (and (= plain-width (ui-w (first buttons)))
                              (every (lambda (button) (<= (ui-w button) 112)) buttons)))))
+             ;; App modes can push the three plugin fixtures below the viewport.
+             ;; A clipped button should only paint once we scroll it into view.
+             (let ((rail (wb::widget app :rail)) (icons (list nil)))
+               (wb::reveal-rail-button rail (seventh buttons))
+               (with-services (("GENERIX.ICONS" "CANVAS-DRAW-ICON" (list :tap (tap icons))))
+                 (repaint s win))
+               (check "Scrolling to the plugin modes paints explicit and inferred rail icons"
+                      (every (lambda (id)
+                               (let ((call (find id (car icons) :key #'first)))
+                                 (and call (= 16 (keyword-argument :size (nthcdr 3 call))))))
+                             '(:sun :j3-auto)))
+               (ui-scroll-to rail :y 0))
              (repaint s win)
              (let ((canvas (native-window-canvas win)))
-               (check "Painted: a hairline frames the header and the Code tab, and not the Notes key"
+               (check "Hairlines frame the header and both keys with an accent stripe on Code"
                       (destructuring-bind (hx hy &rest ignored)
                           (node-rect (ui-parent (wb::widget app :actions)) root)
                         (declare (ignore ignored))
@@ -985,18 +1007,24 @@ canvas of their own: the rest of the desktop may call these functions directly."
                           (declare (ignore ignored))
                           (destructuring-bind (nx ny &rest ignored) (node-rect (third buttons) root)
                             (declare (ignore ignored))
-                            (and (= (argb +hairline+) (pixel canvas hx hy) (pixel canvas cx cy))
-                                 (/= (argb +hairline+) (pixel canvas nx ny))))))))
+                            (and (= (argb +hairline+) (pixel canvas hx hy) (pixel canvas cx cy)
+                                    (pixel canvas nx ny))
+                                 (= (argb (wb::mode-accent-rgba :code theme))
+                                    (pixel canvas (+ cx 4) (+ cy 3)))
+                                 (/= (argb (wb::mode-accent-rgba :notes theme))
+                                     (pixel canvas (+ nx 4) (+ ny 3)))))))))
              (wb:select-mode app :docs)
              (repaint s win)
-             (check "Selecting Docs moves the machined tab to it"
+             (check "Selecting Docs moves the accent stripe from Code to Docs"
                     (let ((canvas (native-window-canvas win)))
                       (destructuring-bind (cx cy &rest ignored) (node-rect (first buttons) root)
                         (declare (ignore ignored))
                         (destructuring-bind (dx dy &rest ignored) (node-rect (fourth buttons) root)
                           (declare (ignore ignored))
-                          (and (= (argb +hairline+) (pixel canvas dx dy))
-                               (/= (argb +hairline+) (pixel canvas cx cy)))))))
+                          (and (= (argb (wb::mode-accent-rgba :docs theme))
+                                  (pixel canvas (+ dx 4) (+ dy 3)))
+                               (/= (argb (wb::mode-accent-rgba :code theme))
+                                   (pixel canvas (+ cx 4) (+ cy 3))))))))
              (wb:select-mode app :code)))
       (wb:remove-workbench-mode :j3-probe)
       (wb:remove-workbench-mode :j3-plain)

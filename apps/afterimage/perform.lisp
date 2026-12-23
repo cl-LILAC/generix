@@ -245,17 +245,14 @@
          (make-instance 'fader-meter :lane lane)
          chooser)))
 
-(defun target-options (patch)
-  (if (composition-p patch)
-      (loop for p in (composition-nodes patch) append
-        (loop for (name . m) in (picture-links patch p) collect
-          (list (mapping-id m) (format nil "~(~A / ~A~)" (picture-id p) name))))
-      (loop for m in (patch-mappings patch) collect (list (mapping-id m) (string-downcase (mapping-id m))))))
+(defun target-options (app)
+  (loop for port in (live-ports app)
+        collect (list (live-port-id port) (string-downcase (live-port-label port)))))
 
 (defun target-controls (app)
   (let* ((lane (current-strip app))
          (name (make-instance 'ui-text-input :value (strip-label lane) :id :macro-name :weight 1 :min-w 75))
-         (options (target-options (current-patch app)))
+         (options (target-options app))
          (key (or (car (assoc (selected-control app) options))
                   (car (assoc (caar (strip-targets lane)) options)) (caar options)))
          (link (assoc key (strip-targets lane)))

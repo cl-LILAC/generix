@@ -128,9 +128,24 @@
     (error "Use 1-40 letters, digits, - or _ for the patch name"))
   (merge-pathnames (make-pathname :name name :type "sexp") (patch-directory)))
 
+;; Ports describe the current, exposed knobs. Handles are UI-thread only.
+;; Neither structure holds the patch or window alive or participates in saves.
+(defstruct live-port id label picture op lo hi hue-p)
+(defstruct (live-handle (:copier nil))
+  window port
+  (value 0f0 :type single-float) (level 0f0 :type single-float)
+  (from 0f0 :type single-float) (delta 0f0 :type single-float) (to 0f0 :type single-float)
+  (started 0 :type integer) (duration 0 :type integer))
+
+(defmethod print-object ((handle live-handle) stream)
+  (print-unreadable-object (handle stream :type t :identity t)
+    (princ (live-port-label (live-handle-port handle)) stream)))
+
 (defclass display-view (ui-shader-view)
   ((links :initform nil :accessor links)
    (biases :initform nil :accessor biases)
+   (drivers :initform nil :accessor live-drivers)
+   (gliding :initform nil :accessor gliding-p)
    (mirror :initform nil :accessor mirror)
    (signals :initform nil :accessor signals)
    (input :initform nil :accessor media-input)
@@ -176,7 +191,9 @@
   (values (sampler view) (or (texture view) 0)))
 
 (defun current-value (view m)
-  (let ((src (mapping-source m)))
+  (let ((driver (cdr (assoc (mapping-id m) (live-drivers view))))
+        (src (mapping-source m)))
+    (when driver (return-from current-value (live-handle-value driver)))
     (clamp-to (+ (mapping-base m) (or (cdr (assoc (mapping-id m) (biases view))) 0f0)
                  (if src (* (mapping-depth m) (cdr (assoc src (signals view)))) 0f0)
                  (if (instrument-link-p m) (instrument-link-motion m) 0f0))

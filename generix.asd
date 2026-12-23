@@ -62,6 +62,7 @@
      (:file "worker"             :pathname "lisp/worker"             :depends-on ("protocol"))
      ;; Rendering: canvas, icons, image codecs, themes, overlays & desktop menus
      (:file "canvas"             :pathname "lisp/canvas"             :depends-on ("package"))
+     (:file "patch-geometry"     :pathname "lisp/patch-geometry"     :depends-on ("canvas"))
      (:file "icons"              :pathname "lisp/icons"              :depends-on ("canvas"))
      (:file "image-codec"        :pathname "lisp/image-codec"        :depends-on ("protocol" "icons" "async-jobs"))
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
@@ -331,6 +332,14 @@
                  (:file "visualizer")
                  (:file "remix")
                  (:file "workspace")))))
+
+(asdf:defsystem "generix/conductor"
+  :description "Conductor visual desktop patches and live studio controls"
+  :version "0.1.0"
+  :depends-on ("generix/base")
+  :components ((:module "apps/conductor" :serial t
+                :components ((:file "graph") (:file "documents") (:file "runtime")
+                             (:file "board") (:file "conductor")))))
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"
@@ -725,6 +734,7 @@
                "generix/lispcalc"
                "generix/lispamp"
                "generix/afterimage"
+               "generix/conductor"
                "generix/chroma"
                "generix/solitaire"
                "generix/mahjong"

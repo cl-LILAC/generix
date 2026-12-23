@@ -1,0 +1,266 @@
+;;;; Native Conductor workspace and cross-studio navigation.
+(in-package #:generix.conductor)
+
+(defun picker-row (app label badge detail action)
+  (make-instance 'generix.palette:palette-item :kind :cmd :label label :badge badge :detail detail
+    :action-fn (lambda ()
+                 (when (and (not (closed-p app)) (sh:available-p session:*active-session*))
+                   (with-feedback (app)
+                     (require-stopped app)
+                     (funcall action)
+                     (let ((window (find app (session:session-native-windows session:*active-session*)
+                                         :key #'win:native-window-app)))
+                       (when window (session:reveal-window window)))
+                     (ui-focus (ui-app-root app) (board app)))))))
+
+(defun signature-text (spec)
+  (format nil "~A -> ~A" (or (spec-input spec) "EVENT") (or (spec-output spec) "ACTION")))
+
+(defun choose-module (app &optional source x y)
+  (with-feedback (app)
+    (require-stopped app)
+    (let* ((parts (parts app)) (node (by-id parts source))
+           (kind (when node (outlet node))))
+      (clear-gesture (board app))
+      (generix.palette:open-meta-run-picker
+       (if kind (format nil "Conductor / Connect ~A to..." kind) "Conductor / Add module")
+       (loop for spec in *operators*
+             when (and (or (null kind) (eq kind (spec-input spec)))
+                       (or (and (spec-input spec) (spec-output spec))
+                           (not (by-op parts (spec-op spec)))))
+               collect (let ((choice spec))
+                         (picker-row app (spec-name choice) (signature-text choice) (spec-help choice)
+                           (lambda ()
+                             (unless (eq parts (parts app)) (error "Board changed. Select a module again."))
+                             (add-node app choice source x y)))))
+       "No more matching modules. Try a different output."))))
+
+(defun choose-target (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (multiple-value-bind (targets unavailable) (studio-call "LIVE-TARGETS")
+      (when unavailable (error "~A" unavailable))
+      (unless targets
+        (let ((open (find-symbol "OPEN-AFTERIMAGE" :generix.afterimage)))
+          (when open (invoke-command open nil)))
+        (setf targets (studio-call "LIVE-TARGETS")))
+      (unless targets (error "Open an Afterimage patch with a control first."))
+      (generix.palette:open-meta-run-picker
+       "Conductor / Choose a live control"
+       (loop for descriptor in targets
+             collect (let ((d descriptor))
+                       (picker-row app (target-text d) "[LIVE]"
+                         (format nil "Map 0..1 into ~A .. ~A" (getf d :min) (getf d :max))
+                         (lambda () (bind-target app d)))))
+       "No matching control."))))
+
+(defun save-document (app)
+  (with-feedback (app)
+    (let* ((name (ui-value (widget app :name))) (path (document-path name))
+           (request (list name (patch-text (parts app)))))
+      (cond ((and (probe-file path) (not (equal request (confirm app))))
+             (setf (confirm app) request)
+             (message-line app "Name in use. Click Save again to replace it, or edit the name."))
+            (t
+             (write-patch name (parts app))
+             (setf (confirm app) nil)
+             (message-line app "Saved the patch. Live controls, pins and traces stay out of the file."))))))
+
+(defun open-document (app name parts)
+  (require-stopped app)
+  (graph-order parts)
+  ;; An open or reset is itself undoable. Live bindings never enter history.
+  (stop-patch app :forget t)
+  (change-graph app parts (when parts (part-id (first parts))) :fit t :name name)
+  (message-line app (cond ((null parts) "Choose + Module and start with Shelf pin. Drag from its output to add a filter.")
+                          ((by-op parts :afterimage) "Stopped. Choose a live target or test a sample.")
+                          (t "Stopped. Step through a sample or arm the patch."))))
+
+(defun choose-document (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (generix.palette:open-meta-run-picker
+     "Conductor / Open a patch"
+     (cons (picker-row app "Play a Color" "[EXAMPLE]" "Start from the original five modules."
+             (lambda () (open-document app "Play a Color" (play-a-color))))
+           (loop for name in (document-names)
+                 collect (let ((saved name))
+                           (picker-row app name "[SAVED]" "Open stopped, with no target attached."
+                             (lambda () (open-document app saved (read-patch saved))))))))))
+
+(defun test-sample (app single)
+  (with-feedback (app) (preview-patch app (ui-value (widget app :sample)) :single single)))
+
+(defun toggle-live (app)
+  (with-feedback (app)
+    (if (armed app)
+        (progn (stop-patch app) (message-line app "Stopped. Live controls released."))
+        (arm-patch app))))
+
+(defun idle-caption (node app)
+  (or (param-label node)
+      (case (part-op node)
+        (:pin (if (armed app) "Listening" "Event"))
+        (:swatch "Filter")
+        (:afterimage (or (getf (target app) :label) "No target"))
+        (:notify "Action")
+        (t "Level"))))
+
+(defun open-node-lisp (app)
+  ;; Follow the live source mapping (including a matching World fork) and
+  ;; locate the definition in the actual Workbench buffer, unsaved edits too.
+  (with-feedback (app)
+    (let* ((node (by-id (parts app) (selected app)))
+           (symbol (case (part-op node)
+                     (:pin 'dispatch-pin) (:hue 'swatch-hue)
+                     ((:lightness :saturation) 'hsl)
+                     ((:afterimage :notify) 'act)
+                     (t 'evaluate-part))))
+      (multiple-value-bind (path name) (generix.editor:buffer-source-location nil symbol)
+        (unless path (error "No source for ~A on this desktop." symbol))
+        (let* ((win (invoke-command 'session:open-workbench nil))
+               (wb (and win (win:native-window-app win))))
+          (unless wb (error "Open Workbench in a desktop session first."))
+          (let* ((buffer (nth-value 1 (generix.workbench:open-file-at-line wb path)))
+                 (line (generix.editor:buffer-definition-line buffer name)))
+            (when line (generix.workbench:open-file-at-line wb path line))))))))
+
+(defun inspect-reading (record)
+  (let ((value (and record (reading-value record))))
+    (cond ((null record) "No value yet")
+          ((null value) (reading-label record))
+          ((eq value :other) "Other pin")
+          ((integerp value) (format nil "RGBA  #x~8,'0X" value))
+          ((zerop (reading-ms record)) (format nil "Level  ~,5F" value))
+          (t (format nil "~,5F  /  ~D ms" value (reading-ms record))))))
+
+(defun refresh (app)
+  (let* ((b (board app)) (list (parts app)) (active (armed app)) (run (current-run app))
+         (node (by-id list (selected app))) (record (record-for run (selected app)))
+         (spec (when node (description node))) (param (and node (param-label node)))
+         (studio (by-op list :afterimage)))
+    (setf (captions b) (loop for n in list collect (cons n (idle-caption n app))))
+    (flet ((label (id text) (setf (ui-label-text (widget app id)) text))
+           (enable (id flag) (setf (ui-enabled-p (widget app id)) (and flag t)))
+           (show (id flag) (setf (ui-visible-p (widget app id)) (and flag t))))
+      (label :arm (if active "Stop" "Arm"))
+      (setf (ui-button-latched-p (widget app :arm)) (and active t))
+      (label :mode (cond (active "LIVE") (run "TEST") (t "STOPPED")))
+      (setf (led-state (widget app :light)) (cond (active :ok) (run :accent) (t :off)))
+      (dolist (id '(:new :open :add :arrange :test :step :sample :target :param)) (enable id (not active)))
+      (enable :undo (and (not active) (past app)))
+      (enable :redo (and (not active) (future app)))
+      (enable :remove (and node (not active)))
+      (enable :lisp node)
+      (show :param param)
+      (when param (label :param param))
+      (show :destination studio)
+      (enable :reveal (target app))
+      (label :target (target-text (target app)))
+      (label :selection (if node (format nil "~A   /   ~A" (title node) (signature-text spec))
+                            "Select a module to inspect it"))
+      (label :help (if node (spec-help spec)
+                       "Drag between sockets or click two. Drop a cable in empty space to add a module."))
+      (label :reading (if node (inspect-reading record) "")))
+    (ui-invalidate b)))
+
+(defun title-row (app)
+  (ui-toolbar
+    (ui-lbl "Conductor" :font :ui-bold :color-role :accent)
+    (make-instance 'ui-text-input :id :name :weight 1 :value "Play a Color" :min-w 110
+                   :tooltip "Patch name, up to 40 characters")
+    (ui-btn "New" (lambda () (with-feedback (app) (open-document app "Untitled" nil))) :id :new)
+    (ui-btn "Open" (lambda () (choose-document app)) :id :open)
+    (ui-btn "Save" (lambda () (save-document app)) :id :save :hint "Ctrl+S on the board")
+    (make-instance 'ui-status-led :id :light :state :off)
+    (ui-lbl "STOPPED" :id :mode :font :mono-bold :min-w 70)
+    (ui-btn "Arm" (lambda () (toggle-live app)) :id :arm :primary t :min-w 70 :align :center
+            :hint "Run on new Shelf pins. Stop releases live controls.")))
+
+(defun edit-row (app)
+  (let ((b (board app)))
+    (ui-toolbar
+     (ui-btn "+ Module" (lambda () (choose-module app)) :id :add :hint "A on the board")
+     (ui-btn "Undo" (lambda () (history-step app nil)) :id :undo :hint "Ctrl+Z")
+     (ui-btn "Redo" (lambda () (history-step app t)) :id :redo :hint "Ctrl+Y")
+     (ui-btn "Arrange" (lambda () (arrange-board app)) :id :arrange :hint "Organize modules by cable order")
+     (ui-btn "Fit" (lambda () (fit-board b)) :id :fit :hint "F on the board")
+     (ui-btn "-" (lambda () (zoom-board b nil)) :hint "Zoom out")
+     (ui-btn "+" (lambda () (zoom-board b t)) :hint "Zoom in")
+     (ui-lbl "" :weight 1)
+     (make-instance 'ui-cycle-button :id :sample :value #x25cabaff :prefix "Sample  "
+                    :options '((#x25cabaff "Turquoise") (#xfa4d72ff "Rose") (#xe1ad32ff "Gold")
+                               (#x828282ff "Gray") (:other "File"))
+                    :on-change (lambda (widget value)
+                                 (declare (ignore widget value))
+                                 (unless (armed app)
+                                   (setf (current-run app) nil)
+                                   (refresh app)
+                                   (message-line app "Test plays the sample without sending actions.")))
+                    :hint "Click to change the test pin. Right-click for the previous sample.")
+     (ui-btn "Step" (lambda () (test-sample app t)) :id :step :hint "Follow one module at a time")
+     (ui-btn "Test" (lambda () (test-sample app nil)) :id :test :primary t
+             :hint "Preview every step without sending any actions"))))
+
+(defun inspector (app)
+  (ui-well :gap 4 :padding 6
+    (ui-row :gap 8 :padding 0
+      (ui-lbl "" :id :selection :font :mono-bold :color-role :accent :weight 1 :shrink-p t)
+      (ui-lbl "" :id :reading :font :mono-small :color-role :ok)
+      (ui-btn "" (lambda () (change-param app)) :id :param :hint "Cycle the parameter value")
+      (ui-btn "Lisp" (lambda () (open-node-lisp app)) :id :lisp :hint "Show this module in Workbench")
+      (ui-btn "Remove" (lambda () (remove-selected app)) :id :remove :hint "Delete selected module"))
+    (ui-lbl "" :id :help :font :ui :shrink-p t)))
+
+(defun workspace (app)
+  (ui-col :gap 3 :padding 6 :weight 1 :raised-p t
+    (title-row app) (edit-row app)
+    (board app)
+    (ui-toolbar :id :destination
+     (ui-lbl "Afterimage" :font :ui-bold)
+     (ui-btn "" (lambda () (choose-target app)) :id :target :weight 1
+             :hint "Choose a live control. Opens Afterimage if needed.")
+     (ui-btn "Edit in Afterimage" (lambda () (reveal-target app)) :id :reveal))
+    (inspector app)
+    (ui-status-bar
+      (ui-lbl "Step through a test, then choose a control and arm the patch." :id :message
+              :font :mono-small :weight 1 :shrink-p t))))
+
+(defmethod initialize-instance :after ((app conductor-app) &key)
+  (setf (board app) (make-instance 'patch-board :app app))
+  (ui-attach (ui-app-root app) (workspace app))
+  (refresh app)
+  (ui-focus (ui-app-root app) (board app)))
+
+(define-application conductor (:title "Conductor")
+  "Wire desktop events to live controls and step through sample events."
+  (make-instance 'conductor-app))
+
+(defun new-window ()
+  (let* ((window (session:open-session-tool 'conductor))
+         (engine (session:session-engine session:*active-session*)))
+    (when window
+      (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry window)) t
+                              :width (max 320 (min 1080 (- (wm:engine-output-width engine) 32)))
+                              :height (max 300 (min 628 (- (wm:engine-output-height engine) 112)))
+                              :y 32))
+    window))
+
+(define-command open-conductor ((object presentation-object)) ()
+  "Open Conductor with Play a Color stopped and ready for a test."
+  (declare (ignore object))
+  (when (sh:available-p session:*active-session*) (new-window)))
+
+(defun open-for-target (descriptor)
+  "Reveal a board for this live Afterimage control or prepare a stopped one.
+Return its native window. Never replace another board's binding or arm it."
+  (when (and (sh:available-p session:*active-session*) (valid-target-p descriptor))
+    (let ((existing (bound-window descriptor)))
+      (when existing (return-from open-for-target (session:reveal-window existing))))
+    (let ((window (new-window)))
+      (when window (bind-target (win:native-window-app window) descriptor))
+      window)))
+
+(when (generix.desktop-menu:find-desktop-menu-item :applications)
+  (generix.desktop-menu:ensure-desktop-menu-item :conductor :parent :applications
+    :label "Conductor" :command "OPEN-CONDUCTOR"))
