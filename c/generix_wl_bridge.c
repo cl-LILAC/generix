@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -1255,7 +1256,23 @@ static int on_sock_event(int fd, uint32_t mask, void *data) {
 
 static const struct wlr_keyboard_impl k_vkb_impl = { .name = "generix-bridge-kbd" };
 
+static void ensure_xdg_runtime_dir(void) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] != '\0') return;
+    char candidate[128];
+    snprintf(candidate, sizeof(candidate), "/run/user/%u", (unsigned)getuid());
+    struct stat st;
+    if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode) && access(candidate, W_OK | X_OK) == 0) {
+        setenv("XDG_RUNTIME_DIR", candidate, 1);
+        return;
+    }
+    snprintf(candidate, sizeof(candidate), "/tmp/runtime-%u", (unsigned)getuid());
+    mkdir(candidate, 0700);
+    setenv("XDG_RUNTIME_DIR", candidate, 1);
+}
+
 int main(int argc, char **argv) {
+    ensure_xdg_runtime_dir();
     const char *sock_path = getenv("GENERIX_KMS_BRIDGE_SOCK");
     bool enable_xwayland = true;
 

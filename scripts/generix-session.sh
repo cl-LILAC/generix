@@ -22,6 +22,17 @@ in_kmscon() {
     return 1
 }
 
+# Ensure XDG_RUNTIME_DIR is set (bare VT logins may lack it, which makes Wayland sockets fail).
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    if [[ -d "/run/user/$(id -u)" && -w "/run/user/$(id -u)" ]]; then
+        export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    else
+        export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+        mkdir -p "$XDG_RUNTIME_DIR"
+        chmod 0700 "$XDG_RUNTIME_DIR"
+    fi
+fi
+
 # Parse optional --backend <wlroots|kms> and --with-wl-bridge flags while preserving args.
 BACKEND="${GENERIX_HAL_BACKEND:-wlroots}"
 WITH_WL_BRIDGE="${GENERIX_WL_BRIDGE:-0}"
