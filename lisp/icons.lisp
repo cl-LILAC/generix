@@ -627,6 +627,8 @@
 (defun icon-width (icon) (canvas-width (realize-icon icon)))
 (defun icon-height (icon) (canvas-height (realize-icon icon)))
 
+(defvar *gpu-ui-icon-hook* nil)
+
 (defun canvas-draw-icon (canvas icon-or-id x y &key size (alpha 255))
   "Source-over a cached icon at native dimensions, or into a SIZE-pixel square."
   (declare (type fixnum x y) (type (or null fixnum) size)
@@ -654,6 +656,11 @@
                   (generix.canvas::%physical-clip-bounds canvas)
                   (generix.canvas::%clip-bounds canvas))
             (declare (type fixnum left top right bottom))
+            (let ((dl (generix.canvas::%canvas-gpu-dl canvas)))
+              (when (and dl *gpu-ui-icon-hook*
+                         (funcall (the function *gpu-ui-icon-hook*)
+                                  dl source dx dy w h left top right bottom alpha))
+                (return-from canvas-draw-icon t)))
             (let ((y0 (max top dy))
                   (y1 (min bottom (the fixnum (+ dy h))))
                   (x0 (max left dx))

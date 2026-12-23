@@ -199,7 +199,9 @@ Return cached strings to keep idle sampling allocation-free."
                             row)))))))))
 
 (defun bar-image-valid-p (image engine x y w h &optional canvas)
-  (and image (eq engine (bar-image-engine image))
+  (and image
+       (not (and canvas (generix.canvas::%canvas-gpu-dl canvas)))
+       (eq engine (bar-image-engine image))
        (= w (bar-image-w image)) (= h (bar-image-h image))
        (= x (bar-image-x image)) (= y (bar-image-y image))
        (= *bar-revision* (bar-image-revision image)) (= (theme-generation) (bar-image-theme image))
@@ -215,6 +217,8 @@ Return cached strings to keep idle sampling allocation-free."
                   (= (length (bar-image-pixels image)) (* pw ph 4)))))))
 
 (defun save-bar-image (old canvas engine x y w h canvas-x canvas-y)
+  (when (generix.canvas::%canvas-gpu-dl canvas)
+    (return-from save-bar-image nil))
   (let* ((sfp (canvas-scale-fp canvas))
          (hi-p (> sfp +canvas-scale-fp-one+))
          (px0 (if hi-p (canvas-scale-px canvas-x sfp) canvas-x))
@@ -1080,9 +1084,10 @@ Redefinition replaces live trees and preserves the user's layout preferences."
     (when (and s (zerop x) (zerop y)
                (= texture-id (if *extra-strip* (extra-strip-texture *extra-strip*)
                                  (generix.session::session-top-bar-tex s))))
-      (paint-top-items (if *extra-strip* (extra-strip-canvas *extra-strip*)
-                           (generix.session:session-top-bar-canvas s)) fp
-                       (list-bar-items :bar :top-strip :enabled-only t)))))
+      (let ((c (if *extra-strip* (extra-strip-canvas *extra-strip*)
+                   (generix.session:session-top-bar-canvas s))))
+        (unless (and c (generix.canvas::%canvas-gpu-dl c))
+          (paint-top-items c fp (list-bar-items :bar :top-strip :enabled-only t)))))))
 
 (defclass bar-customizer-app (generix.ui:ui-window-app)
   ((rows :initform (generix.ui:ui-col :gap 3 :padding 2) :reader customizer-rows))

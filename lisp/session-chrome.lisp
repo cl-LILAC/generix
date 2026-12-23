@@ -37,35 +37,47 @@
        (= (the fixnum (canvas-height (the rgba-canvas canvas))) h)
        (= (the (unsigned-byte 32) (canvas-scale-fp (the rgba-canvas canvas))) scale-fp)))
 
-(defun %recreate-overlay-surface (backend canvas tex w h scale-fp)
+(defun %recreate-overlay-surface (backend canvas tex w h scale-fp &key gpu-ui-p transparent-p)
   "Cold path for ENSURE-OVERLAY-SURFACE: destroy stale resources and allocate a matched canvas/texture pair."
   (when (/= tex +hal-handle-null+)
     (ignore-errors (backend-destroy-texture backend tex)))
   (when canvas
     (ignore-errors (destroy-rgba-canvas canvas)))
   (let* ((fresh-c (make-rgba-canvas w h :scale-fp scale-fp))
-         (fresh-t (backend-create-texture backend
-                                          (canvas-pixel-width fresh-c)
-                                          (canvas-pixel-height fresh-c))))
+         (pw (canvas-pixel-width fresh-c))
+         (ph (canvas-pixel-height fresh-c))
+         (fresh-t +hal-handle-null+))
+    (when gpu-ui-p
+      (let ((t0-tex (generix.gpu-ui:gpu-ui-attach-overlay backend fresh-c pw ph
+                                                          :transparent-p transparent-p)))
+        (when (plusp t0-tex)
+          (setf fresh-t t0-tex))))
+    (when (= fresh-t +hal-handle-null+)
+      (setf fresh-t (backend-create-texture backend pw ph)))
     (values fresh-c fresh-t t)))
 
-(defun ensure-overlay-surface (backend canvas tex w h &optional (scale-fp +canvas-scale-fp-one+))
+(defun ensure-overlay-surface (backend canvas tex w h
+                               &optional (scale-fp +canvas-scale-fp-one+) gpu-ui-p transparent-p)
   "Ensure off-heap RGBA canvas CANVAS and HAL texture TEX match logical size (W, H) and HiDPI SCALE-FP.
 Returns (VALUES CANVAS TEX RECREATED-P). On steady-state hit, returns the existing pair with 0 B allocation;
-on size/scale mismatch or missing texture, destroys stale resources and allocates fresh ones."
+on size/scale/GPU-mode mismatch or missing texture, destroys stale resources and allocates fresh ones."
   (let ((sfp (if (and (integerp scale-fp) (> scale-fp +canvas-scale-fp-one+))
                  scale-fp
-                 +canvas-scale-fp-one+)))
+                 +canvas-scale-fp-one+))
+        (want-gpu-mode (when gpu-ui-p (generix.gpu-ui:gpu-ui-desired-mode backend))))
     (declare (type (unsigned-byte 32) sfp))
-    (if (%surface-matches-p canvas tex w h sfp)
+    (if (and (%surface-matches-p canvas tex w h sfp)
+             (eq want-gpu-mode (generix.gpu-ui:gpu-ui-overlay-mode canvas)))
         (values canvas tex nil)
-        (%recreate-overlay-surface backend canvas tex w h sfp))))
+        (%recreate-overlay-surface backend canvas tex w h sfp
+                                   :gpu-ui-p gpu-ui-p :transparent-p transparent-p))))
 
 (defun upload-overlay-surface (backend tex canvas)
-  "Upload CANVAS's full physical backing buffer into HAL texture TEX (0 B GC)."
-  (backend-upload-texture backend tex
-                          0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                          (canvas-sap canvas) (canvas-stride canvas)))
+  "Upload CANVAS's full physical backing buffer into HAL texture TEX (or flush GPU-UI display list, 0 B GC)."
+  (or (generix.gpu-ui:gpu-ui-flush-overlay backend tex canvas)
+      (backend-upload-texture backend tex
+                              0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                              (canvas-sap canvas) (canvas-stride canvas))))
 
 (defun upload-overlay-subrect (backend tex canvas dx dy dw dh)
   "Upload logical sub-rectangle (DX, DY, DW, DH) of CANVAS into HAL texture TEX, scaling to
@@ -95,7 +107,7 @@ physical coordinates when CANVAS is HiDPI. Returns T if a non-empty region was u
          (sfp (%output-scale-fp-at eng x y)))
     (multiple-value-bind (canvas tex recreated-p)
         (ensure-overlay-surface backend (session-canvas session) (session-overlay-tex session)
-                                w h sfp)
+                                w h sfp t t)
       (when recreated-p
         (setf (session-canvas session) canvas
               (session-overlay-tex session) tex))
@@ -181,7 +193,7 @@ widget placements use the unified zone ordering, including multi-zone items."
                  (ensure-overlay-surface backend
                                          (session-menu-canvas session)
                                          (session-menu-texture session)
-                                         w h sfp)
+                                         w h sfp t t)
                (when recreated-p
                  (setf (session-menu-canvas session) canvas
                        (session-menu-texture session) tex))
@@ -223,7 +235,7 @@ widget placements use the unified zone ordering, including multi-zone items."
                  (ensure-overlay-surface backend
                                          (session-presentation-menu-canvas session)
                                          (session-presentation-menu-texture session)
-                                         w h sfp)
+                                         w h sfp t t)
                (when recreated-p
                  (setf (session-presentation-menu-canvas session) canvas
                        (session-presentation-menu-texture session) tex))
@@ -331,7 +343,7 @@ Pass ACTIONS to supply explicit menu items. VALIDATE runs before dispatch."
                  (ensure-overlay-surface backend
                                          (session-keymap-overlay-canvas session)
                                          (session-keymap-overlay-texture session)
-                                         w h sfp)
+                                         w h sfp t t)
                (when recreated-p
                  (setf (session-keymap-overlay-canvas session) canvas
                        (session-keymap-overlay-texture session) tex))
@@ -525,7 +537,7 @@ Pass ACTIONS to supply explicit menu items. VALIDATE runs before dispatch."
                  (w (max 1 (output-entry-width output))))
             (multiple-value-bind (canvas texture)
                 (ensure-overlay-surface backend (fp::extra-strip-canvas strip) (fp::extra-strip-texture strip)
-                                        w 24 (%output-clamped-scale-fp output))
+                                        w 24 (%output-clamped-scale-fp output) t)
               (setf (fp::extra-strip-canvas strip) canvas (fp::extra-strip-texture strip) texture
                     (fp::extra-strip-cache strip) nil (fp::extra-strip-boxes strip) nil
                     (aref r 0) (float (output-entry-x output) 1f0)
@@ -616,7 +628,7 @@ shown when viewing foreign Activities or tiled companion windows (0 B GC steady 
            (ensure-overlay-surface backend
                                    (session-top-bar-canvas session)
                                    (session-top-bar-tex session)
-                                   w bar-h sfp)
+                                   w bar-h sfp t)
          (when recreated-p
            (setf (session-top-bar-canvas session) bar-canvas
                  (session-top-bar-tex session) bar-tex))
@@ -642,10 +654,12 @@ shown when viewing foreign Activities or tiled companion windows (0 B GC steady 
          (fp::*compose-top-widgets* #'generix.bar-widgets:render-top-bar-widgets)
          (*top-bar-hit-boxes* nil)
          (r (fp::strip-rect (session-engine session)))
-         (dx (round (aref r 0))) (dy (round (aref r 1))))
-    (upload-overlay-surface (session-backend session)
-                            (if strip (fp::extra-strip-texture strip) (session-top-bar-tex session))
-                            (if strip (fp::extra-strip-canvas strip) (session-top-bar-canvas session)))
+         (dx (round (aref r 0))) (dy (round (aref r 1)))
+         (strip-tex (if strip (fp::extra-strip-texture strip) (session-top-bar-tex session)))
+         (strip-canvas (if strip (fp::extra-strip-canvas strip) (session-top-bar-canvas session))))
+    (when (and strip-canvas (generix.canvas::%canvas-gpu-dl strip-canvas))
+      (fp::paint-top-items strip-canvas fp (list-bar-items :bar :top-strip :enabled-only t)))
+    (upload-overlay-surface (session-backend session) strip-tex strip-canvas)
     (dolist (box *top-bar-hit-boxes*)
       (incf (presentation-box-x box) dx) (incf (presentation-box-y box) dy))
     (dolist (m (fp::panel-mounts fp))
@@ -1340,7 +1354,7 @@ transition (0 B GC steady state)."
              (ensure-overlay-surface backend
                                      (%session-toast-canvas session)
                                      (%session-toast-tex session)
-                                     tw th sfp)
+                                     tw th sfp t t)
            (when recreated-p
              (setf (%session-toast-canvas session) cur-c
                    (%session-toast-tex session) ttex))
@@ -1891,7 +1905,7 @@ and any open pop-up subpanel drawer."
             (ensure-overlay-surface backend
                                     (%session-front-panel-canvas session)
                                     (%session-front-panel-tex session)
-                                    fp-w fp-h sfp)
+                                    fp-w fp-h sfp t t)
           (when size-changed
             (setf (%session-front-panel-canvas session) cur-c
                   (%session-front-panel-tex session) fp-tex
@@ -1934,7 +1948,7 @@ and any open pop-up subpanel drawer."
                         (ensure-overlay-surface backend
                                                 (%session-subpanel-canvas session)
                                                 (%session-subpanel-tex session)
-                                                sw sh sfp)
+                                                sw sh sfp t t)
                       (when sub-resized
                         (setf (%session-subpanel-canvas session) sc
                               (%session-subpanel-tex session) stex
@@ -1984,13 +1998,13 @@ and any open pop-up subpanel drawer."
                                       (ensure-overlay-surface backend
                                                               (tab-strip-canvas old)
                                                               (tab-strip-texture old)
-                                                              w h sfp)
+                                                              w h sfp t)
                                     (when recreated-p
                                       (setf (tab-strip-canvas old) c
                                             (tab-strip-texture old) tex))
                                     old)
                                   (multiple-value-bind (c tex)
-                                      (ensure-overlay-surface backend nil +hal-handle-null+ w h sfp)
+                                      (ensure-overlay-surface backend nil +hal-handle-null+ w h sfp t)
                                     (make-tab-strip :output-id id :canvas c :texture tex))))
                        (canvas (tab-strip-canvas strip)) (texture (tab-strip-texture strip))
                        (view (generix.tier1::copy-tier1-engine eng)))
@@ -2119,7 +2133,7 @@ SCROLL-FN takes (session surf lx ly delta) and returns T if handled."
                                 (/= (surface-entry-chrome-h entry) h))))
           (when (or force need-resize (surface-entry-chrome-dirty-p entry))
             (multiple-value-bind (c ctex recreated-p)
-                (ensure-overlay-surface backend cur-c cur-t w h sfp)
+                (ensure-overlay-surface backend cur-c cur-t w h sfp t t)
               (when (or recreated-p need-resize)
                 (setf (getf (surface-entry-ext entry) :free-canvas) 'destroy-rgba-canvas
                       (surface-entry-chrome-canvas entry) c
@@ -2537,7 +2551,7 @@ unified foreign Wayland SSD frames, and native Lisp windows."
                    (h (if canvas (canvas-height canvas) (max 64 (round (aref r 3)))))
                    (sfp (%output-scale-fp-at eng (round (aref r 0)) (round (aref r 1)))))
               (multiple-value-bind (c otex recreated-p)
-                  (ensure-overlay-surface backend canvas (session-overlay-tex session) w h sfp)
+                  (ensure-overlay-surface backend canvas (session-overlay-tex session) w h sfp t t)
                 (when recreated-p
                   (setf (session-canvas session) c
                         (session-overlay-tex session) otex

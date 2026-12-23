@@ -759,6 +759,17 @@
                                        (lambda () (open-shader-playground app))
                                        :id :set-backdrop-shader-open
                                        :hint "Open the live CL -> GLSL Shader Playground (Ctrl+8)"))
+                             (%setting-row "GPU Shader UI"
+                               (%choice-btn app :set-gpu-ui-off "CPU Canvas"
+                                            (lambda () (not (%safe-setting-value :gpu-ui nil)))
+                                            (lambda () (%safe-set-setting-value :gpu-ui nil))
+                                            "Classic CPU RGBA-CANVAS software renderer (default)"
+                                            "Render native windows and desktop chrome via the classic CPU RGBA-CANVAS path.")
+                               (%choice-btn app :set-gpu-ui-on "GPU Shader (Exp.)"
+                                            (lambda () (not (null (%safe-setting-value :gpu-ui nil))))
+                                            (lambda () (%safe-set-setting-value :gpu-ui t))
+                                            "Experimental 1-draw-call glisp GPU shader UI pipeline (shared Tier 0 GLES context)"
+                                            "Render native Generix windows and desktop chrome overlays via the experimental 1-draw-call glisp GPU shader UI pipeline."))
                              (%setting-row "Window Titlebars"
                                (%choice-btn app :set-window-titlebars-show "Show"
                                             (lambda () (not (null (%safe-setting-value :show-window-titlebars t))))

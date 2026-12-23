@@ -550,6 +550,8 @@
    #:canvas-draw-sparkline
    #:canvas-draw-bar-meter
    #:canvas-draw-text
+   #:canvas-blit-rgba
+   #:canvas-blit-bgra-canvas
    #:measure-text
    #:canvas-scale-fp
    #:measure-text-at-scale
@@ -1557,7 +1559,8 @@
    #:*shader-backdrop-backend*
    #:*shader-backdrop-animate-p*
    #:set-backdrop-shader
-   #:cycle-backdrop-shader))
+   #:cycle-backdrop-shader
+   #:toggle-gpu-ui))
 
 (defpackage #:generix-user
   (:nicknames #:gx)

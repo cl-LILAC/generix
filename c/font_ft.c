@@ -613,3 +613,38 @@ int generix_font_draw_cells(generix_font_t *f, uint8_t *buf, int w, int h,
     if (unit != 1 && unit != 4) return 0;
     return draw_text(f, buf, w, h, x, y, color, text, x0, y0, x1, y1, 1, length, unit);
 }
+
+/* Extract cached glyph metrics and 8-bit alpha coverage bitmap for GPU atlas packing.
+ * Returns 1 when bitmap bytes (w*h) were copied into out_alpha, 0 when glyph has no
+ * visible ink (metrics still written), or -1 on error / insufficient capacity. */
+int generix_font_get_glyph(generix_font_t *f, uint32_t cp,
+                           int *out_w, int *out_h,
+                           int *out_left, int *out_top,
+                           int *out_advance, int *out_ascender,
+                           uint8_t *out_alpha, size_t cap) {
+    if (!f) return -1;
+    pthread_mutex_lock(&f->lock);
+    const cached_glyph_t *g = glyph_for(f, cp);
+    if (!g) {
+        pthread_mutex_unlock(&f->lock);
+        return -1;
+    }
+    if (out_w)        *out_w = g->width;
+    if (out_h)        *out_h = g->rows;
+    if (out_left)     *out_left = g->left;
+    if (out_top)      *out_top = g->top;
+    if (out_advance)  *out_advance = g->advance;
+    if (out_ascender) *out_ascender = f->ascender;
+    int rc = 0;
+    if (g->alpha && g->width > 0 && g->rows > 0) {
+        size_t need = (size_t)g->width * (size_t)g->rows;
+        if (!out_alpha || need > cap) {
+            rc = -1;
+        } else {
+            memcpy(out_alpha, g->alpha, need);
+            rc = 1;
+        }
+    }
+    pthread_mutex_unlock(&f->lock);
+    return rc;
+}
