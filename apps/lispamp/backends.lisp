@@ -387,11 +387,47 @@
 
 (defvar *player-runner* #'run-player-command)
 
+(defparameter *browser-mpris-tokens*
+  '("firefox" "librewolf" "waterfox" "zen" "floorp" "chromium" "chrome"
+    "brave" "vivaldi" "edge" "opera" "epiphany" "webkit"))
+
+(defun browser-instance-token (instance)
+  (when (stringp instance)
+    (let ((lower (string-downcase instance)))
+      (find-if (lambda (tok) (search tok lower)) *browser-mpris-tokens*))))
+
+(defun browser-mpris-player-p (player)
+  (and player
+       (or (mpris-player-ytm-p player)
+           (not (null (browser-instance-token (mpris-player-instance player)))))))
+
 (defclass mpris-cockpit-backend (audio-source)
   ((selected :initform nil :accessor selected-player)
-   (runner :initarg :runner :initform *player-runner* :reader player-runner))
+   (runner :initarg :runner :initform *player-runner* :reader player-runner)
+   (pw-runner :initarg :pw-runner :initform :default :reader player-pw-runner)
+   (stream-id :initform nil :accessor player-stream-id)
+   (stream-pid :initform nil :accessor player-stream-pid)
+   (stream-service :initform nil :accessor player-stream-service)
+   (stream-checked-until :initform 0 :accessor player-stream-checked-until)
+   (stream-volume-pending-p :initform nil :accessor stream-volume-pending-p)
+   (raw-mpris-volume :initform nil :accessor raw-mpris-volume))
   (:default-initargs :name "MPRIS")
   (:documentation "Follow and control a session MPRIS player via playerctl or busctl."))
+
+(defun effective-pw-runner (b)
+  (let ((r (player-pw-runner b)))
+    (if (eq r :default)
+        (when (eq (player-runner b) *player-runner*) *player-runner*)
+        r)))
+
+(defun pw-command (b argv &optional (output-limit 65536))
+  (let ((runner (effective-pw-runner b)))
+    (when runner
+      (ignore-errors
+        (multiple-value-bind (stdout stderr code truncated)
+            (funcall runner argv :timeout 1 :output-limit output-limit)
+          (declare (ignore stderr))
+          (when (and (eql 0 code) (not truncated)) stdout))))))
 
 (defun player-instance (b)
   (when (selected-player b) (mpris-player-instance (selected-player b))))
@@ -509,35 +545,6 @@
             until (or (and player (playing-p (mpris-player-track player)))
                       (>= (get-internal-real-time) deadline))))))
 
-(defmethod deck-poll-state ((b mpris-cockpit-backend))
-  (let* ((prev-track (deck-track b))
-         (start-gen (deck-volume-generation b))
-         (players (or (playerctl-players b) (bus-players b)))
-         (player (or (find-if #'playing-p players :key #'mpris-player-track)
-                     (find (player-instance b) players :key #'mpris-player-instance :test #'equal)
-                     (first players)))
-         (track (when player (mpris-player-track player))))
-    ;; A volume override belongs to one player. A second browser taking
-    ;; focus at 100% is not the old browser resetting on a track change.
-    (when (and (selected-player b)
-               (not (equal (player-instance b) (and player (mpris-player-instance player)))))
-      (setf (deck-desired-volume b) nil (deck-volume-lock-until b) 0
-            (deck-track-change-grace-until b) 0 (deck-track-reapply-count b) 0
-            (last-audible-volume b) 0.75f0))
-    (setf (selected-player b) player
-          (stopped-p b) (and player (equal (reported-player-status player) "Stopped"))
-          (deck-status b) (if player
-                              (format nil "MPRIS | ~:[~;YouTube Music | ~]~A" (mpris-player-ytm-p player)
-                                      (clean-text (player-instance b)))
-                              "No MPRIS player available")
-          (deck-shuffle-p b) (and player (eq t (mpris-player-shuffle player)))
-          (deck-repeat-p b) (and player (eq t (mpris-player-repeat player))))
-    (when player
-      (sync-polled-volume b (mpris-player-volume player) start-gen (track-transition-p prev-track track)
-                          :reapply-fn (when (player-allows-p player :volume)
-                                        (lambda (v) (send-control b :volume v)))))
-    (setf (deck-track b) track)))
-
 (defun bus-control (b player op arg)
   (let ((service (mpris-player-service player)))
     (flet ((call (interface method &rest args)
@@ -559,9 +566,187 @@
                  (:play-pause "PlayPause") (:play "Play") (:pause "Pause") (:stop "Stop")
                  (:next "Next") (:prev "Previous"))))))))
 
+(defun parse-wpctl-volume-line (text)
+  "Parse 'Volume: 0.65 [MUTED]' into a 0..1 single-float (0 when muted), or NIL."
+  (when (stringp text)
+    (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) text)))
+      (when (uiop:string-prefix-p "Volume:" trimmed)
+        (let* ((rest (string-trim '(#\Space #\Tab) (subseq trimmed 7)))
+               (end (position-if (lambda (c) (member c '(#\Space #\Tab #\Return #\Newline))) rest))
+               (num-str (if end (subseq rest 0 end) rest))
+               (val (player-number num-str)))
+          (when (and (realp val) (>= val 0))
+            (if (search "[MUTED]" trimmed) 0f0 (fraction val))))))))
+
+(defun pid-matches-p (prop pid)
+  (and (integerp pid) (plusp pid)
+       (cond ((integerp prop) (= prop pid))
+             ((stringp prop) (eql pid (ignore-errors (parse-integer prop))))
+             (t nil))))
+
+(defun parse-pw-stream-id (dump &key pid instance ytm-p title)
+  "Return the best matching PipeWire Stream/Output/Audio integer node ID for a browser player."
+  (let ((objs (ignore-errors (json:parse-json dump)))
+        (token (browser-instance-token instance))
+        (best 0)
+        (best-id nil))
+    (when (typep objs 'simple-vector)
+      (loop for obj across objs
+            for id = (json:json-field obj "id")
+            for info = (json:json-field obj "info")
+            for props = (json:json-field info "props")
+            when (and (typep id '(integer 1))
+                      (equal "Stream/Output/Audio" (json:json-field props "media.class"))
+                      (not (equal "Notification" (json:json-field props "media.role"))))
+              do (let* ((pid-hit (pid-matches-p (json:json-field props "application.process.id") pid))
+                        (haystack (string-downcase
+                                   (format nil "~A ~A ~A"
+                                           (or (json:json-field props "node.name") "")
+                                           (or (json:json-field props "application.name") "")
+                                           (or (json:json-field props "application.process.binary") ""))))
+                        (tok-hit (and token (not (null (search token haystack)))))
+                        (score (+ (if pid-hit 20 0) (if tok-hit 10 0))))
+                   (when (plusp score)
+                     (let ((state (json:json-field info "state"))
+                           (media (or (json:json-field props "media.name") "")))
+                       (cond ((equal "running" state) (incf score 6))
+                             ((equal "idle" state) (incf score 2)))
+                       (when (and ytm-p (search "youtube music" media :test #'char-equal))
+                         (incf score 4))
+                       (when (and (stringp title) (plusp (length title))
+                                  (search title media :test #'char-equal))
+                         (incf score 4)))
+                     (when (> score best)
+                       (setf best score best-id id))))))
+    best-id))
+
+(defun resolve-player-pid (b player)
+  (let ((service (mpris-player-service player)))
+    (cond
+      ((null service) nil)
+      ((equal service (player-stream-service b)) (player-stream-pid b))
+      (t
+       (let ((pid (bus-reply b "u" "org.freedesktop.DBus" "/org/freedesktop/DBus"
+                             "org.freedesktop.DBus" "GetConnectionUnixProcessID" "s" service)))
+         (setf (player-stream-service b) service
+               (player-stream-pid b) (when (integerp pid) pid)))))))
+
+(defun discover-player-stream (b player &key force)
+  "Find the PipeWire Stream/Output/Audio node ID for a browser MPRIS player.
+Returns (VALUES STREAM-ID PIPEWIRE-OK-P)."
+  (let ((now (get-internal-real-time)))
+    (when (and (not force) (player-stream-id b) (< now (player-stream-checked-until b)))
+      (return-from discover-player-stream (values (player-stream-id b) t)))
+    (let ((dump (pw-command b '("pw-dump") (* 8 1024 1024))))
+      (setf (player-stream-checked-until b) (+ now (* 5 internal-time-units-per-second)))
+      (if (null dump)
+          (values (setf (player-stream-id b) nil) nil)
+          (let* ((pid (resolve-player-pid b player))
+                 (track (mpris-player-track player))
+                 (id (parse-pw-stream-id dump :pid pid
+                                         :instance (mpris-player-instance player)
+                                         :ytm-p (mpris-player-ytm-p player)
+                                         :title (when track (track-title track)))))
+            (values (setf (player-stream-id b) id) t))))))
+
+(defun read-stream-volume (b id)
+  (when (integerp id)
+    (parse-wpctl-volume-line (pw-command b (list "wpctl" "get-volume" (princ-to-string id))))))
+
+(defun write-stream-volume (b id fraction)
+  (when (integerp id)
+    (let ((sid (princ-to-string id))
+          (v (fraction fraction)))
+      (if (<= v 0f0)
+          (and (pw-command b (list "wpctl" "set-volume" "-l" "1.0" sid "0.000"))
+               (pw-command b (list "wpctl" "set-mute" sid "1")))
+          (and (pw-command b (list "wpctl" "set-mute" sid "0"))
+               (pw-command b (list "wpctl" "set-volume" "-l" "1.0" sid (format nil "~,3F" v))))))))
+
+(defun mpris-send-volume (b player fraction)
+  (if (mpris-player-service player)
+      (bus-control b player :volume fraction)
+      (player-command b (list "playerctl" "--player" (mpris-player-instance player)
+                              "volume" (format nil "~,3F" fraction)))))
+
+(defun normalize-browser-mpris-volume (b player)
+  ;; Clear stale MPRIS attenuation (e.g. from older versions or another client)
+  ;; once PipeWire owns the browser stream gain so web players cannot jump later.
+  (when (and (realp (raw-mpris-volume b)) (< (raw-mpris-volume b) 0.99f0))
+    (mpris-send-volume b player 1.0f0)
+    (setf (raw-mpris-volume b) 1.0f0)))
+
+(defmethod deck-poll-state ((b mpris-cockpit-backend))
+  (let* ((prev-track (deck-track b))
+         (start-gen (deck-volume-generation b))
+         (players (or (playerctl-players b) (bus-players b)))
+         (player (or (find-if #'playing-p players :key #'mpris-player-track)
+                     (find (player-instance b) players :key #'mpris-player-instance :test #'equal)
+                     (first players)))
+         (track (when player (mpris-player-track player))))
+    ;; A volume override belongs to one player. A second browser taking
+    ;; focus at 100% is not the old browser resetting on a track change.
+    (when (and (selected-player b)
+               (not (equal (player-instance b) (and player (mpris-player-instance player)))))
+      (setf (deck-desired-volume b) nil (deck-volume-lock-until b) 0
+            (deck-track-change-grace-until b) 0 (deck-track-reapply-count b) 0
+            (last-audible-volume b) 0.75f0
+            (player-stream-id b) nil (player-stream-pid b) nil
+            (player-stream-service b) nil (player-stream-checked-until b) 0
+            (stream-volume-pending-p b) nil (raw-mpris-volume b) nil))
+    (setf (selected-player b) player
+          (stopped-p b) (and player (equal (reported-player-status player) "Stopped"))
+          (deck-status b) (if player
+                              (format nil "MPRIS | ~:[~;YouTube Music | ~]~A" (mpris-player-ytm-p player)
+                                      (clean-text (player-instance b)))
+                              "No MPRIS player available")
+          (deck-shuffle-p b) (and player (eq t (mpris-player-shuffle player)))
+          (deck-repeat-p b) (and player (eq t (mpris-player-repeat player))))
+    (when player
+      (let ((track-changed-p (track-transition-p prev-track track)))
+        (setf (raw-mpris-volume b) (mpris-player-volume player))
+        ;; Browsers forward MPRIS SetVolume to HTMLMediaElement.volume, which web
+        ;; players like YouTube Music periodically overwrite back to 100% while
+        ;; MPRIS keeps reporting the old level. Control the PipeWire stream instead.
+        (when (and (browser-mpris-player-p player) (effective-pw-runner b))
+          (multiple-value-bind (id pw-ok) (discover-player-stream b player :force track-changed-p)
+            (cond
+              (id
+               (when (and (stream-volume-pending-p b) (deck-desired-volume b))
+                 (when (write-stream-volume b id (deck-desired-volume b))
+                   (setf (stream-volume-pending-p b) nil)
+                   (normalize-browser-mpris-volume b player)))
+               (let ((svol (read-stream-volume b id)))
+                 (unless svol
+                   (setf id (discover-player-stream b player :force t)
+                         svol (read-stream-volume b id)))
+                 (when (numberp svol)
+                   (setf (mpris-player-volume player) svol))))
+              (pw-ok
+               (setf (mpris-player-volume player)
+                     (or (deck-desired-volume b) (deck-volume b)))))))
+        (sync-polled-volume b (mpris-player-volume player) start-gen track-changed-p
+                            :reapply-fn (when (player-allows-p player :volume)
+                                          (lambda (v) (send-control b :volume v))))))
+    (setf (deck-track b) track)))
+
 (defmethod send-control ((b mpris-cockpit-backend) op arg)
   (let ((player (selected-player b)))
     (when player
+      (when (and (eq op :volume) (browser-mpris-player-p player) (effective-pw-runner b))
+        (multiple-value-bind (id pw-ok) (discover-player-stream b player)
+          (cond
+            (id
+             (let ((ok (or (write-stream-volume b id arg)
+                           (let ((fresh (discover-player-stream b player :force t)))
+                             (and fresh (write-stream-volume b fresh arg))))))
+               (when ok
+                 (setf (stream-volume-pending-p b) nil)
+                 (normalize-browser-mpris-volume b player)
+                 (return-from send-control t))))
+            (pw-ok
+             (setf (stream-volume-pending-p b) t)
+             (return-from send-control t)))))
       (if (mpris-player-service player)
           (bus-control b player op arg)
           (player-command b

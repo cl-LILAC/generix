@@ -958,7 +958,7 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.4.0")
+  "0.4.1")
 
 (defun lispamp-package-self-check ()
   "Check the bitmap controls, sleeves, MPRIS discovery and GLisp library offline."
