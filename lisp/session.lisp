@@ -2690,11 +2690,29 @@ subprocesses such as Workbench glish tabs inherit the active Wayland/XWayland so
               (fp:front-panel-dirty-p (session-front-panel session)) t))))
   t)
 
+(defun %ensure-xdg-runtime-dir ()
+  "Ensure XDG_RUNTIME_DIR is set in SBCL's process environment so Wayland sockets and
+bridged clients agree on the runtime directory even on raw VT logins."
+  (let ((cur (sb-ext:posix-getenv "XDG_RUNTIME_DIR")))
+    (if (and cur (plusp (length cur)))
+        cur
+        (let* ((uid (sb-posix:getuid))
+               (run-dir (format nil "/run/user/~D" uid))
+               (chosen (if (ignore-errors (probe-file (format nil "~A/" run-dir)))
+                           run-dir
+                           (let ((tmp (format nil "/tmp/runtime-~D" uid)))
+                             (ensure-directories-exist (format nil "~A/" tmp))
+                             (ignore-errors (sb-posix:chmod tmp #o700))
+                             tmp))))
+          (ignore-errors (%posix-setenv "XDG_RUNTIME_DIR" chosen 1))
+          chosen))))
+
 (defun start-wl-bridge (&key (session *active-session*) (xwayland-p t) (binary "build/generix-wl-bridge") (wait-ms 2500))
   "Launch the optional out-of-process Phase C Wayland/X11 compatibility bridge (generix-wl-bridge)
 connected to SESSION's libhal_kms.so Unix socket. Returns the bridge WAYLAND_DISPLAY string on success,
 or NIL if unavailable or not running on libhal_kms.so."
   (when session
+    (%ensure-xdg-runtime-dir)
     (stop-wl-bridge session)
     (let* ((be (session-backend session))
            (sock (and be (backend-bridge-socket be)))
