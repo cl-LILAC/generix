@@ -1077,12 +1077,15 @@
 
 
 (load (merge-pathnames "conductor-events.lisp" *load-truename*))
+(load (merge-pathnames "conductor-modules.lisp" *load-truename*))
 
 (generix.test-helpers:with-checks ("Conductor")
   (test-event-graph)
   (test-build-graph)
   (test-graph)
   (test-instrument-data)
+  (test-module-graph)
+  (test-module-documents)
   (let ((s (session:make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                            :width 1140 :height 760 :refresh-hz 60 :launch-listener-p nil
                                            :launch-inspector-p nil)))
@@ -1102,5 +1105,9 @@
              (test-instrument-editing s window board-app)
              (close-test-window s window))
            (test-build-bell s)
-           (test-desktop-events s))
+           (test-desktop-events s)
+           (let* ((mod-win (new-window)) (mod-app (win:native-window-app mod-win)))
+             (pump s)
+             (test-module-board s mod-win mod-app)
+             (close-test-window s mod-win)))
       (session:destroy-desktop-session s))))
