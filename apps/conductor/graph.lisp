@@ -41,12 +41,69 @@
               "Pass successful builds with their project, duration and output.")
         (spec :failed "Failed?" :build :build
               "Pass failed builds, including toolchain errors.")
-        (spec :pulse "Pulse" :build :level
+        (spec :pulse "Pulse" :trigger :level
               "Raise the level to 100% for this long, then release the control." '(1500 3000 5000 250 500 1000))
         (spec :announce "Build notice" :build nil
               "Show the project and build result in a desktop notification.")
         (spec :offer-log "Offer log" :build nil
-              "Click the notification to see the output from this exact build.")))
+              "Click the notification to see the output from this exact build.")
+        (spec :window "Window" nil :event
+              "Follow native and Wayland windows opening and closing. Only the app ID is shared.")
+        (spec :activity "Activity" nil :event
+              "Follow switches between activities. Filter on the name you enter.")
+        (spec :display "Display" nil :event
+              "Follow monitor connections and disconnections. The name is the resolution.")
+        (spec :port "Serial port" nil :event
+              "Follow ttyACM and ttyUSB ports appearing or disappearing. The port stays closed.")
+        (spec :folder "Folder" nil :event
+              "Listen for saves, moves and deletions in one directory. Only visible file names pass.")
+        (spec :timer "Timer" nil :event
+              "Tick once per interval while armed. Late ticks never trigger a burst."
+              '(5 15 30 60 300 900 1500 3600))
+        (spec :arrives "Arrives?" :event :event
+              "Pass opens, connections, saves, moves in, activity switches and ticks.")
+        (spec :leaves "Leaves?" :event :event
+              "Pass closes, disconnections, deletes and moves out.")
+        (spec :contains "Name has" :event :event
+              "Match part of a name, ignoring case. Text is literal and saved in the patch.")
+        (spec :image-ready "Image ready?" :event :event
+              "Pass added or saved PNG, JPEG, WebP, GIF, BMP, TIFF and AVIF names. No file is opened.")
+        (spec :notice "Event notice" :event nil
+              "Show the event and name. Click the notification to inspect this exact run.")))
+
+(defun desktop-source-p (op)
+  (member op '(:window :activity :display :port :folder :timer)))
+
+(defun desktop-operator-p (op)
+  (or (desktop-source-p op) (member op '(:arrives :leaves :contains :image-ready :notice))))
+
+(defun accepts-p (input output)
+  ;; A pulse needs only a trigger. A desktop event cannot stand in for
+  ;; compiler output, nor can a build flow into a name filter.
+  (and input (or (eq input output) (and (eq input :trigger) (member output '(:build :event))))))
+
+(defstruct (observation (:constructor observation (source action name &optional detail)))
+  source action name detail)
+
+(defun action-label (event)
+  (ecase (observation-action event)
+    (:opened "Opened") (:closed "Closed") (:entered "Entered")
+    (:connected "Connected") (:disconnected "Disconnected")
+    (:saved "Saved") (:moved-in "Moved in") (:moved-out "Moved out")
+    (:deleted "Deleted") (:tick "Tick")))
+
+(defun leaving-p (event)
+  (member (observation-action event) '(:closed :disconnected :deleted :moved-out)))
+
+(defun image-ready-p (event)
+  (and (eq (observation-source event) :folder) (not (leaving-p event))
+       (let* ((name (observation-name event)) (dot (position #\. name :from-end t)))
+         (and dot (member (subseq name (1+ dot))
+                          '("png" "jpg" "jpeg" "webp" "gif" "bmp" "tif" "tiff" "avif")
+                          :test #'string-equal)))))
+
+(defun interval-label (seconds)
+  (if (< seconds 60) (format nil "~D sec" seconds) (format nil "~D min" (truncate seconds 60))))
 
 (defstruct build-result status project exit-code elapsed-ms lines truncated-p)
 
@@ -82,6 +139,7 @@
   (if (instrument-node-p node) (instrument-name (part-param node)) (spec-name (description node))))
 (defun by-id (parts id) (find id parts :key #'part-id))
 (defun by-op (parts op) (find op parts :key #'part-op))
+(defun source-node (parts) (find-if-not #'inlet parts))
 (defun clone-node (node)
   (let ((new (copy-part node)))
     (when (instrument-node-p node)
@@ -96,7 +154,8 @@
   ;; EQUALP alone would miss case-only edits to shader strings and labels.
   (and (equalp a b)
        (loop for n in a for m in b
-             always (or (not (instrument-node-p n))
+             always (if (not (instrument-node-p n))
+                        (equal (part-param n) (part-param m))
                         (and (string= (title n) (title m))
                              (string= (instrument-text (part-param n)) (instrument-text (part-param m)))
                              (loop for x in (node-knobs n) for y in (node-knobs m)
@@ -136,11 +195,9 @@
   ;; Incomplete drafts are editable and saveable. Only complete graphs
   ;; may consume desktop events. Validate before replacing a working draft.
   (when (> (length parts) +max-parts+) (error "Use at most ~D modules." +max-parts+))
-  (when (and (by-op parts :pin) (by-op parts :build))
-    (error "Use one event per board. Put the other event on another board."))
   (when (> (count-if #'instrument-node-p parts) +max-instruments+)
     (error "Use at most ~D instruments per board." +max-instruments+))
-  (let ((order nil) (seen nil))
+  (let ((order nil) (seen nil) (source nil))
     (dolist (node parts)
       (unless (and (typep (part-id node) '(integer 1 65535))
                    (typep (part-from node) '(or null (integer 1 65535)))
@@ -149,11 +206,19 @@
                    (description node)
                    (let ((options (spec-choices (description node))))
                      (cond ((instrument-node-p node) (valid-instrument-p node))
+                           ((eq (part-op node) :contains)
+                            (or (equal "" (part-param node)) (short-text-p (part-param node) 48)))
                            (options (member (part-param node) options))
                            (t (null (part-param node))))))
         (error "Invalid module or parameter."))
       (when (member (part-id node) seen) (error "Duplicate module ID."))
       (push (part-id node) seen)
+      (unless (inlet node)
+        (when source (error "Use one event per board. Put the other event on another board."))
+        (setf source node))
+      (when (and complete (eq (part-op node) :contains)
+                 (zerop (length (string-trim " " (part-param node)))))
+        (error "Enter text for Name has before testing or arming."))
       (when (and (not (instrument-node-p node)) (or (null (inlet node)) (null (outlet node)))
                  (not (eq node (by-op parts (part-op node)))))
         (error "The board already has ~A." (title node))))
@@ -166,14 +231,15 @@
                    (dolist (from sources)
                      (let ((source (by-id parts from)))
                        (unless source (error "Missing upstream module."))
-                       (unless (and (inlet node) (eq (outlet source) (inlet node)))
+                       (unless (accepts-p (inlet node) (outlet source))
                          (error "~A cannot feed ~A. Check socket types." (title source) (title node)))
                        (visit source (cons node trail)))))
                  (push node order))))
       (dolist (node parts) (visit node nil)))
     (when complete
-      (unless (or (by-op parts :pin) (by-op parts :build))
-        (error "Start with Shelf pin or Build finished."))
+      (unless source (error "Start with an event source."))
+      (when (and (by-op parts :image-ready) (not (eq :folder (part-op source))))
+        (error "Image ready? needs a Folder source."))
       (dolist (node parts)
         (when (and (outlet node) (not (some (lambda (dest) (member (part-id node) (source-ids dest))) parts)))
           (error "Connect the output of ~A." (title node)))))
@@ -195,6 +261,7 @@
 
 (defun param-label (node)
   (case (part-op node)
+    (:timer (interval-label (part-param node)))
     ((:glide :pulse) (if (zerop (part-param node)) "Instant" (format nil "~D ms" (part-param node))))
     (:above (format nil ">= ~D%" (part-param node)))))
 
@@ -215,6 +282,14 @@
     (flet ((level (n) (reading node n (level-text n) ms nil hold))
            (stop (reason) (reading node nil reason)))
       (case (part-op node)
+        ((:window :activity :display :port :folder :timer)
+         (reading node sample (action-label sample)))
+        (:arrives (if (leaving-p v) (stop "Leaving") (reading node v "Arrived")))
+        (:leaves (if (leaving-p v) (reading node v "Left") (stop "Arriving")))
+        (:contains (if (search (part-param node) (observation-name v) :test #'char-equal)
+                       (reading node v "Matched") (stop "No match")))
+        (:image-ready (if (image-ready-p v) (reading node v "Image") (stop "No image")))
+        (:notice (reading node v "Notify"))
         (:build (reading node sample (result-label sample)))
         (:succeeded (if (passed-p v) (reading node v "Matched") (stop "No match")))
         (:failed (if (passed-p v) (stop "No match") (reading node v "Matched")))

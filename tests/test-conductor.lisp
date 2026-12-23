@@ -174,9 +174,7 @@
     (check "Redo New restores the blank draft"
       (and (not (parts app)) (equal (ui-value (widget app :name)) "Untitled")))
     (click s win :open)
-    (press s #xff54)
-    (press s #xff54)
-    (press s #xff54)
+    (dotimes (i 5) (press s #xff54)) ; skip the five example boards
     (press s #xff0d)
     (check "The file picker loads a stopped patch"
       (and (equalp (parts app) original) (not (or (armed app) (target app) (current-run app)))))
@@ -321,6 +319,10 @@
                (and reason (null (by-op parts :instrument))
                     (record-for (dry-run parts *sample-failure*) 5)
                     (record-for (dry-run parts *sample-success*) 4))))
+           (multiple-value-bind (parts reason) (photo-finish)
+             (check "A missing Iris still leaves a stopped photo filter and notice"
+               (and reason (null (by-op parts :instrument))
+                    (record-for (dry-run parts (observation :folder :saved "cloud.png")) 3))))
            (choose-target app)
            (check "Older Afterimage reports the bundled option without opening an unusable window"
              (and (equal windows (session:session-native-windows s))
@@ -1074,7 +1076,10 @@
         (generix.microbench.ui::close-tab tab)))))
 
 
+(load (merge-pathnames "conductor-events.lisp" *load-truename*))
+
 (generix.test-helpers:with-checks ("Conductor")
+  (test-event-graph)
   (test-build-graph)
   (test-graph)
   (test-instrument-data)
@@ -1096,5 +1101,6 @@
              (test-instrument-playback s window board-app)
              (test-instrument-editing s window board-app)
              (close-test-window s window))
-           (test-build-bell s))
+           (test-build-bell s)
+           (test-desktop-events s))
       (session:destroy-desktop-session s))))

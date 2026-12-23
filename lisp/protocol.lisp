@@ -15,6 +15,18 @@ Listeners can specialize an :AFTER method. This event does not start a job."))
   (declare (ignore session source status project exit-code elapsed-ms output-lines))
   nil)
 
+(defgeneric desktop-event (engine kind subject detail)
+  (:documentation "Report a transition on ENGINE's UI thread. For :WINDOW-OPENED
+and :WINDOW-CLOSED the arguments are the application ID and :NATIVE or
+:FOREIGN. For :ACTIVITY-CHANGED they are the new and previous activity names.
+For :DISPLAY-CONNECTED and :DISPLAY-DISCONNECTED they are width and height.
+An :AFTER method may copy these borrowed values. Defer actions until after
+the engine has finished processing the event. Titles and handles stay private."))
+
+(defmethod desktop-event (engine kind subject detail)
+  (declare (ignore engine kind subject detail))
+  nil)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Central Live Registry (Documentation & Discovery as a First-Class Pillar)
 ;;; ---------------------------------------------------------------------------

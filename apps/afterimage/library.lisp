@@ -112,7 +112,43 @@
             (l (* glow (exp (* -2.3 (abs d))) (+ 0.67 (* 0.5 (cos (* 31.0 d))))))
             (c (+ 0.5 (* 0.5 (cos (+ hue (* 2.0 d) x (vec3 0.0 4.1 2.0)))))))
         (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")
-    ("Beacon" "Two signal lights for Build Bell" nil)))
+    ("Beacon" "Two signal lights for Build Bell" nil)
+    ("Iris" "A pocket camera for Photo Finish" nil)))
+
+;; The iris reveals a procedural landscape. No watched image is sampled.
+(defparameter *iris*
+"(define-shader :iris
+  (:uniforms
+   ((expose :float :default 0.0 :min 0.0 :max 1.0)
+    (drift :float :default 0.45 :min 0.0 :max 1.0)
+    (warmth :float :default 0.74 :min 0.0 :max 1.0)))
+  (let* ((p (/ (* (- uv 0.5) u-resolution) (min (.x u-resolution) (.y u-resolution))))
+         (x (.x p)) (y (- 0.0 (.y p))) (r (length p)) (a (atan y x))
+         (ink (vec3 0.023 0.047 0.092)) (paper (vec3 1.0 0.92 0.68))
+         (amber (mix (vec3 0.32 0.94 0.89) (vec3 1.0 0.42 0.18) warmth))
+         (angle (+ a (* 0.56 expose) (* 0.06 drift)))
+         (sector (- (fract (+ 0.5 (* 1.27324 angle))) 0.5))
+         (iris (* r (cos (* sector 0.785398))))
+         (edge (- iris (+ 0.054 (* 0.23 expose))))
+         (blade (fract (+ 0.5 (* 1.27324 angle) (* 1.9 edge))))
+         (metal (* (vec3 0.29 0.48 0.59) (+ 0.32 (* 0.68 blade)) (smoothstep 0.0 0.035 blade)))
+         (shutter (mix metal ink (smoothstep 0.343 0.348 r)))
+         (rim (+ (exp (* -260.0 (abs (- r 0.353)))) (* 0.4 (exp (* -240.0 (abs (- r 0.411)))))))
+         (scale (* (pow (abs (cos (* 36.0 a))) 9.0) (exp (* -100.0 (abs (- r 0.382))))))
+         (gate (abs (- (abs x) 0.492)))
+         (sprocket (max (- gate 0.023) (- (abs (- (fract (* y 9.0)) 0.5)) 0.248)))
+         (film (* 0.59 (- 1.0 (smoothstep -0.004 0.002 sprocket))))
+         (frame (+ shutter (* amber (+ rim scale film))))
+         (sun (length (- (vec2 x y) (vec2 0.075 0.07))))
+         (horizon (+ y 0.03 (* 0.028 (sin (+ (* x 20.0) drift))) (* 0.06 (cos (* x 12.0)))))
+         (sky (mix amber (vec3 0.99 0.22 0.35) (smoothstep 0.02 0.27 y)))
+         (light (mix paper sky (smoothstep 0.078 0.082 sun)))
+         (ridge (mix (vec3 0.16 0.29 0.44) light (smoothstep -0.003 0.003 horizon)))
+         (near (+ y 0.14 (* 0.055 (sin (+ (* x 12.0) 0.3)))))
+         (scene (mix ink ridge (smoothstep -0.003 0.003 near)))
+         (photo (mix amber scene expose))
+         (glow (* 0.65 (exp (* -120.0 (abs edge))))))
+    (vec4 (+ (mix photo frame (smoothstep -0.003 0.003 edge)) (* glow paper)) 1.0)))")
 
 (defparameter *beacon*
 "(define-shader :beacon
@@ -144,6 +180,9 @@
 (declaim (ftype function instrument-example nightshift))
 
 (defun preset-patch (name)
+  (when (string= name "Iris")
+    (return-from preset-patch
+      (compile-patch '((:sine :breeze 0.18)) *iris* '((:drift .45 :breeze .34)))))
   (when (string= name "Beacon")
     (return-from preset-patch
       (compile-patch '((:sine :breath 0.42)) *beacon* '((:halo .62 :breath .18)))))

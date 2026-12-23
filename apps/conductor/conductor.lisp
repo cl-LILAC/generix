@@ -11,7 +11,9 @@
                        (reveal-board app)))))))
 
 (defun signature-text (spec)
-  (format nil "~A -> ~A" (or (spec-input spec) "EVENT") (or (spec-output spec) "ACTION")))
+  (format nil "~A -> ~A" (case (spec-input spec)
+                            ((nil) "SOURCE") (:trigger "BUILD or EVENT") (t (spec-input spec)))
+          (or (spec-output spec) "ACTION")))
 
 (defun choose-instrument (app spec source x y)
   (let ((parts (parts app)))
@@ -82,9 +84,12 @@
       (clear-gesture (board app))
       (generix.palette:open-meta-run-picker
        (if kind (format nil "Conductor / Connect ~A to..." kind) "Conductor / Add module")
-       (loop for spec in *operators*
-             when (and (or (null kind) (eq kind (spec-input spec)))
-                       (or (spec-input spec) (not (or (by-op parts :pin) (by-op parts :build))))
+       (loop for spec in (if parts *operators*
+                             (append (remove-if #'spec-input *operators*) (remove-if-not #'spec-input *operators*)))
+             when (and (or (null kind) (accepts-p (spec-input spec) kind))
+                       (or (spec-input spec) (not (source-node parts)))
+                       (or (not (eq :image-ready (spec-op spec)))
+                           (not (source-node parts)) (by-op parts :folder))
                        (if (eq :instrument (spec-op spec))
                            (< (count-if #'instrument-node-p parts) +max-instruments+)
                            (or (and (spec-input spec) (spec-output spec))
@@ -97,6 +102,35 @@
                                  (choose-instrument app choice source x y)
                                  (add-node app choice source x y))))))
        "No more matching modules. Try a different output."))))
+
+(defun switch-source (app spec)
+  (require-stopped app)
+  (let* ((copy (copy-graph (parts app))) (source (source-node copy)) (op (spec-op spec)))
+    (unless (and source (desktop-source-p (part-op source)) (desktop-source-p op))
+      (error "Select a desktop event source first."))
+    (when (and (by-op copy :image-ready) (not (eq op :folder)))
+      (error "Image ready? needs its Folder. Open Desk Signal to try another source."))
+    (unless (eq (part-op source) op)
+      (setf (part-op source) op (part-param source) (first (spec-choices spec)))
+      (change-graph app copy (part-id source))
+      (message-line app (if (eq op :folder) "Choose a folder or type a path before arming."
+                            "Source changed. Test the new sample before arming.")))))
+
+(defun choose-source (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (let* ((parts (parts app)) (source (source-node parts)))
+      (clear-gesture (board app))
+      (generix.palette:open-meta-run-picker
+       "Conductor / Change source and keep the cables"
+       (loop for spec in *operators* when (desktop-source-p (spec-op spec))
+             collect (let ((choice spec))
+                       (picker-row app (spec-name choice)
+                                   (if (eq (spec-op choice) (part-op source)) "[CURRENT]" "[EVENT]")
+                                   (spec-help choice)
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose a source again."))
+                           (switch-source app choice)))))))))
 
 (defun choose-target (app)
   (with-feedback (app)
@@ -127,19 +161,59 @@
             (t
              (write-patch name (parts app))
              (setf (confirm app) nil)
-             (message-line app "Saved the patch. Live controls, pins and traces stay out of the file."))))))
+             (message-line app "Saved. Live controls, watched folders and traces stay out of the file."))))))
+
+(defun choose-folder (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (let ((parts (parts app)))
+      (generix.palette:open-meta-run-picker
+       "Conductor / Choose a folder or type a path on the board"
+       (loop for name in '("Downloads" "Pictures" "Pictures/Screenshots" "Desktop" "Documents" "")
+             collect (let ((path (concatenate 'string "~/" name)))
+                       (picker-row app path "[FOLDER]" "Watch only this directory when armed. No files are opened."
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose a folder again."))
+                           (setf (ui-value (widget app :folder-path)) path)
+                           (ui-text-set-caret (widget app :folder-path) (length path))
+                           (message-line app "Folder selected. Arm to start watching for new changes.")))))
+       "Type your own directory in the Folder field."))))
+
+(defun edit-match (app field text)
+  (let ((node (by-id (parts app) (selected app))))
+    (when (and node (eq (part-op node) :contains) (not (equal text (part-param node))))
+      (cond ((or (armed app) (not (or (equal text "") (short-text-p text 48))))
+             (setf (ui-value field) (part-param node))
+             (message-line app "Stop first. Use up to 48 visible characters."))
+            (t (let ((copy (copy-graph (parts app))))
+                 (setf (part-param (by-id copy (selected app))) (copy-seq text))
+                 (change-graph app copy (selected app))))))))
 
 (defun open-document (app name parts)
   (require-stopped app)
   (graph-order parts)
   ;; An open or reset is itself undoable. Live bindings never enter history.
   (stop-patch app :forget t)
-  (change-graph app parts (when parts (part-id (or (by-op parts :instrument) (first parts)))) :fit t :name name)
-  (message-line app (cond ((null parts) "Choose + Module and start with Shelf pin or Build finished.")
-                          ((by-op parts :build) "Test a Success or Failure sample. Arm to listen for builds in MicroBench.")
-                          ((by-op parts :afterimage) "Stopped. Choose a live target or test a sample.")
-                          ((by-op parts :instrument) "Test without opening a window. Arm opens your instrument copies in Afterimage.")
-                          (t "Stopped. Step through a sample or arm the patch."))))
+  (let* ((source (source-node parts)) (desktop (and source (desktop-source-p (part-op source)))))
+    (change-graph app parts
+                  (when parts (part-id (or (and desktop source)
+                                           (by-op parts :instrument) (first parts))))
+                  :fit t :name name)
+    (message-line app
+      (cond ((null parts) "Choose + Module and start with an event source.")
+            ((by-op parts :folder) "Test a sample, then choose a folder or type a path and click Arm.")
+            ((by-op parts :build) "Test a Success or Failure sample. Arm to listen for builds in MicroBench.")
+            (desktop "Test a sample. Select the event and click Source... to try another input.")
+            ((by-op parts :afterimage) "Stopped. Choose a live target or test a sample.")
+            ((by-op parts :instrument) "Test without opening a window. Arm opens your instrument copies in Afterimage.")
+            (t "Stopped. Step through a sample or arm the patch.")))))
+
+(defun camera-example (app name detail factory)
+  (picker-row app name "[EXAMPLE]" detail
+    (lambda ()
+      (multiple-value-bind (parts reason) (funcall factory)
+        (open-document app name parts)
+        (when reason (message-line app "Iris unavailable. Loaded the filter and notifications."))))))
 
 (defun choose-document (app)
   (with-feedback (app)
@@ -156,6 +230,10 @@
                   (open-document app "Build Bell" parts)
                   (when reason
                     (message-line app "Beacon unavailable. Loaded notifications and logs only. Check Afterimage.")))))
+            (camera-example app "Photo Finish" "Watch a folder for new pictures. Light up an editable camera."
+                            #'photo-finish)
+            (camera-example app "Desk Signal" "Start with window opens. Change the source and keep the cables."
+                            #'desk-signal)
             (loop for name in (document-names)
                   collect (let ((saved name))
                             (picker-row app name "[SAVED]" "Open stopped, with no target attached."
@@ -181,11 +259,15 @@
 (defun idle-caption (node app)
   (or (param-label node)
       (case (part-op node)
-        ((:pin :build) (if (armed app) "Listening" "Event"))
-        ((:swatch :succeeded :failed) "Filter")
+        ((:pin :build :folder :window :display :activity :port) (if (armed app) "Listening" "Event"))
+        (:contains (let ((text (part-param node)))
+                     (cond ((zerop (length text)) "Enter text")
+                           ((> (length text) 14) (concatenate 'string (subseq text 0 11) "..."))
+                           (t text))))
+        ((:swatch :succeeded :failed :arrives :leaves :image-ready) "Filter")
         (:instrument (format nil "~A  /  ~D" (title node) (part-id node)))
         (:afterimage (or (getf (target app) :label) "No target"))
-        ((:notify :announce :offer-log) "Action")
+        ((:notify :announce :offer-log :notice) "Action")
         (t "Level"))))
 
 (defun open-node-lisp (app)
@@ -196,6 +278,9 @@
            (symbol (case (part-op node)
                      (:pin 'dispatch-pin) (:hue 'swatch-hue)
                      (:build 'snapshot-build) ((:announce :offer-log) 'notify-build)
+                     ((:window :activity :display) 'window-event)
+                     ((:folder :port) 'file-event) (:timer 'poll-listener)
+                     (:image-ready 'image-ready-p) (:notice 'notify-event)
                      (:pulse 'drive-level)
                      ((:lightness :saturation) 'hsl)
                      (:instrument 'drive-instrument)
@@ -216,6 +301,7 @@
           ((reading-inputs record) (reading-label record))
           ((null value) (reading-label record))
           ((build-result-p value) (format nil "~A / ~A" (build-result-project value) (result-label value)))
+          ((observation-p value) (event-summary value 18))
           ((reading-hold-ms record) (format nil "~A / Hold ~D ms" (level-text value) (reading-hold-ms record)))
           ((eq value :other) "Other pin")
           ((integerp value) (format nil "RGBA  #x~8,'0X" value))
@@ -246,7 +332,10 @@
 (defun refresh (app)
   (let* ((b (board app)) (list (parts app)) (active (armed app)) (run (displayed-run app))
          (panel (showing-runs-p app)) (sample (widget app :sample))
-         (choices (if (by-op list :build) *build-options* *pin-options*))
+         (source (source-node list))
+         (choices (cond ((by-op list :build) *build-options*)
+                        ((and source (desktop-source-p (part-op source))) (desktop-options source))
+                        (t *pin-options*)))
          (node (by-id list (selected app))) (record (record-for run (selected app)))
          (spec (when node (description node))) (param (and node (param-label node)))
          (studio (by-op list :afterimage)) (voice (selected-instrument app)))
@@ -265,6 +354,8 @@
       (show :latest (reviewing app))
       (label :event-info
              (cond ((and run (run-number run)) (run-label run))
+                   ((and active (desktop-source-p (part-op source)))
+                    (format nil "Listening / ~A" (title source)))
                    ((and active (by-op list :build)) "Waiting for MicroBench")
                    (active "Waiting for a Shelf pin")
                    (t "")))
@@ -273,14 +364,22 @@
       (show :editing (not panel))
       (show :board (not panel))
       (show :inspector (not panel))
+      (show :folder-tools (and (not panel) (by-op list :folder)))
+      (show :match-tools (and (not panel) node (eq (part-op node) :contains)))
+      (when (and node (eq :contains (part-op node))
+                 (not (equal (ui-value (widget app :match-text)) (part-param node))))
+        (setf (ui-value (widget app :match-text)) (part-param node)))
       (when panel (refresh-runs app))
       (setf (led-state (widget app :light)) (cond (active :ok) (run :accent) (t :off)))
-      (dolist (id '(:new :open :add :arrange :test :step :sample :target :param)) (enable id (not active)))
+      (dolist (id '(:new :open :add :arrange :test :step :sample :target :param
+                    :folder-path :places :match-text)) (enable id (not active)))
       (enable :undo (and (not active) (past app)))
       (enable :redo (and (not active) (future app)))
       (enable :remove (and node (not active)))
       (enable :lisp node)
       (show :param param)
+      (show :source (and node (desktop-source-p (part-op node)) (not (by-op list :image-ready))))
+      (enable :source (not active))
       (when param (label :param param))
       (show :destination (and (not panel) studio (not voice)))
       (show :instrument-tools (and (not panel) (or voice (and (not studio) (by-op list :instrument)))))
@@ -345,7 +444,9 @@
   (ui-well :id :inspector :gap 4 :padding 6
     (ui-row :gap 8 :padding 0
       (ui-lbl "" :id :selection :font :mono-bold :color-role :accent :weight 1 :shrink-p t)
-      (ui-lbl "" :id :reading :font :mono-small :color-role :ok)
+      (ui-lbl "" :id :reading :font :mono-small :color-role :ok :weight 1 :align :right :shrink-p t)
+      (ui-btn "Source..." (lambda () (choose-source app)) :id :source
+              :hint "Choose another desktop event and keep the cables")
       (ui-btn "" (lambda () (change-param app)) :id :param :hint "Cycle the parameter value")
       (ui-btn "Lisp" (lambda () (open-node-lisp app)) :id :lisp :hint "Show this module in Workbench")
       (ui-btn "Remove" (lambda () (remove-selected app)) :id :remove :hint "Delete selected module"))
@@ -356,6 +457,17 @@
     (title-row app) (edit-row app)
     (board app)
     (runs-pane app)
+    (ui-toolbar :id :folder-tools
+      (ui-lbl "Folder" :font :ui-bold)
+      (make-instance 'ui-text-input :id :folder-path :weight 1 :font :mono
+                     :tooltip "Enter an absolute folder or ~/path. Only this open board keeps the path.")
+      (ui-btn "Places..." (lambda () (choose-folder app)) :id :places
+              :hint "Choose a common folder or type your own path"))
+    (ui-toolbar :id :match-tools
+      (ui-lbl "Name has" :font :ui-bold)
+      (make-instance 'ui-text-input :id :match-text :weight 1 :font :mono
+                     :tooltip "Type text to match. Name filters are saved with the patch."
+                     :on-change (lambda (field text) (edit-match app field text))))
     (ui-toolbar :id :destination
      (ui-lbl "Afterimage" :font :ui-bold)
      (ui-btn "" (lambda () (choose-target app)) :id :target :weight 1

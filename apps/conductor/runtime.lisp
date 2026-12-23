@@ -12,6 +12,7 @@
    (meter :initform nil :accessor meter)
    (editors :initform nil :accessor editors)
    (armed :initform nil :accessor armed)
+   (listener :initform nil :accessor event-listener)
    (run :initform nil :accessor current-run)
    (runs :initform nil :accessor recent-runs)
    (counter :initform 0 :accessor run-counter)
@@ -25,7 +26,8 @@
 
 (declaim (ftype function refresh clear-gesture fit-board prepare-instruments
                 release-instruments detach-editors check-editors drive-instrument
-                editor-for-control clear-runs remember-run notify-build))
+                editor-for-control clear-runs remember-run notify-build notify-event
+                start-listener activate-listener close-listener poll-listener event-summary))
 
 (defun displayed-run (app)
   (or (reviewing app) (current-run app)))
@@ -111,6 +113,9 @@
         do (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (cdr (pop (pulses app)))))))
 
 (defun disarm (app)
+  (when (event-listener app)
+    (close-listener (event-listener app))
+    (setf (event-listener app) nil))
   (when (armed app)
     (setf (armed app) nil (meter app) nil (pulses app) nil)
     (release-instruments app)
@@ -119,7 +124,10 @@
 
 (defun stop-patch (app &key forget)
   (disarm app)
-  (when forget (setf (target app) nil) (detach-editors app) (clear-runs app))
+  (when forget
+    (setf (target app) nil (ui-value (widget app :folder-path)) "")
+    (detach-editors app)
+    (clear-runs app))
   (setf (current-run app) nil (confirm app) nil)
   (clear-gesture (board app))
   (refresh app))
@@ -150,21 +158,33 @@
         (error "Choose a live control before arming Afterimage."))
       (when (bound-window (target app) :active-only t)
         (error "Another board is listening for this knob. Stop that board first.")))
-    ;; Keep the Stop switch in reach even when Arm creates several windows
-    ;; or one of the requested instruments could not be opened.
-    (when (by-op plan :instrument)
-      (unwind-protect (prepare-instruments app plan) (reveal-board app)))
-    (stop-patch app)
-    (setf (armed app) plan (reviewing app) nil (showing-runs-p app) nil)
-    (refresh app)
-    (message-line app (if (by-op plan :build)
-                          "Listening for MicroBench builds. Run Build in MicroBench."
-                          "Listening for new pins. Pin a swatch on the Shelf to play it."))))
+    (let* ((source (source-node plan))
+           (listener (start-listener app source)))
+      ;; Validate the selected directory before opening any instruments.
+      ;; Failed setup must not leak a descriptor or record helper windows.
+      (unwind-protect
+           (progn
+             (when (by-op plan :instrument)
+               (unwind-protect (prepare-instruments app plan) (reveal-board app)))
+             (stop-patch app)
+             (setf (armed app) plan (reviewing app) nil (showing-runs-p app) nil
+                   (event-listener app) (activate-listener listener)
+                   listener nil))
+        (when listener (close-listener listener)))
+      (refresh app)
+      (message-line app
+        (case (part-op source)
+          (:build "Listening for MicroBench builds. Run Build in MicroBench.")
+          (:pin "Listening for new pins. Pin a swatch on the Shelf to play it.")
+          (:folder "Watching this folder. Save or move a file into it. Subfolders stay private.")
+          (:timer (format nil "Ticking every ~A. Stop cancels the timer." (param-label source)))
+          (t (spec-help (description source))))))))
 
 (defun act (app record)
   (case (part-op (reading-node record))
     (:instrument (drive-instrument app record))
     ((:announce :offer-log) (notify-build app record))
+    (:notice (notify-event app record))
     (:notify
      (let ((note (generix.notifications:push-notification
                   :app-name "Conductor" :summary (format nil "Pinned swatch ~A" (reading-label record)))))
@@ -185,6 +205,9 @@
                (reading-label last) (if (run-remaining run) " Step to continue." "")))
       ((run-remaining run)
        (format nil "~A / ~A   ~A    Step to continue." mode (title (reading-node last)) (reading-label last)))
+      ((observation-p (run-sample run))
+       (format nil "~A / ~A   ~A" mode (event-summary (run-sample run))
+               (if live "See Runs for the trace." "No actions sent.")))
       (live "Pin delivered. Listening for the next one.")
       (t "Test finished. No actions sent."))))
 
@@ -206,12 +229,19 @@
     (setf (dispatching-p app) t)
     (unwind-protect
          (handler-case
-             (let ((run (start-run (armed app) sample)))
-               (expire-pulses app)
+             (let ((run (start-run (armed app) sample))
+                   (retrigger (observation-p sample)))
+               ;; A filtered file in the same burst must not cut short
+               ;; the previous photo's pulse.
+               (unless retrigger (expire-pulses app))
                (setf (current-run app) run (run-number run) (incf (run-counter app))
                      (run-time run) (get-universal-time))
                (remember-run app run)
-               (loop for record = (step-run run) while record do (act app record))
+               (loop for record = (step-run run) while record do
+                 (when (and retrigger (member (part-op (reading-node record)) '(:instrument :afterimage)))
+                   (expire-pulses app)
+                   (setf retrigger nil))
+                 (act app record))
                (refresh app)
                (unless (reviewing app) (message-line app (trace-status run t))))
            (error (e)
@@ -232,13 +262,17 @@
 (defun clear-private-state (session)
   (do-studios (app session)
     (stop-patch app :forget t)
-    (message-line app "Stopped. Choose a target again after unlocking.")))
+    (message-line app "Stopped. Choose live controls and folders again after unlocking.")))
 
 (defun check-targets (session)
   ;; Only validate already bound handles. Never poll the Shelf or enumerate
   ;; new controls on idle ticks.
   (do-studios (app session)
     (when (pulses app) (expire-pulses app (get-internal-real-time)))
+    (when (event-listener app)
+      (if (sh:available-p session)
+          (poll-listener app (event-listener app) (get-internal-real-time))
+          (stop-patch app :forget t)))
     (when (editors app) (check-editors app))
     (when (target app)
       (cond ((not (valid-target-p (target app)))
@@ -260,7 +294,7 @@
   (disarm app)
   (clear-runs app)
   (detach-editors app)
-  (setf (current-run app) nil (target app) nil))
+  (setf (current-run app) nil (target app) nil (ui-value (widget app :folder-path)) ""))
 
 (pushnew 'clear-private-state session::*privacy-hooks*)
 (session:register-session-poller :conductor 'check-targets)

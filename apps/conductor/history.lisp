@@ -4,29 +4,37 @@
 
 (defconstant +max-runs+ 12)
 
-(defun run-label (run)
+(defun run-label (run &optional compact)
   (let ((sample (run-sample run)))
     (multiple-value-bind (s m h) (decode-universal-time (run-time run))
       (format nil "#~D  ~2,'0D:~2,'0D:~2,'0D  ~A" (run-number run) h m s
               (cond ((build-result-p sample) (result-label sample))
+                    ((observation-p sample)
+                     (if compact (short-name (observation-name sample) 17) (event-summary sample)))
                     ((eq :other sample) "Other pin")
                     (t (color-text sample)))))))
 
 (defun run-heading (run)
   (let ((sample (run-sample run)))
-    (if (build-result-p sample)
-        (format nil "~A   ~A~@[   Exit ~D~]~@[   ~D ms~]"
-                (build-result-project sample) (result-label sample)
-                (build-result-exit-code sample) (build-result-elapsed-ms sample))
-        "Shelf pin")))
+    (cond ((build-result-p sample)
+           (format nil "~A   ~A~@[   Exit ~D~]~@[   ~D ms~]"
+                   (build-result-project sample) (result-label sample)
+                   (build-result-exit-code sample) (build-result-elapsed-ms sample)))
+          ((observation-p sample) (event-summary sample))
+          (t "Shelf pin"))))
 
 (defun run-lines (run)
   (let ((sample (run-sample run)))
     (if (build-result-p sample)
         (let ((lines (build-result-lines sample)))
           (if (plusp (length lines)) lines #("No output captured.")))
-        (map 'vector (lambda (r) (format nil "~A    ~A" (title (reading-node r)) (reading-label r)))
-             (reverse (run-records run))))))
+        (let ((lines (map 'vector (lambda (r) (format nil "~A    ~A" (title (reading-node r)) (reading-label r)))
+                          (reverse (run-records run)))))
+          (if (observation-p sample)
+              (concatenate 'vector (list (event-summary sample nil))
+                           (when (observation-detail sample) (list (observation-detail sample)))
+                           '("") lines)
+              lines)))))
 
 (defclass run-output (ui-node)
   ((number :initform nil :accessor output-number)
@@ -89,7 +97,7 @@
 (defun refresh-runs (app)
   (let ((table (widget app :run-list)) (run (reviewing app)))
     (unless (eql (caar (ui-rows table)) (run-number (first (recent-runs app))))
-      (setf (ui-rows table) (loop for r in (recent-runs app) collect (list (run-number r) (run-label r)))))
+      (setf (ui-rows table) (loop for r in (recent-runs app) collect (list (run-number r) (run-label r t)))))
     (setf (ui-value table) (run-number run))
     (show-output app run)))
 
@@ -121,6 +129,14 @@
                        (find owner (session:session-native-windows s) :key #'win:native-window-app)
                        (find number (recent-runs owner) :key #'run-number))))
         (when run (reveal-board owner) (review-run owner run))))))
+
+(defun notify-event (app record)
+  (let* ((run (current-run app)) (event (reading-value record))
+         (note (generix.notifications:push-notification
+                :app-name "Conductor" :summary (event-summary event)
+                :body (format nil "Click to inspect run #~D" (run-number run))
+                :timeout-ms 6000 :action-fn (log-action app (run-number run)))))
+    (push (generix.notifications:notification-id note) (run-notifications run))))
 
 (defun notify-build (app record)
   (let* ((run (current-run app)) (result (reading-value record))

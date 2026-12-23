@@ -1561,6 +1561,10 @@ Checks floating windows in descending Z-order first, then tiled windows."
 (defvar *window-mapped-hook* nil
   "Symbol-backed Tier 2 policy invoked once with ENGINE and a newly registered entry.")
 
+(defun report-desktop-event (engine kind subject detail)
+  ;; Observers must never prevent registration, teardown or layout changes.
+  (ignore-errors (desktop-event engine kind subject detail)))
+
 (defun new-window-output-id (engine)
   (let ((focused (%find-surface-entry engine (engine-focused-surface-id engine))))
     (cond (focused (surface-entry-output-id focused))
@@ -1605,6 +1609,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
           (%spawn-floated-entry engine nid)
           (engine-reconfigure-surfaces engine))
       (when *window-mapped-hook* (funcall *window-mapped-hook* engine entry))
+      (report-desktop-event engine :window-opened app-id :native)
       entry)))
 
 (defun engine-unregister-window (engine sid)
@@ -1646,6 +1651,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
       (when (= (engine-fullscreen-surface-id engine) sid)
         (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
       (engine-reconfigure-surfaces engine)
+      (report-desktop-event engine :window-closed (surface-entry-app-id entry) (surface-entry-kind entry))
       t)))
 
 (defun engine-set-fullscreen (engine sid fullscreen-p)
@@ -1896,6 +1902,9 @@ with the BSP manipulation commands retain their splits across layout changes."
                      (first wins))))
       (setf (engine-focused-surface-id engine) (if next (surface-entry-id next) +hal-handle-null+)))
     (engine-reconfigure-surfaces engine)
+    (unless (eq target outgoing)
+      (report-desktop-event engine :activity-changed (activity-name target)
+                            (when outgoing (activity-name outgoing))))
     (activity-name target)))
 
 (defun engine-unpark-window (engine sid &key (activity (engine-active-activity engine)) output-id)
@@ -2299,6 +2308,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
         (when transient-p (setf (getf (surface-entry-ext entry) :transient) t))
+        (report-desktop-event engine :window-opened app-id :foreign)
         ;; Park before a first focus, BSP insertion or frame could reveal the client.
         (when (surface-park-on-close-p entry)
           (return-from %register-surface (engine-park-window engine sid)))
@@ -2332,19 +2342,23 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
       ((= kind +hal-ev-frame-tick+)
        nil)
       ((= kind +hal-ev-output-added+)
-       (let ((oid (event-target ev-sap))
-             (ox (event-output-x ev-sap))
-             (oy (event-output-y ev-sap))
-             (ow (event-output-width ev-sap))
-             (oh (event-output-height ev-sap))
-             (sc (event-output-scale-fp ev-sap)))
-         (%upsert-output engine oid ox oy ow oh sc)
+       (let* ((oid (event-target ev-sap))
+              (ox (event-output-x ev-sap))
+              (oy (event-output-y ev-sap))
+              (ow (event-output-width ev-sap))
+              (oh (event-output-height ev-sap))
+              (sc (event-output-scale-fp ev-sap))
+              (known (engine-find-output engine oid))
+              (entry (%upsert-output engine oid ox oy ow oh sc)))
          (when (or (= (engine-output-id engine) +hal-handle-null+) (= (engine-output-id engine) oid))
            (translate-output-windows engine +hal-handle-null+ oid ox oy)
            (setf (engine-output-id engine) oid
                  (engine-output-width engine) ow
                  (engine-output-height engine) oh))
-         (sb-vm:without-arena (output-layout-changed engine))))
+         (sb-vm:without-arena
+           (output-layout-changed engine)
+           (when (and entry (not known))
+             (report-desktop-event engine :display-connected ow oh)))))
       ((= kind +hal-ev-output-changed+)
        (let ((oid (event-target ev-sap))
              (ox (event-output-x ev-sap))
@@ -2362,8 +2376,12 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
          (sb-vm:without-arena (output-layout-changed engine))))
       ((= kind +hal-ev-output-removed+)
        (sb-vm:without-arena
-         (%remove-output engine (event-target ev-sap))
-         (output-layout-changed engine)))
+         (let ((old (engine-find-output engine (event-target ev-sap))))
+           (%remove-output engine (event-target ev-sap))
+           (output-layout-changed engine)
+           (when old
+             (report-desktop-event engine :display-disconnected
+                                   (output-entry-width old) (output-entry-height old))))))
       ((= kind +hal-ev-surface-map+)
        (sb-vm:without-arena
          (let ((app-id (ring-decode-utf8 strings-sap
