@@ -42,7 +42,9 @@
            '(:body "View route" "sample:map") '(:caption "Sample page · no radio connection")))))
 
 ;; A provider owns its native values. History retains data, never a live widget.
-(defstruct location doc source (offset 0) (list-y 0) filter tab selection demo scope index)
+(defstruct location doc source (offset 0) (list-y 0) filter tab selection demo)
+;; Later slots go here. A live update cannot change the layout of LOCATION.
+(defstruct (page-mark (:include location) (:conc-name location-)) scope index)
 (defgeneric related-actions (app object)
   (:documentation "Build local article and discussion choices for the visible item."))
 (defmethod related-actions (app object) (declare (ignore app object)) nil)

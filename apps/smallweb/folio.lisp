@@ -100,7 +100,7 @@
         (when (nthcdr 64 (past app)) (setf (cdr (nthcdr 63 (past app))) nil))))
     (setf (future app) nil))
   (let ((s (library-of app)) (panel (widget app :panel)))
-    (setf (current app) (or restore (make-location :doc d :source source))
+    (setf (current app) (or restore (make-page-mark :doc d :source source))
           (index-p panel) (and restore (location-index restore))
           (hints app) nil)
     (close-drawer panel)
@@ -539,8 +539,8 @@
           ((= ks 114) (reload-page app) t)
           (t (call-next-method)))))
 
-(defmethod initialize-instance :after ((app folio-app) &key)
-  (ui-attach (ui-app-root app) (build-panel app))
+(defun start-reading (app)
+  "Show the last local page, or a sample on a first visit."
   (let* ((s (library-of app))
          (has-inbox (network-inbox-p app))
          (empty (not (or has-inbox (shelf-sources s) (shelf-bookmarks s) (shelf-saved s) (shelf-resume s))))
@@ -551,9 +551,32 @@
                                      thereis (find last (revision-docs r) :key #'doc-id :test #'equal))))))
     (when empty (set-read app (fifth (examples app)) t) (set-read app (first (examples app)) t))
     (visit app (or recent (when empty (first (examples app)))) :history t :initial t)
-    (when (shelf-warning s) (status app (shelf-warning s) :warn)))
+    (when (shelf-warning s) (status app (shelf-warning s) :warn))))
+
+(defmethod initialize-instance :after ((app folio-app) &key)
+  (ui-attach (ui-app-root app) (build-panel app))
+  (start-reading app)
   (pushnew app *readers*)
   (session:register-session-poller :folio 'poll-folio))
+
+(defun renew-windows ()
+  "Rebuild every open window after a live update. Its widgets and history belong to the previous version.
+Connected accounts stay connected."
+  (dolist (app *readers*)
+    (handler-case
+        (let ((root (ui-app-root app)))
+          (when (active app) (sw-cancel (car (active app)) (cdr (active app))))
+          (ignore-errors (wipe-account-inputs app))
+          (setf (active app) nil (pending app) nil (current app) nil (past app) nil (future app) nil
+                (modal-p app) nil (hints app) nil (digits app) "" (rows app) nil (selection app) nil
+                (scope app) nil (rail-rows app) nil)
+          (clrhash (source-data app))
+          (ui-focus root nil)
+          (mapc #'ui-detach (copy-list (ui-children root)))
+          (ui-attach root (build-panel app))
+          (start-reading app))
+      ;; The update itself is sound. Closing and opening the window recovers it.
+      (error (e) (format *error-output* "~&Folio could not renew an open window: ~A~%" e)))))
 
 (defmethod win:app-window-closing :after ((app folio-app) win)
   (declare (ignore win))

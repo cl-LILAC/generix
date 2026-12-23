@@ -3,7 +3,8 @@
 (in-package #:generix.folio-hn)
 
 (defstruct (lemmy-view (:include view))
-  (instance "") (sort :hot) (page 1) verified revealed)
+  ;; MORE is unused here. See the note on layouts at VIEW.
+  (instance "") (sort :hot) (page 1) verified more revealed)
 (defstruct (lemmy-listing (:include listing)) more)
 (defclass lemmy-backend ()
   ((transport :initarg :transport :initform (make-instance 'f::feed) :reader lemmy-transport)))

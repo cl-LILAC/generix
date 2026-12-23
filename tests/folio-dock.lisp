@@ -199,6 +199,16 @@
                 (and (equal '("Inbox") (current))
                      (progn (f::open-row app (find "sample:chate" (f::examples app) :key #'f:document-url :test #'equal))
                             (settle s app) (equal '("chate.io") (current))))))
+            (run-check "A live update rebuilds an open window and keeps it usable"
+              (visit "Lemmy / near.example.org / All")
+              (hn::open-post app (first (hn::view-posts (v)))) (settle s app)
+              (let ((panel (node :panel)))
+                (f::renew-windows) (pump s)
+                (and (not (eq panel (node :panel))) (eq app (w:native-window-app win)) (null (v)) (null (f::past app))
+                     (progn (hn::resume-lemmy app)
+                            (setf (hn::view-backend (v)) (make-instance 'hn::lemmy-backend :transport http))
+                            (visit "Lemmy / near.example.org / All") (= 25 (length (hn::view-posts (v))))))))
+            (f::open-library app :all) (settle s app)
             ;; Every width, with a post open, at the index and in the library.
             (flet ((sweep () (loop for width from 340 to 1600 by 45
                                    do (at width) (at width)
@@ -212,7 +222,52 @@
                                   (not (or library index reading)) (list library index reading)))))))))
       (s:destroy-desktop-session s))))
 
+;;; A live update loads into a desktop that already holds the previous release.
+;;; A loaded structure cannot change its slots, so an edit here breaks the update.
+;;; Put a new field in a new structure instead, as PAGE-MARK does.
+(defparameter +released-layouts+
+  '((f::account service host label secret expires entries)
+    (f::art-line text pens)
+    (f::art-pen fg bg bold under reverse faint strike)
+    (f::card title summary thumbnail image)
+    (f::element name ns attrs base children)
+    (f::gopher-art source encoding lines)
+    (f::grant host id secret scope verifier expires)
+    (f::location doc source offset list-y filter tab selection demo)
+    (f::private-item title by text warning media)
+    (f::request url kind lane validators pin identity cancelled private)
+    (f::result status data meta validators lifetime no-store mime)
+    (f::revision url docs validators ephemeral)
+    (f::shelf sources bookmarks saved read resume offline pins pin-error revisions warning)
+    (hn::community host address posts)
+    (hn::discussion story comments)
+    (hn::hn-comment-block comment depth fold-str fold-w author-str author-w op-p age-str age-w hidden-str
+      hidden-w lines code-flags y-offset height)
+    (hn::lemmy-listing stories more)
+    (hn::lemmy-view backend feed query boosted posts highlighted story comments selected loaded excerpt mode
+      focus list-restricted restricted positions list-token detail-token instance sort page verified more
+      revealed)
+    (hn::listing stories)
+    (hn::lobsters-view backend feed query boosted posts highlighted story comments selected loaded excerpt
+      mode focus list-restricted restricted positions list-token detail-token page)
+    (hn::mastodon-discussion story comments unavailable)
+    (hn::mastodon-listing stories more)
+    (hn::mastodon-view backend feed query boosted posts highlighted story comments selected loaded excerpt
+      mode focus list-restricted restricted positions list-token detail-token instance cursors more verified
+      revealed message incomplete media-reply)
+    (hn::operation backend kind subject)
+    (hn::reference url story location)
+    (hn::reply story chain)
+    (hn::store state replies origin)
+    (hn::view backend feed query boosted posts highlighted story comments selected loaded excerpt mode focus
+      list-restricted restricted positions list-token detail-token)))
+
 (defun exercise-dock ()
+  (dolist (row +released-layouts+)
+    (let ((slots (mapcar #'sb-mop:slot-definition-name (sb-mop:class-slots (find-class (first row))))))
+      (unless (equal (mapcar #'string (rest row)) (mapcar #'string slots))
+        (record-check (format nil "~A keeps its released layout" (first row)) nil slots))))
+  (record-check "Structure layouts match the previous release" t)
   (run-check "Text is shortened and wrapped without losing its end silently"
     (flet ((fits (text width) (<= (generix.canvas:measure-text text :font :ui) width)))
       (let ((text "What do you keep in your go bag, and why did you stop carrying the rest of it?"))

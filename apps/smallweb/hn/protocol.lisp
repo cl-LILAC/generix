@@ -548,6 +548,14 @@ When BOOSTED-ONLY-P is true, retain only boosted stories."
 (defclass adapter (f::backend) ())
 (defstruct view backend (feed :top) (query "") boosted posts highlighted
            story comments selected loaded excerpt (mode :discussion) (focus :list)
-           list-restricted restricted (positions nil) list-token detail-token
-           ;; MORE continues the listing. MESSAGE and PROBLEM explain a failed list or discussion.
-           more message problem)
+           list-restricted restricted (positions nil) list-token detail-token)
+;; A live update loads over the running Folio, and a loaded structure cannot
+;; gain or lose slots. Keep these layouts. POSITIONS is a plist, so it also holds
+;; what came later: MORE continues the listing, MESSAGE and PROBLEM explain a
+;; failed list or discussion.
+(macrolet ((entry (name key)
+             `(progn (defun ,name (v) (getf (view-positions v) ,key))
+                     (defun (setf ,name) (value v) (setf (getf (view-positions v) ,key) value)))))
+  (entry view-more :more)
+  (entry view-message :message)
+  (entry view-problem :problem))

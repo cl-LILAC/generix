@@ -33,7 +33,8 @@
 ;;; 2. Story List Widget (HN-STORY-LIST): one line per post, or titles over details
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (hn-story-row (:conc-name srow-))
+;; A new name, because a live update cannot change the layout of the earlier HN-STORY-ROW.
+(defstruct (index-row (:conc-name srow-))
   story reply saved-p read-p boost delta
   from                                  ; what tells this post apart: community, author or site
   (lines nil) (footer "") (origin "")
@@ -73,7 +74,7 @@
           for tag = (story-boost-tag s) for delta = (story-new-comments-delta s) do
       (when (equal (item-id (or reply s)) keep-story-id) (setf new-sel i))
       (setf (svref vec i)
-            (make-hn-story-row :story s :reply reply :from (if by-author (story-by s) (post-origin s reply))
+            (make-index-row :story s :reply reply :from (if by-author (story-by s) (post-origin s reply))
                                :boost (when tag (format nil "[~A]" tag))
                                :delta (when (plusp delta) (format nil "+~D new" delta))
                                :saved-p (story-saved-p s) :read-p (story-read-p s))))

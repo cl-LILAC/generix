@@ -87,7 +87,7 @@
       :title (story-title story) :url (permalink story)
       :read (gethash id (hn-state-read-ids state))
       :open (lambda (app)
-              (open-post app story :from (f::make-location :source (cached-community app group network)))))))
+              (open-post app story :from (f::make-page-mark :source (cached-community app group network)))))))
 
 (defun local-inbox (app network)
   (handler-case

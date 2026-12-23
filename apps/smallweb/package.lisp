@@ -20,3 +20,6 @@
       (assert (equal "Xolio" (art-plain art))))
     (generix.folio-hn::check-source)
     (list :ok t :app :smallweb :version (smallweb-package-version))))
+
+;; This file loads last. A window that is open during a live update moves to the new version.
+(renew-windows)

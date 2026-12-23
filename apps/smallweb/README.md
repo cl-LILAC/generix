@@ -253,8 +253,12 @@ Run `make test-folio-hn` for offline integration, migration, cancellation,
 navigation and paint checks. The fixture captures are under `build/folio-*.png`.
 Set `GENERIX_FOLIO_THEMES=1` for wide and narrow captures of every bundled theme.
 Run `make test-folio-packages` to precompile, hot-load and roll back a private
-copy of the complete `smallweb` package. Install a desktop generation built
-with the standalone app removed before using live updates. A package reload
+copy of the complete `smallweb` package. Install desktop generation 021 or newer before using
+live updates. An older one refuses the package and keeps its own Folio. A window
+that is open during an update moves to the new version and starts from your last
+local page. Connected accounts stay connected. Structures keep the layout of the
+previous release, because a running image cannot change them.
+`tests/folio-dock.lisp` checks this. A package reload
 cannot remove an application already registered in an older desktop image.
 
 ## Runtime

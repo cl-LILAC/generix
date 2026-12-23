@@ -562,7 +562,8 @@ When NIL, uses <generix.workbench:*notes-dir*>/Clippings/HN/ or ~/Documents/Silv
             (view-comments next) (when reply (mapcar #'%copy-comment (reply-chain reply)))
             (view-selected next) (when reply id) (view-loaded next) (not (null reply))
             (view-restricted next) (view-list-restricted v) (view-focus next) :reader
-            (view-positions next) nil (view-list-token next) nil (view-detail-token next) nil (view-problem next) nil)
+            (view-positions next) (list :more (view-more v) :message (view-message v))
+            (view-list-token next) nil (view-detail-token next) nil)
       (typecase next
         (lemmy-view (setf (lemmy-view-revealed next) nil))
         (mastodon-view (setf (mastodon-view-revealed next) nil (mastodon-view-incomplete next) nil
