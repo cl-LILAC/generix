@@ -263,6 +263,7 @@ struct hal_ctx {
     EGLDisplay                  egl_dpy;
     EGLContext                  egl_ctx;
     EGLConfig                   egl_cfg;
+    uint32_t                    gbm_format;
     bool                        egl_surfaceless_p;
     _Atomic bool                shader_supported;
     _Atomic int                 gles_version;    /* 2 or 3 */
@@ -407,6 +408,8 @@ void kms_get_desktop_bounds(hal_ctx_t *ctx, float *min_x, float *min_y, float *m
 /* GLES compositor & shader engine (hal_kms_gl.c) */
 bool kms_gl_init(hal_ctx_t *ctx);
 void kms_gl_shutdown(hal_ctx_t *ctx);
+EGLSurface kms_gl_create_window_surface(hal_ctx_t *ctx, struct gbm_surface *gbm_surf);
+bool kms_gl_activate_first_output(hal_ctx_t *ctx);
 bool kms_gl_create_headless_output(hal_ctx_t *ctx, struct kms_output *out, uint32_t w, uint32_t h);
 void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out);
 void kms_gl_sync_textures(hal_ctx_t *ctx);

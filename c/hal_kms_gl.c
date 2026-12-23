@@ -28,6 +28,7 @@ typedef void (*pfn_glUniform2uiv)(GLint location, GLsizei count, const GLuint *v
 typedef void (*pfn_glUniform3uiv)(GLint location, GLsizei count, const GLuint *value);
 typedef void (*pfn_glUniform4uiv)(GLint location, GLsizei count, const GLuint *value);
 typedef EGLDisplay (*pfn_eglGetPlatformDisplayEXT)(EGLenum platform, void *native_display, const EGLint *attrib_list);
+typedef EGLSurface (*pfn_eglCreatePlatformWindowSurfaceEXT)(EGLDisplay dpy, EGLConfig config, void *native_window, const EGLint *attrib_list);
 typedef EGLImageKHR (*pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
 typedef EGLBoolean (*pfn_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
 typedef void (*pfn_glEGLImageTargetTexture2DOES)(GLenum target, GLeglImageOES image);
@@ -38,8 +39,9 @@ static pfn_glUniform1ui               fn_glUniform1ui = NULL;
 static pfn_glUniform2uiv              fn_glUniform2uiv = NULL;
 static pfn_glUniform3uiv              fn_glUniform3uiv = NULL;
 static pfn_glUniform4uiv              fn_glUniform4uiv = NULL;
-static pfn_eglGetPlatformDisplayEXT   fn_eglGetPlatformDisplayEXT = NULL;
-static pfn_eglCreateImageKHR          fn_eglCreateImageKHR = NULL;
+static pfn_eglGetPlatformDisplayEXT          fn_eglGetPlatformDisplayEXT = NULL;
+static pfn_eglCreatePlatformWindowSurfaceEXT fn_eglCreatePlatformWindowSurfaceEXT = NULL;
+static pfn_eglCreateImageKHR                 fn_eglCreateImageKHR = NULL;
 static pfn_eglDestroyImageKHR         fn_eglDestroyImageKHR = NULL;
 static pfn_glEGLImageTargetTexture2DOES fn_glEGLImageTargetTexture2DOES = NULL;
 
@@ -68,6 +70,8 @@ static void resolve_gl_procs(void) {
         fn_glUniform4uiv = (pfn_glUniform4uiv)eglGetProcAddress("glUniform4uiv");
     if (!fn_eglGetPlatformDisplayEXT)
         fn_eglGetPlatformDisplayEXT = (pfn_eglGetPlatformDisplayEXT)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (!fn_eglCreatePlatformWindowSurfaceEXT)
+        fn_eglCreatePlatformWindowSurfaceEXT = (pfn_eglCreatePlatformWindowSurfaceEXT)eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
     if (!fn_eglCreateImageKHR)
         fn_eglCreateImageKHR = (pfn_eglCreateImageKHR)eglGetProcAddress("eglCreateImageKHR");
     if (!fn_eglDestroyImageKHR)
@@ -276,25 +280,53 @@ bool kms_gl_init(hal_ctx_t *ctx) {
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, ctx->cfg.headless_p ? 8 : 0,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_NONE
     };
-    EGLConfig cfg = NULL;
+    EGLConfig cfgs[128];
     EGLint ncfg = 0;
-    if (!eglChooseConfig(dpy, cfg_attribs, &cfg, 1, &ncfg) || ncfg < 1) {
+    if (!eglChooseConfig(dpy, cfg_attribs, cfgs, 128, &ncfg) || ncfg < 1) {
         /* Fallback for surfaceless Mesa configs without pbuffer bit */
         EGLint fallback_attribs[] = {
             EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
             EGL_NONE
         };
-        if (!eglChooseConfig(dpy, fallback_attribs, &cfg, 1, &ncfg) || ncfg < 1) {
+        if (!eglChooseConfig(dpy, fallback_attribs, cfgs, 128, &ncfg) || ncfg < 1) {
             fprintf(stderr, "[hal_kms] eglChooseConfig failed\n");
             eglTerminate(dpy);
             return false;
         }
     }
+
+    EGLConfig cfg = cfgs[0];
+    uint32_t chosen_gbm_fmt = GBM_FORMAT_XRGB8888;
+    if (!ctx->cfg.headless_p) {
+        /* Match EGL_NATIVE_VISUAL_ID to a scanout-compatible GBM fourcc so
+         * eglCreateWindowSurface never returns EGL_BAD_MATCH (0x3009) on
+         * 10-bit/ARGB Mesa drivers (e.g. AMD Radeon / Panfrost). */
+        bool matched = false;
+        const uint32_t want_fmts[2] = { GBM_FORMAT_XRGB8888, GBM_FORMAT_ARGB8888 };
+        for (int pass = 0; pass < 2 && !matched; pass++) {
+            for (EGLint i = 0; i < ncfg; i++) {
+                EGLint vis = 0;
+                if (eglGetConfigAttrib(dpy, cfgs[i], EGL_NATIVE_VISUAL_ID, &vis) &&
+                    (uint32_t)vis == want_fmts[pass]) {
+                    cfg = cfgs[i];
+                    chosen_gbm_fmt = want_fmts[pass];
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            EGLint vis = 0;
+            if (eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &vis) && vis != 0) {
+                chosen_gbm_fmt = (uint32_t)vis;
+            }
+        }
+    }
+    ctx->gbm_format = chosen_gbm_fmt;
 
     /* Try GLES 3.0 first, fall back cleanly to GLES 2.0 (e.g. MNT Reform etnaviv) */
     EGLint ctx_es3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
@@ -380,6 +412,39 @@ static bool kms_gl_ensure_programs(hal_ctx_t *ctx) {
     glGenBuffers(1, &ctx->ui_inst_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     return true;
+}
+
+EGLSurface kms_gl_create_window_surface(hal_ctx_t *ctx, struct gbm_surface *gbm_surf) {
+    if (!ctx || !gbm_surf || ctx->egl_dpy == EGL_NO_DISPLAY) return EGL_NO_SURFACE;
+    resolve_gl_procs();
+    EGLSurface surf = EGL_NO_SURFACE;
+    if (fn_eglCreatePlatformWindowSurfaceEXT) {
+        surf = fn_eglCreatePlatformWindowSurfaceEXT(ctx->egl_dpy, ctx->egl_cfg, gbm_surf, NULL);
+    }
+    if (surf == EGL_NO_SURFACE) {
+        surf = eglCreateWindowSurface(ctx->egl_dpy, ctx->egl_cfg,
+                                      (EGLNativeWindowType)gbm_surf, NULL);
+    }
+    return surf;
+}
+
+bool kms_gl_activate_first_output(hal_ctx_t *ctx) {
+    if (!ctx || ctx->egl_dpy == EGL_NO_DISPLAY || ctx->egl_ctx == EGL_NO_CONTEXT) return false;
+    EGLSurface first_surf = EGL_NO_SURFACE;
+    pthread_mutex_lock(&ctx->out_lock);
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use && ctx->outputs[i].enabled &&
+            ctx->outputs[i].egl_surf != EGL_NO_SURFACE) {
+            first_surf = ctx->outputs[i].egl_surf;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
+    if (!eglMakeCurrent(ctx->egl_dpy, first_surf, first_surf, ctx->egl_ctx)) {
+        fprintf(stderr, "[hal_kms] eglMakeCurrent(initial output) failed: 0x%x\n", eglGetError());
+        return false;
+    }
+    return kms_gl_ensure_programs(ctx);
 }
 
 bool kms_gl_create_headless_output(hal_ctx_t *ctx, struct kms_output *out, uint32_t w, uint32_t h) {
