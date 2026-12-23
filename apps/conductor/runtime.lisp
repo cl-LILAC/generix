@@ -1,5 +1,5 @@
 ;;;; Window lifetime is the permission boundary. Opening a patch never arms
-;;;; it, and the runner doesn't retain an object or resolve a pin.
+;;;; it, and a live run retains only the event snapshot, never a Shelf item.
 (in-package #:generix.conductor)
 
 (defclass conductor-app (ui-window-app)
@@ -13,6 +13,11 @@
    (editors :initform nil :accessor editors)
    (armed :initform nil :accessor armed)
    (run :initform nil :accessor current-run)
+   (runs :initform nil :accessor recent-runs)
+   (counter :initform 0 :accessor run-counter)
+   (review :initform nil :accessor reviewing)
+   (show-runs :initform nil :accessor showing-runs-p)
+   (pulses :initform nil :accessor pulses)
    (busy :initform nil :accessor dispatching-p)
    (closed :initform nil :accessor closed-p))
   (:default-initargs :title "Conductor")
@@ -20,7 +25,10 @@
 
 (declaim (ftype function refresh clear-gesture fit-board prepare-instruments
                 release-instruments detach-editors check-editors drive-instrument
-                editor-for-control))
+                editor-for-control clear-runs remember-run notify-build))
+
+(defun displayed-run (app)
+  (or (reviewing app) (current-run app)))
 
 (defun widget (app id) (ui-find-node (ui-app-root app) id))
 
@@ -85,16 +93,33 @@
 (defun require-stopped (app)
   (when (armed app) (error "Click Stop before changing or testing this patch.")))
 
+(defun drive-level (app descriptor input)
+  (let ((handle (getf descriptor :handle)) (hold (reading-hold-ms input)))
+    (multiple-value-bind (ok why)
+        (studio-call "DRIVE-LIVE-TARGET" handle (reading-value input) :glide-ms (reading-ms input))
+      (unless ok (error "~A" (or why "Control unavailable."))))
+    (when hold
+      ;; Hold time starts after a preceding glide. Use the session clock,
+      ;; keeping the nearest deadline first so an idle poll is one comparison.
+      (let ((end (+ (get-internal-real-time)
+                    (round (* (+ (reading-ms input) hold) internal-time-units-per-second) 1000))))
+        (setf (pulses app) (merge 'list (list (cons end handle)) (pulses app) #'< :key #'car))))))
+
+(defun expire-pulses (app &optional now)
+  ;; NIL cancels the previous event's remaining pulses before retriggering.
+  (loop while (and (pulses app) (or (not now) (<= (caar (pulses app)) now)))
+        do (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (cdr (pop (pulses app)))))))
+
 (defun disarm (app)
   (when (armed app)
-    (setf (armed app) nil (meter app) nil)
+    (setf (armed app) nil (meter app) nil (pulses app) nil)
     (release-instruments app)
     (when (target app)
       (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (getf (target app) :handle))))))
 
 (defun stop-patch (app &key forget)
   (disarm app)
-  (when forget (setf (target app) nil) (detach-editors app))
+  (when forget (setf (target app) nil) (detach-editors app) (clear-runs app))
   (setf (current-run app) nil (confirm app) nil)
   (clear-gesture (board app))
   (refresh app))
@@ -106,7 +131,7 @@
     (error "That patch is no longer open. Choose a live control."))
   (setf (target app) descriptor)
   (refresh app)
-  (message-line app "Target selected. Arm to accept new pins."))
+  (message-line app "Target selected. Arm to listen for new events."))
 
 (defun reveal-target (app)
   (with-feedback (app)
@@ -118,7 +143,7 @@
 (defun arm-patch (app)
   (require-stopped app)
   (unless (and (not (closed-p app)) (sh:available-p session:*active-session*))
-    (error "The Shelf is unavailable."))
+    (error "The desktop is unavailable."))
   (let ((plan (graph-order (parts app) :complete t)))
     (when (by-op plan :afterimage)
       (unless (valid-target-p (target app))
@@ -130,27 +155,31 @@
     (when (by-op plan :instrument)
       (unwind-protect (prepare-instruments app plan) (reveal-board app)))
     (stop-patch app)
-    (setf (armed app) plan)
+    (setf (armed app) plan (reviewing app) nil (showing-runs-p app) nil)
     (refresh app)
-    (message-line app "Listening for new pins. Pin a swatch on the Shelf to play it.")))
+    (message-line app (if (by-op plan :build)
+                          "Listening for MicroBench builds. Run Build in MicroBench."
+                          "Listening for new pins. Pin a swatch on the Shelf to play it."))))
 
 (defun act (app record)
   (case (part-op (reading-node record))
     (:instrument (drive-instrument app record))
+    ((:announce :offer-log) (notify-build app record))
     (:notify
-     (generix.notifications:push-notification :app-name "Conductor"
-       :summary (format nil "Pinned swatch ~A" (reading-label record))))
-    (:afterimage
-     (multiple-value-bind (ok why)
-         (studio-call "DRIVE-LIVE-TARGET" (getf (target app) :handle)
-                      (reading-value record) :glide-ms (reading-ms record))
-       (unless ok (error "~A" (or why "The target is no longer available.")))))))
+     (let ((note (generix.notifications:push-notification
+                  :app-name "Conductor" :summary (format nil "Pinned swatch ~A" (reading-label record)))))
+       (push (generix.notifications:notification-id note) (run-notifications (current-run app)))))
+    (:afterimage (drive-level app (target app) record))))
 
 (defun trace-status (run live)
   (let* ((last (first (run-records run)))
          (mode (if live "Live" "Test")))
     (cond
       ((null last) "No event.")
+      ((and (build-result-p (run-sample run)) (not (run-remaining run)))
+       (let ((result (run-sample run)))
+         (format nil "~A / ~A / ~A   ~A" mode (build-result-project result) (result-label result)
+                 (if live "See Runs for the trace and log." "No actions sent."))))
       ((filtered-p last)
        (format nil "~A / ~A blocked this branch. ~A.~A" mode (title (reading-node last))
                (reading-label last) (if (run-remaining run) " Step to continue." "")))
@@ -161,6 +190,7 @@
 
 (defun preview-patch (app sample &key single)
   (require-stopped app)
+  (setf (reviewing app) nil (showing-runs-p app) nil)
   (unless (and single (current-run app) (run-remaining (current-run app))
                (eql sample (run-sample (current-run app))))
     (setf (current-run app) (start-run (graph-order (parts app) :complete t) sample)))
@@ -171,24 +201,30 @@
     (refresh app)
     (message-line app (trace-status run nil))))
 
-(defun dispatch-pin (app item)
+(defun dispatch-event (app sample)
   (when (and (armed app) (not (dispatching-p app)) (not (closed-p app)))
     (setf (dispatching-p app) t)
     (unwind-protect
          (handler-case
-             (let* ((rgba (sh:item-color item))
-                    (sample (if (typep rgba '(unsigned-byte 32)) rgba :other))
-                    (run (start-run (armed app) sample)))
-               (setf (current-run app) run)
+             (let ((run (start-run (armed app) sample)))
+               (expire-pulses app)
+               (setf (current-run app) run (run-number run) (incf (run-counter app))
+                     (run-time run) (get-universal-time))
+               (remember-run app run)
                (loop for record = (step-run run) while record do (act app record))
                (refresh app)
-               (message-line app (trace-status run t)))
+               (unless (reviewing app) (message-line app (trace-status run t))))
            (error (e)
              ;; A stale or occupied target stops only this board. Never route
-             ;; to a replacement window or let a receiver break pinning.
+             ;; to a replacement window or let a receiver break the producer.
              (stop-patch app :forget t)
              (message-line app (format nil "Stopped. ~A" e))))
       (setf (dispatching-p app) nil))))
+
+(defun dispatch-pin (app item)
+  (when (by-op (armed app) :pin)
+    (let ((rgba (sh:item-color item)))
+      (dispatch-event app (if (typep rgba '(unsigned-byte 32)) rgba :other)))))
 
 (defmethod sh:item-pinned :after ((session session:desktop-session) item)
   (do-studios (app session) (dispatch-pin app item)))
@@ -202,6 +238,7 @@
   ;; Only validate already bound handles. Never poll the Shelf or enumerate
   ;; new controls on idle ticks.
   (do-studios (app session)
+    (when (pulses app) (expire-pulses app (get-internal-real-time)))
     (when (editors app) (check-editors app))
     (when (target app)
       (cond ((not (valid-target-p (target app)))
@@ -221,6 +258,7 @@
   (declare (ignore window))
   (setf (closed-p app) t)
   (disarm app)
+  (clear-runs app)
   (detach-editors app)
   (setf (current-run app) nil (target app) nil))
 

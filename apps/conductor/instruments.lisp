@@ -158,11 +158,7 @@
     (unless (current-studio-p studio) (error "Instrument closed."))
     (dolist (route (studio-routes studio))
       (let ((input (cdr (assoc (route-key route) (reading-inputs record) :test #'equal))))
-        (when input
-          (multiple-value-bind (ok why)
-              (studio-call "DRIVE-LIVE-TARGET" (getf (route-target route) :handle)
-                           (reading-value input) :glide-ms (reading-ms input))
-            (unless ok (error "~A" (or why "Control unavailable.")))))))))
+        (when input (drive-level app (route-target route) input))))))
 
 (defun studio-picture (studio)
   (when studio (ignore-errors (studio-call "INSTRUMENT-EDITOR-CANVAS" (studio-ticket studio)))))

@@ -111,11 +111,42 @@
             (d (- y (* 3.0 radius) (* warp (sin q)) (* 0.16 (sin (* 4.0 q)))))
             (l (* glow (exp (* -2.3 (abs d))) (+ 0.67 (* 0.5 (cos (* 31.0 d))))))
             (c (+ 0.5 (* 0.5 (cos (+ hue (* 2.0 d) x (vec3 0.0 4.1 2.0)))))))
-        (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")))
+        (vec4 (+ (vec3 0.018 0.025 0.045) (* c l 1.9)) 1.0))")
+    ("Beacon" "Two signal lights for Build Bell" nil)))
+
+(defparameter *beacon*
+"(define-shader :beacon
+  (:uniforms
+   ((success :float :default 0.0 :min 0.0 :max 1.0)
+    (failure :float :default 0.0 :min 0.0 :max 1.0)
+    (halo :float :default 0.62 :min 0.0 :max 1.0)))
+  (let* ((p (/ (* (- uv 0.5) u-resolution) (min (.x u-resolution) (.y u-resolution))))
+         (x (.x p)) (y (.y p)) (r (length p)) (a (atan y x))
+         (on (max success failure))
+         (ring (abs (- r 0.31)))
+         (rays (pow (abs (cos (* 24.0 a))) 12.0))
+         (ticks (* rays (exp (* -90.0 (abs (- r 0.385))))))
+         (mist (* halo (exp (* -9.0 ring))))
+         (rim (+ (exp (* -127.0 ring)) (* 0.52 (exp (* -210.0 (abs (- r 0.345)))))))
+         (check-d (max (- (abs (+ y (abs (+ x 0.045)) -0.105)) 0.025)
+                       (- (abs x) 0.165)))
+         (cross-d (max (- (abs (- (abs x) (abs y))) 0.025) (- (abs x) 0.128)))
+         (check (exp (* -135.0 (max 0.0 check-d))))
+         (cross (exp (* -135.0 (max 0.0 cross-d))))
+         (dot-light (exp (* -110.0 (max 0.0 (- r 0.04)))))
+         (glyph (+ (* success check) (* failure cross) (* (- 1.0 on) dot-light)))
+         (ink (+ (* (- 1.0 on) (vec3 0.12 0.27 0.39))
+                 (* success (vec3 0.024 0.97 0.53)) (* failure (vec3 1.0 0.078 0.104))))
+         (light (+ rim mist (* ticks 0.86) (* glyph 1.4))))
+    (vec4 (+ (vec3 0.013 0.022 0.054) (* ink light)
+             (* (vec3 0.26 0.32 0.36) (+ (* on glyph) (* on rim rim)))) 1.0)))")
 
 (declaim (ftype function instrument-example nightshift))
 
 (defun preset-patch (name)
+  (when (string= name "Beacon")
+    (return-from preset-patch
+      (compile-patch '((:sine :breath 0.42)) *beacon* '((:halo .62 :breath .18)))))
   (when (string= name "Reflections") (return-from preset-patch (instrument-example)))
   (let ((spec (assoc name *picture-presets* :test #'string=)))
     (when spec (return-from preset-patch (build-example spec))))

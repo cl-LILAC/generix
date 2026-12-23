@@ -36,7 +36,8 @@
 (defun patch-text (parts)
   (json:encode-json
    (json:json-object
-    :version (if (some #'instrument-node-p parts) 2 1) :nodes
+    :version (cond ((some (lambda (node) (build-operator-p (part-op node))) parts) 3)
+                   ((some #'instrument-node-p parts) 2) (t 1)) :nodes
     (map 'vector
          (lambda (node)
            (json:json-object :id (part-id node) :op (string-downcase (part-op node))
@@ -49,7 +50,7 @@
   (let* ((data (json:parse-json text :reject-duplicates t))
          (version (json:json-field data "version"))
          (rows (json:json-records data "nodes")))
-    (unless (and (member version '(1 2)) (= 2 (hash-table-count data))
+    (unless (and (member version '(1 2 3)) (= 2 (hash-table-count data))
                  (<= (length rows) +max-parts+))
       (error "Unsupported Conductor document."))
     (let ((parts
@@ -57,7 +58,8 @@
                   for name = (json:json-field row "op")
                   for op = (and (stringp name) (find name *operators* :key #'spec-op :test #'string-equal))
                   for param = (json:json-field row "param")
-                  unless (and op (or (= version 2) (not (eq :instrument (spec-op op))))
+                  unless (and op (or (>= version 2) (not (eq :instrument (spec-op op))))
+                              (or (= version 3) (not (build-operator-p (spec-op op))))
                               (= 6 (hash-table-count row))
                               (nth-value 1 (gethash "from" row)) (nth-value 1 (gethash "param" row)))
                     do (error "Unknown module or field.")
