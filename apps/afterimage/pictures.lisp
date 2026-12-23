@@ -210,27 +210,6 @@
       (some (lambda (u) (member (unit-op u) '(:hit :note :gate :cv))) (graph-nodes (patch-graph patch)))
       (and (rack-p patch) (loop for (id . part) in (rack-parts patch) thereis (external-inputs-p part)))))
 
-(defun save-patch (patch name &optional layout score)
-  (let ((path (patch-path name)))
-    (ensure-directories-exist path)
-    (uiop:with-temporary-file (:stream out :pathname tmp :directory (patch-directory)
-                               :prefix ".afterimage-" :type "tmp" :external-format :utf-8)
-      (with-standard-io-syntax
-        (let ((*print-readably* nil) (*print-pretty* nil))
-          (let* ((data (written-score score))
-                 (version (cond ((external-inputs-p patch) 6)
-                                ((or data (contains-score-p patch)) 5)
-                                ((or (rack-p patch) (and (composition-p patch) (composition-extras patch))
-                                     (some #'adjustable-p (graph-nodes (patch-graph patch)))) 4)
-                                ((composition-p patch) 3) (t 2))))
-            (write (list* :afterimage version (graph-forms (patch-graph patch))
-                          (patch-source patch) (link-settings patch) layout (and data (list data)))
-                   :stream out))))
-      (finish-output out)
-      (when (> (file-length out) 524288) (error "Patch exceeds 512 KiB"))
-      (close out)
-      (uiop:rename-file-overwriting-target tmp path))))
-
 (defun check-layout (layout)
   (unless (and (<= (length layout) 105)
                (every (lambda (entry)
@@ -241,13 +220,57 @@
                       layout))
     (error "Invalid module positions")))
 
+(defconstant +max-patch-bytes+ (* 512 1024))
+
+(defun checked-patch-text (text)
+  ;; Check characters before encoding so even a rejected board cannot
+  ;; make the encoder allocate an unbounded buffer.
+  (unless (and (stringp text) (<= 1 (length text) +max-patch-bytes+))
+    (error "Expected an Afterimage document of at most 512 KiB"))
+  (when (> (length (sb-ext:string-to-octets text :external-format :utf-8)) +max-patch-bytes+)
+    (error "Patch exceeds 512 KiB"))
+  text)
+
+(defun encode-patch (patch layout score)
+  ;; Both destinations use exactly the same document. Only base settings,
+  ;; source, layout and the written score cross this boundary.
+  (check-layout layout)
+  (let* ((data (written-score score))
+         (version (cond ((external-inputs-p patch) 6)
+                        ((or data (contains-score-p patch)) 5)
+                        ((or (rack-p patch) (and (composition-p patch) (composition-extras patch))
+                             (some #'adjustable-p (graph-nodes (patch-graph patch)))) 4)
+                        ((composition-p patch) 3) (t 2))))
+    (with-standard-io-syntax
+      (checked-patch-text
+       (write-to-string (list* :afterimage version (graph-forms (patch-graph patch))
+                               (patch-source patch) (link-settings patch) layout (and data (list data)))
+                        :readably nil :pretty nil)))))
+
+(defun decode-patch (document)
+  (destructuring-bind (tag version graph text links &optional layout score)
+      (read-data (checked-patch-text document))
+    (unless (and (eq tag :afterimage)
+                 (case version
+                   ((1 2) (stringp text))
+                   (3 (consp text))
+                   ((4 5 6) (or (stringp text) (consp text)))))
+      (error "Unknown patch format"))
+    (check-layout layout)
+    (when (and score (< version 5)) (error "Perform requires patch version 5 or later"))
+    (let ((patch (compile-source graph text links)))
+      (values patch layout (and score (checked-score score patch))))))
+
+(defun save-patch (patch name &optional layout score)
+  (let ((path (patch-path name)) (document (encode-patch patch layout score)))
+    (ensure-directories-exist path)
+    (uiop:with-temporary-file (:stream out :pathname tmp :directory (patch-directory)
+                               :prefix ".afterimage-" :type "tmp" :external-format :utf-8)
+      (write-string document out)
+      (close out)
+      (uiop:rename-file-overwriting-target tmp path))))
+
 (defun load-patch (name)
   (with-open-file (in (patch-path name) :external-format :utf-8)
-    (when (> (file-length in) 524288) (error "Patch exceeds 512 KiB"))
-    (destructuring-bind (tag version graph text links &optional layout score)
-        (read-data (uiop:slurp-stream-string in))
-      (unless (and (eq tag :afterimage) (case version ((1 2) (stringp text)) (3 (consp text)) ((4 5 6) (or (stringp text) (consp text))))) (error "Unknown patch format"))
-      (check-layout layout)
-      (let ((patch (compile-source graph text links)))
-        (when (and score (< version 5)) (error "Perform requires patch version 5 or later"))
-        (values patch layout (and score (checked-score score patch)))))))
+    (when (> (file-length in) +max-patch-bytes+) (error "Patch exceeds 512 KiB"))
+    (decode-patch (uiop:slurp-stream-string in))))

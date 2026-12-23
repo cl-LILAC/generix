@@ -4,13 +4,15 @@
 
 (declaim (ftype function copy-input-image clear-media))
 
-(defun deck-library ()
+(defun saved-patch-keys ()
   ;; @ never occurs in a saved patch name. Both versions of a customized
   ;; factory patch remain reachable and neither needs a rename.
-  (append (loop for path in (uiop:directory-files (patch-directory) "*.sexp")
-                for name = (pathname-name path)
-                when (ignore-errors (patch-path name)) collect name)
-          '("@Nightshift" "@Prismatica" "@Reflections" "@Corona")))
+  (loop for path in (uiop:directory-files (patch-directory) "*.sexp")
+        for name = (pathname-name path)
+        when (ignore-errors (check-patch-name name)) collect name))
+
+(defun deck-library ()
+  (append (saved-patch-keys) '("@Nightshift" "@Prismatica" "@Reflections" "@Corona")))
 
 (defun deck-document (name)
   (if (and (stringp name) (plusp (length name)) (char= #\@ (char name 0)))
