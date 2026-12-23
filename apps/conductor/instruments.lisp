@@ -90,7 +90,7 @@
   ;; The editor retains a function designator, never a closure over a
   ;; board. Resolve the exact ticket each time, including after undo.
   (when (sh:available-p session:*active-session*)
-    (do-studios (app session:*active-session* window)
+    (do-studios (app session:*active-session*)
       (let ((studio (find ticket (editors app) :key #'studio-ticket)))
         (when (current-studio-p studio)
           (handler-case
@@ -108,8 +108,7 @@
                 (refresh app)
                 (message-line app (if snapshot "Instrument applied. Save the board to keep this copy."
                                       "Back on the board. Apply edits in Afterimage to keep them here."))
-                (session:reveal-window window)
-                (ui-focus (ui-app-root app) (board app))
+                (reveal-board app)
                 (return-from accept-instrument t))
             (error (c) (return-from accept-instrument (values nil (princ-to-string c)))))))))
   (values nil "That board is no longer connected."))

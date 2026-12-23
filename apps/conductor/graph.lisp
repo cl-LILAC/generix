@@ -93,6 +93,7 @@
   (let ((data (part-param node)))
     (and (instrument-p data) (null (part-from node))
          (short-text-p (instrument-name data) 40)
+         (every (lambda (ch) (or (alphanumericp ch) (find ch "-_"))) (instrument-name data))
          (stringp (instrument-text data))
          (<= 1 (length (instrument-text data)) +max-instrument-bytes+)
          (<= 1 (length (node-knobs node)) 56)

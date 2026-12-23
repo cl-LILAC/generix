@@ -8,28 +8,26 @@
                    (with-feedback (app)
                      (require-stopped app)
                      (unless (eq (funcall action) :next-picker)
-                       (let ((window (find app (session:session-native-windows session:*active-session*)
-                                           :key #'win:native-window-app)))
-                         (when window (session:reveal-window window)))
-                       (ui-focus (ui-app-root app) (board app))))))))
+                       (reveal-board app)))))))
 
 (defun signature-text (spec)
   (format nil "~A -> ~A" (or (spec-input spec) "EVENT") (or (spec-output spec) "ACTION")))
 
 (defun choose-instrument (app spec source x y)
-  (let ((parts (parts app)) (keys (studio-call "INSTRUMENT-LIBRARY")))
-    (unless keys (error "Save a patch in Afterimage first."))
-    (generix.palette:open-meta-run-picker
-     "Conductor / Insert an independent instrument"
-     (loop for key in keys
-           collect (let* ((choice key) (preset (char= #\@ (char key 0))))
-                     (picker-row app (if preset (subseq key 1) key) (if preset "[FACTORY]" "[SAVED]")
-                                 "Copy this Afterimage patch into your board. The original stays unchanged."
-                       (lambda ()
-                         (unless (eq parts (parts app)) (error "Board changed. Choose a patch again."))
-                         (add-node app spec source x y (library-instrument choice))
-                         (message-line app "Instrument added. Edit inside or drag a level to a named input.")))))
-     "No matching instrument.")
+  (let ((parts (parts app)))
+    (multiple-value-bind (keys reason) (studio-call "INSTRUMENT-LIBRARY")
+      (unless keys (error "~A" (or reason "Save a patch in Afterimage first.")))
+      (generix.palette:open-meta-run-picker
+       "Conductor / Insert an independent instrument"
+       (loop for key in keys
+             collect (let* ((choice key) (preset (char= #\@ (char key 0))))
+                       (picker-row app (if preset (subseq key 1) key) (if preset "[FACTORY]" "[SAVED]")
+                                   "Copy this Afterimage patch into your board. The original stays unchanged."
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose a patch again."))
+                           (add-node app spec source x y (library-instrument choice))
+                           (message-line app "Instrument added. Edit inside or drag a level to a named input.")))))
+       "No matching instrument."))
     :next-picker))
 
 (defun choose-inlet (app node)

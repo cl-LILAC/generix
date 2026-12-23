@@ -24,6 +24,13 @@
 
 (defun widget (app id) (ui-find-node (ui-app-root app) id))
 
+(defun reveal-board (app)
+  (let ((window (find app (session:session-native-windows session:*active-session*)
+                      :key #'win:native-window-app)))
+    (when window
+      (session:reveal-window window)
+      (ui-focus (ui-app-root app) (board app)))))
+
 (defun message-line (app text)
   (setf (ui-label-text (widget app :message)) text))
 
@@ -118,7 +125,10 @@
         (error "Choose a live control before arming Afterimage."))
       (when (bound-window (target app) :active-only t)
         (error "Another board is listening for this knob. Stop that board first.")))
-    (prepare-instruments app plan)
+    ;; Keep the Stop switch in reach even when Arm creates several windows
+    ;; or one of the requested instruments could not be opened.
+    (when (by-op plan :instrument)
+      (unwind-protect (prepare-instruments app plan) (reveal-board app)))
     (stop-patch app)
     (setf (armed app) plan)
     (refresh app)
