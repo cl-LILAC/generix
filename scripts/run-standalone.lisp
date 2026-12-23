@@ -9,13 +9,15 @@
       (let* ((args (rest sb-ext:*posix-argv*))
              (run-fn (find-symbol "RUN-STANDALONE-SESSION" :generix.session))
              (minimal-p (member "--minimal" args :test #'string=))
+             (bridge-p (member "--with-wl-bridge" args :test #'string=))
              (b-pos (position "--backend" args :test #'string=))
              (backend (when (and b-pos (< (1+ b-pos) (length args)))
                         (intern (string-upcase (nth (1+ b-pos) args)) :keyword))))
         (unless (and run-fn (fboundp run-fn))
           (error "GENERIX.SESSION:RUN-STANDALONE-SESSION is not defined"))
         (funcall run-fn :repl-port 4005 :spawn-terminal-p t
-                 :minimal-p (not (null minimal-p)) :backend backend))
+                 :minimal-p (not (null minimal-p)) :backend backend
+                 :wl-bridge-p (not (null bridge-p))))
       (sb-ext:exit :code 0))
   (error (c)
     (format *error-output* "~%generix standalone fatal error: ~A~%" c)

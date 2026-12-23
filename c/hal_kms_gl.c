@@ -210,7 +210,9 @@ static const char *k_quad_fs =
     "varying vec2 v_uv;\n"
     "void main() {\n"
     "  vec4 s = texture2D(u_tex, v_uv);\n"
-    "  gl_FragColor = (u_bgra > 0.5) ? vec4(s.bgr, s.a) : s;\n"
+    "  if (u_bgra > 0.5) s = vec4(s.bgr, s.a);\n"
+    "  if (u_bgra > 1.5) s.a = 1.0;\n"
+    "  gl_FragColor = s;\n"
     "}\n";
 
 /* Fullscreen vertex shader for Tier 0 fragment-only glisp shaders */
@@ -526,6 +528,110 @@ static void rgba_u32_to_f4(uint32_t rgba, float out[4]) {
     out[3] = (float)(rgba & 0xFFu) / 255.0f;
 }
 
+void kms_gl_destroy_foreign_gl(hal_ctx_t *ctx, struct kms_foreign_surface *fs) {
+    if (!fs) return;
+    if (fs->gl_tex) {
+        glDeleteTextures(1, &fs->gl_tex);
+        fs->gl_tex = 0;
+    }
+    if (fs->egl_image && fn_eglDestroyImageKHR && ctx && ctx->egl_dpy != EGL_NO_DISPLAY) {
+        fn_eglDestroyImageKHR(ctx->egl_dpy, fs->egl_image);
+        fs->egl_image = EGL_NO_IMAGE_KHR;
+    }
+}
+
+void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx) {
+    if (!ctx || !ctx->foreign_surfaces) return;
+    pthread_mutex_lock(&ctx->foreign_lock);
+    for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+        struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
+        if (!fs->in_use) continue;
+        if (fs->pending_destroy) {
+            kms_gl_destroy_foreign_gl(ctx, fs);
+            fs->in_use = false;
+            fs->pending_destroy = false;
+            continue;
+        }
+        if (!fs->dirty) continue;
+
+        if (fs->buffer_is_dmabuf && fs->pending_dmabuf_fd >= 0) {
+            int fd = fs->pending_dmabuf_fd;
+            fs->pending_dmabuf_fd = -1;
+            if (fn_eglCreateImageKHR && fn_glEGLImageTargetTexture2DOES) {
+                EGLint attrs[24];
+                int k = 0;
+                attrs[k++] = EGL_WIDTH;                     attrs[k++] = (EGLint)fs->pending_dmabuf_w;
+                attrs[k++] = EGL_HEIGHT;                    attrs[k++] = (EGLint)fs->pending_dmabuf_h;
+                attrs[k++] = EGL_LINUX_DRM_FOURCC_EXT;      attrs[k++] = (EGLint)fs->pending_dmabuf_fmt;
+                attrs[k++] = EGL_DMA_BUF_PLANE0_FD_EXT;     attrs[k++] = fd;
+                attrs[k++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[k++] = (EGLint)fs->pending_dmabuf_offset;
+                attrs[k++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;  attrs[k++] = (EGLint)fs->pending_dmabuf_stride;
+                if (fs->pending_dmabuf_mod != 0 && fs->pending_dmabuf_mod != 0x00ffffffffffffffULL) {
+                    attrs[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+                    attrs[k++] = (EGLint)(fs->pending_dmabuf_mod & 0xFFFFFFFFu);
+                    attrs[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+                    attrs[k++] = (EGLint)(fs->pending_dmabuf_mod >> 32);
+                }
+                attrs[k++] = EGL_NONE;
+
+                EGLImageKHR img = fn_eglCreateImageKHR(
+                    ctx->egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+                if (img != EGL_NO_IMAGE_KHR) {
+                    if (fs->egl_image && fn_eglDestroyImageKHR) {
+                        fn_eglDestroyImageKHR(ctx->egl_dpy, fs->egl_image);
+                    }
+                    fs->egl_image = img;
+                    if (!fs->gl_tex) {
+                        glGenTextures(1, &fs->gl_tex);
+                        glBindTexture(GL_TEXTURE_2D, fs->gl_tex);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    } else {
+                        glBindTexture(GL_TEXTURE_2D, fs->gl_tex);
+                    }
+                    fn_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)img);
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                }
+            }
+            close(fd);
+            fs->dirty = false;
+        } else if (!fs->buffer_is_dmabuf && fs->shm_map && fs->shm_w > 0 && fs->shm_h > 0) {
+            if (fs->egl_image && fn_eglDestroyImageKHR) {
+                fn_eglDestroyImageKHR(ctx->egl_dpy, fs->egl_image);
+                fs->egl_image = EGL_NO_IMAGE_KHR;
+            }
+            if (!fs->gl_tex) {
+                glGenTextures(1, &fs->gl_tex);
+                glBindTexture(GL_TEXTURE_2D, fs->gl_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, fs->gl_tex);
+            }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            if (fs->shm_stride == fs->shm_w * 4u) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fs->shm_w, (GLsizei)fs->shm_h,
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, fs->shm_map);
+            } else {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fs->shm_w, (GLsizei)fs->shm_h,
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                for (uint32_t row = 0; row < fs->shm_h; row++) {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)row, (GLsizei)fs->shm_w, 1,
+                                    GL_RGBA, GL_UNSIGNED_BYTE,
+                                    fs->shm_map + (size_t)row * (size_t)fs->shm_stride);
+                }
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+            fs->dirty = false;
+        }
+    }
+    pthread_mutex_unlock(&ctx->foreign_lock);
+}
+
 void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_frame_buffer_t *fb) {
     if (!out || !out->in_use || !out->enabled) return;
     if (!ctx->cfg.headless_p && out->egl_surf != EGL_NO_SURFACE) {
@@ -538,6 +644,15 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
 
     if (!kms_gl_ensure_programs(ctx)) return;
     kms_gl_sync_textures(ctx);
+    kms_gl_sync_foreign_surfaces(ctx);
+
+    if (ctx->foreign_surfaces) {
+        pthread_mutex_lock(&ctx->foreign_lock);
+        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+            ctx->foreign_surfaces[i].placed = false;
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+    }
 
     if (ctx->cfg.headless_p) {
         glBindFramebuffer(GL_FRAMEBUFFER, out->headless_fbo);
@@ -667,6 +782,53 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             glUniform4f(ctx->quad_u_rect, lx, ly, op->w, op->h);
             glUniform4f(ctx->quad_u_uv, u0, v0, u1, v1);
             glUniform1f(ctx->quad_u_bgra, bgra ? 1.0f : 0.0f);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gl_tex);
+            glUniform1i(ctx->quad_u_tex, 0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            break;
+        }
+        case HAL_OP_FOREIGN_SURFACE: {
+            float lx = op->x - ox;
+            float ly = op->y - oy;
+            if (!ctx->foreign_surfaces) break;
+            uint32_t fidx = kms_handle_index(op->handle);
+            GLuint gl_tex = 0;
+            float bgra_mode = 0.0f;
+            float draw_w = op->w;
+            float draw_h = op->h;
+            pthread_mutex_lock(&ctx->foreign_lock);
+            if (fidx < KMS_MAX_FOREIGN_SURFACES) {
+                struct kms_foreign_surface *fs = &ctx->foreign_surfaces[fidx];
+                if (fs->in_use && !fs->pending_destroy &&
+                    fs->gen == kms_handle_gen(op->handle)) {
+                    fs->placed = true;
+                    fs->place_x = op->x;
+                    fs->place_y = op->y;
+                    fs->place_w = fs->buf_w ? (float)fs->buf_w : op->w;
+                    fs->place_h = fs->buf_h ? (float)fs->buf_h : op->h;
+                    fs->place_z = i;
+                    if (fs->has_buffer && fs->gl_tex) {
+                        gl_tex = fs->gl_tex;
+                        if (fs->buf_w > 0 && fs->buf_h > 0) {
+                            draw_w = (float)fs->buf_w;
+                            draw_h = (float)fs->buf_h;
+                        }
+                        if (!fs->buffer_is_dmabuf) {
+                            bgra_mode = fs->buffer_opaque ? 2.0f : 1.0f;
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&ctx->foreign_lock);
+            if (!gl_tex) break;
+            if (lx + draw_w <= 0.0f || ly + draw_h <= 0.0f || lx >= log_w || ly >= log_h) break;
+
+            glUseProgram(ctx->prog_quad);
+            glUniform2f(ctx->quad_u_res, log_w, log_h);
+            glUniform4f(ctx->quad_u_rect, lx, ly, draw_w, draw_h);
+            glUniform4f(ctx->quad_u_uv, 0.0f, 0.0f, 1.0f, 1.0f);
+            glUniform1f(ctx->quad_u_bgra, bgra_mode);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, gl_tex);
             glUniform1i(ctx->quad_u_tex, 0);

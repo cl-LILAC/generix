@@ -1,0 +1,270 @@
+/*
+ * c/hal_kms_bridge_proto.h — Wayland-agnostic IPC wire protocol between
+ * build/libhal_kms.so (Tier 0 bare-metal KMS compositor) and an out-of-process
+ * rootless compatibility bridge (build/generix-wl-bridge on Linux, or a future
+ * virtio-gpu / vsock VM bridge on a bare-metal LILAC kernel).
+ *
+ * Transport: AF_UNIX SOCK_SEQPACKET + optional single SCM_RIGHTS fd (Linux
+ * DMA-BUF for zero-copy GPU textures, or memfd for zero-socket-copy SHM).
+ *
+ * ZERO Wayland / ZERO wlroots headers: pure POSIX C11.
+ */
+
+#ifndef GENERIX_HAL_KMS_BRIDGE_PROTO_H
+#define GENERIX_HAL_KMS_BRIDGE_PROTO_H
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define KMS_BRIDGE_MAGIC       0x52425847u /* "GXBR" */
+#define KMS_BRIDGE_PROTO_VER   1u
+#define KMS_BRIDGE_MAX_CLIP    65000u
+
+enum kms_bridge_msg_kind {
+    /* Bridge -> KMS compositor */
+    KMS_B2K_HELLO                 = 1,
+    KMS_B2K_SURFACE_MAP           = 2,
+    KMS_B2K_SURFACE_META          = 3,
+    KMS_B2K_SURFACE_COMMIT_DMABUF = 4, /* carries 1 SCM_RIGHTS DMA-BUF fd */
+    KMS_B2K_SURFACE_COMMIT_SHM    = 5, /* carries optional 1 SCM_RIGHTS memfd */
+    KMS_B2K_SURFACE_UNMAP         = 6,
+    KMS_B2K_SURFACE_REQUEST       = 7,
+    KMS_B2K_CLIPBOARD_TEXT        = 8,
+
+    /* KMS compositor -> Bridge */
+    KMS_K2B_SURFACE_CONFIGURE     = 101,
+    KMS_K2B_SURFACE_FOCUS         = 102,
+    KMS_K2B_SURFACE_CLOSE         = 103,
+    KMS_K2B_SURFACE_NAV_TAP       = 104,
+    KMS_K2B_INPUT_KEY             = 105,
+    KMS_K2B_INPUT_POINTER_MOTION  = 106,
+    KMS_K2B_INPUT_POINTER_BUTTON  = 107,
+    KMS_K2B_INPUT_POINTER_AXIS    = 108,
+    KMS_K2B_CLIPBOARD_TEXT        = 109,
+    KMS_K2B_OUTPUT_INFO           = 110
+};
+
+/* SHM pixel formats for KMS_B2K_SURFACE_COMMIT_SHM */
+#define KMS_BRIDGE_SHM_ARGB8888 0u /* Premultiplied B,G,R,A bytes */
+#define KMS_BRIDGE_SHM_XRGB8888 1u /* Opaque B,G,R,X bytes (alpha forced to 255) */
+
+typedef struct kms_bridge_hdr {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t kind;
+    uint32_t bridge_id;
+    uint32_t payload_len;
+} kms_bridge_hdr_t;
+
+typedef struct kms_b2k_hello {
+    char wayland_display[64];
+    char xwayland_display[64];
+} kms_b2k_hello_t;
+
+typedef struct kms_b2k_surface_map {
+    uint32_t parent_bridge_id;
+    uint32_t kind;         /* HAL_SURFACE_TOPLEVEL / POPUP */
+    uint32_t init_w;
+    uint32_t init_h;
+    uint32_t flags;        /* bit 0=transient, bit 1=CSD, bit 2=deco-valid */
+    char     app_id[128];
+    char     title[256];
+} kms_b2k_surface_map_t;
+
+typedef struct kms_b2k_surface_meta {
+    uint32_t flags;        /* bit 1=CSD, bit 2=deco-valid */
+    uint32_t urgent;
+    char     app_id[128];
+    char     title[256];
+} kms_b2k_surface_meta_t;
+
+typedef struct kms_b2k_commit_dmabuf {
+    uint32_t width;
+    uint32_t height;
+    uint32_t drm_format;
+    uint32_t stride;
+    uint32_t offset;
+    uint32_t pad;
+    uint64_t modifier;
+    int32_t  damage_x;
+    int32_t  damage_y;
+    uint32_t damage_w;
+    uint32_t damage_h;
+} kms_b2k_commit_dmabuf_t;
+
+typedef struct kms_b2k_commit_shm {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;       /* KMS_BRIDGE_SHM_ARGB8888 / XRGB8888 */
+    uint32_t shm_size;
+    uint32_t has_fd;       /* 1 if a fresh memfd is attached via SCM_RIGHTS */
+    int32_t  damage_x;
+    int32_t  damage_y;
+    uint32_t damage_w;
+    uint32_t damage_h;
+} kms_b2k_commit_shm_t;
+
+typedef struct kms_b2k_surface_request {
+    uint32_t request_kind; /* HAL_REQ_* */
+    uint32_t edges;
+} kms_b2k_surface_request_t;
+
+typedef struct kms_k2b_configure {
+    uint32_t width;
+    uint32_t height;
+    uint32_t state_flags;
+} kms_k2b_configure_t;
+
+typedef struct kms_k2b_nav_tap {
+    uint32_t keysym;
+} kms_k2b_nav_tap_t;
+
+typedef struct kms_k2b_input_key {
+    uint32_t keycode;
+    uint32_t keysym;
+    uint32_t modifiers;
+    uint32_t state;
+} kms_k2b_input_key_t;
+
+typedef struct kms_k2b_pointer_motion {
+    float sx;
+    float sy;
+} kms_k2b_pointer_motion_t;
+
+typedef struct kms_k2b_pointer_button {
+    uint32_t button;
+    uint32_t state;
+    uint32_t modifiers;
+} kms_k2b_pointer_button_t;
+
+typedef struct kms_k2b_pointer_axis {
+    uint32_t source;
+    int32_t  discrete;
+    float    dx;
+    float    dy;
+} kms_k2b_pointer_axis_t;
+
+typedef struct kms_k2b_output_info {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;
+    float    scale;
+} kms_k2b_output_info_t;
+
+/* Inline SEQPACKET send/recv with optional single SCM_RIGHTS fd */
+static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
+                                      const void *payload, uint32_t payload_len,
+                                      int pass_fd) {
+    if (fd < 0) return -1;
+    kms_bridge_hdr_t hdr;
+    hdr.magic = KMS_BRIDGE_MAGIC;
+    hdr.version = KMS_BRIDGE_PROTO_VER;
+    hdr.kind = kind;
+    hdr.bridge_id = bridge_id;
+    hdr.payload_len = payload_len;
+
+    struct iovec iov[2];
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len = sizeof(hdr);
+    size_t iovlen = 1;
+    if (payload && payload_len > 0) {
+        iov[1].iov_base = (void *)payload;
+        iov[1].iov_len = payload_len;
+        iovlen = 2;
+    }
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = iovlen;
+
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cmsg_u;
+    if (pass_fd >= 0) {
+        memset(&cmsg_u, 0, sizeof(cmsg_u));
+        msg.msg_control = cmsg_u.buf;
+        msg.msg_controllen = sizeof(cmsg_u.buf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+    }
+
+    ssize_t n;
+    do {
+        n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return (n >= (ssize_t)sizeof(hdr)) ? 0 : -1;
+}
+
+/* Returns: 1 on complete message, 0 on clean EOF, -1 on EAGAIN/error (check errno). */
+static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
+                                      void *payload_buf, uint32_t payload_cap,
+                                      int *out_fd) {
+    if (out_fd) *out_fd = -1;
+    if (fd < 0 || !out_hdr) return -1;
+
+    struct iovec iov[2];
+    iov[0].iov_base = out_hdr;
+    iov[0].iov_len = sizeof(*out_hdr);
+    size_t iovlen = 1;
+    if (payload_buf && payload_cap > 0) {
+        iov[1].iov_base = payload_buf;
+        iov[1].iov_len = payload_cap;
+        iovlen = 2;
+    }
+
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * 2)];
+        struct cmsghdr align;
+    } cmsg_u;
+    memset(&cmsg_u, 0, sizeof(cmsg_u));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = iovlen;
+    msg.msg_control = cmsg_u.buf;
+    msg.msg_controllen = sizeof(cmsg_u.buf);
+
+    ssize_t n;
+    do {
+        n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) return 0;
+    if (n < 0) return -1;
+
+    int recv_fd = -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+            cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(&recv_fd, CMSG_DATA(cm), sizeof(int));
+            break;
+        }
+    }
+
+    if (n < (ssize_t)sizeof(*out_hdr) ||
+        out_hdr->magic != KMS_BRIDGE_MAGIC ||
+        out_hdr->version != KMS_BRIDGE_PROTO_VER) {
+        if (recv_fd >= 0) close(recv_fd);
+        errno = EPROTO;
+        return -1;
+    }
+    if (out_fd) {
+        *out_fd = recv_fd;
+    } else if (recv_fd >= 0) {
+        close(recv_fd);
+    }
+    return 1;
+}
+
+#endif /* GENERIX_HAL_KMS_BRIDGE_PROTO_H */

@@ -1,0 +1,973 @@
+/*
+ * c/generix_wl_bridge.c — Phase C Out-of-Process Rootless Wayland / X11
+ * Compatibility Bridge for build/libhal_kms.so.
+ *
+ * Runs as a separate, unprivileged, fault-isolated process (WSLg / Sommelier /
+ * Qubes pattern). Speaks Wayland (xdg-shell, xdg-decoration, wl_shm,
+ * zwp_linux_dmabuf_v1, wl_seat, wl_data_device) + optional XWayland via
+ * headless wlroots-0.20, and forwards zero-copy DMA-BUF (or memfd SHM) buffers
+ * and input/clipboard events over AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS to
+ * build/libhal_kms.so.
+ *
+ * If this process crashes or is killed, SBCL and build/libhal_kms.so keep
+ * running uninterrupted, cleanly unmap all bridged surfaces, and accept a
+ * fresh reconnect.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "hal.h"
+#include "hal_kms_bridge_proto.h"
+
+#include <drm_fourcc.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include <wlr/backend/headless.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/interfaces/wlr_keyboard.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/dmabuf.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/render/wlr_texture.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_linux_dmabuf_v1.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/util/log.h>
+#include <wlr/xwayland.h>
+
+struct bridge_state;
+
+struct bridge_surface {
+    struct wl_list link;
+    struct bridge_state *st;
+    uint32_t bridge_id;
+    bool is_xwayland;
+    bool mapped;
+    bool csd;
+    bool deco_valid;
+
+    struct wlr_xdg_toplevel *xdg_tl;
+    struct wlr_xwayland_surface *xw_surf;
+    struct wlr_surface *wlr_surf;
+
+    /* Per-surface reusable memfd for zero-socket-copy SHM fallback */
+    int      shm_fd;
+    uint8_t *shm_map;
+    size_t   shm_cap;
+
+    struct wl_listener map;
+    struct wl_listener unmap;
+    struct wl_listener commit;
+    struct wl_listener destroy;
+    struct wl_listener set_title;
+    struct wl_listener set_app_id;
+    struct wl_listener req_move;
+    struct wl_listener req_resize;
+    struct wl_listener req_maximize;
+    struct wl_listener req_fullscreen;
+    struct wl_listener associate;
+    struct wl_listener dissociate;
+};
+
+struct bridge_clip_source {
+    struct wlr_data_source base;
+    char *text;
+    size_t len;
+};
+
+struct bridge_state {
+    int sock_fd;
+    struct wl_display *wl_display;
+    struct wl_event_loop *wl_loop;
+    struct wl_event_source *sock_ev;
+
+    struct wlr_backend *backend;
+    struct wlr_renderer *renderer;
+    struct wlr_allocator *allocator;
+    struct wlr_compositor *compositor;
+    struct wlr_output *headless_out;
+    struct wlr_xdg_shell *xdg_shell;
+    struct wlr_xdg_decoration_manager_v1 *xdg_deco;
+    struct wlr_seat *seat;
+    struct wlr_keyboard vkb;
+    struct wlr_xwayland *xwayland;
+
+    struct wl_listener new_xdg_toplevel;
+    struct wl_listener new_xdg_deco;
+    struct wl_listener new_xw_surface;
+    struct wl_listener xw_ready;
+    struct wl_listener req_set_selection;
+
+    struct wl_list surfaces;
+    uint32_t next_bridge_id;
+    char wayland_display[64];
+    char xwayland_display[64];
+    bool enable_xwayland;
+    bool clip_from_kms;
+};
+
+static struct wl_display *g_sig_display = NULL;
+
+static void on_term_signal(int sig) {
+    (void)sig;
+    if (g_sig_display) wl_display_terminate(g_sig_display);
+}
+
+static uint32_t now_msec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+static void send_hello(struct bridge_state *st) {
+    kms_b2k_hello_t h;
+    memset(&h, 0, sizeof(h));
+    snprintf(h.wayland_display, sizeof(h.wayland_display), "%s", st->wayland_display);
+    snprintf(h.xwayland_display, sizeof(h.xwayland_display), "%s", st->xwayland_display);
+    kms_bridge_send_msg(st->sock_fd, KMS_B2K_HELLO, 0, &h, sizeof(h), -1);
+}
+
+static struct bridge_surface *find_surface(struct bridge_state *st, uint32_t bid) {
+    if (!bid) return NULL;
+    struct bridge_surface *s;
+    wl_list_for_each(s, &st->surfaces, link) {
+        if (s->bridge_id == bid) return s;
+    }
+    return NULL;
+}
+
+static uint32_t make_deco_flags(const struct bridge_surface *s) {
+    uint32_t f = 0u;
+    if (s->deco_valid) f |= 4u;
+    if (s->csd)        f |= 2u;
+    return f;
+}
+
+static void surface_free_shm(struct bridge_surface *s) {
+    if (s->shm_map && s->shm_cap > 0) {
+        munmap(s->shm_map, s->shm_cap);
+        s->shm_map = NULL;
+        s->shm_cap = 0;
+    }
+    if (s->shm_fd >= 0) {
+        close(s->shm_fd);
+        s->shm_fd = -1;
+    }
+}
+
+static bool surface_ensure_shm(struct bridge_surface *s, size_t need, bool *created_new) {
+    *created_new = false;
+    if (s->shm_fd >= 0 && s->shm_map && s->shm_cap >= need) {
+        return true;
+    }
+    surface_free_shm(s);
+    size_t cap = (need + 4095u) & ~(size_t)4095u;
+    int fd = memfd_create("gx-bridge-shm", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    if (ftruncate(fd, (off_t)cap) != 0) {
+        close(fd);
+        return false;
+    }
+    void *m = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+    s->shm_fd = fd;
+    s->shm_map = (uint8_t *)m;
+    s->shm_cap = cap;
+    *created_new = true;
+    return true;
+}
+
+/* Push the latest client wlr_buffer to libhal_kms.so (zero-copy DMA-BUF first,
+ * falling back to zero-socket-copy memfd SHM via wlr_texture_read_pixels for
+ * wl_shm / partial-damage software clients). */
+static void push_surface_buffer(struct bridge_surface *s) {
+    if (!s || !s->mapped || !s->wlr_surf || !s->wlr_surf->buffer) return;
+    struct wlr_client_buffer *cb = s->wlr_surf->buffer;
+    struct wlr_buffer *buf = &cb->base;
+    if (buf->width <= 0 || buf->height <= 0) return;
+
+    /* 1. Zero-copy Linux DMA-BUF fast path */
+    struct wlr_dmabuf_attributes dmabuf;
+    memset(&dmabuf, 0, sizeof(dmabuf));
+    if (wlr_buffer_get_dmabuf(buf, &dmabuf) && dmabuf.n_planes >= 1 && dmabuf.fd[0] >= 0) {
+        kms_b2k_commit_dmabuf_t c;
+        memset(&c, 0, sizeof(c));
+        c.width = (uint32_t)dmabuf.width;
+        c.height = (uint32_t)dmabuf.height;
+        c.drm_format = dmabuf.format;
+        c.stride = dmabuf.stride[0];
+        c.offset = dmabuf.offset[0];
+        c.modifier = dmabuf.modifier;
+        c.damage_w = c.width;
+        c.damage_h = c.height;
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_COMMIT_DMABUF,
+                            s->bridge_id, &c, sizeof(c), dmabuf.fd[0]);
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_surface_send_frame_done(s->wlr_surf, &now);
+        return;
+    }
+
+    /* 2. SHM fallback via persistent per-surface memfd (1 fd send per resize).
+     * Always read from cb->texture when available because wlroots updates
+     * cb->texture in-place on same-size wl_shm partial-damage commits! */
+    uint32_t w = (uint32_t)buf->width;
+    uint32_t h = (uint32_t)buf->height;
+    uint32_t stride = w * 4u;
+    size_t need = (size_t)stride * (size_t)h;
+    bool new_fd = false;
+    bool copied = false;
+    uint32_t shm_fmt = KMS_BRIDGE_SHM_ARGB8888;
+
+    if (cb->texture && surface_ensure_shm(s, need, &new_fd)) {
+        struct wlr_texture_read_pixels_options opts = {
+            .data = s->shm_map,
+            .format = DRM_FORMAT_ARGB8888,
+            .stride = stride,
+            .dst_x = 0,
+            .dst_y = 0,
+            .src_box = { 0, 0, (int)w, (int)h },
+        };
+        if (wlr_texture_read_pixels(cb->texture, &opts)) {
+            copied = true;
+            shm_fmt = KMS_BRIDGE_SHM_ARGB8888;
+        }
+    }
+
+    if (!copied) {
+        void *data = NULL;
+        uint32_t fmt = 0;
+        size_t src_stride = 0;
+        if (wlr_buffer_begin_data_ptr_access(buf, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                             &data, &fmt, &src_stride)) {
+            if (data && src_stride >= (size_t)w * 4u) {
+                size_t src_need = src_stride * (size_t)h;
+                if (surface_ensure_shm(s, src_need, &new_fd)) {
+                    memcpy(s->shm_map, data, src_need);
+                    stride = (uint32_t)src_stride;
+                    shm_fmt = (fmt == DRM_FORMAT_XRGB8888) ? KMS_BRIDGE_SHM_XRGB8888
+                                                           : KMS_BRIDGE_SHM_ARGB8888;
+                    copied = true;
+                }
+            }
+            wlr_buffer_end_data_ptr_access(buf);
+        }
+    }
+
+    if (copied) {
+        kms_b2k_commit_shm_t c;
+        memset(&c, 0, sizeof(c));
+        c.width = w;
+        c.height = h;
+        c.stride = stride;
+        c.format = shm_fmt;
+        c.shm_size = (uint32_t)s->shm_cap;
+        c.has_fd = new_fd ? 1u : 0u;
+        c.damage_w = w;
+        c.damage_h = h;
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_COMMIT_SHM,
+                            s->bridge_id, &c, sizeof(c), new_fd ? s->shm_fd : -1);
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wlr_surface_send_frame_done(s->wlr_surf, &now);
+}
+
+static void send_surface_meta(struct bridge_surface *s) {
+    if (!s || !s->mapped) return;
+    kms_b2k_surface_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.flags = make_deco_flags(s);
+    const char *app = NULL, *title = NULL;
+    if (s->is_xwayland && s->xw_surf) {
+        app = s->xw_surf->class;
+        title = s->xw_surf->title;
+    } else if (s->xdg_tl) {
+        app = s->xdg_tl->app_id;
+        title = s->xdg_tl->title;
+    }
+    snprintf(m.app_id, sizeof(m.app_id), "%s", app ? app : "");
+    snprintf(m.title, sizeof(m.title), "%s", title ? title : "");
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_META, s->bridge_id, &m, sizeof(m), -1);
+}
+
+/* --------------------------------------------------------------------------
+ * Wayland xdg_toplevel listeners
+ * -------------------------------------------------------------------------- */
+static void on_xdg_map(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, map);
+    s->mapped = true;
+    s->wlr_surf = s->xdg_tl->base->surface;
+
+    struct wlr_box geo = s->xdg_tl->base->geometry;
+    uint32_t iw = geo.width > 0 ? (uint32_t)geo.width
+                                : (uint32_t)(s->wlr_surf ? s->wlr_surf->current.width : 640);
+    uint32_t ih = geo.height > 0 ? (uint32_t)geo.height
+                                 : (uint32_t)(s->wlr_surf ? s->wlr_surf->current.height : 480);
+
+    kms_b2k_surface_map_t m;
+    memset(&m, 0, sizeof(m));
+    m.kind = HAL_SURFACE_TOPLEVEL;
+    m.init_w = iw ? iw : 640u;
+    m.init_h = ih ? ih : 480u;
+    m.flags = (s->xdg_tl->parent ? 1u : 0u) | make_deco_flags(s);
+    snprintf(m.app_id, sizeof(m.app_id), "%s", s->xdg_tl->app_id ? s->xdg_tl->app_id : "");
+    snprintf(m.title,  sizeof(m.title),  "%s", s->xdg_tl->title  ? s->xdg_tl->title  : "");
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_MAP, s->bridge_id, &m, sizeof(m), -1);
+    push_surface_buffer(s);
+}
+
+static void on_xdg_unmap(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, unmap);
+    if (!s->mapped) return;
+    s->mapped = false;
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
+}
+
+static void on_xdg_commit(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, commit);
+    if (s->xdg_tl && s->xdg_tl->base->initial_commit) {
+        wlr_xdg_toplevel_set_size(s->xdg_tl, 0, 0);
+        return;
+    }
+    if (s->mapped) {
+        push_surface_buffer(s);
+    }
+}
+
+static void on_xdg_title(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, set_title);
+    send_surface_meta(s);
+}
+
+static void on_xdg_app_id(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, set_app_id);
+    send_surface_meta(s);
+}
+
+static void on_xdg_req_move(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, req_move);
+    kms_b2k_surface_request_t r = { HAL_REQ_MOVE, 0 };
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+}
+
+static void on_xdg_req_resize(struct wl_listener *l, void *data) {
+    struct bridge_surface *s = wl_container_of(l, s, req_resize);
+    struct wlr_xdg_toplevel_resize_event *ev = data;
+    kms_b2k_surface_request_t r = { HAL_REQ_RESIZE, ev ? ev->edges : 0u };
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+}
+
+static void on_xdg_req_maximize(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, req_maximize);
+    kms_b2k_surface_request_t r = { HAL_REQ_MAXIMIZE, 0 };
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+}
+
+static void on_xdg_req_fullscreen(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, req_fullscreen);
+    kms_b2k_surface_request_t r = { HAL_REQ_FULLSCREEN, 0 };
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+}
+
+static void on_xdg_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, destroy);
+    if (s->mapped) {
+        s->mapped = false;
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
+    }
+    wl_list_remove(&s->map.link);
+    wl_list_remove(&s->unmap.link);
+    wl_list_remove(&s->commit.link);
+    wl_list_remove(&s->destroy.link);
+    wl_list_remove(&s->set_title.link);
+    wl_list_remove(&s->set_app_id.link);
+    wl_list_remove(&s->req_move.link);
+    wl_list_remove(&s->req_resize.link);
+    wl_list_remove(&s->req_maximize.link);
+    wl_list_remove(&s->req_fullscreen.link);
+    wl_list_remove(&s->link);
+    surface_free_shm(s);
+    free(s);
+}
+
+static void on_new_xdg_toplevel(struct wl_listener *l, void *data) {
+    struct bridge_state *st = wl_container_of(l, st, new_xdg_toplevel);
+    struct wlr_xdg_toplevel *tl = data;
+    struct bridge_surface *s = calloc(1, sizeof(*s));
+    if (!s) return;
+    s->st = st;
+    s->bridge_id = ++st->next_bridge_id;
+    s->xdg_tl = tl;
+    s->wlr_surf = tl->base->surface;
+    s->shm_fd = -1;
+    wl_list_insert(&st->surfaces, &s->link);
+
+    s->map.notify = on_xdg_map;
+    wl_signal_add(&tl->base->surface->events.map, &s->map);
+    s->unmap.notify = on_xdg_unmap;
+    wl_signal_add(&tl->base->surface->events.unmap, &s->unmap);
+    s->commit.notify = on_xdg_commit;
+    wl_signal_add(&tl->base->surface->events.commit, &s->commit);
+    s->destroy.notify = on_xdg_destroy;
+    wl_signal_add(&tl->events.destroy, &s->destroy);
+    s->set_title.notify = on_xdg_title;
+    wl_signal_add(&tl->events.set_title, &s->set_title);
+    s->set_app_id.notify = on_xdg_app_id;
+    wl_signal_add(&tl->events.set_app_id, &s->set_app_id);
+    s->req_move.notify = on_xdg_req_move;
+    wl_signal_add(&tl->events.request_move, &s->req_move);
+    s->req_resize.notify = on_xdg_req_resize;
+    wl_signal_add(&tl->events.request_resize, &s->req_resize);
+    s->req_maximize.notify = on_xdg_req_maximize;
+    wl_signal_add(&tl->events.request_maximize, &s->req_maximize);
+    s->req_fullscreen.notify = on_xdg_req_fullscreen;
+    wl_signal_add(&tl->events.request_fullscreen, &s->req_fullscreen);
+}
+
+static void on_new_xdg_deco(struct wl_listener *l, void *data) {
+    struct bridge_state *st = wl_container_of(l, st, new_xdg_deco);
+    struct wlr_xdg_toplevel_decoration_v1 *deco = data;
+    wlr_xdg_toplevel_decoration_v1_set_mode(deco, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    struct bridge_surface *s;
+    wl_list_for_each(s, &st->surfaces, link) {
+        if (!s->is_xwayland && s->xdg_tl == deco->toplevel) {
+            s->deco_valid = true;
+            s->csd = false;
+            send_surface_meta(s);
+            break;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Optional XWayland rootless listeners
+ * -------------------------------------------------------------------------- */
+static void on_xw_map(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, map);
+    if (!s->xw_surf || s->xw_surf->override_redirect) return;
+    s->mapped = true;
+    s->wlr_surf = s->xw_surf->surface;
+    kms_b2k_surface_map_t m;
+    memset(&m, 0, sizeof(m));
+    m.kind = HAL_SURFACE_TOPLEVEL;
+    m.init_w = s->xw_surf->width ? (uint32_t)s->xw_surf->width : 640u;
+    m.init_h = s->xw_surf->height ? (uint32_t)s->xw_surf->height : 480u;
+    m.flags = (s->xw_surf->parent || s->xw_surf->modal) ? 1u : 0u;
+    snprintf(m.app_id, sizeof(m.app_id), "%s", s->xw_surf->class ? s->xw_surf->class : "x11");
+    snprintf(m.title,  sizeof(m.title),  "%s", s->xw_surf->title ? s->xw_surf->title : "");
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_MAP, s->bridge_id, &m, sizeof(m), -1);
+    push_surface_buffer(s);
+}
+
+static void on_xw_unmap(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, unmap);
+    if (!s->mapped) return;
+    s->mapped = false;
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
+}
+
+static void on_xw_commit(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, commit);
+    if (s->mapped) push_surface_buffer(s);
+}
+
+static void on_xw_associate(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, associate);
+    if (!s->xw_surf || !s->xw_surf->surface) return;
+    s->wlr_surf = s->xw_surf->surface;
+    s->map.notify = on_xw_map;
+    wl_signal_add(&s->wlr_surf->events.map, &s->map);
+    s->unmap.notify = on_xw_unmap;
+    wl_signal_add(&s->wlr_surf->events.unmap, &s->unmap);
+    s->commit.notify = on_xw_commit;
+    wl_signal_add(&s->wlr_surf->events.commit, &s->commit);
+}
+
+static void on_xw_dissociate(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, dissociate);
+    if (s->wlr_surf) {
+        wl_list_remove(&s->map.link);
+        wl_list_remove(&s->unmap.link);
+        wl_list_remove(&s->commit.link);
+        s->wlr_surf = NULL;
+    }
+}
+
+static void on_xw_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, destroy);
+    if (s->mapped) {
+        s->mapped = false;
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
+    }
+    if (s->wlr_surf) {
+        wl_list_remove(&s->map.link);
+        wl_list_remove(&s->unmap.link);
+        wl_list_remove(&s->commit.link);
+    }
+    wl_list_remove(&s->associate.link);
+    wl_list_remove(&s->dissociate.link);
+    wl_list_remove(&s->destroy.link);
+    wl_list_remove(&s->set_title.link);
+    wl_list_remove(&s->set_app_id.link);
+    wl_list_remove(&s->link);
+    surface_free_shm(s);
+    free(s);
+}
+
+static void on_new_xw_surface(struct wl_listener *l, void *data) {
+    struct bridge_state *st = wl_container_of(l, st, new_xw_surface);
+    struct wlr_xwayland_surface *xs = data;
+    struct bridge_surface *s = calloc(1, sizeof(*s));
+    if (!s) return;
+    s->st = st;
+    s->bridge_id = ++st->next_bridge_id;
+    s->is_xwayland = true;
+    s->xw_surf = xs;
+    s->shm_fd = -1;
+    wl_list_insert(&st->surfaces, &s->link);
+
+    s->associate.notify = on_xw_associate;
+    wl_signal_add(&xs->events.associate, &s->associate);
+    s->dissociate.notify = on_xw_dissociate;
+    wl_signal_add(&xs->events.dissociate, &s->dissociate);
+    s->destroy.notify = on_xw_destroy;
+    wl_signal_add(&xs->events.destroy, &s->destroy);
+    s->set_title.notify = on_xdg_title;
+    wl_signal_add(&xs->events.set_title, &s->set_title);
+    s->set_app_id.notify = on_xdg_app_id;
+    wl_signal_add(&xs->events.set_class, &s->set_app_id);
+}
+
+static void on_xw_ready(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_state *st = wl_container_of(l, st, xw_ready);
+    if (st->xwayland && st->xwayland->display_name) {
+        snprintf(st->xwayland_display, sizeof(st->xwayland_display),
+                 "%s", st->xwayland->display_name);
+        wlr_xwayland_set_seat(st->xwayland, st->seat);
+        send_hello(st);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Clipboard bridging (Generix <-> Wayland clients)
+ * -------------------------------------------------------------------------- */
+static void clip_source_send(struct wlr_data_source *src, const char *mime_type, int32_t fd) {
+    (void)mime_type;
+    struct bridge_clip_source *cs = wl_container_of(src, cs, base);
+    if (cs->text && cs->len > 0) {
+        size_t off = 0;
+        while (off < cs->len) {
+            ssize_t w = write(fd, cs->text + off, cs->len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
+    close(fd);
+}
+
+static void clip_source_destroy(struct wlr_data_source *src) {
+    struct bridge_clip_source *cs = wl_container_of(src, cs, base);
+    free(cs->text);
+    free(cs);
+}
+
+static const struct wlr_data_source_impl k_clip_impl = {
+    .send = clip_source_send,
+    .destroy = clip_source_destroy,
+};
+
+static void publish_kms_clipboard(struct bridge_state *st, const char *utf8, uint32_t len) {
+    struct bridge_clip_source *cs = calloc(1, sizeof(*cs));
+    if (!cs) return;
+    wlr_data_source_init(&cs->base, &k_clip_impl);
+    char **p = wl_array_add(&cs->base.mime_types, sizeof(char *));
+    if (p) *p = strdup("text/plain;charset=utf-8");
+    char **p2 = wl_array_add(&cs->base.mime_types, sizeof(char *));
+    if (p2) *p2 = strdup("UTF8_STRING");
+    cs->text = malloc(len + 1u);
+    if (cs->text) {
+        if (len > 0) memcpy(cs->text, utf8, len);
+        cs->text[len] = '\0';
+        cs->len = len;
+    }
+    st->clip_from_kms = true;
+    wlr_seat_set_selection(st->seat, &cs->base, wl_display_next_serial(st->wl_display));
+    st->clip_from_kms = false;
+}
+
+static void on_req_set_selection(struct wl_listener *l, void *data) {
+    struct bridge_state *st = wl_container_of(l, st, req_set_selection);
+    struct wlr_seat_request_set_selection_event *ev = data;
+    wlr_seat_set_selection(st->seat, ev->source, ev->serial);
+    if (st->clip_from_kms || !ev->source) return;
+
+    const char *want_mime = NULL;
+    char **pm;
+    wl_array_for_each(pm, &ev->source->mime_types) {
+        if (*pm && (strcmp(*pm, "text/plain;charset=utf-8") == 0 ||
+                    strcmp(*pm, "text/plain") == 0 ||
+                    strcmp(*pm, "UTF8_STRING") == 0)) {
+            want_mime = *pm;
+            break;
+        }
+    }
+    if (!want_mime) return;
+
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) return;
+    wlr_data_source_send(ev->source, want_mime, fds[1]);
+    /* Read bounded text with a short nonblocking poll so a stuck client can't hang us. */
+    struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+    char buf[4096];
+    size_t got = 0;
+    if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+        ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+        if (n > 0) got = (size_t)n;
+    }
+    close(fds[0]);
+    if (got > 0) {
+        kms_bridge_send_msg(st->sock_fd, KMS_B2K_CLIPBOARD_TEXT, 0, buf, (uint32_t)got, -1);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * KMS -> Bridge message handler (configure, focus, close, input, clipboard)
+ * -------------------------------------------------------------------------- */
+static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
+                           const uint8_t *payload) {
+    switch (hdr->kind) {
+    case KMS_K2B_OUTPUT_INFO: {
+        if (hdr->payload_len >= sizeof(kms_k2b_output_info_t) && st->headless_out) {
+            const kms_k2b_output_info_t *info = (const kms_k2b_output_info_t *)payload;
+            struct wlr_output_state ost;
+            wlr_output_state_init(&ost);
+            wlr_output_state_set_enabled(&ost, true);
+            wlr_output_state_set_custom_mode(&ost,
+                info->width ? (int32_t)info->width : 1280,
+                info->height ? (int32_t)info->height : 720,
+                info->refresh_mhz ? (int32_t)info->refresh_mhz : 60000);
+            if (info->scale > 0.25f) wlr_output_state_set_scale(&ost, info->scale);
+            wlr_output_commit_state(st->headless_out, &ost);
+            wlr_output_state_finish(&ost);
+        }
+        break;
+    }
+
+    case KMS_K2B_SURFACE_CONFIGURE: {
+        if (hdr->payload_len < sizeof(kms_k2b_configure_t)) break;
+        const kms_k2b_configure_t *c = (const kms_k2b_configure_t *)payload;
+        struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+        if (!s) break;
+        bool activated  = (c->state_flags & 1u) != 0;
+        bool fullscreen = (c->state_flags & 2u) != 0;
+        if (s->is_xwayland && s->xw_surf) {
+            wlr_xwayland_surface_configure(s->xw_surf, 0, 0, (uint16_t)c->width, (uint16_t)c->height);
+            wlr_xwayland_surface_activate(s->xw_surf, activated);
+            wlr_xwayland_surface_set_fullscreen(s->xw_surf, fullscreen);
+        } else if (s->xdg_tl) {
+            wlr_xdg_toplevel_set_activated(s->xdg_tl, activated);
+            wlr_xdg_toplevel_set_fullscreen(s->xdg_tl, fullscreen);
+            wlr_xdg_toplevel_set_size(s->xdg_tl, (int32_t)c->width, (int32_t)c->height);
+        }
+        break;
+    }
+
+    case KMS_K2B_SURFACE_FOCUS: {
+        struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+        if (s && s->wlr_surf) {
+            wlr_seat_set_keyboard(st->seat, &st->vkb);
+            wlr_seat_keyboard_notify_enter(st->seat, s->wlr_surf,
+                                           st->vkb.keycodes, st->vkb.num_keycodes,
+                                           &st->vkb.modifiers);
+            if (s->is_xwayland && s->xw_surf) {
+                wlr_xwayland_surface_activate(s->xw_surf, true);
+            }
+        } else {
+            wlr_seat_keyboard_clear_focus(st->seat);
+        }
+        break;
+    }
+
+    case KMS_K2B_SURFACE_CLOSE: {
+        struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+        if (!s) break;
+        if (s->is_xwayland && s->xw_surf) {
+            wlr_xwayland_surface_close(s->xw_surf);
+        } else if (s->xdg_tl) {
+            wlr_xdg_toplevel_send_close(s->xdg_tl);
+        }
+        break;
+    }
+
+    case KMS_K2B_INPUT_KEY: {
+        if (hdr->payload_len < sizeof(kms_k2b_input_key_t)) break;
+        const kms_k2b_input_key_t *k = (const kms_k2b_input_key_t *)payload;
+        struct wlr_keyboard_modifiers mods = { .depressed = k->modifiers };
+        wlr_seat_set_keyboard(st->seat, &st->vkb);
+        wlr_seat_keyboard_notify_modifiers(st->seat, &mods);
+        wlr_seat_keyboard_notify_key(st->seat, now_msec(), k->keycode,
+                                     k->state == HAL_KEY_PRESSED
+                                         ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                         : WL_KEYBOARD_KEY_STATE_RELEASED);
+        break;
+    }
+
+    case KMS_K2B_INPUT_POINTER_MOTION: {
+        if (hdr->payload_len < sizeof(kms_k2b_pointer_motion_t)) break;
+        const kms_k2b_pointer_motion_t *pm = (const kms_k2b_pointer_motion_t *)payload;
+        struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+        if (s && s->wlr_surf) {
+            wlr_seat_pointer_notify_enter(st->seat, s->wlr_surf, pm->sx, pm->sy);
+            wlr_seat_pointer_notify_motion(st->seat, now_msec(), pm->sx, pm->sy);
+            wlr_seat_pointer_notify_frame(st->seat);
+        } else {
+            wlr_seat_pointer_clear_focus(st->seat);
+        }
+        break;
+    }
+
+    case KMS_K2B_INPUT_POINTER_BUTTON: {
+        if (hdr->payload_len < sizeof(kms_k2b_pointer_button_t)) break;
+        const kms_k2b_pointer_button_t *pb = (const kms_k2b_pointer_button_t *)payload;
+        wlr_seat_pointer_notify_button(st->seat, now_msec(), pb->button,
+                                       pb->state ? WL_POINTER_BUTTON_STATE_PRESSED
+                                                 : WL_POINTER_BUTTON_STATE_RELEASED);
+        wlr_seat_pointer_notify_frame(st->seat);
+        break;
+    }
+
+    case KMS_K2B_INPUT_POINTER_AXIS: {
+        if (hdr->payload_len < sizeof(kms_k2b_pointer_axis_t)) break;
+        const kms_k2b_pointer_axis_t *pa = (const kms_k2b_pointer_axis_t *)payload;
+        if (pa->dy != 0.0f) {
+            wlr_seat_pointer_notify_axis(st->seat, now_msec(),
+                                         WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                         pa->dy, pa->discrete * 120,
+                                         (enum wl_pointer_axis_source)pa->source,
+                                         WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+        }
+        if (pa->dx != 0.0f) {
+            wlr_seat_pointer_notify_axis(st->seat, now_msec(),
+                                         WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                         pa->dx, pa->discrete * 120,
+                                         (enum wl_pointer_axis_source)pa->source,
+                                         WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+        }
+        wlr_seat_pointer_notify_frame(st->seat);
+        break;
+    }
+
+    case KMS_K2B_CLIPBOARD_TEXT: {
+        publish_kms_clipboard(st, (const char *)payload, hdr->payload_len);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+static int on_sock_event(int fd, uint32_t mask, void *data) {
+    struct bridge_state *st = (struct bridge_state *)data;
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        wl_display_terminate(st->wl_display);
+        return 0;
+    }
+    static uint8_t rx_buf[65536];
+    for (;;) {
+        kms_bridge_hdr_t hdr;
+        int recv_fd = -1;
+        int rc = kms_bridge_recv_msg(fd, &hdr, rx_buf, sizeof(rx_buf), &recv_fd);
+        if (recv_fd >= 0) close(recv_fd);
+        if (rc == 1) {
+            handle_kms_msg(st, &hdr, rx_buf);
+            continue;
+        }
+        if (rc == 0) {
+            wl_display_terminate(st->wl_display);
+            return 0;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        wl_display_terminate(st->wl_display);
+        return 0;
+    }
+}
+
+static const struct wlr_keyboard_impl k_vkb_impl = { .name = "generix-bridge-kbd" };
+
+int main(int argc, char **argv) {
+    const char *sock_path = getenv("GENERIX_KMS_BRIDGE_SOCK");
+    bool enable_xwayland = true;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+            sock_path = argv[++i];
+        } else if (strcmp(argv[i], "--no-xwayland") == 0) {
+            enable_xwayland = false;
+        }
+    }
+    if (!sock_path || sock_path[0] == '\0') {
+        fprintf(stderr, "Usage: generix-wl-bridge --socket <path> [--no-xwayland]\n");
+        return 2;
+    }
+
+    wlr_log_init(WLR_ERROR, NULL);
+
+    int sfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (sfd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "[generix-wl-bridge] connect(%s) failed: %s\n", sock_path, strerror(errno));
+        close(sfd);
+        return 1;
+    }
+    int fl = fcntl(sfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
+
+    struct bridge_state st;
+    memset(&st, 0, sizeof(st));
+    st.sock_fd = sfd;
+    st.enable_xwayland = enable_xwayland;
+    wl_list_init(&st.surfaces);
+
+    st.wl_display = wl_display_create();
+    if (!st.wl_display) return 1;
+    g_sig_display = st.wl_display;
+    signal(SIGINT, on_term_signal);
+    signal(SIGTERM, on_term_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    st.wl_loop = wl_display_get_event_loop(st.wl_display);
+    st.backend = wlr_headless_backend_create(st.wl_loop);
+    if (!st.backend) return 1;
+    st.renderer = wlr_renderer_autocreate(st.backend);
+    if (!st.renderer) return 1;
+    wlr_renderer_init_wl_display(st.renderer, st.wl_display);
+    st.allocator = wlr_allocator_autocreate(st.backend, st.renderer);
+    if (!st.allocator) return 1;
+
+    st.compositor = wlr_compositor_create(st.wl_display, 5, st.renderer);
+    wlr_subcompositor_create(st.wl_display);
+    wlr_data_device_manager_create(st.wl_display);
+    wlr_viewporter_create(st.wl_display);
+
+    st.headless_out = wlr_headless_add_output(st.backend, 1280, 720);
+    if (st.headless_out) {
+        wlr_output_init_render(st.headless_out, st.allocator, st.renderer);
+        wlr_output_create_global(st.headless_out, st.wl_display);
+    }
+
+    st.xdg_shell = wlr_xdg_shell_create(st.wl_display, 3);
+    st.new_xdg_toplevel.notify = on_new_xdg_toplevel;
+    wl_signal_add(&st.xdg_shell->events.new_toplevel, &st.new_xdg_toplevel);
+
+    st.xdg_deco = wlr_xdg_decoration_manager_v1_create(st.wl_display);
+    st.new_xdg_deco.notify = on_new_xdg_deco;
+    wl_signal_add(&st.xdg_deco->events.new_toplevel_decoration, &st.new_xdg_deco);
+
+    st.seat = wlr_seat_create(st.wl_display, "seat0");
+    wlr_seat_set_capabilities(st.seat, WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_POINTER);
+    st.req_set_selection.notify = on_req_set_selection;
+    wl_signal_add(&st.seat->events.request_set_selection, &st.req_set_selection);
+
+    /* Virtual XKB keyboard so Wayland clients receive a valid keymap immediately */
+    wlr_keyboard_init(&st.vkb, &k_vkb_impl, "generix-bridge-kbd");
+    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (xkb_ctx) {
+        struct xkb_keymap *km = xkb_keymap_new_from_names(xkb_ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (km) {
+            wlr_keyboard_set_keymap(&st.vkb, km);
+            xkb_keymap_unref(km);
+        }
+        xkb_context_unref(xkb_ctx);
+    }
+    wlr_keyboard_set_repeat_info(&st.vkb, 35, 250);
+    wlr_seat_set_keyboard(st.seat, &st.vkb);
+
+    if (st.enable_xwayland) {
+        st.xwayland = wlr_xwayland_create(st.wl_display, st.compositor, true);
+        if (st.xwayland) {
+            st.new_xw_surface.notify = on_new_xw_surface;
+            wl_signal_add(&st.xwayland->events.new_surface, &st.new_xw_surface);
+            st.xw_ready.notify = on_xw_ready;
+            wl_signal_add(&st.xwayland->events.ready, &st.xw_ready);
+        }
+    }
+
+    const char *wl_sock = wl_display_add_socket_auto(st.wl_display);
+    if (!wl_sock) {
+        fprintf(stderr, "[generix-wl-bridge] wl_display_add_socket_auto failed\n");
+        return 1;
+    }
+    snprintf(st.wayland_display, sizeof(st.wayland_display), "%s", wl_sock);
+
+    if (!wlr_backend_start(st.backend)) {
+        fprintf(stderr, "[generix-wl-bridge] wlr_backend_start failed\n");
+        return 1;
+    }
+
+    st.sock_ev = wl_event_loop_add_fd(st.wl_loop, st.sock_fd,
+                                      WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+                                      on_sock_event, &st);
+    send_hello(&st);
+
+    wl_display_run(st.wl_display);
+
+    if (st.sock_ev) wl_event_source_remove(st.sock_ev);
+    if (st.xwayland) wlr_xwayland_destroy(st.xwayland);
+    wl_display_destroy_clients(st.wl_display);
+    wlr_keyboard_finish(&st.vkb);
+    wl_display_destroy(st.wl_display);
+    close(st.sock_fd);
+    return 0;
+}

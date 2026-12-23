@@ -7,9 +7,10 @@ MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c c/hal_shader.c
 WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
-KMS_SRC     := c/hal_kms.c c/hal_kms_gl.c c/hal_kms_input.c
+KMS_SRC     := c/hal_kms.c c/hal_kms_gl.c c/hal_kms_input.c c/hal_kms_bridge.c
 KMS_OBJ     := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(KMS_SRC))
 KMS_SO      := $(BUILD_DIR)/libhal_kms.so
+BRIDGE_BIN  := $(BUILD_DIR)/generix-wl-bridge
 SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
@@ -22,9 +23,9 @@ XDG_HDR        := $(BUILD_DIR)/xdg-shell-protocol.h
 XDG_OUTPUT_HDR := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.h
 XDG_OUTPUT_SRC := $(BUILD_DIR)/xdg-output-unstable-v1-protocol.c
 
-WAYLAND_PROTOCOLS := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
-WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
-WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)
+WAYLAND_PROTOCOLS := $(or $(strip $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)),/usr/share/wayland-protocols)
+WLR_CFLAGS        := $(or $(strip $(shell pkg-config --cflags wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm 2>/dev/null)),-I/usr/include/wlroots-0.20 -I/usr/include/pixman-1 -I/usr/include/libdrm) -DWLR_USE_UNSTABLE -I$(BUILD_DIR)
+WLR_LIBS          := $(or $(strip $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)),-lwlroots-0.20 -lwayland-server -lxkbcommon -lpixman-1)
 EGL_CFLAGS        := $(shell pkg-config --cflags egl glesv2 2>/dev/null)
 EGL_LIBS          := $(shell pkg-config --libs egl glesv2 2>/dev/null)
 KMS_CFLAGS        := $(or $(strip $(shell pkg-config --cflags libdrm gbm libseat libinput libudev xkbcommon egl glesv2 2>/dev/null)),-I/usr/include/libdrm)
@@ -58,7 +59,7 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots kms shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots kms wl-bridge shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-phase-c-bridge test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots $(if $(KMS_AVAILABLE),kms) shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
 
@@ -156,11 +157,17 @@ $(WLROOTS_SO): $(WLROOTS_OBJ)
 
 kms: $(KMS_SO)
 
-$(KMS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_poll.h c/hal_kms_priv.h | $(BUILD_DIR)
+$(KMS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_poll.h c/hal_kms_priv.h c/hal_kms_bridge_proto.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(KMS_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
 
 $(KMS_SO): $(KMS_OBJ)
 	$(CC) $(LDFLAGS) -o $@.tmp $^ $(KMS_LIBS) -lm -ldl && mv -f $@.tmp $@
+
+wl-bridge: $(BRIDGE_BIN)
+
+$(BRIDGE_BIN): c/generix_wl_bridge.c c/hal.h c/hal_kms_bridge_proto.h | $(BUILD_DIR)
+	@test -f $(XDG_HDR) || wayland-scanner server-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(XDG_HDR)
+	$(CC) $(CFLAGS) $(WLR_CFLAGS) -o $@.tmp c/generix_wl_bridge.c $(WLR_LIBS) -lm && mv -f $@.tmp $@
 
 shader: $(SHADER_SO)
 
@@ -284,6 +291,14 @@ test-gpu-ui: mock wlroots font pty term shader
 
 test-hal-kms: kms font pty term
 	$(TEST_SBCL) --load tests/test-hal-kms.lisp
+
+test-phase-c-bridge: kms wl-bridge $(BUILD_DIR)/wl-bridge-client font pty term
+	$(TEST_SBCL) --load tests/test-phase-c-bridge.lisp
+
+$(BUILD_DIR)/wl-bridge-client: tests/wl-bridge-client.c | $(BUILD_DIR)
+	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
+	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp tests/wl-bridge-client.c $(BUILD_DIR)/xdg-shell-protocol.c -lwayland-client && mv -f $@.tmp $@
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \

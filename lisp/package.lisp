@@ -270,6 +270,7 @@
    #:backend-destroy-texture
    #:backend-display-name
    #:backend-xwayland-display
+   #:backend-bridge-socket
    #:backend-capture-rgba
    #:backend-set-emergency-chord
    #:backend-set-input-grab
@@ -1453,6 +1454,10 @@
    #:*active-session*
    #:*global-keymap*
    #:default-hal-library
+   #:start-wl-bridge
+   #:stop-wl-bridge
+   #:wl-bridge-running-p
+   #:toggle-wl-bridge
    #:desktop-session
    #:session-backend
    #:session-engine

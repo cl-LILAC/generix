@@ -40,12 +40,13 @@
 #include <xf86drmMode.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define KMS_MAX_OUTPUTS       HAL_MAX_OUTPUTS
-#define KMS_MAX_TEXTURES      2048u
-#define KMS_MAX_SHADERS       256u
-#define KMS_MAX_UNIFORMS      32u
-#define KMS_MAX_CLIP_STACK    32u
-#define KMS_MAX_MODES_CACHE   64u
+#define KMS_MAX_OUTPUTS          HAL_MAX_OUTPUTS
+#define KMS_MAX_TEXTURES         2048u
+#define KMS_MAX_SHADERS          256u
+#define KMS_MAX_FOREIGN_SURFACES 256u
+#define KMS_MAX_UNIFORMS         32u
+#define KMS_MAX_CLIP_STACK       32u
+#define KMS_MAX_MODES_CACHE      64u
 
 struct kms_fb {
     int      drm_fd;
@@ -317,6 +318,62 @@ struct hal_ctx {
     char                        clip_mime[128];
     uint8_t                    *clip_data;
     uint32_t                    clip_data_len;
+
+    /* Out-of-process foreign-surface bridge server (Phase C, zero Wayland/wlroots!) */
+    int                         bridge_listen_fd;
+    int                         bridge_client_fd;
+    char                        bridge_sock_path[256];
+    char                        bridge_wayland_display[64];
+    char                        bridge_xwayland_display[64];
+    pthread_mutex_t             foreign_lock;
+    uint32_t                    foreign_gen;
+    uint32_t                    focused_foreign_bridge_id;
+    uint32_t                    hovered_foreign_bridge_id;
+    struct kms_foreign_surface *foreign_surfaces; /* heap array [KMS_MAX_FOREIGN_SURFACES] */
+    _Atomic bool                foreign_repaint_pending;
+};
+
+struct kms_foreign_surface {
+    bool         in_use;
+    bool         pending_destroy;
+    bool         has_buffer;
+    bool         buffer_is_dmabuf;
+    bool         buffer_opaque;
+    bool         dirty;
+    uint32_t     gen;
+    hal_handle_t handle;
+    uint32_t     bridge_id;
+    uint32_t     buf_w;
+    uint32_t     buf_h;
+
+    /* Pending zero-copy DMA-BUF import (render thread imports & closes fd) */
+    int          pending_dmabuf_fd;
+    uint32_t     pending_dmabuf_w;
+    uint32_t     pending_dmabuf_h;
+    uint32_t     pending_dmabuf_fmt;
+    uint32_t     pending_dmabuf_stride;
+    uint32_t     pending_dmabuf_offset;
+    uint64_t     pending_dmabuf_mod;
+
+    /* Zero-socket-copy memfd SHM mapping (reused across frames!) */
+    int          shm_fd;
+    uint8_t     *shm_map;
+    size_t       shm_size;
+    uint32_t     shm_stride;
+    uint32_t     shm_w;
+    uint32_t     shm_h;
+
+    /* GLES resources (owned exclusively by render thread) */
+    GLuint       gl_tex;
+    EGLImageKHR  egl_image;
+
+    /* Last composited desktop rectangle (for reverse-painter pointer hit-testing) */
+    bool         placed;
+    float        place_x;
+    float        place_y;
+    float        place_w;
+    float        place_h;
+    uint32_t     place_z;
 };
 
 static inline uint64_t kms_monotonic_ns(void) {
@@ -340,6 +397,7 @@ static inline uint32_t kms_handle_gen(hal_handle_t h) {
 
 /* Shared ring/wake & libseat device helpers (hal_kms.c) */
 void kms_push_event(hal_ctx_t *ctx, const hal_event_t *ev);
+void kms_ring_push_string(hal_ctx_t *ctx, const char *s, uint32_t *out_off, uint32_t *out_len);
 void kms_wake_render_thread(hal_ctx_t *ctx);
 bool kms_gl_submit_req(hal_ctx_t *ctx, struct kms_gl_req *req);
 int  kms_seat_open_dev(hal_ctx_t *ctx, const char *path);
@@ -352,6 +410,8 @@ void kms_gl_shutdown(hal_ctx_t *ctx);
 bool kms_gl_create_headless_output(hal_ctx_t *ctx, struct kms_output *out, uint32_t w, uint32_t h);
 void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out);
 void kms_gl_sync_textures(hal_ctx_t *ctx);
+void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx);
+void kms_gl_destroy_foreign_gl(hal_ctx_t *ctx, struct kms_foreign_surface *fs);
 void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_frame_buffer_t *fb);
 void kms_gl_exec_req(hal_ctx_t *ctx, struct kms_gl_req *req);
 
@@ -363,5 +423,22 @@ void kms_input_on_seat_active(hal_ctx_t *ctx, bool active);
 void kms_input_apply_xkb(hal_ctx_t *ctx);
 void kms_input_apply_pointer_policy(hal_ctx_t *ctx);
 void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape);
+
+/* Out-of-process foreign-surface bridge server (hal_kms_bridge.c) */
+bool kms_bridge_init(hal_ctx_t *ctx);
+void kms_bridge_shutdown(hal_ctx_t *ctx);
+void kms_bridge_accept(hal_ctx_t *ctx);
+void kms_bridge_dispatch_client(hal_ctx_t *ctx);
+void kms_bridge_disconnect_client(hal_ctx_t *ctx);
+void kms_bridge_send_output_info(hal_ctx_t *ctx);
+void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
+                            uint32_t modifiers, uint32_t state);
+void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);
+void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
+                                       uint32_t modifiers);
+void kms_bridge_forward_pointer_axis(hal_ctx_t *ctx, uint32_t source, int32_t discrete,
+                                     float dx, float dy);
+void kms_bridge_forward_clipboard_text(hal_ctx_t *ctx, const char *utf8, uint32_t len);
+const char *hal_kms_get_bridge_socket(hal_ctx_t *ctx);
 
 #endif /* GENERIX_HAL_KMS_PRIV_H */

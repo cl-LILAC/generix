@@ -105,6 +105,34 @@ void kms_wake_render_thread(hal_ctx_t *ctx) {
     if (ctx) notify_fd(ctx->cmd_fd);
 }
 
+void kms_ring_push_string(hal_ctx_t *ctx, const char *s, uint32_t *out_off, uint32_t *out_len) {
+    if (!ctx || !out_off || !out_len) return;
+    if (!s || s[0] == '\0') {
+        *out_off = 0;
+        *out_len = 0;
+        return;
+    }
+    hal_event_ring_t *ring = &ctx->ring;
+    size_t max_len = HAL_STRING_ARENA_SIZE - 1u;
+    size_t len = strnlen(s, max_len);
+    if (len == max_len && (((unsigned char)s[len]) & 0xC0u) == 0x80u) {
+        while (len > 0 && (((unsigned char)s[len - 1u]) & 0xC0u) == 0x80u) len--;
+        if (len > 0) len--;
+    }
+    uint32_t pos = atomic_load_explicit(&ring->str_write_pos, memory_order_relaxed);
+    uint32_t need = (uint32_t)len + 1u;
+    if (pos >= HAL_STRING_ARENA_SIZE || need > HAL_STRING_ARENA_SIZE - pos) {
+        pos = 0;
+    }
+    memcpy(&ring->strings[pos], s, len);
+    ring->strings[pos + len] = '\0';
+    uint32_t next_pos = pos + need;
+    if (next_pos >= HAL_STRING_ARENA_SIZE) next_pos = 0;
+    atomic_store_explicit(&ring->str_write_pos, next_pos, memory_order_release);
+    *out_off = pos;
+    *out_len = (uint32_t)len;
+}
+
 void kms_push_event(hal_ctx_t *ctx, const hal_event_t *ev) {
     if (!ctx || !ev) return;
     hal_event_ring_t *ring = &ctx->ring;
@@ -757,6 +785,7 @@ static void *kms_render_thread_main(void *arg) {
     if (!kms_input_init(ctx)) {
         fprintf(stderr, "[hal_kms] Warning: input initialization degraded\n");
     }
+    kms_bridge_init(ctx);
 
     pthread_mutex_lock(&ctx->gl_lock);
     ctx->gl_online = true;
@@ -770,9 +799,10 @@ static void *kms_render_thread_main(void *arg) {
 
     bool frame_pending = false;
     while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
-        struct pollfd pfds[5];
+        struct pollfd pfds[7];
         nfds_t nfds = 0;
         int idx_cmd = -1, idx_seat = -1, idx_drm = -1, idx_li = -1, idx_udev = -1;
+        int idx_blisten = -1, idx_bclient = -1;
 
         idx_cmd = (int)nfds;
         pfds[nfds++] = (struct pollfd){ .fd = ctx->cmd_fd, .events = POLLIN };
@@ -791,6 +821,14 @@ static void *kms_render_thread_main(void *arg) {
         if (ctx->udev_fd >= 0) {
             idx_udev = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = ctx->udev_fd, .events = POLLIN };
+        }
+        if (ctx->bridge_listen_fd >= 0) {
+            idx_blisten = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = ctx->bridge_listen_fd, .events = POLLIN };
+        }
+        if (ctx->bridge_client_fd >= 0) {
+            idx_bclient = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = ctx->bridge_client_fd, .events = POLLIN };
         }
 
         int rc = poll(pfds, nfds, 100);
@@ -812,13 +850,20 @@ static void *kms_render_thread_main(void *arg) {
             struct udev_device *dev = udev_monitor_receive_device(ctx->udev_mon);
             if (dev) udev_device_unref(dev);
         }
+        if (idx_blisten >= 0 && (pfds[idx_blisten].revents & POLLIN)) {
+            kms_bridge_accept(ctx);
+        }
+        if (idx_bclient >= 0 && (pfds[idx_bclient].revents & (POLLIN | POLLHUP | POLLERR))) {
+            kms_bridge_dispatch_client(ctx);
+        }
 
         /* Service synchronous Lisp -> GLES request immediately */
         service_gl_req(ctx);
 
-        /* Render & present ONLY when Lisp actually committed a new frame (0 idle work!) */
+        /* Render & present ONLY when Lisp committed a frame or a bridged client pushed a new buffer */
         uint64_t commits = atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
-        if (commits > ctx->last_applied_commit || frame_pending) {
+        bool foreign_dirty = atomic_exchange_explicit(&ctx->foreign_repaint_pending, false, memory_order_acq_rel);
+        if (commits > ctx->last_applied_commit || frame_pending || (foreign_dirty && commits > 0)) {
             uint32_t idx = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire) & 1u;
             const hal_frame_buffer_t *fb = &ctx->swap.buffers[idx];
             if (kms_present_all_outputs(ctx, fb)) {
@@ -839,6 +884,7 @@ cleanup:
     pthread_cond_broadcast(&ctx->gl_cond);
     pthread_mutex_unlock(&ctx->gl_lock);
 
+    kms_bridge_shutdown(ctx);
     kms_input_shutdown(ctx);
 
     pthread_mutex_lock(&ctx->out_lock);
@@ -914,6 +960,8 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     ctx->drm_fd  = -1;
     ctx->li_fd   = -1;
     ctx->udev_fd = -1;
+    ctx->bridge_listen_fd = -1;
+    ctx->bridge_client_fd = -1;
     ctx->egl_dpy = EGL_NO_DISPLAY;
     ctx->egl_ctx = EGL_NO_CONTEXT;
 
@@ -940,6 +988,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     atomic_init(&ctx->gles_version, 0);
     atomic_init(&ctx->pending_cursor_shape, HAL_CURSOR_DEFAULT);
     atomic_init(&ctx->cursor_dirty, false);
+    atomic_init(&ctx->foreign_repaint_pending, false);
 
     ctx->tp_tap = 1;
     ctx->tp_natural_scroll = 0;
@@ -963,6 +1012,7 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     pthread_mutex_init(&ctx->out_lock, NULL);
     pthread_mutex_init(&ctx->tex_lock, NULL);
     pthread_mutex_init(&ctx->clip_lock, NULL);
+    pthread_mutex_init(&ctx->foreign_lock, NULL);
     seat_dev_table_reset();
     return ctx;
 }
@@ -1020,6 +1070,7 @@ void hal_destroy(hal_ctx_t *ctx) {
     pthread_mutex_destroy(&ctx->out_lock);
     pthread_mutex_destroy(&ctx->tex_lock);
     pthread_mutex_destroy(&ctx->clip_lock);
+    pthread_mutex_destroy(&ctx->foreign_lock);
     free(ctx);
 }
 
@@ -1077,12 +1128,14 @@ uint64_t hal_get_commit_count(hal_ctx_t *ctx) {
 }
 
 const char *hal_get_display_name(hal_ctx_t *ctx) {
-    return ctx ? ctx->display_name : "";
+    if (!ctx) return "";
+    if (ctx->bridge_wayland_display[0] != '\0') return ctx->bridge_wayland_display;
+    return ctx->display_name;
 }
 
 const char *hal_get_xwayland_display(hal_ctx_t *ctx) {
-    (void)ctx;
-    return "";
+    if (!ctx) return "";
+    return ctx->bridge_xwayland_display;
 }
 
 /* --------------------------------------------------------------------------
@@ -1151,26 +1204,8 @@ int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, ui
     return 0;
 }
 
-/* --------------------------------------------------------------------------
- * Foreign Surface No-Ops (pure native KMS mode; Phase C adds optional bridge)
- * -------------------------------------------------------------------------- */
-void hal_surface_configure(hal_ctx_t *ctx, hal_handle_t surface_id,
-                           uint32_t width, uint32_t height, uint32_t state_flags) {
-    (void)ctx; (void)surface_id; (void)width; (void)height; (void)state_flags;
-}
-
-int hal_tap_navigation_key(hal_ctx_t *ctx, hal_handle_t surface_id, uint32_t keysym) {
-    (void)ctx; (void)surface_id; (void)keysym;
-    return -1;
-}
-
-void hal_surface_focus(hal_ctx_t *ctx, hal_handle_t seat_id, hal_handle_t surface_id) {
-    (void)ctx; (void)seat_id; (void)surface_id;
-}
-
-void hal_surface_close(hal_ctx_t *ctx, hal_handle_t surface_id) {
-    (void)ctx; (void)surface_id;
-}
+/* Foreign surface entrypoints (hal_surface_configure/focus/close/tap_navigation_key)
+ * are implemented in c/hal_kms_bridge.c (forwarding to the out-of-process bridge). */
 
 /* --------------------------------------------------------------------------
  * Textures (CPU BGRA/RGBA upload + GPU targets)

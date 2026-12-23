@@ -22,8 +22,9 @@ in_kmscon() {
     return 1
 }
 
-# Parse optional --backend <wlroots|kms> flag while preserving args for re-exec / Lisp.
+# Parse optional --backend <wlroots|kms> and --with-wl-bridge flags while preserving args.
 BACKEND="${GENERIX_HAL_BACKEND:-wlroots}"
+WITH_WL_BRIDGE="${GENERIX_WL_BRIDGE:-0}"
 PASS_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -35,6 +36,10 @@ while [[ $# -gt 0 ]]; do
             BACKEND="${1#--backend=}"
             shift
             ;;
+        --with-wl-bridge)
+            WITH_WL_BRIDGE="1"
+            shift
+            ;;
         *)
             PASS_ARGS+=("$1")
             shift
@@ -42,11 +47,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 export GENERIX_HAL_BACKEND="$BACKEND"
+export GENERIX_WL_BRIDGE="$WITH_WL_BRIDGE"
 
 # Ensure shared libraries are built BEFORE handing off DRM/KMS so any build output is visible.
 if [[ "$BACKEND" == "kms" ]]; then
     if [[ ! -f build/libhal_kms.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
         make kms font pty term
+    fi
+    if [[ "$WITH_WL_BRIDGE" == "1" && ! -f build/generix-wl-bridge ]]; then
+        make wl-bridge
     fi
 elif [[ ! -f build/libhal_wlroots.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
     if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wlroots-0.20 wayland-protocols freetype2 2>/dev/null; then
