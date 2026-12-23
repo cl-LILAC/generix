@@ -7,14 +7,72 @@
                  (when (and (not (closed-p app)) (sh:available-p session:*active-session*))
                    (with-feedback (app)
                      (require-stopped app)
-                     (funcall action)
-                     (let ((window (find app (session:session-native-windows session:*active-session*)
-                                         :key #'win:native-window-app)))
-                       (when window (session:reveal-window window)))
-                     (ui-focus (ui-app-root app) (board app)))))))
+                     (unless (eq (funcall action) :next-picker)
+                       (reveal-board app)))))))
 
 (defun signature-text (spec)
   (format nil "~A -> ~A" (or (spec-input spec) "EVENT") (or (spec-output spec) "ACTION")))
+
+(defun choose-instrument (app spec source x y)
+  (let ((parts (parts app)))
+    (multiple-value-bind (keys reason) (studio-call "INSTRUMENT-LIBRARY")
+      (unless keys (error "~A" (or reason "Save a patch in Afterimage first.")))
+      (generix.palette:open-meta-run-picker
+       "Conductor / Insert an independent instrument"
+       (loop for key in keys
+             collect (let* ((choice key) (preset (char= #\@ (char key 0))))
+                       (picker-row app (if preset (subseq key 1) key) (if preset "[FACTORY]" "[SAVED]")
+                                   "Copy this Afterimage patch into your board. The original stays unchanged."
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose a patch again."))
+                           (add-node app spec source x y (library-instrument choice))
+                           (message-line app "Instrument added. Edit inside or drag a level to a named input.")))))
+       "No matching instrument."))
+    :next-picker))
+
+(defun choose-inlet (app node)
+  (with-feedback (app)
+    (require-stopped app)
+    (let* ((b (board app)) (parts (parts app)) (source (pending b)))
+      (clear-gesture b)
+      (generix.palette:open-meta-run-picker
+       (format nil "Conductor / ~A / Select input" (title node))
+       (loop for k in (node-knobs node) when (knob-shown k)
+             collect (let ((port (cons (part-id node) (knob-key k))))
+                       (picker-row app (knob-label k) "[LEVEL]"
+                                   (if (knob-from k) "Connected. Choose twice to unplug." "Unwired.")
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose an input again."))
+                           (if source (connect app source port)
+                               (progn
+                                 (setf (mx b) (socket-x b node nil) (my b) (socket-y b node (cdr port)))
+                                 (use-port b port (mx b) (my b))
+                                 (setf (grip b) nil)))))))))))
+
+(defun toggle-input (app node key)
+  (let* ((copy (copy-graph (parts app))) (id (part-id node)) (next (by-id copy id))
+         (k (knob-by-key next key)) (n (visible-knobs next)))
+    (when (knob-from k) (error "Unplug ~A before hiding it." (knob-label k)))
+    (if (knob-shown k)
+        (when (= 1 n) (error "Leave at least one input visible."))
+        (when (>= n +max-inputs+) (error "Hide an input first. At most ~D can be visible." +max-inputs+)))
+    (setf (knob-shown k) (not (knob-shown k)))
+    (change-graph app copy id :fit t)))
+
+(defun choose-inputs (app node)
+  (with-feedback (app)
+    (require-stopped app)
+    (let ((parts (parts app)))
+      (generix.palette:open-meta-run-picker
+       (format nil "Conductor / ~A / Show or hide an input" (title node))
+       (loop for k in (node-knobs node)
+             collect (let ((key (knob-key k)))
+                       (picker-row app (knob-label k)
+                                   (cond ((knob-from k) "[WIRED]") ((knob-shown k) "[HIDE]") (t "[SHOW]"))
+                                   (if (knob-from k) "Unplug before hiding." "Other knobs keep playing their own patch.")
+                         (lambda ()
+                           (unless (eq parts (parts app)) (error "Board changed. Choose an input again."))
+                           (toggle-input app node key)))))))))
 
 (defun choose-module (app &optional source x y)
   (with-feedback (app)
@@ -26,13 +84,17 @@
        (if kind (format nil "Conductor / Connect ~A to..." kind) "Conductor / Add module")
        (loop for spec in *operators*
              when (and (or (null kind) (eq kind (spec-input spec)))
-                       (or (and (spec-input spec) (spec-output spec))
-                           (not (by-op parts (spec-op spec)))))
+                       (if (eq :instrument (spec-op spec))
+                           (< (count-if #'instrument-node-p parts) +max-instruments+)
+                           (or (and (spec-input spec) (spec-output spec))
+                               (not (by-op parts (spec-op spec))))))
                collect (let ((choice spec))
                          (picker-row app (spec-name choice) (signature-text choice) (spec-help choice)
                            (lambda ()
                              (unless (eq parts (parts app)) (error "Board changed. Select a module again."))
-                             (add-node app choice source x y)))))
+                             (if (eq (spec-op choice) :instrument)
+                                 (choose-instrument app choice source x y)
+                                 (add-node app choice source x y))))))
        "No more matching modules. Try a different output."))))
 
 (defun choose-target (app)
@@ -71,9 +133,10 @@
   (graph-order parts)
   ;; An open or reset is itself undoable. Live bindings never enter history.
   (stop-patch app :forget t)
-  (change-graph app parts (when parts (part-id (first parts))) :fit t :name name)
+  (change-graph app parts (when parts (part-id (or (by-op parts :instrument) (first parts)))) :fit t :name name)
   (message-line app (cond ((null parts) "Choose + Module and start with Shelf pin. Drag from its output to add a filter.")
                           ((by-op parts :afterimage) "Stopped. Choose a live target or test a sample.")
+                          ((by-op parts :instrument) "Test without opening a window. Arm opens your instrument copies in Afterimage.")
                           (t "Stopped. Step through a sample or arm the patch."))))
 
 (defun choose-document (app)
@@ -81,12 +144,14 @@
     (require-stopped app)
     (generix.palette:open-meta-run-picker
      "Conductor / Open a patch"
-     (cons (picker-row app "Play a Color" "[EXAMPLE]" "Start from the original five modules."
-             (lambda () (open-document app "Play a Color" (play-a-color))))
-           (loop for name in (document-names)
-                 collect (let ((saved name))
-                           (picker-row app name "[SAVED]" "Open stopped, with no target attached."
-                             (lambda () (open-document app saved (read-patch saved))))))))))
+     (list* (picker-row app "Play a Color" "[EXAMPLE]" "Start from the original five modules."
+              (lambda () (open-document app "Play a Color" (play-a-color))))
+            (picker-row app "Color Duet" "[EXAMPLE]" "Play Hue and Glow on a copy of Corona."
+              (lambda () (open-document app "Color Duet" (color-duet))))
+            (loop for name in (document-names)
+                  collect (let ((saved name))
+                            (picker-row app name "[SAVED]" "Open stopped, with no target attached."
+                              (lambda () (open-document app saved (read-patch saved))))))))))
 
 (defun test-sample (app single)
   (with-feedback (app) (preview-patch app (ui-value (widget app :sample)) :single single)))
@@ -102,6 +167,7 @@
       (case (part-op node)
         (:pin (if (armed app) "Listening" "Event"))
         (:swatch "Filter")
+        (:instrument (format nil "~A  /  ~D" (title node) (part-id node)))
         (:afterimage (or (getf (target app) :label) "No target"))
         (:notify "Action")
         (t "Level"))))
@@ -114,6 +180,7 @@
            (symbol (case (part-op node)
                      (:pin 'dispatch-pin) (:hue 'swatch-hue)
                      ((:lightness :saturation) 'hsl)
+                     (:instrument 'drive-instrument)
                      ((:afterimage :notify) 'act)
                      (t 'evaluate-part))))
       (multiple-value-bind (path name) (generix.editor:buffer-source-location nil symbol)
@@ -128,17 +195,39 @@
 (defun inspect-reading (record)
   (let ((value (and record (reading-value record))))
     (cond ((null record) "No value yet")
+          ((reading-inputs record) (reading-label record))
           ((null value) (reading-label record))
           ((eq value :other) "Other pin")
           ((integerp value) (format nil "RGBA  #x~8,'0X" value))
           ((zerop (reading-ms record)) (format nil "Level  ~,5F" value))
           (t (format nil "~,5F  /  ~D ms" value (reading-ms record))))))
 
+(defun selected-instrument (app)
+  (let* ((parts (parts app)) (node (by-id parts (selected app))))
+    (cond ((and node (instrument-node-p node)) node)
+          ((and (not (by-op parts :afterimage)) (= 1 (count-if #'instrument-node-p parts)))
+           (by-op parts :instrument)))))
+
+(defun instrument-tools (app)
+  (flet ((action (fn)
+           (lambda ()
+             (let ((node (selected-instrument app)))
+               (when node (funcall fn app node))))))
+    (ui-toolbar :id :instrument-tools
+      (ui-lbl "Instrument" :font :ui-bold)
+      (ui-lbl "" :id :instrument-info :weight 1 :shrink-p t :font :mono)
+      (ui-btn "Inputs" (action #'choose-inputs) :id :inputs
+              :hint "Show or hide an exposed knob on this card")
+      (ui-btn "Duplicate" (action #'duplicate-instrument) :id :duplicate
+              :hint "Copy the instrument and its incoming cables")
+      (ui-btn "Edit inside" (action #'edit-inside) :id :inside
+              :hint "Open this copy in Afterimage. Apply changes back to the board."))))
+
 (defun refresh (app)
   (let* ((b (board app)) (list (parts app)) (active (armed app)) (run (current-run app))
          (node (by-id list (selected app))) (record (record-for run (selected app)))
          (spec (when node (description node))) (param (and node (param-label node)))
-         (studio (by-op list :afterimage)))
+         (studio (by-op list :afterimage)) (voice (selected-instrument app)))
     (setf (captions b) (loop for n in list collect (cons n (idle-caption n app))))
     (flet ((label (id text) (setf (ui-label-text (widget app id)) text))
            (enable (id flag) (setf (ui-enabled-p (widget app id)) (and flag t)))
@@ -154,7 +243,16 @@
       (enable :lisp node)
       (show :param param)
       (when param (label :param param))
-      (show :destination studio)
+      (show :destination (and studio (not voice)))
+      (show :instrument-tools (or voice (and (not studio) (by-op list :instrument))))
+      (enable :inputs (and voice (not active)))
+      (enable :inside voice)
+      (enable :duplicate (and voice (not active) (< (count-if #'instrument-node-p list) +max-instruments+)
+                              (< (length list) +max-parts+)))
+      (label :instrument-info (if voice
+                                 (format nil "~A / ~D    ~D of ~D inputs" (title voice) (part-id voice)
+                                         (visible-knobs voice) (length (node-knobs voice)))
+                                 "Select an instrument to edit it."))
       (enable :reveal (target app))
       (label :target (target-text (target app)))
       (label :selection (if node (format nil "~A   /   ~A" (title node) (signature-text spec))
@@ -221,9 +319,10 @@
      (ui-btn "" (lambda () (choose-target app)) :id :target :weight 1
              :hint "Choose a live control. Opens Afterimage if needed.")
      (ui-btn "Edit in Afterimage" (lambda () (reveal-target app)) :id :reveal))
+    (instrument-tools app)
     (inspector app)
     (ui-status-bar
-      (ui-lbl "Step through a test, then choose a control and arm the patch." :id :message
+      (ui-lbl "Step through a test, or choose Open > Color Duet to play an instrument." :id :message
               :font :mono-small :weight 1 :shrink-p t))))
 
 (defmethod initialize-instance :after ((app conductor-app) &key)

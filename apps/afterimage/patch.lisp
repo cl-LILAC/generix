@@ -98,13 +98,24 @@
 
 (defun factory-patch () (compile-patch (corona-graph) *corona* *corona-links*))
 
-(defun read-data (text &optional sequence)
+(defun read-data (text &optional sequence depth-limit)
   ;; Graphs and saved patches are data. In particular neither reader
   ;; evaluation nor constructors for arbitrary structure types are needed.
   (with-standard-io-syntax
     (let ((*read-eval* nil) (*readtable* (copy-readtable nil)))
       (set-macro-character #\# (lambda (in ch) (declare (ignore in ch))
                                  (error "Reader dispatch is disabled in patches")))
+      ;; The byte limit alone can't bound reader recursion. For a document,
+      ;; count nested forms while reading, before checking module depth.
+      ;; Leave strings (including all GLisp source) and comments alone.
+      (when depth-limit
+        (loop for macro across "('`," do
+          (let ((reader (get-macro-character macro)))
+            (set-macro-character macro
+              (lambda (in ch)
+                (when (zerop depth-limit) (error "Patch data nested too deeply"))
+                (decf depth-limit)
+                (unwind-protect (funcall reader in ch) (incf depth-limit)))))))
       (with-input-from-string (in text)
         (if sequence
             (loop for form = (read in nil in) until (eq form in) collect form)
@@ -122,17 +133,20 @@
 (defun patch-directory ()
   (or *patch-directory* (merge-pathnames "generix/afterimage/" (uiop:xdg-config-home))))
 
-(defun patch-path (name)
-  (unless (and (<= 1 (length name) 40)
+(defun check-patch-name (name)
+  (unless (and (stringp name) (<= 1 (length name) 40)
                (every (lambda (c) (or (alphanumericp c) (find c "-_"))) name))
     (error "Use 1-40 letters, digits, - or _ for the patch name"))
-  (merge-pathnames (make-pathname :name name :type "sexp") (patch-directory)))
+  name)
+
+(defun patch-path (name)
+  (merge-pathnames (make-pathname :name (check-patch-name name) :type "sexp") (patch-directory)))
 
 ;; Ports describe the current, exposed knobs. Handles are UI-thread only.
 ;; Neither structure holds the patch or window alive or participates in saves.
 (defstruct live-port id label picture op lo hi hue-p)
 (defstruct (live-handle (:copier nil))
-  window port
+  window port ticket
   (value 0f0 :type single-float) (level 0f0 :type single-float)
   (from 0f0 :type single-float) (delta 0f0 :type single-float) (to 0f0 :type single-float)
   (started 0 :type integer) (duration 0 :type integer))
@@ -147,6 +161,7 @@
    (drivers :initform nil :accessor live-drivers)
    (gliding :initform nil :accessor gliding-p)
    (mirror :initform nil :accessor mirror)
+   (frame-stamp :initform nil :accessor frame-stamp)
    (signals :initform nil :accessor signals)
    (input :initform nil :accessor media-input)
    (frame :initform nil :accessor last-frame)
@@ -165,8 +180,10 @@
 
 (defun remember-frame (view program backend error)
   (declare (ignore program backend))
-  (when (and (not error) (last-frame view) (shader-view-canvas view))
-    (blit-bgra-canvas-scaled (last-frame view) (shader-view-canvas view) 0 0 640 360)))
+  (when (and (not error) (shader-view-canvas view))
+    (when (frame-stamp view) (incf (frame-stamp view)))
+    (when (last-frame view)
+      (blit-bgra-canvas-scaled (last-frame view) (shader-view-canvas view) 0 0 640 360))))
 
 (defun canvas-sampler (canvas)
   ;; Both history and external pictures use a fixed 16:9 input surface.
@@ -213,6 +230,13 @@
           (push (list (gx.shader:shader-uniform-glsl-name spec) ty gv) gpu))))
     (values cpu gpu)))
 
+(defun prefer-tier0-p (view program)
+  ;; A board borrows the editor's rendered canvas. A zero-copy Tier 0
+  ;; surface has no readable pixels. Never do a second render for a tile.
+  (not (or (frame-stamp view) (mirror view)
+           (find :sampler2d (gx.shader:shader-uniform-specs program)
+                 :key #'gx.shader:shader-uniform-type))))
+
 (defun configure-view (view patch)
   (let ((gpu (gx.shader-hal:egl-shader-available-p)) (program (patch-program patch)))
     (release-view view :keep-input t)
@@ -220,9 +244,7 @@
           (links view) (patch-mappings patch) (biases view) nil
           (signals view) (loop for u across (signal-nodes (patch-graph patch))
                                collect (cons (unit-id u) 0f0))
-          (shader-view-prefer-tier0-p view)
-          (not (find :sampler2d (gx.shader:shader-uniform-specs program)
-                     :key #'gx.shader:shader-uniform-type))
+          (shader-view-prefer-tier0-p view) (prefer-tier0-p view program)
           (shader-view-uniform-fn view) #'uniforms
           (shader-view-on-render view) #'remember-frame
           (shader-view-max-width view) (if gpu 960 160)

@@ -31,20 +31,79 @@
               "Set transition time. Afterimage animates on its own clock." '(3000 0 250 500 1000 1500 2000))
         (spec :afterimage "Afterimage" :level nil
               "Drive a chosen control until Stop. Double-click to edit it in Afterimage.")
+        (spec :instrument "Instrument" :level nil
+              "Embed a copy of an Afterimage patch. Wire its inputs or double-click to edit inside.")
         (spec :notify "Notify" :color nil
               "Show a desktop notification with the swatch's hex value when armed.")))
 
 (defconstant +max-parts+ 32)
+(defconstant +max-instruments+ 4)
+(defconstant +max-inputs+ 6)
+(defconstant +max-instrument-bytes+ 524288)
+
+;; Snapshot text is immutable. Neither undo history nor a saved patch owns
+;; a running editor. A cable names a stable control ID, never its row number.
+(defstruct (knob (:constructor knob (key label shown &optional from)))
+  key label shown from)
+(defstruct (instrument (:constructor instrument (name text knobs))) name text knobs)
 (defstruct (part (:constructor part (id op x y &optional from param)))
   id op x y from param)
 
 (defun description (node) (find (part-op node) *operators* :key #'spec-op))
 (defun inlet (node) (spec-input (description node)))
 (defun outlet (node) (spec-output (description node)))
-(defun title (node) (spec-name (description node)))
+(defun instrument-node-p (node) (eq :instrument (part-op node)))
+(defun node-knobs (node) (and (instrument-node-p node) (instrument-knobs (part-param node))))
+(defun visible-knobs (node) (count-if #'knob-shown (node-knobs node)))
+(defun knob-by-key (node key) (find key (node-knobs node) :key #'knob-key :test #'equal))
+(defun title (node)
+  (if (instrument-node-p node) (instrument-name (part-param node)) (spec-name (description node))))
 (defun by-id (parts id) (find id parts :key #'part-id))
 (defun by-op (parts op) (find op parts :key #'part-op))
-(defun copy-graph (parts) (mapcar #'copy-part parts))
+(defun clone-node (node)
+  (let ((new (copy-part node)))
+    (when (instrument-node-p node)
+      (let ((data (part-param node)))
+        (setf (part-param new) (instrument (instrument-name data) (instrument-text data)
+                                           (mapcar #'copy-knob (instrument-knobs data))))))
+    new))
+
+(defun copy-graph (parts) (mapcar #'clone-node parts))
+
+(defun same-graph-p (a b)
+  ;; EQUALP alone would miss case-only edits to shader strings and labels.
+  (and (equalp a b)
+       (loop for n in a for m in b
+             always (or (not (instrument-node-p n))
+                        (and (string= (title n) (title m))
+                             (string= (instrument-text (part-param n)) (instrument-text (part-param m)))
+                             (loop for x in (node-knobs n) for y in (node-knobs m)
+                                   always (and (string= (knob-key x) (knob-key y))
+                                               (string= (knob-label x) (knob-label y)))))))))
+
+(defun source-ids (node)
+  (if (instrument-node-p node)
+      (loop for k in (node-knobs node) when (knob-from k) collect (knob-from k))
+      (when (part-from node) (list (part-from node)))))
+
+(defun short-text-p (text max)
+  (and (stringp text) (<= 1 (length text) max) (every #'graphic-char-p text)))
+
+(defun valid-instrument-p (node)
+  (let ((data (part-param node)))
+    (and (instrument-p data) (null (part-from node))
+         (short-text-p (instrument-name data) 40)
+         (every (lambda (ch) (or (alphanumericp ch) (find ch "-_"))) (instrument-name data))
+         (stringp (instrument-text data))
+         (<= 1 (length (instrument-text data)) +max-instrument-bytes+)
+         (<= 1 (length (node-knobs node)) 56)
+         (<= 1 (visible-knobs node) +max-inputs+)
+         (loop for (k . rest) on (node-knobs node)
+               always (and (short-text-p (knob-key k) 128)
+                           (short-text-p (knob-label k) 128)
+                           (not (find (knob-key k) rest :key #'knob-key :test #'equal))
+                           (typep (knob-from k) '(or null (integer 1 65535)))
+                           (or (knob-shown k) (not (knob-from k))))))))
 
 (defun play-a-color ()
   (list (part 1 :pin 0 0) (part 2 :swatch 178 92 1)
@@ -55,6 +114,8 @@
   ;; Incomplete drafts are editable and saveable. Only complete graphs
   ;; may consume desktop events. Validate before replacing a working draft.
   (when (> (length parts) +max-parts+) (error "Use at most ~D modules." +max-parts+))
+  (when (> (count-if #'instrument-node-p parts) +max-instruments+)
+    (error "Use at most ~D instruments per board." +max-instruments+))
   (let ((order nil) (seen nil))
     (dolist (node parts)
       (unless (and (typep (part-id node) '(integer 1 65535))
@@ -63,30 +124,33 @@
                    (typep (part-y node) '(integer -65536 65536))
                    (description node)
                    (let ((options (spec-choices (description node))))
-                     (if options (member (part-param node) options) (null (part-param node)))))
+                     (cond ((instrument-node-p node) (valid-instrument-p node))
+                           (options (member (part-param node) options))
+                           (t (null (part-param node))))))
         (error "Invalid module or parameter."))
       (when (member (part-id node) seen) (error "Duplicate module ID."))
       (push (part-id node) seen)
-      (when (and (or (null (inlet node)) (null (outlet node)))
+      (when (and (not (instrument-node-p node)) (or (null (inlet node)) (null (outlet node)))
                  (not (eq node (by-op parts (part-op node)))))
         (error "The board already has ~A." (title node))))
     (labels ((visit (node trail)
                (when (member node trail) (error "That cable would make an event loop."))
                (unless (member node order)
-                 (let ((from (part-from node)))
-                   (cond (from
-                          (let ((source (by-id parts from)))
-                            (unless source (error "Missing upstream module."))
-                            (unless (and (inlet node) (eq (outlet source) (inlet node)))
-                              (error "~A cannot feed ~A. Check socket types." (title source) (title node)))
-                            (visit source (cons node trail))))
-                         ((and complete (inlet node)) (error "Connect an input to ~A." (title node)))))
+                 (let ((sources (source-ids node)))
+                   (when (and complete (inlet node) (null sources))
+                     (error "Connect an input to ~A." (title node)))
+                   (dolist (from sources)
+                     (let ((source (by-id parts from)))
+                       (unless source (error "Missing upstream module."))
+                       (unless (and (inlet node) (eq (outlet source) (inlet node)))
+                         (error "~A cannot feed ~A. Check socket types." (title source) (title node)))
+                       (visit source (cons node trail)))))
                  (push node order))))
       (dolist (node parts) (visit node nil)))
     (when complete
       (unless (by-op parts :pin) (error "Add a Shelf pin event first."))
       (dolist (node parts)
-        (when (and (outlet node) (not (find (part-id node) parts :key #'part-from)))
+        (when (and (outlet node) (not (some (lambda (dest) (member (part-id node) (source-ids dest))) parts)))
           (error "Connect the output of ~A." (title node)))))
     (nreverse order)))
 
@@ -111,8 +175,8 @@
 
 ;; Only packed color or :OTHER crosses the Shelf boundary. A trace never
 ;; holds a Shelf entry, text, a filename, a resolver or a live Lisp object.
-(defstruct (reading (:constructor reading (node value label &optional (ms 0))))
-  node value label ms)
+(defstruct (reading (:constructor reading (node value label &optional (ms 0) inputs)))
+  node value label ms inputs)
 
 (defun color-text (rgba) (format nil "#~6,'0X" (ash rgba -8)))
 (defun level-text (v) (format nil "~,1F%" (* v 100)))
@@ -144,16 +208,24 @@
 (defun record-for (run id)
   (when run (find id (run-records run) :key (lambda (r) (part-id (reading-node r))))))
 
+(defun evaluate-instrument (node run)
+  ;; A gray pin can stop at Hue and still reach Glow through Lightness.
+  (let ((inputs (loop for k in (node-knobs node) for r = (record-for run (knob-from k))
+                      when (and r (not (filtered-p r))) collect (cons (knob-key k) r))))
+    (reading node (and inputs (reading-value (cdar inputs)))
+             (format nil "~D active input~:P" (length inputs)) 0 inputs)))
+
 (defun step-run (run)
   ;; Trim descendants of a blocked inlet now. The next Step must always
   ;; reveal a new reading, including on a surviving parallel branch.
   (when (run-remaining run)
     (let* ((node (pop (run-remaining run)))
-           (record (evaluate-part node (run-sample run) (record-for run (part-from node)))))
+           (record (if (instrument-node-p node) (evaluate-instrument node run)
+                       (evaluate-part node (run-sample run) (record-for run (part-from node))))))
       (push record (run-records run))
       (loop for next = (first (run-remaining run))
             while next
-            for parent = (record-for run (part-from next))
-            until (and parent (not (filtered-p parent)))
+            until (loop for id in (source-ids next) for parent = (record-for run id)
+                        thereis (and parent (not (filtered-p parent))))
             do (pop (run-remaining run)))
       record)))

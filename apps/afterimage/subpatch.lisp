@@ -3,18 +3,20 @@
 (in-package #:generix.afterimage)
 
 (defstruct parent-level id name state history redo clean saved open-ports)
-(declaim (ftype function leave-instrument))
+(declaim (ftype function leave-instrument board-actions))
 
 (defun show-path (app)
   (let ((trail (parents app)) (b (board app)))
     (ui-rebuild-children (path-line app)
-      (when trail
-        (list (ui-btn "< Up" (lambda () (with-board-errors (b) (leave-instrument app)))
-                      :primary t :id :up :hint "Apply these edits to this instance and return")
-              (ui-lbl (format nil "Inside  ~{~A~^  /  ~}" (mapcar #'parent-level-name (reverse trail)))
-                      :font :mono-bold :weight 1)
-              (ui-btn "Discard inside" (lambda () (with-board-errors (b) (leave-instrument app t)))
-                      :hint "Return to the parent without these edits"))))
+      (append
+       (when trail
+         (list (ui-btn "< Up" (lambda () (with-board-errors (b) (leave-instrument app)))
+                       :primary t :id :up :hint "Apply these edits to this instance and return")
+               (ui-lbl (format nil "Inside  ~{~A~^  /  ~}" (mapcar #'parent-level-name (reverse trail)))
+                       :font :mono-bold :weight 1 :min-w 80 :shrink-p t)
+               (ui-btn "Discard inside" (lambda () (with-board-errors (b) (leave-instrument app t)))
+                       :hint "Return to the parent without these edits")))
+       (when (board-ticket app) (board-actions app))))
     (ui-invalidate (ui-app-root app) :layout t)))
 
 (defun replace-module (b item &optional settings)
@@ -90,7 +92,8 @@
                                  :clean (clean-state app) :saved (loaded-name app))
               (parents app))
         (setf (parameter-ports-p b) nil)
-        (install-patch app child :replace-text t :layout layout :score (checked-score (getf info :score) child))
+        (install-patch app child :replace-text t :within-document t
+                       :layout layout :score (checked-score (getf info :score) child))
         (show-path app)
         (switch-tab app 3)
         (browse-library app :controls)
@@ -123,7 +126,7 @@
            (result (reassemble app parent unchanged)))
       (pop (parents app))
       (setf (parameter-ports-p b) (parent-level-open-ports parent))
-      (install-patch app result :replace-text t :layout (scene-layout state)
+      (install-patch app result :replace-text t :within-document t :layout (scene-layout state)
                      :focus (parent-level-id parent) :score (checked-score (scene-score state) result))
       (ed:buffer-replace-text (ed:editor-view-buffer (graph-editor app)) (scene-text state))
       (setf (synced-text b) (scene-text state) (past b) (parent-level-history parent)

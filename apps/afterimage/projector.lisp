@@ -72,9 +72,7 @@
   (when (and (stage app) (not (recording app)) (not (projection-window-of app)))
     (let* ((v (preview app)) (gpu (gx.shader-hal:egl-shader-available-p)))
       (setf (stage app) nil (mirror v) nil
-            (shader-view-prefer-tier0-p v)
-            (not (find :sampler2d (gx.shader:shader-uniform-specs (shader-view-shader v))
-                       :key #'gx.shader:shader-uniform-type))
+            (shader-view-prefer-tier0-p v) (prefer-tier0-p v (shader-view-shader v))
             (shader-view-max-width v) (if gpu 960 160)
             (shader-view-max-height v) (if gpu 640 100))
       (shader-view-mark-dirty v))))
