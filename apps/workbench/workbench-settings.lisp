@@ -770,6 +770,22 @@
                                             (lambda () (%safe-set-setting-value :gpu-ui t))
                                             "Experimental 1-draw-call glisp GPU shader UI pipeline (shared Tier 0 GLES context)"
                                             "Render native Generix windows and desktop chrome overlays via the experimental 1-draw-call glisp GPU shader UI pipeline."))
+                             (%setting-row "GPU Materials"
+                               (%choice-btn app :set-gpu-mat-rich "Rich"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-materials :rich) :rich))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-materials :rich))
+                                            "Full archival paper grain (Litho), brushed metal + pointer catch-light (Motif), smooth shadows"
+                                            "Full procedural GPU surface materials: cotton paper grain in Lithograph, brushed anodized metal + pointer catch-light in Motif, and smooth ambient drop shadows.")
+                               (%choice-btn app :set-gpu-mat-subtle "Subtle"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-materials :rich) :subtle))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-materials :subtle))
+                                            "Half-strength procedural GPU surface materials"
+                                            "Half-strength subtle procedural GPU surface grain, brushed sheen, and pointer catch-light.")
+                               (%choice-btn app :set-gpu-mat-off "Off"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-materials :rich) :off))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-materials :off))
+                                            "Disable procedural GPU surface materials for flat parity"
+                                            "Disable procedural GPU surface materials (flat GPU shader parity with CPU canvas)."))
                              (%setting-row "Window Titlebars"
                                (%choice-btn app :set-window-titlebars-show "Show"
                                             (lambda () (not (null (%safe-setting-value :show-window-titlebars t))))

@@ -58,7 +58,7 @@
      (:file "isolation"          :pathname "lisp/isolation"          :depends-on ("package"))
      (:file "hal-abi"            :pathname "lisp/hal-abi"            :depends-on ("protocol"))
      (:file "backend-fb"         :pathname "lisp/backend-fb"         :depends-on ("hal-abi"))
-     (:file "tier1"              :pathname "lisp/tier1"              :depends-on ("isolation" "hal-abi"))
+     (:file "tier1"              :pathname "lisp/tier1"              :depends-on ("isolation" "hal-abi" "motion"))
      (:file "worker"             :pathname "lisp/worker"             :depends-on ("protocol"))
      ;; Rendering: canvas, icons, image codecs, themes, overlays & desktop menus
      (:file "canvas"             :pathname "lisp/canvas"             :depends-on ("package"))

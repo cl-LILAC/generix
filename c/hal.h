@@ -490,6 +490,8 @@ int          hal_shader_draw_ui_batch(hal_ctx_t *ctx, hal_handle_t pipe_id,
                                       uint32_t instance_count,
                                       uint32_t flags,
                                       float cr, float cg, float cb, float ca);
+void         hal_shader_set_ui_env(hal_ctx_t *ctx,
+                                   float x, float y, float z, float w);
 
 #ifdef __cplusplus
 }

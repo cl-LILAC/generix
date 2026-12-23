@@ -80,7 +80,7 @@ milliseconds. Bind it to a counter to step animations by hand, as the tests do."
   (let ((now (funcall *motion-now-fn*)))
     (if (typep now 'fixnum) now (values (floor now)))))
 
-(defconstant +pool-size+ 16)
+(defconstant +pool-size+ 64)
 
 (defstruct (motion-slot (:constructor %make-motion-slot))
   (key nil)                              ; NIL marks a free slot

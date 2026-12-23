@@ -20,6 +20,7 @@
   (:use #:cl)
   (:export
    #:*gpu-ui-enabled-p*
+   #:*gpu-ui-materials-mode*
    #:gpu-ui-available-p
    #:gpu-ui-tier0-available-p
    #:gpu-display-list
@@ -51,6 +52,36 @@
 (defvar *gpu-ui-enabled-p* nil
   "When non-NIL, native Generix windows and desktop chrome overlays render via
 the 1-draw-call glisp GPU shader UI pipeline instead of CPU RGBA-CANVAS.")
+
+(defvar *gpu-ui-materials-mode* :rich
+  "Procedural GPU surface material mode (:RICH, :SUBTLE, or :OFF; always :OFF in --minimal).
+Controls Chroma Lithograph archival cotton-paper grain, Motif brushed anodized metal
+sheen, smooth ambient shadows, and subtle pointer catch-light.")
+
+(defparameter *gpu-ui-env-vec*
+  (make-array 4 :element-type 'single-float :initial-element 0.0f0))
+
+(defun %fill-ui-env (pointer-x pointer-y)
+  "Populate *GPU-UI-ENV-VEC* (0 B GC) and return (VALUES PX PY MAT-MODE MAT-STRENGTH)."
+  (let* ((px (if pointer-x (float pointer-x 1.0f0) -10000.0f0))
+         (py (if pointer-y (float pointer-y 1.0f0) -10000.0f0))
+         (mode (cond
+                 ((or generix.theme:*minimal-session-p*
+                      (eq *gpu-ui-materials-mode* :off))
+                  0.0f0)
+                 ((generix.theme:litho-theme-p (generix.theme:active-theme))
+                  1.0f0)
+                 (t 2.0f0)))
+         (strength (cond
+                     ((zerop mode) 0.0f0)
+                     ((eq *gpu-ui-materials-mode* :subtle) 0.5f0)
+                     (t 1.0f0)))
+         (v *gpu-ui-env-vec*))
+    (setf (aref v 0) px
+          (aref v 1) py
+          (aref v 2) mode
+          (aref v 3) strength)
+    (values px py mode strength)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defconstant +gpu-ui-floats-per-prim+ 24)
@@ -372,22 +403,69 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
                               (rgb (if (> a 0.001) (/ (swizzle tex bgr) a) (vec3 0.0))))
                          (when (<= a 0.001) (discard))
                          (vec4 rgb (* a (swizzle v-color a))))))))
-                ;; Full Generix GPU UI shader:
-                ;; 0=flat, 1=machined sheen, 2=glyph, 3=RGBA icon/image, 4=SDF disc,
-                ;; 5=soft drop shadow, 6=AA capsule line, 7=zero-swizzle premul BGRA canvas
+                ;; Full Generix GPU UI shader (Phase A + Phase A.2 Theme-Native Materials):
+                ;; 0=flat + paper/satin grain, 1=brushed anodized machined bevel + pointer catch-light,
+                ;; 2=glyph, 3=RGBA icon/image, 4=SDF disc, 5=smooth ambient drop shadow,
+                ;; 6=AA capsule line, 7=zero-swizzle premul BGRA canvas.
+                ;; u-ui-env = vec4(pointer_x, pointer_y, mat_mode [0=off 1=litho 2=motif], mat_strength)
                 '((when (or (< (swizzle v-pos x) (swizzle v-clip x))
                             (< (swizzle v-pos y) (swizzle v-clip y))
                             (>= (swizzle v-pos x) (swizzle v-clip z))
                             (>= (swizzle v-pos y) (swizzle v-clip w)))
                     (discard))
-                  (let ((kind (swizzle v-params x)))
+                  (let ((kind (swizzle v-params x))
+                        (mat-mode (swizzle u-ui-env z))
+                        (mat-str (swizzle u-ui-env w)))
                     (cond
                       ((< kind 0.5)
-                       v-color)
+                       (if (and (> mat-str 0.01)
+                                (>= (swizzle v-rect z) 28.0)
+                                (>= (swizzle v-rect w) 24.0))
+                           (let ((luma (dot (swizzle v-color rgb) (vec3 0.299 0.587 0.114))))
+                             (if (< mat-mode 1.5)
+                                 ;; Chroma Lithograph: anchored cotton paper grain (gentler inside pure white wells)
+                                 (let* ((p (floor v-pos))
+                                        (g1 (- (fract (* (sin (dot p (vec2 12.9898 78.233))) 43758.5453)) 0.5))
+                                        (pf (floor (vec2 (* (swizzle v-pos x) 0.25) (swizzle v-pos y))))
+                                        (g2 (- (fract (* (sin (dot pf (vec2 39.346 11.135))) 23421.631)) 0.5))
+                                        (well-damp (mix 1.0 0.45 (smoothstep 0.92 0.98 luma)))
+                                        (grain (* (+ (* g1 0.65) (* g2 0.35)) 0.024 mat-str well-damp))
+                                        (lip (if (< (* (swizzle v-local y) (swizzle v-rect w)) 1.5)
+                                                 (* 0.010 mat-str well-damp)
+                                                 0.0)))
+                                   (vec4 (clamp (+ (swizzle v-color rgb) (vec3 (+ grain lip))) 0.0 1.0)
+                                         (swizzle v-color a)))
+                                 ;; Motif/CDE: brushed satin anodized metal on chrome panels (calm dark editor wells)
+                                 (let* ((pb (floor (vec2 (* (swizzle v-pos x) 0.06) (swizzle v-pos y))))
+                                        (chrome-w (smoothstep 0.14 0.36 luma))
+                                        (brush (* (- (fract (* (sin (dot pb (vec2 12.9898 78.233))) 43758.5453)) 0.5)
+                                                  0.018 mat-str chrome-w)))
+                                   (vec4 (clamp (+ (swizzle v-color rgb) (vec3 brush)) 0.0 1.0)
+                                         (swizzle v-color a)))))
+                           v-color))
                       ((< kind 1.5)
-                       (let* ((pct (* (- 7.0 (* 16.0 (swizzle v-local y))) (swizzle v-params y) 0.01))
-                              (sc (+ 1.0 pct)))
-                         (vec4 (clamp (* (swizzle v-color rgb) sc) 0.0 1.0) (swizzle v-color a))))
+                       (let* ((ly (swizzle v-local y))
+                              (sign-dir (swizzle v-params y))
+                              (pct (* (- 7.0 (* 16.0 ly)) sign-dir 0.01))
+                              (base-rgb (* (swizzle v-color rgb) (+ 1.0 pct))))
+                         (if (> mat-str 0.01)
+                             ;; Brushed anodized metal micro-grain + 1px top specular lip + pointer catch-light
+                             (let* ((pb (floor (vec2 (* (swizzle v-pos x) 0.08) (swizzle v-pos y))))
+                                    (brush (* (- (fract (* (sin (dot pb (vec2 12.9898 78.233))) 43758.5453)) 0.5)
+                                              0.024 mat-str))
+                                    (top-lip (if (and (> sign-dir 0.0)
+                                                      (< (* ly (swizzle v-rect w)) 1.5))
+                                                 (* 0.042 mat-str)
+                                                 0.0))
+                                    (pdist (length (- v-pos (swizzle u-ui-env xy))))
+                                    (glint (if (>= (swizzle u-ui-env x) 0.0)
+                                               (* (smoothstep 160.0 0.0 pdist)
+                                                  (if (> sign-dir 0.0) 0.055 0.022)
+                                                  mat-str)
+                                               0.0)))
+                               (vec4 (clamp (+ base-rgb (vec3 (+ brush top-lip glint))) 0.0 1.0)
+                                     (swizzle v-color a)))
+                             (vec4 (clamp base-rgb 0.0 1.0) (swizzle v-color a)))))
                       ((< kind 2.5)
                        (let ((cov (swizzle (sample u-atlas v-tex) a)))
                          (when (<= cov 0.001) (discard))
@@ -410,12 +488,22 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
                                     (>= py (swizzle v-color2 y)) (< py (swizzle v-color2 w)))
                            (discard))
                          (let* ((sp (swizzle v-params y))
-                                (in-inner (and (>= px (+ (swizzle v-rect x) sp))
-                                               (< px (- (+ (swizzle v-rect x) (swizzle v-rect z)) sp))
-                                               (>= py (+ (swizzle v-rect y) sp))
-                                               (< py (- (+ (swizzle v-rect y) (swizzle v-rect w)) sp))))
-                                (a (if in-inner (swizzle v-params z) (swizzle v-params w))))
-                           (vec4 0.0 0.0 0.0 a))))
+                                (ix0 (+ (swizzle v-rect x) sp))
+                                (iy0 (+ (swizzle v-rect y) sp))
+                                (ix1 (- (+ (swizzle v-rect x) (swizzle v-rect z)) sp))
+                                (iy1 (- (+ (swizzle v-rect y) (swizzle v-rect w)) sp)))
+                           (if (> mat-str 0.01)
+                               ;; Smooth Gaussian-like ambient shadow falloff across spread skirt
+                               (let* ((dx (max 0.0 (max (- ix0 px) (- px ix1))))
+                                      (dy (max 0.0 (max (- iy0 py) (- py iy1))))
+                                      (dist (length (vec2 dx dy)))
+                                      (falloff (- 1.0 (smoothstep 0.0 (max 1.0 sp) dist)))
+                                      (a (* (swizzle v-params z) falloff falloff)))
+                                 (when (<= a 0.002) (discard))
+                                 (vec4 0.0 0.0 0.0 a))
+                               (let* ((in-inner (and (>= px ix0) (< px ix1) (>= py iy0) (< py iy1)))
+                                      (a (if in-inner (swizzle v-params z) (swizzle v-params w))))
+                                 (vec4 0.0 0.0 0.0 a))))))
                       ((< kind 6.5)
                        (let* ((a (swizzle v-rect xy))
                               (b (swizzle v-rect zw))
@@ -434,7 +522,8 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
                               (rgb (if (> a 0.001) (/ (swizzle tex bgr) a) (vec3 0.0))))
                          (when (<= a 0.001) (discard))
                          (vec4 rgb (* a (swizzle v-color a)))))))))
-            :uniforms '((u-atlas :sampler2d nil))
+            :uniforms '((u-atlas :sampler2d nil)
+                        (u-ui-env :vec4 nil))
             :varyings '((v-pos    :vec2)
                         (v-local  :vec2)
                         (v-rect   :vec4)
@@ -515,8 +604,8 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
   (aux-tex 0 :type fixnum)
   (aux-w 0 :type fixnum)
   (aux-h 0 :type fixnum)
-  (uniforms (list (list "u_atlas" :sampler2d 0)))
-  (aux-uniforms (list (list "u_atlas" :sampler2d 0))))
+  (uniforms (list (list "u_atlas" :sampler2d 0) (list "u_ui_env" :vec4 *gpu-ui-env-vec*)))
+  (aux-uniforms (list (list "u_atlas" :sampler2d 0) (list "u_ui_env" :vec4 *gpu-ui-env-vec*))))
 
 (defvar *egl-ui-rt* nil)
 
@@ -952,7 +1041,8 @@ flat single-float array for 1-draw-call GPU shader rendering."
       (t 0))))
 
 (defun gpu-dl-flush-to-hal (dl backend target-tex-id
-                            &key (clear-p t) (cr 0.0f0) (cg 0.0f0) (cb 0.0f0) (ca 1.0f0))
+                            &key (clear-p t) (cr 0.0f0) (cg 0.0f0) (cb 0.0f0) (ca 1.0f0)
+                                 pointer-x pointer-y)
   "Flush GPU-DISPLAY-LIST DL directly into Tier 0 ping-pong FBO TARGET-TEX-HANDLE
 inside BACKEND's wlroots GLES context (zero second Mesa context, zero DMA-BUF).
 Returns T on success or NIL if Tier 0 UI batching is unavailable."
@@ -960,6 +1050,8 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
         (atlas (%ensure-gpu-ui-atlas)))
     (unless (and rt (plusp target-tex-id))
       (return-from gpu-dl-flush-to-hal nil))
+    (multiple-value-bind (epx epy emode estr) (%fill-ui-env pointer-x pointer-y)
+      (gx.shader-hal:hal-shader-set-ui-env backend epx epy emode estr))
     (let ((t0 (get-internal-real-time))
           (pipe (if generix.theme:*minimal-session-p* (hur-pipe-minimal rt) (hur-pipe-full rt)))
           (count (gdl-count dl))
@@ -1112,7 +1204,8 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                                           sw sh (* sw 4)))))
       (eur-aux-tex rt))))
 
-(defun gpu-dl-flush-to-target (dl target-id &key (clear #(0.0f0 0.0f0 0.0f0 1.0f0)))
+(defun gpu-dl-flush-to-target (dl target-id &key (clear #(0.0f0 0.0f0 0.0f0 1.0f0))
+                                                pointer-x pointer-y)
   "Upload all recorded primitives in GPU-DISPLAY-LIST DL and draw them into
 standalone glisp/egl offscreen FBO TARGET-ID inside a single batched EGL scope.
 Returns T on success or NIL on failure."
@@ -1120,6 +1213,7 @@ Returns T on success or NIL on failure."
         (atlas (%ensure-gpu-ui-atlas)))
     (unless (and rt (plusp target-id) (%ensure-dl-egl-mesh dl rt))
       (return-from gpu-dl-flush-to-target nil))
+    (%fill-ui-env pointer-x pointer-y)
     (let ((t0 (get-internal-real-time))
           (pipe (if generix.theme:*minimal-session-p* (eur-pipe-minimal rt) (eur-pipe-full rt)))
           (count (gdl-count dl))

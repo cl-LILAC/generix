@@ -154,7 +154,9 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    ;; Phase A GPU shader-drawn UI backing (NIL | :TIER0-SHARED | :EGL)
    (gpu-dl        :initform nil :accessor %native-window-gpu-dl)
    (gpu-target-id :initform 0   :accessor %native-window-gpu-target-id)
-   (gpu-mode      :initform nil :accessor %native-window-gpu-mode)))
+   (gpu-mode      :initform nil :accessor %native-window-gpu-mode)
+   (gpu-ptr-x     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-x)
+   (gpu-ptr-y     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-y)))
 
 (defmethod (setf native-window-dirty-p) :after (value (win native-lisp-window))
   (declare (ignore value))
@@ -758,17 +760,20 @@ has NOT been closed or recycled by another window (foreign or native)."
                  (pane (pane-begin win engine :clear-p (not (%app-covers-pane-p app (active-theme))))))
             (app-render app pane)
             (pane-end pane)))
-        (ecase mode
-          (:tier0-shared
-           (generix.gpu-ui:gpu-dl-flush-to-hal dl backend tex-id :clear-p t))
-          (:egl
-           (let ((tid (%native-window-gpu-target-id win)))
-             (when (plusp tid)
-               (generix.gpu-ui:gpu-dl-flush-to-target dl tid)
-               (when (generix.shader-hal:egl-shader-readback-to-canvas tid canvas)
-                 (backend-upload-texture backend tex-id
-                                         0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                                         (canvas-sap canvas) (canvas-stride canvas))))))))
+        (let ((px (%native-window-gpu-ptr-x win))
+              (py (%native-window-gpu-ptr-y win)))
+          (ecase mode
+            (:tier0-shared
+             (generix.gpu-ui:gpu-dl-flush-to-hal dl backend tex-id :clear-p t
+                                                 :pointer-x px :pointer-y py))
+            (:egl
+             (let ((tid (%native-window-gpu-target-id win)))
+               (when (plusp tid)
+                 (generix.gpu-ui:gpu-dl-flush-to-target dl tid :pointer-x px :pointer-y py)
+                 (when (generix.shader-hal:egl-shader-readback-to-canvas tid canvas)
+                   (backend-upload-texture backend tex-id
+                                           0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                                           (canvas-sap canvas) (canvas-stride canvas)))))))))
       (app-content-uploaded (native-window-app win))
       (engine-mark-dirty engine)
       (return-from repaint-native-region nil)))
@@ -881,6 +886,20 @@ in ACTIVITY (defaulting to ENGINE's currently active Activity)."
 (defmethod window-handle-pointer-button ((win native-lisp-window) engine x y button state mods)
   (app-pointer-button (native-window-app win) win engine x y button state mods))
 (defmethod window-handle-pointer-motion ((win native-lisp-window) engine x y)
+  (when (and (%native-window-gpu-mode win)
+             (not generix.theme:*minimal-session-p*)
+             (not (eq generix.gpu-ui:*gpu-ui-materials-mode* :off)))
+    (let* ((c (native-window-canvas win))
+           (sfp (if c (canvas-scale-fp c) +canvas-scale-fp-one+))
+           (px (float (if (> sfp +canvas-scale-fp-one+) (canvas-scale-px (truncate x) sfp) (truncate x)) 1.0f0))
+           (py (float (if (> sfp +canvas-scale-fp-one+) (canvas-scale-px (truncate y) sfp) (truncate y)) 1.0f0))
+           (dx (abs (- px (%native-window-gpu-ptr-x win))))
+           (dy (abs (- py (%native-window-gpu-ptr-y win)))))
+      (when (or (>= dx 6.0f0) (>= dy 6.0f0))
+        (setf (%native-window-gpu-ptr-x win) px
+              (%native-window-gpu-ptr-y win) py)
+        (unless (litho-theme-p (active-theme))
+          (setf (native-window-dirty-p win) t)))))
   (app-pointer-motion (native-window-app win) win engine x y))
 (defmethod app-pointer-button (app win engine x y button state mods)
   (when (and (= button 272) (= state 1))

@@ -220,6 +220,20 @@
     (setf (split-collapsed-p n) (not (split-collapsed-p n)))
     (repair-root (ui-root-of n)) t))
 
+(defvar *active-tab-glides* nil
+  "Active UI-TAB-VIEW widgets whose selection indicator is currently gliding (NIL when idle -> 0 B GC).")
+
+(defun step-active-tab-glides ()
+  "Invalidate any UI-TAB-VIEW with an active tab-indicator spring glide (0 B GC when NIL)."
+  (when *active-tab-glides*
+    (let ((kept nil))
+      (dolist (tab *active-tab-glides*)
+        (ui-invalidate tab)
+        (when (generix.motion:motion-active-p tab)
+          (push tab kept)))
+      (setf *active-tab-glides* kept)
+      t)))
+
 (defclass ui-tab-view (ui-container)
   ((index :initarg :selected-index :initform 0 :accessor ui-selected-index)
    (titles :initarg :titles :initform nil :reader tab-titles)
@@ -236,6 +250,12 @@
         (when (and before (not (funcall before n old value)))
           (return-from ui-selected-index old))))
     (prog1 (call-next-method)
+      (when (and changed (not generix.theme:*minimal-session-p*)
+                 (integerp old) (integerp value) (plusp (ui-w n)))
+        (let ((w (tab-width n)))
+          (generix.motion:motion-start n (* old w) (* value w) :duration-ms 150)
+          (when (generix.motion:motion-active-p n)
+            (pushnew n *active-tab-glides* :test #'eq))))
       (repair-root (ui-root-of n))
       (when changed
         (let ((after (tab-on-change n)))
@@ -347,10 +367,23 @@ deep ink in light themes, elevated surface-2 slate in dark themes."
                               (if disabled (bevel-ramp-lo r) (bevel-ramp-fg r)) :font font))))))
 (defmethod ui-render ((n ui-tab-view) c theme root)
   (call-next-method)
-  (let ((th (ui-control-height)))
-    (loop with width = (tab-width n) for child in (ui-children n) for i from 0 do
-      (paint-control c theme (+ (ui-draw-x n root) (* i width)) (ui-draw-y n root) width th
-                     (or (nth i (tab-titles n)) (ui-label-text child)) (= i (ui-selected-index n))))))
+  (let* ((th (ui-control-height))
+         (x0 (ui-draw-x n root))
+         (y0 (ui-draw-y n root))
+         (width (tab-width n))
+         (sel (ui-selected-index n)))
+    (loop for child in (ui-children n) for i from 0 do
+      (paint-control c theme (+ x0 (* i width)) y0 width th
+                     (or (nth i (tab-titles n)) (ui-label-text child)) (= i sel)))
+    (when (and (not generix.theme:*minimal-session-p*)
+               (ui-children n) (integerp sel) (>= sel 0))
+      (let* ((gx (if (generix.motion:motion-active-p n)
+                     (round (generix.motion:motion-value n (* sel width)))
+                     (* sel width)))
+             (accent (if (litho-theme-p theme)
+                         (theme-signal-accent theme)
+                         (bevel-ramp-hi (theme-active-ramp theme)))))
+        (canvas-fill-rect c (+ x0 gx 2) (+ y0 th -2) (max 4 (- width 4)) 2 accent)))))
 (defmethod ui-handle-pointer ((n ui-tab-view) phase x y button mods)
   (when (and (= button 272) (eq phase :press) (< (- y (ui-y n)) (ui-control-height)) (ui-children n))
     (play-sound :click)

@@ -450,6 +450,7 @@ struct hal_ctx {
     uint32_t                     shader_ui_inst_vbo;
     float                       *shader_ui_gles2_buf;
     uint32_t                     shader_ui_gles2_cap;
+    float                        shader_ui_env[4]; /* (pointer_x, pointer_y, mat_mode, mat_strength) */
     _Atomic bool                 shader_gles3;    /* GLES >= 3.0 detected on Tier 0 */
     struct hal_shader_slot       shaders[MAX_SHADERS];
 };

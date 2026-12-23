@@ -2318,6 +2318,10 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
           (front-panel-dirty-p (session-front-panel session)) t))
   (%sync-chrome-mode session))
 
+(define-session-setting-handler :gpu-ui-materials (session new-val)
+  (setf generix.gpu-ui:*gpu-ui-materials-mode* (or new-val :rich))
+  (%mark-all-native-dirty session))
+
 (define-session-setting-handler :chrome-mode (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
@@ -2705,7 +2709,9 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
            (progn
              (setf *active-session* session
                    generix.theme:*minimal-session-p* (and minimal-p t)
-                   generix.gpu-ui:*gpu-ui-enabled-p* (not (null (setting-value :gpu-ui))))
+                   generix.tier1:*window-springs-enabled-p* (not minimal-p)
+                   generix.gpu-ui:*gpu-ui-enabled-p* (not (null (setting-value :gpu-ui)))
+                   generix.gpu-ui:*gpu-ui-materials-mode* (or (setting-value :gpu-ui-materials) :rich))
              ;; Enable unified SSD frame insets for foreign Wayland surfaces (zeroed in minimal mode).
              (unless minimal-p
                (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars)))
@@ -2924,11 +2930,14 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
       (setf *active-session* nil))))
 
 (defun %step-session-motions (session)
-  "Advance active spring/eased chrome motions cleanly (strictly 0 B GC when idle)."
-  (let ((any-now (generix.motion:motion-any-active-p)))
+  "Advance active spring/eased chrome & window motions cleanly (strictly 0 B GC when idle)."
+  (let* ((eng (session-engine session))
+         (win-springs-now (and eng (generix.tier1:engine-window-springs-active-p eng)))
+         (any-now (or win-springs-now (generix.motion:motion-any-active-p))))
     (when (or any-now (%session-motion-was-active-p session))
-      (let* ((still-active (generix.motion:motion-step-all))
-             (eng (session-engine session)))
+      (let* ((still-motion (generix.motion:motion-step-all))
+             (still-win (and eng (generix.tier1:engine-step-window-springs eng)))
+             (still-active (or still-motion still-win)))
         ;; 1) Springy Super-Workbench drop-down slide
         (let ((wb-win (session-workbench-win session)))
           (when (native-window-live-p wb-win)
@@ -2967,10 +2976,15 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
           ((/= (engine-swap-flash-rgba eng) 0)
            (setf (engine-swap-flash-rgba eng) 0)
            (engine-mark-dirty eng)))
-        ;; 4) Front Panel auto-hide glide
-        (when (and (session-front-panel session)
-                   (generix.motion:motion-active-p :front-panel-glide))
+        ;; 4) Front Panel auto-hide glide & Subpanel / Overlay reveal springs
+        (when (or (and (session-front-panel session)
+                       (generix.motion:motion-active-p :front-panel-glide))
+                  (generix.motion:motion-active-p :subpanel-reveal)
+                  (generix.motion:motion-active-p :overlay-reveal)
+                  (and (%session-motion-was-active-p session) (not still-active)))
           (engine-mark-dirty eng))
+        ;; 5) Active UI-TAB-VIEW indicator glides (0 B when idle)
+        (generix.ui::step-active-tab-glides)
         (setf (%session-motion-was-active-p session) still-active)
         t))))
 
@@ -3027,12 +3041,16 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
   (when (session-screensaver session)
     (%schedule-screensaver-frame session))
   (setf timeout-ms (min timeout-ms (session-wait-limit session)))
-  (let ((high-rate (session-high-rate-active-p session)))
+  (let ((high-rate (session-high-rate-active-p session))
+        (eng-now (session-engine session)))
     (generix.side2:side2-wait-events (session-backend session)
                          (cond
                            (high-rate (min timeout-ms 2))
+                           ((or (generix.motion:motion-any-active-p)
+                                (and eng-now (generix.tier1:engine-window-springs-active-p eng-now)))
+                            ;; 120 Hz pacing during active spatial spring animations
+                            (min timeout-ms 8))
                            ((or (%session-repeat-active-p session)
-                                (generix.motion:motion-any-active-p)
                                 (generix.overview:overview-visible-p (session-overview session))
                                 (%hot-corner-dwelling-p session)
                                 (generix.litho-overlays:litho-overlays-dwelling-p))

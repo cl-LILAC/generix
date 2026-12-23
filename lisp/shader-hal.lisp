@@ -37,6 +37,7 @@
    #:hal-shader-create-pipeline
    #:hal-shader-upload-atlas
    #:hal-shader-draw-ui-batch
+   #:hal-shader-set-ui-env
    ;; Standalone headless surfaceless EGL/GLES shim (backed by glisp/egl)
    #:egl-shader-available-p
    #:egl-shader-renderer-info
@@ -394,6 +395,7 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 (defvar *addr-hal-shader-create-pipeline* nil)
 (defvar *addr-hal-shader-upload-atlas* nil)
 (defvar *addr-hal-shader-draw-ui-batch* nil)
+(defvar *addr-hal-shader-set-ui-env* nil)
 
 (defun %current-hal-lib-tag ()
   (let ((pkg (find-package :generix.hal)))
@@ -414,7 +416,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
             (a-dma (%lookup-foreign-sym "hal_shader_import_dmabuf"))
             (a-pip (%lookup-foreign-sym "hal_shader_create_pipeline"))
             (a-atl (%lookup-foreign-sym "hal_shader_upload_atlas"))
-            (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch")))
+            (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch"))
+            (a-env (%lookup-foreign-sym "hal_shader_set_ui_env")))
         (setf *hal-shader-lib-tag* cur)
         (if (and a-sup a-cre a-des a-tgt a-ren)
             (setf *addr-hal-shader-supported* a-sup
@@ -426,7 +429,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-import-dmabuf* a-dma
                   *addr-hal-shader-create-pipeline* a-pip
                   *addr-hal-shader-upload-atlas* a-atl
-                  *addr-hal-shader-draw-ui-batch* a-ui)
+                  *addr-hal-shader-draw-ui-batch* a-ui
+                  *addr-hal-shader-set-ui-env* a-env)
             (setf *addr-hal-shader-supported* nil
                   *addr-hal-shader-gles-version* nil
                   *addr-hal-shader-create* nil
@@ -668,6 +672,20 @@ BACKEND's Tier 0 wlroots GLES context. Returns the GL texture ID or 0."
                        ((sb-alien:unsigned 32) (or height 0))
                        (sb-sys:system-area-pointer (or rgba-sap (sb-sys:int-sap 0))))
         0)))
+
+(defun hal-shader-set-ui-env (backend x y z w)
+  "Set the 4-float GPU UI environment uniform u_ui_env (pointer_x, pointer_y,
+material_mode, material_strength) on BACKEND before HAL-SHADER-DRAW-UI-BATCH.
+Strictly 0 B allocation; no-op when unsupported."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (when (and ctx *addr-hal-shader-set-ui-env*)
+      (%foreign-call *addr-hal-shader-set-ui-env* sb-alien:void
+                     (sb-sys:system-area-pointer ctx)
+                     (sb-alien:single-float (float x 1.0f0))
+                     (sb-alien:single-float (float y 1.0f0))
+                     (sb-alien:single-float (float z 1.0f0))
+                     (sb-alien:single-float (float w 1.0f0)))
+      t)))
 
 (defun hal-shader-draw-ui-batch (backend pipe-handle target-tex-handle atlas-tex
                                  instances-sap instance-count
