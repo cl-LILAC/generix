@@ -35,6 +35,10 @@ enum kms_bridge_msg_kind {
     KMS_B2K_SURFACE_UNMAP         = 6,
     KMS_B2K_SURFACE_REQUEST       = 7,
     KMS_B2K_CLIPBOARD_TEXT        = 8,
+    KMS_B2K_POPUP_MAP             = 9,
+    KMS_B2K_POPUP_UNMAP           = 10,
+    KMS_B2K_CURSOR_SHAPE          = 11,
+    KMS_B2K_CLIPBOARD_DATA        = 12, /* carries 1 SCM_RIGHTS memfd */
 
     /* KMS compositor -> Bridge */
     KMS_K2B_SURFACE_CONFIGURE     = 101,
@@ -46,7 +50,10 @@ enum kms_bridge_msg_kind {
     KMS_K2B_INPUT_POINTER_BUTTON  = 107,
     KMS_K2B_INPUT_POINTER_AXIS    = 108,
     KMS_K2B_CLIPBOARD_TEXT        = 109,
-    KMS_K2B_OUTPUT_INFO           = 110
+    KMS_K2B_OUTPUT_INFO           = 110,
+    KMS_K2B_XKB_CONFIG            = 111,
+    KMS_K2B_XWAYLAND_SCALE        = 112,
+    KMS_K2B_CLIPBOARD_DATA        = 113 /* carries 1 SCM_RIGHTS memfd */
 };
 
 /* SHM pixel formats for KMS_B2K_SURFACE_COMMIT_SHM */
@@ -156,6 +163,35 @@ typedef struct kms_k2b_output_info {
     uint32_t refresh_mhz;
     float    scale;
 } kms_k2b_output_info_t;
+
+typedef struct kms_b2k_popup_map {
+    uint32_t parent_bridge_id;
+    int32_t  rel_x;
+    int32_t  rel_y;
+    uint32_t width;
+    uint32_t height;
+} kms_b2k_popup_map_t;
+
+typedef struct kms_b2k_cursor_shape {
+    uint32_t shape; /* HAL_CURSOR_* */
+} kms_b2k_cursor_shape_t;
+
+typedef struct kms_bridge_clip_data {
+    uint32_t data_len;
+    char     mime_type[128];
+} kms_bridge_clip_data_t;
+
+typedef struct kms_k2b_xkb_config {
+    char    layout[64];
+    char    variant[64];
+    char    options[128];
+    int32_t repeat_rate_hz;
+    int32_t repeat_delay_ms;
+} kms_k2b_xkb_config_t;
+
+typedef struct kms_k2b_xwayland_scale {
+    uint32_t native_p;
+} kms_k2b_xwayland_scale_t;
 
 /* Inline SEQPACKET send/recv with optional single SCM_RIGHTS fd */
 static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,

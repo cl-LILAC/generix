@@ -27,18 +27,26 @@
 #include "xdg-shell-client-protocol.h"
 
 struct client_state {
-    struct wl_display    *display;
-    struct wl_registry   *registry;
-    struct wl_compositor *compositor;
-    struct wl_shm        *shm;
-    struct xdg_wm_base   *wm_base;
-    struct wl_seat       *seat;
-    struct wl_pointer    *pointer;
-    struct wl_keyboard   *keyboard;
+    struct wl_display             *display;
+    struct wl_registry            *registry;
+    struct wl_compositor          *compositor;
+    struct wl_shm                 *shm;
+    struct xdg_wm_base            *wm_base;
+    struct wl_seat                *seat;
+    struct wl_pointer             *pointer;
+    struct wl_keyboard            *keyboard;
+    struct wl_data_device_manager *ddm;
+    struct wl_data_device         *data_device;
 
     struct wl_surface    *surface;
     struct xdg_surface   *xdg_surface;
     struct xdg_toplevel  *xdg_toplevel;
+
+    struct wl_surface    *popup_surface;
+    struct xdg_surface   *popup_xdg_surface;
+    struct xdg_popup     *xdg_popup;
+    bool                  popup_mapped;
+    bool                  pointer_on_popup;
 
     int32_t width;
     int32_t height;
@@ -104,6 +112,94 @@ static void paint_and_commit(struct client_state *st) {
     wl_display_flush(st->display);
 }
 
+static void paint_popup(struct client_state *st) {
+    if (!st->popup_surface) return;
+    int32_t w = 180, h = 110;
+    int32_t stride = w * 4;
+    size_t size = (size_t)stride * (size_t)h;
+    int fd = memfd_create("wl-bridge-popup-shm", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return; }
+    uint32_t *px = (uint32_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return; }
+    for (int32_t y = 0; y < h; y++) {
+        for (int32_t x = 0; x < w; x++) {
+            uint32_t col = 0xFFE630A8u; /* vivid magenta menu body */
+            if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) {
+                col = 0xFFFFFFFFu; /* crisp white frame */
+            } else if (x >= 30 && x < w - 30 && y >= 25 && y < h - 25) {
+                col = 0xFF30E8E8u; /* bright cyan center highlight */
+            }
+            px[y * w + x] = col;
+        }
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    munmap(px, size);
+    close(fd);
+    wl_surface_attach(st->popup_surface, buf, 0, 0);
+    wl_surface_damage_buffer(st->popup_surface, 0, 0, w, h);
+    wl_surface_commit(st->popup_surface);
+    wl_display_flush(st->display);
+}
+
+static void destroy_popup(struct client_state *st) {
+    if (st->xdg_popup) { xdg_popup_destroy(st->xdg_popup); st->xdg_popup = NULL; }
+    if (st->popup_xdg_surface) { xdg_surface_destroy(st->popup_xdg_surface); st->popup_xdg_surface = NULL; }
+    if (st->popup_surface) { wl_surface_destroy(st->popup_surface); st->popup_surface = NULL; }
+    st->popup_mapped = false;
+    st->pointer_on_popup = false;
+    wl_display_flush(st->display);
+    printf("EVENT:POPUP_UNMAPPED\n");
+    fflush(stdout);
+}
+
+static void on_popup_xdg_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    struct client_state *st = (struct client_state *)data;
+    xdg_surface_ack_configure(xs, serial);
+    st->popup_mapped = true;
+    paint_popup(st);
+    printf("EVENT:POPUP_MAPPED\n");
+    fflush(stdout);
+}
+static const struct xdg_surface_listener k_popup_xdg_listener = {
+    .configure = on_popup_xdg_configure,
+};
+
+static void on_popup_configure(void *data, struct xdg_popup *p,
+                               int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)data; (void)p; (void)x; (void)y; (void)w; (void)h;
+}
+static void on_popup_done(void *data, struct xdg_popup *p) {
+    (void)p;
+    destroy_popup((struct client_state *)data);
+}
+static const struct xdg_popup_listener k_popup_listener = {
+    .configure = on_popup_configure,
+    .popup_done = on_popup_done,
+};
+
+static void open_popup(struct client_state *st) {
+    if (st->popup_surface || !st->wm_base || !st->xdg_surface) return;
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(st->wm_base);
+    xdg_positioner_set_size(pos, 180, 110);
+    xdg_positioner_set_anchor_rect(pos, 40, 40, 10, 10);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+
+    st->popup_surface = wl_compositor_create_surface(st->compositor);
+    st->popup_xdg_surface = xdg_wm_base_get_xdg_surface(st->wm_base, st->popup_surface);
+    xdg_surface_add_listener(st->popup_xdg_surface, &k_popup_xdg_listener, st);
+    st->xdg_popup = xdg_surface_get_popup(st->popup_xdg_surface, st->xdg_surface, pos);
+    xdg_popup_add_listener(st->xdg_popup, &k_popup_listener, st);
+    xdg_positioner_destroy(pos);
+
+    wl_surface_commit(st->popup_surface);
+    wl_display_flush(st->display);
+}
+
 static void on_wm_base_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
     (void)data;
     xdg_wm_base_pong(wm_base, serial);
@@ -143,12 +239,18 @@ static const struct xdg_toplevel_listener k_toplevel_listener = {
 
 static void on_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
                          struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)data; (void)p; (void)serial; (void)s;
-    printf("EVENT:POINTER_ENTER %.1f %.1f\n", wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    (void)p; (void)serial;
+    struct client_state *st = (struct client_state *)data;
+    st->pointer_on_popup = (st->popup_surface != NULL && s == st->popup_surface);
+    printf("EVENT:POINTER_ENTER %s %.1f %.1f\n",
+           st->pointer_on_popup ? "POPUP" : "TOPLEVEL",
+           wl_fixed_to_double(sx), wl_fixed_to_double(sy));
     fflush(stdout);
 }
 static void on_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
-    (void)data; (void)p; (void)serial; (void)s;
+    (void)p; (void)serial;
+    struct client_state *st = (struct client_state *)data;
+    if (s == st->popup_surface) st->pointer_on_popup = false;
 }
 static void on_ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
     (void)data; (void)p; (void)t; (void)sx; (void)sy;
@@ -160,8 +262,16 @@ static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
     printf("EVENT:POINTER_BUTTON %u %u\n", button, state);
     fflush(stdout);
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        st->clicked = !st->clicked;
-        paint_and_commit(st);
+        if (st->pointer_on_popup) {
+            printf("EVENT:POPUP_CLICKED\n");
+            fflush(stdout);
+            destroy_popup(st);
+        } else if (button == 273u) { /* BTN_RIGHT: open xdg_popup context menu */
+            open_popup(st);
+        } else {
+            st->clicked = !st->clicked;
+            paint_and_commit(st);
+        }
     }
 }
 static void on_ptr_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t val) {
@@ -208,7 +318,9 @@ static void on_kb_mods(void *data, struct wl_keyboard *k, uint32_t serial,
     (void)data; (void)k; (void)serial; (void)dep; (void)lat; (void)lock; (void)grp;
 }
 static void on_kb_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay) {
-    (void)data; (void)k; (void)rate; (void)delay;
+    (void)data; (void)k;
+    printf("EVENT:REPEAT_INFO %d %d\n", rate, delay);
+    fflush(stdout);
 }
 
 static const struct wl_keyboard_listener k_kb_listener = {
@@ -239,10 +351,69 @@ static const struct wl_seat_listener k_seat_listener = {
     .name = on_seat_name,
 };
 
+static void on_offer_mime(void *data, struct wl_data_offer *offer, const char *mime) {
+    (void)data;
+    if (!mime) return;
+    if (strcmp(mime, "image/png") == 0) {
+        printf("EVENT:CLIP_OFFER %s\n", mime);
+        fflush(stdout);
+        int fds[2];
+        if (pipe2(fds, O_CLOEXEC) == 0) {
+            wl_data_offer_receive(offer, mime, fds[1]);
+            close(fds[1]);
+            /* flush happens in caller / next roundtrip; store fd via global? Read inline after flush */
+            struct client_state *st = (struct client_state *)data;
+            wl_display_flush(st->display);
+            uint8_t buf[64];
+            ssize_t n = read(fds[0], buf, sizeof(buf));
+            close(fds[0]);
+            if (n >= 4) {
+                printf("EVENT:CLIP_BYTES %zd %02x%02x%02x%02x\n",
+                       n, buf[0], buf[1], buf[2], buf[3]);
+                fflush(stdout);
+            }
+        }
+    }
+}
+static const struct wl_data_offer_listener k_offer_listener = {
+    .offer = on_offer_mime,
+};
+
+static void on_dd_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)dd;
+    wl_data_offer_add_listener(offer, &k_offer_listener, data);
+}
+static void on_dd_enter(void *data, struct wl_data_device *dd, uint32_t s,
+                        struct wl_surface *surf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o) {
+    (void)data; (void)dd; (void)s; (void)surf; (void)x; (void)y; (void)o;
+}
+static void on_dd_leave(void *data, struct wl_data_device *dd) { (void)data; (void)dd; }
+static void on_dd_motion(void *data, struct wl_data_device *dd, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)dd; (void)t; (void)x; (void)y;
+}
+static void on_dd_drop(void *data, struct wl_data_device *dd) { (void)data; (void)dd; }
+static void on_dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)data; (void)dd; (void)offer;
+}
+static const struct wl_data_device_listener k_dd_listener = {
+    .data_offer = on_dd_offer,
+    .enter = on_dd_enter,
+    .leave = on_dd_leave,
+    .motion = on_dd_motion,
+    .drop = on_dd_drop,
+    .selection = on_dd_selection,
+};
+
 static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
                           const char *iface, uint32_t ver) {
     (void)ver;
     struct client_state *st = (struct client_state *)data;
+    if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 ||
+        strcmp(iface, "zwp_primary_selection_device_manager_v1") == 0 ||
+        strcmp(iface, "wp_cursor_shape_manager_v1") == 0) {
+        printf("EVENT:GLOBAL %s\n", iface);
+        fflush(stdout);
+    }
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
         st->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
@@ -253,6 +424,8 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         st->seat = wl_registry_bind(reg, name, &wl_seat_interface, 5);
         wl_seat_add_listener(st->seat, &k_seat_listener, st);
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        st->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface, 3);
     }
 }
 static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
@@ -284,6 +457,10 @@ int main(int argc, char **argv) {
     if (!st.compositor || !st.shm || !st.wm_base) {
         fprintf(stderr, "Missing required Wayland globals\n");
         return 1;
+    }
+    if (st.ddm && st.seat) {
+        st.data_device = wl_data_device_manager_get_data_device(st.ddm, st.seat);
+        wl_data_device_add_listener(st.data_device, &k_dd_listener, &st);
     }
 
     st.surface = wl_compositor_create_surface(st.compositor);

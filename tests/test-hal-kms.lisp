@@ -212,6 +212,63 @@
                    (png-has-color-variance-p session "build/kms-gpu-ui-motif-aurora.png")
                  (check ok "Captured GPU-UI Motif+Aurora PNG (~Dx~D, lum ~D..~D, lit ~D)" w h mn mx nb))
 
+               ;; 6d. HiDPI 2x Scaling, 90-deg Rotation (transform=1), and Live Mode Resize
+               (setf (setting-value :backdrop-shader) nil)
+               (switch-theme :litho-stone)
+               (let ((oid (engine-output-id eng)))
+                 ;; Apply 2.0x HiDPI scaling on 1280x800 physical display -> 640x400 logical
+                 (check (backend-apply-output-config
+                         backend
+                         (list (list :id oid :x 0 :y 0 :width 1280 :height 800
+                                     :refresh-mhz 60000 :scale 2.0f0 :transform 0 :enabled t)))
+                        "backend-apply-output-config 2.0x HiDPI succeeded")
+                 (pump session 8)
+                 (let* ((oe (find oid (generix.tier1::engine-outputs eng) :key #'generix.tier1::output-entry-id))
+                        (sc (output-scale-factor oe)))
+                   (check (and (= 640 (engine-output-width eng))
+                               (= 400 (engine-output-height eng))
+                               (< (abs (- sc 2.0f0)) 0.01f0))
+                          "2.0x HiDPI reports logical 640x400 @ 2.0x (got ~Dx~D @ ~,2Fx)"
+                          (engine-output-width eng) (engine-output-height eng) sc))
+                 (multiple-value-bind (ok w h mn mx nb)
+                     (png-has-color-variance-p session "build/kms-gpu-ui-hidpi-2x.png")
+                   (check (and ok (= w 1280) (= h 800))
+                          "2.0x HiDPI capture keeps native 1280x800 physical pixels (~Dx~D, lum ~D..~D, lit ~D)"
+                          w h mn mx nb))
+
+                 ;; Apply 90-degree rotation (transform=1) -> logical dims swap to 800x1280
+                 (check (backend-apply-output-config
+                         backend
+                         (list (list :id oid :x 0 :y 0 :width 1280 :height 800
+                                     :refresh-mhz 60000 :scale 1.0f0 :transform 1 :enabled t)))
+                        "backend-apply-output-config transform=1 (90-deg) succeeded")
+                 (pump session 6)
+                 (check (and (= 800 (engine-output-width eng))
+                             (= 1280 (engine-output-height eng)))
+                        "90-deg rotation swaps logical dims to 800x1280 (got ~Dx~D)"
+                        (engine-output-width eng) (engine-output-height eng))
+
+                 ;; Live mode switch to 1024x640 -> physical FBO recreated at 1024x640
+                 (check (backend-apply-output-config
+                         backend
+                         (list (list :id oid :x 0 :y 0 :width 1024 :height 640
+                                     :refresh-mhz 60000 :scale 1.0f0 :transform 0 :enabled t)))
+                        "backend-apply-output-config live resize 1024x640 succeeded")
+                 (pump session 6)
+                 (multiple-value-bind (buf w h) (backend-capture-rgba backend oid)
+                   (check (and buf (= w 1024) (= h 640)
+                               (= 1024 (engine-output-width eng))
+                               (= 640 (engine-output-height eng)))
+                          "Live mode-switch resized physical FBO & logical output to 1024x640 (got ~Dx~D)"
+                          w h))
+
+                 ;; Restore 1280x800 @ 1.0x
+                 (backend-apply-output-config
+                  backend
+                  (list (list :id oid :x 0 :y 0 :width 1280 :height 800
+                              :refresh-mhz 60000 :scale 1.0f0 :transform 0 :enabled t)))
+                 (pump session 6))
+
                ;; 7. 100-frame repaint benchmark on libhal_kms.so (GPU-UI :litho-stone)
                (setf (setting-value :backdrop-shader) nil)
                (switch-theme :litho-stone)

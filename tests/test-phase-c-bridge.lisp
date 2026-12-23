@@ -171,7 +171,13 @@
                      (loop repeat 40 do (session-step session :timeout-ms 12))
                      (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
                        (check (some (lambda (l) (search "EVENT:CONFIGURED" l)) lines)
-                              "Real Wayland client received Generix BSP configure (lines=~S)" lines))
+                              "Real Wayland client received Generix BSP configure (lines=~S)" lines)
+                       (check (some (lambda (l) (search "EVENT:GLOBAL wp_fractional_scale_manager_v1" l)) lines)
+                              "Bridge advertises wp_fractional_scale_manager_v1")
+                       (check (some (lambda (l) (search "EVENT:GLOBAL zwp_primary_selection_device_manager_v1" l)) lines)
+                              "Bridge advertises zwp_primary_selection_device_manager_v1")
+                       (check (some (lambda (l) (search "EVENT:GLOBAL wp_cursor_shape_manager_v1" l)) lines)
+                              "Bridge advertises wp_cursor_shape_manager_v1"))
 
                      ;; Capture visual PNG of Super-Workbench (GPU-UI) tiled beside real Wayland client!
                      (capture-session-png session "build/phase-c-tiled-wayland.png")
@@ -211,7 +217,58 @@
                        (pump session 8 12)
                        (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
                          (check (some (lambda (l) (search "EVENT:KEY 30 1" l)) lines)
-                                "Keyboard event forwarded end-to-end across bridge to Wayland client")))))
+                                "Keyboard event forwarded end-to-end across bridge to Wayland client"))
+
+                       ;; 5b. Live XKB repeat + XWayland scale + Binary MIME clipboard (image/png) forwarding!
+                       (check (and (zerop (backend-set-xwayland-scale be 1))
+                                   (= 1 (backend-get-xwayland-scale be)))
+                              "XWayland scale policy round-trip + bridge forward works")
+                       (backend-set-keyboard-repeat be 48 190)
+                       (pump session 6 10)
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                         (check (some (lambda (l) (search "EVENT:REPEAT_INFO 48 190" l)) lines)
+                                "Live keyboard repeat rate/delay forwarded across bridge (lines=~S)" lines))
+
+                       (let ((png-hdr (make-array 8 :element-type '(unsigned-byte 8)
+                                                    :initial-contents '(#x89 #x50 #x4E #x47 #x0D #x0A #x1A #x0A))))
+                         (backend-clipboard-set-data be "image/png" png-hdr)
+                         (pump session 8 12)
+                         (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                           (check (some (lambda (l) (search "EVENT:CLIP_BYTES 8 89504e47" l)) lines)
+                                  "Binary MIME clipboard (image/png) forwarded via memfd SCM_RIGHTS (lines=~S)" lines)))
+
+                       ;; 5c. Wayland xdg_popup context menu compositing + priority hit-testing!
+                       ;; Right-click (BTN_RIGHT = 273) on bridged window to open 180x110 popup at +(40,40)
+                       (hal-inject-pointer-motion be (float fx 1.0f0) (float fy 1.0f0))
+                       (pump session 3 10)
+                       (hal-inject-pointer-button be 273 1 0)
+                       (pump session 3 10)
+                       (hal-inject-pointer-button be 273 0 0)
+                       (pump session 14 15)
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                         (check (some (lambda (l) (search "EVENT:POPUP_MAPPED" l)) lines)
+                                "Right-click opened real Wayland xdg_popup context menu (lines=~S)" lines))
+                       (capture-session-png session "build/phase-c-xdg-popup.png")
+
+                       ;; Verify popup center (parent + (40+90, 40+55) = +(130, 95)) rendered bright cyan (#x30E8E8)
+                       (let* ((px (round (+ (surface-entry-x fe) 130.0f0)))
+                              (py (round (+ (surface-entry-y fe) 95.0f0))))
+                         (multiple-value-bind (pr pg pb) (sample-region-rgb session px py)
+                           (check (and pr (< pr 90) (> pg 190) (> pb 190))
+                                  "xdg_popup composited above tiled window with crisp cyan center RGB=(~D,~D,~D)"
+                                  pr pg pb))
+                         ;; Move pointer into popup & left-click -> hit-test reaches popup FIRST and dismisses it!
+                         (hal-inject-pointer-motion be (float px 1.0f0) (float py 1.0f0))
+                         (pump session 4 10)
+                         (hal-inject-pointer-button be 272 1 0)
+                         (pump session 3 10)
+                         (hal-inject-pointer-button be 272 0 0)
+                         (pump session 12 12)
+                         (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                           (check (and (some (lambda (l) (search "EVENT:POPUP_CLICKED" l)) lines)
+                                       (some (lambda (l) (search "EVENT:POPUP_UNMAPPED" l)) lines))
+                                  "Pointer hit-test reached xdg_popup above window & dismissed it cleanly (lines=~S)"
+                                  lines))))))
 
                  ;; 6. FAULT-ISOLATION CRASH TEST: SIGKILL (-9) generix-wl-bridge mid-session!
                  (let ((bproc (generix.session::%session-wl-bridge-process session)))
