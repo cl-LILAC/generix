@@ -18,6 +18,9 @@
             *lisp-shell-default-font-size* *terminal-default-font-size*
             workbench-set-font-size workbench-apply-font-scale workbench-reset-settings
             quick-jump-open-p toggle-quick-jump open-quick-jump open-command-palette
+            open-file-finder open-agent-finder
+            open-or-create-file resolve-new-buffer-path
+            open-save-as-dialog close-save-as-dialog save-as-dialog-open-p
             *workbench-workspace-root* workbench-workspace-root
             set-workbench-workspace-root refresh-workspace-file-index
             *workbench-recent-files* record-recent-file
@@ -104,6 +107,24 @@
   (:method ((app t) &optional initial-query) (declare (ignore initial-query)) nil))
 (defgeneric open-command-palette (app)
   (:documentation "Open APP's inline Quick-Jump bar in command palette ('> ') mode.")
+  (:method ((app t)) nil))
+(defgeneric open-file-finder (app)
+  (:documentation "Open APP's inline Quick-Jump bar pre-filtered to Files ('? ') mode.")
+  (:method ((app t)) nil))
+(defgeneric open-agent-finder (app)
+  (:documentation "Open APP's inline Quick-Jump bar pre-filtered to SIDE2 Agents & Shells ('# ') mode.")
+  (:method ((app t)) nil))
+(defgeneric open-or-create-file (app query &key base-dir)
+  (:documentation "Open an existing file matching QUERY, or open an empty Editor buffer targeting QUERY when sensible (otherwise an untitled buffer that prompts for a path on save).")
+  (:method ((app t) query &key base-dir) (declare (ignore query base-dir)) nil))
+(defgeneric open-save-as-dialog (app &optional buffer initial-path)
+  (:documentation "Show the inline Save As path bar above the Editor so the user can specify a file path.")
+  (:method ((app t) &optional buffer initial-path) (declare (ignore buffer initial-path)) nil))
+(defgeneric close-save-as-dialog (app &key focus)
+  (:documentation "Hide the inline Save As path bar without saving.")
+  (:method ((app t) &key focus) (declare (ignore focus)) nil))
+(defgeneric save-as-dialog-open-p (app)
+  (:documentation "True when APP's inline Save As path bar is currently visible.")
   (:method ((app t)) nil))
 (defgeneric record-recent-file (app path)
   (:documentation "Record PATH as a recently opened document for Quick-Jump ranking.")
@@ -1308,7 +1329,9 @@ or source titles change. Strictly 0 B allocation on cache hit."
   ((buffer :initarg :buffer :accessor code-buffer)
    (app :initarg :app :reader code-app)
    (unsaved-fn :initarg :unsaved-fn :initform nil :reader code-unsaved-fn)
-   (last-scale-fp :initform generix.canvas:+canvas-scale-fp-one+ :accessor code-last-scale-fp))
+   (last-scale-fp :initform generix.canvas:+canvas-scale-fp-one+ :accessor code-last-scale-fp)
+   (scroll-remainder-y :initform 0.0f0 :accessor code-scroll-remainder-y)
+   (scroll-remainder-x :initform 0.0f0 :accessor code-scroll-remainder-x))
   (:documentation "Focusable viewport presenting one editor buffer and its inline evaluation results.")
   ;; A view opens ready to type. Escape reaches Normal mode.
   (:default-initargs :focusable-p t :weight 1 :min-h 48 :mode :insert))
@@ -1650,16 +1673,41 @@ One column stays free for the cursor after the last character of a row."
        (ed:editor-pointer-release view)
        t))))
 
+(defun %sync-code-chip-layout (view)
+  "Reposition any inline evaluation result chip inside VIEW without dirtying root layout."
+  (when (ui-children view)
+    (ui-layout view (ui-x view) (ui-y view) (ui-w view) (ui-h view))))
+
+(defun %code-scroll-delta (remainder raw discrete step-px detent-lines)
+  (if (not (zerop discrete))
+      (values (* detent-lines (generix.windows:normalize-scroll-steps raw discrete)) 0.0f0)
+      (if (zerop raw)
+          (values 0 remainder)
+          (let ((accum (+ (float remainder 1.0f0)
+                          (/ (float raw 1.0f0) (float (max 1 step-px) 1.0f0)))))
+            (multiple-value-bind (whole rem) (truncate accum)
+              (values whole (float rem 1.0f0)))))))
+
 (defmethod ui-handle-scroll ((view ui-code-view) dx dy discrete)
-  (let* ((b (code-buffer view)) (cols (wrap-cols view))
-         (col (ed:buffer-scroll-col b))
-         (delta (if (zerop discrete) (round dy) (* 3 (generix.windows:normalize-scroll-steps dy discrete))))
-         (moved (ed:buffer-scroll-by b delta (visible-rows view) cols)))
-    (unless cols
-      (setf (ed:buffer-scroll-col b) (max 0 (min (+ col (round dx))
-                                                 (loop for s across (ed:buffer-lines b) maximize (length s))))))
-    (when (or moved (/= col (ed:buffer-scroll-col b)))
-      (ui-invalidate view :layout t) t)))
+  (let* ((b (code-buffer view))
+         (cols (wrap-cols view))
+         (col (ed:buffer-scroll-col b)))
+    (multiple-value-bind (delta-y next-rem-y)
+        (%code-scroll-delta (code-scroll-remainder-y view) dy discrete (max 8 (code-row-height view)) 3)
+      (setf (code-scroll-remainder-y view) next-rem-y)
+      (let ((moved (and (/= delta-y 0)
+                        (ed:buffer-scroll-by b delta-y (visible-rows view) cols))))
+        (when (and (null cols) (not (zerop dx)))
+          (multiple-value-bind (delta-x next-rem-x)
+              (%code-scroll-delta (code-scroll-remainder-x view) dx discrete (max 6 (code-advance view)) 4)
+            (setf (code-scroll-remainder-x view) next-rem-x)
+            (when (/= delta-x 0)
+              (let ((max-col (loop for s across (ed:buffer-lines b) maximize (length s))))
+                (setf (ed:buffer-scroll-col b) (max 0 (min (+ col delta-x) max-col)))))))
+        (when (or moved (/= col (ed:buffer-scroll-col b)))
+          (%sync-code-chip-layout view)
+          (ui-invalidate view)
+          t)))))
 
 (defun edited (view)
   (if (eq view (workbench-code (code-app view)))
@@ -1685,9 +1733,26 @@ One column stays free for the cursor after the last character of a row."
   (let ((app (code-app view)) (b (code-buffer view)))
     (case action
       (:save-buffer
-       (handler-case (let ((saved (save-document app b)))
-                       (when saved (status app (format nil "Saved ~A" saved))))
-         (error (c) (status app (princ-to-string c))))
+       (cond
+         ((and (notes-model app) (note-buffer-p app b))
+          (handler-case (let ((saved (save-document app b)))
+                          (when saved (status app (format nil "Saved ~A" saved))))
+            (error (c) (status app (princ-to-string c)))))
+         ((null (ed:buffer-pathname b))
+          (open-save-as-dialog app b))
+         (t
+          (handler-case (let ((saved (save-document app b)))
+                          (when saved (status app (format nil "Saved ~A" saved))))
+            (error (c)
+              (let ((msg (princ-to-string c)))
+                (status app msg)
+                ;; When saving fails because the path/directory does not make sense,
+                ;; surface the Save As bar so the user can pick a valid path immediately.
+                (when (or (not (probe-file (ed:buffer-pathname b)))
+                          (search "no file path" msg :test #'char-equal)
+                          (search "does not exist" msg :test #'char-equal)
+                          (search "No such file" msg :test #'char-equal))
+                  (open-save-as-dialog app b (namestring (ed:buffer-pathname b)))))))))
        t)
       (:jump-to-definition
        (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
@@ -2611,9 +2676,194 @@ One column stays free for the cursor after the last character of a row."
                          (equal base (file-version stat (uiop:read-file-string path :external-format :utf-8)))))
           (error "File changed on disk. Review it before Ctrl+Shift+S or use :w <new path>."))))))
 
+(defun %sensible-path-string-p (raw)
+  "True when RAW looks like a sensible file path (not a free-form search query or wildcard)."
+  (let* ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw "")))
+         (len (length s)))
+    (and (plusp len)
+         (not (char= (char s (1- len)) #\/))
+         (not (member (char s 0) '(#\> #\@ #\: #\# #\? #\! #\;)))
+         (not (some (lambda (ch)
+                      (or (< (char-code ch) 32)
+                          (member ch '(#\* #\? #\[ #\] #\Nul))))
+                    s))
+         (let ((has-slash (position #\/ s))
+               (has-dot (position #\. s))
+               (has-space (position #\Space s)))
+           (or (and has-slash (not (string= s "/")) (not (string= s "~/")))
+               (and has-dot (not has-space) (> len 1)
+                    (not (string= s ".")) (not (string= s ".."))))))))
+
+(defun %expand-user-path (raw base-dir)
+  "Resolve RAW (expanding leading ~/) against BASE-DIR into a pathname, or NIL."
+  (let ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw ""))))
+    (when (plusp (length s))
+      (handler-case
+          (let* ((home (user-homedir-pathname))
+                 (expanded (cond
+                             ((and (>= (length s) 2) (string= s "~/" :end1 2))
+                              (merge-pathnames (sb-ext:parse-native-namestring (subseq s 2)) home))
+                             ((char= (char s 0) #\/)
+                              (sb-ext:parse-native-namestring s))
+                             (t
+                              (merge-pathnames (sb-ext:parse-native-namestring s)
+                                               (or base-dir (workbench-workspace-root)))))))
+            (when (and (pathname-name expanded) (not (wild-pathname-p expanded)))
+              expanded))
+        (error () nil)))))
+
+(defun %path-parent-plausible-p (path base-dir)
+  "True when PATH's parent directory exists or lies inside BASE-DIR / HOME with an existing ancestor."
+  (let* ((dir (uiop:pathname-directory-pathname path))
+         (existing (ignore-errors (probe-file dir))))
+    (or (not (null existing))
+        (let ((home (ignore-errors (truename (user-homedir-pathname))))
+              (root (ignore-errors (truename (or base-dir (workbench-workspace-root))))))
+          (or (and root (uiop:subpathp dir root))
+              (and home (uiop:subpathp dir home)))))))
+
+(defun resolve-new-buffer-path (raw &optional base-dir)
+  "Interpret user query RAW against BASE-DIR for opening or creating a file.
+Returns (VALUES PATHNAME SENSIBLE-P DISPLAY-STRING)."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or raw "")))
+         (root (or base-dir (workbench-workspace-root))))
+    (if (not (%sensible-path-string-p trimmed))
+        (values nil nil trimmed)
+        (let ((resolved (%expand-user-path trimmed root)))
+          (if (and resolved (%path-parent-plausible-p resolved root))
+              (let* ((full (namestring resolved))
+                     (root-str (namestring root))
+                     (disp (if (uiop:string-prefix-p root-str full)
+                               (subseq full (length root-str))
+                               full)))
+                (values resolved t disp))
+              (values resolved nil trimmed))))))
+
+(defclass save-as-input (ui-text-input)
+  ((app :initarg :app :reader save-as-input-app))
+  (:documentation "Inline Save As path input above the Workbench Editor."))
+
+(defmethod ui-handle-key ((node save-as-input) kc ks mods state)
+  (let ((app (save-as-input-app node)))
+    (cond
+      ((and (= state 1) (= ks #xff1b))
+       (close-save-as-dialog app :focus t)
+       t)
+      ((and (= state 1) (= ks #xff0d))
+       (%commit-save-as-dialog app)
+       t)
+      (t (call-next-method)))))
+
+(defvar *save-as-targets* (make-hash-table :test #'eq :weakness :key)
+  "Weak map from WORKBENCH-APP -> target EDITOR-BUFFER for the inline Save As bar.")
+
+(defun %commit-save-as-dialog (app)
+  (let* ((bar (widget app :save-as-bar))
+         (input (widget app :save-as-input))
+         (buf (or (gethash app *save-as-targets*)
+                  (and (workbench-code app) (code-buffer (workbench-code app)))))
+         (raw (and input (string-trim '(#\Space #\Tab #\Newline #\Return) (ui-value input)))))
+    (when (and bar input buf)
+      (multiple-value-bind (path sensible-p) (resolve-new-buffer-path raw (workbench-workspace-root))
+        (cond
+          ((not (and path sensible-p))
+           (status app "Enter a valid file path (e.g. src/file.lisp or ~/notes.txt)."))
+          (t
+           (handler-case
+               (progn
+                 (ensure-directories-exist path)
+                 (let ((saved (if (probe-file path)
+                                  (progn
+                                    (setf (ed:buffer-pathname buf) (truename path)
+                                          (ed:buffer-name buf) (file-namestring (truename path)))
+                                    (save-document app buf :force t))
+                                  (save-document-as app buf path))))
+                   (close-save-as-dialog app :focus t)
+                   (status app (format nil "Saved ~A" saved))
+                   saved))
+             (error (c)
+               (status app (princ-to-string c))))))))))
+
+(defmethod save-as-dialog-open-p ((app workbench-app))
+  (let ((bar (widget app :save-as-bar)))
+    (and bar (ui-visible-p bar) t)))
+
+(defmethod open-save-as-dialog ((app workbench-app) &optional buffer initial-path)
+  (let* ((bar (widget app :save-as-bar))
+         (input (widget app :save-as-input))
+         (buf (or buffer (and (workbench-code app) (code-buffer (workbench-code app))))))
+    (when (and bar input buf)
+      (unless (eq :code (workbench-mode app)) (select-mode app :code))
+      (let* ((seed (or (and (stringp initial-path) (plusp (length initial-path)) initial-path)
+                       (and (ed:buffer-pathname buf) (namestring (ed:buffer-pathname buf)))
+                       (namestring (workbench-workspace-root)))))
+        (setf (gethash app *save-as-targets*) buf
+              (ui-visible-p bar) t
+              (ui-value input) seed)
+        (ui-text-set-caret input (length seed))
+        (ui-invalidate (ui-app-root app) :layout t)
+        (ui-focus (ui-app-root app) input)
+        (status app "Specify file path and press Enter to save (Esc to cancel)")
+        t))))
+
+(defmethod close-save-as-dialog ((app workbench-app) &key (focus t))
+  (let ((bar (widget app :save-as-bar)))
+    (when (and bar (ui-visible-p bar))
+      (remhash app *save-as-targets*)
+      (setf (ui-visible-p bar) nil)
+      (ui-repair-root (ui-app-root app))
+      (ui-invalidate (ui-app-root app) :layout t)
+      (when focus (focus-workspace app))
+      t)))
+
+(defmethod open-or-create-file ((app workbench-app) query &key base-dir)
+  (let ((root (or base-dir (workbench-workspace-root))))
+    (multiple-value-bind (path sensible-p disp) (resolve-new-buffer-path query root)
+      (cond
+        ((and path sensible-p (probe-file path) (not (uiop:directory-exists-p path)))
+         (multiple-value-bind (_view buf) (open-document app path)
+           (declare (ignore _view))
+           (focus-workspace app)
+           (status app (format nil "Opened ~A" (file-namestring path)))
+           buf))
+        ((and path sensible-p)
+         (let ((existing (find path (documents app) :key #'ed:buffer-pathname :test #'equal)))
+           (if existing
+               (progn
+                 (select-buffer app existing)
+                 (focus-workspace app)
+                 existing)
+               (let ((buf (ed:make-editor-buffer :name (file-namestring path)
+                                                 :pathname path :text "")))
+                 (setf (ed:buffer-modified-p buf) t)
+                 (select-buffer app buf)
+                 (focus-workspace app)
+                 (status app (format nil "New file ~A (Ctrl+S to write)" disp))
+                 buf))))
+        (t
+         (let ((buf (ed:make-editor-buffer :name "*untitled*" :pathname nil :text "")))
+           (setf (ed:buffer-modified-p buf) t)
+           (select-buffer app buf)
+           (focus-workspace app)
+           (status app "New untitled buffer (Ctrl+S to choose save path)")
+           buf))))))
+
 (defmethod save-document ((app workbench-app) buffer &key force)
   (check-document-version app buffer force)
-  (document-written app buffer (ed:buffer-save buffer)))
+  (let ((path (ed:buffer-pathname buffer)))
+    (when (and path (not (probe-file path)))
+      (let ((dir (uiop:pathname-directory-pathname path)))
+        (when (and (not (probe-file dir))
+                   (%path-parent-plausible-p path (workbench-workspace-root)))
+          (ensure-directories-exist path))))
+    (let ((saved (ed:buffer-save buffer)))
+      (document-written app buffer saved)
+      (record-recent-file app saved)
+      (when (widget app :document-name)
+        (setf (ui-label-text (widget app :document-name)) (buffer-display-name buffer))
+        (refresh-buffer-list app)
+        (refresh-pin-buttons app))
+      saved)))
 (defgeneric sync-notes (app))
 (defgeneric close-notes (app))
 
@@ -2792,12 +3042,15 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
           ;; Keep Ctrl+Shift+Z as Redo when focused in Editor; F11 always toggles Zen.
           (toggle-zen-mode app)
           (return-from app-handle-key t)))
-      ;; Ctrl+Shift+K opens/toggles Side2 fuzzy finder from any Workbench mode
+      ;; Ctrl+Shift+K opens/toggles unified Quick-Jump in Agents mode (# ) from any Workbench mode
       (when (and (= 5 clean) (member ks '(#x6b #x4b))
                  (find-workbench-mode :side2))
-        (when (%workbench-toggle-side2-finder app :switch-mode-p t)
-          (return-from app-handle-key t)))
-      ;; Ctrl+K toggles Side2 fuzzy finder whenever Side2 is active (unless focused in a non-Side2 split pane)
+        (if (quick-jump-open-p app)
+            (toggle-quick-jump app)
+            (open-agent-finder app))
+        (return-from app-handle-key t))
+      ;; Ctrl+K opens/toggles unified Quick-Jump in Agents mode when Side2 is active/focused
+      ;; (preserving Ctrl+K kill-to-EOL when focused inside the Editor!)
       (when (and (= 4 clean) (member ks '(#x6b #x4b))
                  (or (eq :side2 (workbench-mode app))
                      (eq :side2 (workbench-split-mode app))))
@@ -2808,8 +3061,10 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                (:secondary (workbench-split-mode app))
                                (otherwise (workbench-mode app)))))
           (when (eq focused-mode :side2)
-            (when (%workbench-toggle-side2-finder app)
-              (return-from app-handle-key t)))))
+            (if (quick-jump-open-p app)
+                (toggle-quick-jump app)
+                (open-agent-finder app))
+            (return-from app-handle-key t))))
       ;; Ctrl+Shift+P opens Command Palette (Quick-Jump pre-populated with "> ")
       (when (and (= 5 clean) (member ks '(#x70 #x50)))
         (open-command-palette app)
@@ -3106,6 +3361,13 @@ When SWITCH-MODE-P is true, switches to :SIDE2 mode first if registered."
                                      :on-click (lambda () (apply-code-zoom code :in)))
                             (control app 'ui-badge :file-status :font :ui)
                             (control app 'ui-badge :package :font :ui))
+                     (control app 'ui-hstack :save-as-bar :padding 4 :gap 4 :visible-p nil :children
+                       (list (make-instance 'ui-label :text "SAVE AS:" :font :ui-bold :color-role :accent)
+                             (control app 'save-as-input :save-as-input :app app :weight 1 :value "")
+                             (control app 'ui-button :save-as-confirm :label "SAVE" :primary t
+                                      :on-click (lambda () (%commit-save-as-dialog app)))
+                             (control app 'ui-button :save-as-cancel :label "CANCEL"
+                                      :on-click (lambda () (close-save-as-dialog app :focus t)))))
                      (control app 'ui-vstack :lesson-bar :padding 0 :visible-p nil :children
                        (list (strip (control app 'ui-label :lesson-title :weight 1)
                                     (control app 'ui-button :run-live :label "RUN LIVE"

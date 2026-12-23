@@ -282,6 +282,25 @@ open(sys.argv[2], 'wb').write(png)"
                       (capture-png session "build/editor-3-fault-jump.png"))
                (invoke-command 'reset-layout-hook (engine-layout-hook engine)))
 
+             ;; 8b) Wheel scrolling past cursor does NOT snap back on render!
+             (let ((cb (editor-current-buffer eapp)))
+               (setf (buffer-cursor-line cb) 0
+                     (buffer-cursor-col cb) 0
+                     (buffer-scroll-line cb) 0)
+               (setf (native-window-dirty-p ewin) t)
+               (pump session 3 0.01)
+               ;; Simulate 5 consecutive mouse-wheel ticks down without clicking in
+               (dotimes (i 5)
+                 (window-handle-scroll ewin engine 0.0f0 15.0f0 1)
+                 (pump session 2 0.01))
+               (check "Standalone Lisp Editor wheel scroll advances smoothly past cursor without snapping back on render"
+                      (>= (buffer-scroll-line cb) 12))
+               ;; Typing/key press re-enables cursor reveal cleanly
+               (window-handle-key ewin engine 0 #x6a 0 +hal-key-pressed+)
+               (pump session 2 0.01)
+               (check "Key press after wheel scroll brings cursor back into viewport"
+                      (<= (buffer-scroll-line cb) (buffer-cursor-line cb))))
+
              ;; 9) 0-GC steady-state frames with native Editor open!
              (engine-tick engine)
              (let ((gc-total 0))

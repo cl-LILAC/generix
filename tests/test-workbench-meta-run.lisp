@@ -152,6 +152,45 @@
     (run-check "A scan cannot publish after workspace replacement"
       (and (null (p:meta-run-results (picker))) (eq :unindexed wb::*workspace-file-index-root*)))
     (press s #xff1b)
+    ;; Super+Ctrl+S opens the global file finder and supports creating a buffer at an unmatched path
+    (wb:set-workbench-workspace-root root)
+    (press s #x73 #x44)
+    (settle s)
+    (run-check "Super+Ctrl+S opens global Meta-Run file finder"
+      (and (p:meta-run-window) (eq :picker (p:meta-run-category (picker)))))
+    (p::edit-query (picker) "src/brand-new-file.lisp")
+    (pump s)
+    (run-check "Unmatched valid path in Super+Ctrl+S offers [NEW] Create item"
+      (and (= 1 (length (p:meta-run-results (picker))))
+           (string= "[NEW]" (p:palette-item-badge (first (p:meta-run-results (picker)))))
+           (search "brand-new-file.lisp" (p:palette-item-label (first (p:meta-run-results (picker)))))))
+    (press s #xff0d)
+    (pump s)
+    (let* ((buf (wb:code-buffer (wb:workbench-code app)))
+           (p (ed:buffer-pathname buf)))
+      (run-check "Enter on [NEW] path opens empty Workbench Editor buffer targeting that path"
+        (and p (search "brand-new-file.lisp" (namestring p)) (ed:buffer-modified-p buf)))
+      (ed:editor-host-action (wb:workbench-code app) :save-buffer (generix.session:session-workbench-win s)
+                             (generix.session:session-engine s))
+      (pump s)
+      (run-check "Saving new-path buffer writes file directly to disk"
+        (and (probe-file p) (not (ed:buffer-modified-p buf)))))
+    ;; Invalid path in Super+Ctrl+S opens untitled buffer and prompts Save As on save
+    (press s #x73 #x44)
+    (settle s)
+    (p::edit-query (picker) "what???not a path")
+    (pump s)
+    (press s #xff0d)
+    (pump s)
+    (run-check "Invalid path in Super+Ctrl+S opens untitled buffer and prompts Save As dialog on save"
+      (and (null (ed:buffer-pathname (wb:code-buffer (wb:workbench-code app))))
+           (progn
+             (ed:editor-host-action (wb:workbench-code app) :save-buffer
+                                    (generix.session:session-workbench-win s)
+                                    (generix.session:session-engine s))
+             (pump s)
+             (wb:save-as-dialog-open-p app))))
+    (wb:close-save-as-dialog app :focus t)
     (run-check "Binary content is rejected before Editor sees it"
       (handler-case (progn (wb::read-picker-file (fixture root "binary" (string #\Nul)) root) nil)
         (error () t)))))

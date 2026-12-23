@@ -1009,19 +1009,118 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 
 (defparameter *quick-jump-max-results* 12)
 
+(defun %atlas-configured-folders ()
+  "Return extra directories configured in :ATLAS-FOLDERS setting (skipping workspace root)."
+  (let* ((vec (ignore-errors (setting-value :atlas-folders)))
+         (root (ignore-errors (truename (workbench-workspace-root)))))
+    (when (vectorp vec)
+      (loop for raw across vec
+            for dir = (and (stringp raw) (plusp (length raw))
+                           (ignore-errors (truename (uiop:ensure-directory-pathname raw))))
+            when (and dir (not (equal dir root)))
+              collect dir))))
+
+(defun %scan-atlas-folder-files (limit seen-paths)
+  "Scan configured :ATLAS-FOLDERS into ((display-rel . full) ...) up to LIMIT, skipping SEEN-PATHS."
+  (let ((out nil)
+        (budget (max 0 limit)))
+    (dolist (dir (%atlas-configured-folders))
+      (when (<= budget 0) (return))
+      (let* ((leaf (or (car (last (pathname-directory dir))) (namestring dir)))
+             (files (scan-workspace-files dir budget)))
+        (dolist (entry files)
+          (let ((full (cdr entry)))
+            (unless (gethash full seen-paths)
+              (setf (gethash full seen-paths) t)
+              (push (cons (format nil "~A/~A" leaf (car entry)) full) out)
+              (decf budget))))))
+    (nreverse out)))
+
+(defun %collect-file-candidates (app)
+  "Collect open buffers, recent files, workspace files, and Atlas folder files for Quick-Jump :FILES mode."
+  (let ((out nil)
+        (seen-paths (make-hash-table :test #'equal)))
+    (flet ((add (kind label detail thunk)
+             (push (make-jump-item :kind kind :label label :detail (or detail "") :action thunk) out)))
+      (dolist (buf (documents app))
+        (unless (and (notes-model app) (note-buffer-p app buf))
+          (let* ((b buf)
+                 (p (ed:buffer-pathname b))
+                 (ns (and p (namestring p))))
+            (when ns (setf (gethash ns seen-paths) t))
+            (add "BUF" (buffer-display-name b) (or ns "unsaved buffer")
+                 (lambda () (select-buffer app b) (focus-workspace app))))))
+      (dolist (rpath *workbench-recent-files*)
+        (unless (gethash rpath seen-paths)
+          (let ((rp rpath))
+            (setf (gethash rp seen-paths) t)
+            (add "RECENT" (or (file-namestring (pathname rp)) rp) rp
+                 (lambda ()
+                   (handler-case (progn (open-document app rp) (focus-workspace app))
+                     (error (c) (status app (princ-to-string c)))))))))
+      (dolist (entry (%ensure-workspace-file-index))
+        (let ((rel (car entry))
+              (full (cdr entry)))
+          (unless (gethash full seen-paths)
+            (setf (gethash full seen-paths) t)
+            (add "FILE" (or (file-namestring (pathname full)) rel) rel
+                 (lambda ()
+                   (handler-case (progn (open-document app full) (focus-workspace app))
+                     (error (c) (status app (princ-to-string c)))))))))
+      (dolist (entry (%scan-atlas-folder-files 512 seen-paths))
+        (let ((rel (car entry))
+              (full (cdr entry)))
+          (add "ATLAS" (or (file-namestring (pathname full)) rel) rel
+               (lambda ()
+                 (handler-case (progn (open-document app full) (focus-workspace app))
+                   (error (c) (status app (princ-to-string c)))))))))
+    (nreverse out)))
+
+(defun %collect-agent-candidates (app)
+  "Collect live SIDE2 agents, shells, tabs, and spaces for unified Quick-Jump :AGENTS mode (# )."
+  (let ((out nil))
+    (flet ((add (kind label detail thunk)
+             (push (make-jump-item :kind kind :label label :detail (or detail "") :action thunk) out)))
+      (%collect-side2-candidates app #'add))
+    (nreverse out)))
+
+(defun %new-file-fallback-item (app query)
+  "Synthesize a Quick-Jump fallback item when QUERY matches no file."
+  (let ((trimmed (string-trim '(#\Space #\Tab) (or query ""))))
+    (when (plusp (length trimmed))
+      (multiple-value-bind (path sensible-p disp) (resolve-new-buffer-path trimmed (workbench-workspace-root))
+        (declare (ignore path))
+        (if sensible-p
+            (make-jump-item
+             :kind "NEW"
+             :label (format nil "Create ~A" disp)
+             :detail "Open empty buffer (writes to this path on Ctrl+S)"
+             :action (lambda () (open-or-create-file app trimmed)))
+            (make-jump-item
+             :kind "NEW"
+             :label "New untitled buffer"
+             :detail (format nil "Path ~S not valid — Save As dialog prompts on Ctrl+S" trimmed)
+             :action (lambda () (open-or-create-file app nil))))))))
+
 (defparameter *workbench-palette-modes*
   '((:all      "All"     nil)
     (:commands "> Cmds"  "> ")
+    (:files    "? Files" "? ")
+    (:agents   "# Agts"  "# ")
     (:symbols  "@ Syms"  "@ ")
     (:line     ": Line"  ":"))
-  "Filter chip modes for the Super-Workbench Command & File Palette.")
+  "Filter chip modes for the Super-Workbench unified Quick-Jump, File & Agent Finder.")
 
 (defun %parse-palette-query (raw)
-  "Return (VALUES MODE QUERY) where MODE is :ALL, :COMMANDS, :SYMBOLS, or :LINE."
+  "Return (VALUES MODE QUERY) where MODE is :ALL, :COMMANDS, :FILES, :AGENTS, :SYMBOLS, or :LINE."
   (let ((trimmed (string-left-trim '(#\Space #\Tab) (or raw ""))))
     (cond
       ((and (plusp (length trimmed)) (char= (char trimmed 0) #\>))
        (values :commands (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
+      ((and (plusp (length trimmed)) (char= (char trimmed 0) #\?))
+       (values :files (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
+      ((and (plusp (length trimmed)) (char= (char trimmed 0) #\#))
+       (values :agents (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
       ((and (plusp (length trimmed)) (char= (char trimmed 0) #\@))
        (values :symbols (string-trim '(#\Space #\Tab) (subseq trimmed 1))))
       ((and (plusp (length trimmed)) (char= (char trimmed 0) #\:))
@@ -1033,13 +1132,15 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
   (ecase mode
     (:all      "QUICK JUMP")
     (:commands "COMMANDS >")
+    (:files    "FILES ?")
+    (:agents   "AGENTS #")
     (:symbols  "SYMBOLS @")
     (:line     "GO TO LINE :")))
 
 (defun %palette-kind-color (kind theme)
   (let ((k (string-upcase (or kind ""))))
     (cond
-      ((member k '("FILE" "RECENT") :test #'string=) (theme-syn-num theme))
+      ((member k '("FILE" "RECENT" "ATLAS" "NEW") :test #'string=) (theme-syn-num theme))
       ((member k '("CMD" "ACT") :test #'string=) (theme-syn-kw theme))
       ((member k '("SIDE2" "SPACE" "TAB") :test #'string=) (theme-ok-fg theme))
       ((member k '("BUF" "SYM" "LINE") :test #'string=) (theme-syn-def theme))
@@ -1050,6 +1151,8 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 (defun %palette-mode-accent (mode theme)
   (case mode
     (:commands (theme-syn-kw theme))
+    (:files (theme-syn-num theme))
+    (:agents (theme-ok-fg theme))
     (:symbols (theme-syn-def theme))
     (:line (theme-syn-num theme))
     (t nil)))
@@ -1128,6 +1231,8 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
       (let* ((candidates (ecase mode
                            (:all      (%collect-jump-candidates app))
                            (:commands (%collect-command-candidates app))
+                           (:files    (%collect-file-candidates app))
+                           (:agents   (%collect-agent-candidates app))
                            (:symbols  (%collect-buffer-symbol-candidates app))
                            (:line     (%collect-line-jump-candidates app query))))
              (ranked (if (eq mode :line)
@@ -1136,7 +1241,13 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
                                              for sc = (%score-jump-item query item)
                                              when sc collect (cons sc item))))
                            (mapcar #'cdr (stable-sort scored #'> :key #'car)))))
-             (capped (subseq ranked 0 (min *quick-jump-max-results* (length ranked)))))
+             (with-fallback (if (and (null ranked)
+                                     (member mode '(:all :files))
+                                     (plusp (length query)))
+                                (let ((fb (%new-file-fallback-item app query)))
+                                  (if fb (list fb) nil))
+                                ranked))
+             (capped (subseq with-fallback 0 (min *quick-jump-max-results* (length with-fallback)))))
         (setf (jump-state-items state) capped)
         (%render-jump-table state)))))
 
@@ -1212,7 +1323,7 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
          (rows-box (control app 'ui-vstack :quick-jump-results :padding 0 :gap 0))
          (viewport (make-instance 'ui-chooser-viewport :min-h 120 :children (list rows-box)))
          (hint (make-instance 'ui-label
-                              :text "> Cmds   @ Syms   : Line   Tab Mode   Up/Down Select   Enter Run   Esc Close"))
+                              :text "> Cmds  ? Files  # Agts  @ Syms  : Line  Tab Mode  Enter Open/Create  Esc Close"))
          (bar (control app 'ui-chooser-panel :quick-jump-bar :visible-p nil :padding 6 :gap 4
                        :chips chips :badge badge :input input :count-label count-lbl
                        :viewport viewport :rows rows-box :hint-label hint
@@ -1258,6 +1369,12 @@ Notes, Side2 objects, local Shell/Terminal tabs, Workspace Files, Actions)."
 
 (defmethod open-command-palette ((app workbench-app))
   (open-quick-jump app "> "))
+
+(defmethod open-file-finder ((app workbench-app))
+  (open-quick-jump app "? "))
+
+(defmethod open-agent-finder ((app workbench-app))
+  (open-quick-jump app "# "))
 
 (defmethod toggle-quick-jump ((app workbench-app))
   (let ((st (%get-jump-state app)))

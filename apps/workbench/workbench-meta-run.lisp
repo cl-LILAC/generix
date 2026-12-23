@@ -90,8 +90,8 @@
                          (file-version stat text)))))
         (when fd (sb-posix:close fd))))))
 
-(defun pick-workspace-file (path root)
-  (unless (equal root (workbench-workspace-root))
+(defun pick-workspace-file (path root &key allow-outside-p)
+  (unless (or allow-outside-p (equal root (workbench-workspace-root)))
     (return-from pick-workspace-file nil))
   (let* ((win (surface-workbench)) (app (and win (native-window-app win))))
     (when app
@@ -108,7 +108,8 @@
                 (start-picker-job
                  (lambda () (read-picker-file path root))
                  (lambda (reply)
-                   (when (and (eq app (picker-workbench)) (equal root (workbench-workspace-root)))
+                   (when (and (eq app (picker-workbench))
+                              (or allow-outside-p (equal root (workbench-workspace-root))))
                      (cond ((existing) (show (existing)))
                            ((eq :ok (first reply))
                             (setf (gethash (second reply) (file-versions app)) (third reply))
@@ -116,19 +117,66 @@
                            (t (status app (format nil "Cannot open ~A: ~A"
                                                   (file-namestring path) (second reply)))))))))))))))
 
-(defun file-picker-items (files root)
-  (loop for (relative . full) in files
-        collect (let ((path (sb-ext:parse-native-namestring full)))
-                  (make-instance 'generix.palette:palette-item
-                    :kind :file :object path :label (file-namestring path) :detail relative
-                    :action-fn (lambda () (pick-workspace-file path root))))))
+(defun file-picker-items (files root &key extra-roots)
+  (let ((seen (make-hash-table :test #'equal))
+        (items nil))
+    (dolist (entry files)
+      (destructuring-bind (relative . full) entry
+        (setf (gethash full seen) t)
+        (let ((path (sb-ext:parse-native-namestring full)))
+          (push (make-instance 'generix.palette:palette-item
+                  :kind :file :object path :label (file-namestring path) :detail relative
+                  :action-fn (lambda () (pick-workspace-file path root)))
+                items))))
+    (dolist (extra extra-roots)
+      (destructuring-bind (eroot efiles) extra
+        (let ((leaf (or (car (last (pathname-directory eroot))) (namestring eroot))))
+          (dolist (entry efiles)
+            (destructuring-bind (relative . full) entry
+              (unless (gethash full seen)
+                (setf (gethash full seen) t)
+                (let ((path (sb-ext:parse-native-namestring full))
+                      (droot eroot))
+                  (push (make-instance 'generix.palette:palette-item
+                          :kind :file :badge "[ATL]" :object path
+                          :label (file-namestring path)
+                          :detail (format nil "~A/~A" leaf relative)
+                          :action-fn (lambda () (pick-workspace-file path droot :allow-outside-p t)))
+                        items))))))))
+    (nreverse items)))
+
+(defun %file-picker-fallback (root)
+  "Return a fallback builder closure for Meta-Run's global file finder rooted at ROOT."
+  (lambda (query)
+    (multiple-value-bind (path sensible-p disp) (resolve-new-buffer-path query root)
+      (declare (ignore path))
+      (if sensible-p
+          (make-instance 'generix.palette:palette-item
+            :kind :file :badge "[NEW]"
+            :label (format nil "Create ~A" disp)
+            :detail "Open empty buffer in Workbench Editor (writes on Ctrl+S)"
+            :action-fn (lambda ()
+                         (let* ((win (surface-workbench))
+                                (app (and win (native-window-app win))))
+                           (when app
+                             (open-or-create-file app query :base-dir root)))))
+          (make-instance 'generix.palette:palette-item
+            :kind :buf :badge "[NEW]"
+            :label "New untitled buffer"
+            :detail (format nil "Path ~S not valid — Save As dialog prompts on Ctrl+S" query)
+            :action-fn (lambda ()
+                         (let* ((win (surface-workbench))
+                                (app (and win (native-window-app win))))
+                           (when app
+                             (open-or-create-file app nil :base-dir root)))))))))
 
 (define-command find-workbench-file ((ignored presentation-object))
-    (:keybinding "Super-Ctrl-p")
-  "Fuzzy-find a workspace file in Meta-Run and open it in the Workbench Editor."
+    (:keybinding "Super-Ctrl-s")
+  "Fuzzy-find a workspace or Atlas folder file in Meta-Run (Super+Ctrl+S / Super+Ctrl+P) and open it in Workbench Editor, or create a new buffer when no file matches."
   (declare (ignore ignored))
   (let* ((root (workbench-workspace-root))
          (limit *workspace-file-index-limit*)
+         (atlas-dirs (%atlas-configured-folders))
          (leaf (car (last (pathname-directory root))))
          (win (generix.palette:open-meta-run-picker
                (format nil "Workbench  /  Files    ~A/" (if (stringp leaf) leaf ""))
@@ -137,18 +185,23 @@
       (start-picker-job
        (lambda ()
          (multiple-value-bind (files prefix) (scan-workspace-files root limit)
-           (values files prefix (file-picker-items files (sb-ext:parse-native-namestring prefix)))))
+           (let* ((parsed-root (sb-ext:parse-native-namestring prefix))
+                  (extra (loop for adir in atlas-dirs
+                               for afiles = (scan-workspace-files adir (min 512 limit))
+                               when afiles collect (list adir afiles))))
+             (values files prefix (file-picker-items files parsed-root :extra-roots extra)))))
        (lambda (reply)
          (when (eq win (generix.palette:meta-run-window))
            (cond ((not (equal root (workbench-workspace-root)))
-                  (generix.palette:update-meta-run-picker win nil "Workspace changed. Reopen the picker."))
+                  (generix.palette:update-meta-run-picker win nil "Workspace changed. Reopen the picker." nil))
                  ((eq :error (first reply))
-                  (generix.palette:update-meta-run-picker win nil "Could not scan this workspace"))
+                  (generix.palette:update-meta-run-picker win nil "Could not scan this workspace" nil))
                  (t
                   (destructuring-bind (ok files prefix items) reply
                     (declare (ignore ok))
                     (setf *workspace-file-index* files *workspace-file-index-root* prefix)
                     (generix.palette:update-meta-run-picker
                      win items
-                     (unless files "No workspace files")))))))))
+                     (unless files "No workspace files — type a path to create")
+                     (%file-picker-fallback root)))))))))
     win))

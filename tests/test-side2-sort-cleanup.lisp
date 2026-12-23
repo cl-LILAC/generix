@@ -448,55 +448,82 @@
                              (equal (row-child-ids (cddr a-row))
                                     '((:space 10) (:space 11) (:space 12))))))
 
-                    ;; 2. Active sort: host-b (:blocked) bubbles before host-a (:working);
-                    ;;    inside host-a, MixSpace (:working) before OldSpace (:idle) before EmptySpace;
-                    ;;    inside WorkTab, 103 (:working) before 104 (plain shell);
-                    ;;    inside StaleTab, 101 (:idle) before 102 (:exited).
+                    ;; 2. Active sort: flattens into globally sorted individual agents/shells:
+                    ;;    201 (:blocked) > 103 (:working) > 104 (plain shell 5m) > 202 (:idle 60h) > 101 (:idle 96h) > 102 (:exited)
                     (mc:cycle-side2-tree-sort-mode app)
-                    (let* ((rows (ui-rows (mc::widget app :tree)))
-                           (a-row (find da rows :key #'first))
-                           (sp11 (find 11 (cddr a-row) :key (lambda (r) (side2-object-id (first r)))))
-                           (sp10 (find 10 (cddr a-row) :key (lambda (r) (side2-object-id (first r)))))
-                           (tb21 (first (cddr sp11)))
-                           (tb20 (first (cddr sp10))))
-                      (check ":active sort bubbles :blocked > :working > :idle > :exited at every hierarchy level"
+                    (let ((rows (ui-rows (mc::widget app :tree))))
+                      (check ":active sort flattens into globally sorted individual agents/shells (:blocked > :working > :idle > :exited)"
                         (and (eq :active (mc:side2-tree-sort-mode app))
                              (string= "SORT: Active" (ui-label-text (mc::widget app :tree-sort-btn)))
-                             (equal (row-child-ids rows) '((:daemon 820) (:daemon 810)))
-                             (equal (row-child-ids (cddr a-row)) '((:space 11) (:space 10) (:space 12)))
-                             (equal (row-child-ids (cddr tb21)) '((:pane 103) (:pane 104)))
-                             (equal (row-child-ids (cddr tb20)) '((:pane 101) (:pane 102))))))
+                             (every (lambda (r) (null (cddr r))) rows)
+                             (equal (row-child-ids rows)
+                                    '((:pane 201) (:pane 103) (:pane 104) (:pane 202) (:pane 101) (:pane 102)))
+                             (search "MixSpace" (second (second rows))))))
 
-                    ;; 3. Recent sort: host-a (5m) before host-b (10h); MixSpace before OldSpace; 104 (5m) before 103 (2h)
+                    ;; 3. Recent sort: flattens into newest last-activity-ms first globally:
+                    ;;    104 (5m) > 103 (2h) > 201 (10h) > 102 (60h) / 202 (60h) > 101 (96h)
                     (mc:cycle-side2-tree-sort-mode app)
-                    (let* ((rows (ui-rows (mc::widget app :tree)))
-                           (a-row (first rows))
-                           (sp11 (first (cddr a-row)))
-                           (tb21 (first (cddr sp11))))
-                      (check ":recent sort bubbles newest last-activity-ms first at every level"
+                    (let ((rows (ui-rows (mc::widget app :tree))))
+                      (check ":recent sort flattens into newest last-activity-ms first globally"
                         (and (eq :recent (mc:side2-tree-sort-mode app))
                              (string= "SORT: Recent" (ui-label-text (mc::widget app :tree-sort-btn)))
-                             (equal (row-child-ids rows) '((:daemon 810) (:daemon 820)))
-                             (equal (row-child-ids (cddr a-row)) '((:space 11) (:space 10) (:space 12)))
-                             (equal (row-child-ids (cddr tb21)) '((:pane 104) (:pane 103))))))
+                             (every (lambda (r) (null (cddr r))) rows)
+                             (equal (subseq (row-child-ids rows) 0 3)
+                                    '((:pane 104) (:pane 103) (:pane 201)))
+                             (equal (car (last (row-child-ids rows))) '(:pane 101)))))
 
-                    ;; 4. Stale >48h sort: host-a (96h oldest) before host-b (60h oldest);
-                    ;;    inside host-a, OldSpace (96h) before MixSpace (2h); inside StaleTab, 101 (96h) before 102 (60h);
-                    ;;    inside host-b, IdleTab (60h) before AskTab (10h).
+                    ;; 4. Stale >48h sort: flattens into oldest last-activity-ms first globally:
+                    ;;    101 (96h) first, 104 (5m) last
                     (mc:cycle-side2-tree-sort-mode app)
-                    (let* ((rows (ui-rows (mc::widget app :tree)))
-                           (a-row (first rows))
-                           (b-row (second rows))
-                           (sp10 (first (cddr a-row)))
-                           (tb20 (first (cddr sp10)))
-                           (sp30 (first (cddr b-row))))
-                      (check ":stale-48h sort bubbles oldest/stale >48h branches up at every level"
+                    (let ((rows (ui-rows (mc::widget app :tree))))
+                      (check ":stale-48h sort flattens into oldest/stale >48h shells first globally"
                         (and (eq :stale-48h (mc:side2-tree-sort-mode app))
                              (string= "SORT: Stale>48h" (ui-label-text (mc::widget app :tree-sort-btn)))
-                             (equal (row-child-ids rows) '((:daemon 810) (:daemon 820)))
-                             (equal (row-child-ids (cddr a-row)) '((:space 10) (:space 11) (:space 12)))
-                             (equal (row-child-ids (cddr tb20)) '((:pane 101) (:pane 102)))
-                             (equal (row-child-ids (cddr sp30)) '((:tab 41) (:tab 40))))))
+                             (every (lambda (r) (null (cddr r))) rows)
+                             (equal (first (row-child-ids rows)) '(:pane 101))
+                             (equal (car (last (row-child-ids rows))) '(:pane 104)))))
+
+                    ;; 4b. Inline `/` tree filter, hover tooltips (0 B steady), and right-click Rename/Delete menu
+                    (mc:set-side2-tree-sort-mode app :default)
+                    (mc:open-side2-tree-search app "MixSpace")
+                    (pump 2)
+                    (let ((rows (ui-rows (mc::widget app :tree))))
+                      (check "Inline `/` tree search filters rows by space/name cleanly"
+                        (and (ui-visible-p (mc::widget app :tree-search-bar))
+                             (string= "MixSpace" (mc:side2-tree-search-query app))
+                             (= 1 (length rows))
+                             (equal (row-child-ids (cddr (first rows))) '((:space 11))))))
+                    (mc:set-side2-tree-search-query app "zzzz-no-such-agent")
+                    (pump 2)
+                    (let ((rows (ui-rows (mc::widget app :tree))))
+                      (check "Inline `/` search with zero matches shows clean inline empty message"
+                        (and (= 1 (length rows))
+                             (typep (first (first rows)) 'mc:side2-empty-filter-row)
+                             (search "zzzz-no-such-agent" (second (first rows))))))
+                    (mc:close-side2-tree-search app :clear t :focus-tree t)
+                    (pump 2)
+                    (let* ((p103 (side2-terminal-pane (side2-find-terminal da 103)))
+                           (tip1 (mc:side2-tree-row-tooltip p103))
+                           (tip2 (mc:side2-tree-row-tooltip p103))
+                           (tbtn (mc::widget app :term-session))
+                           (ttip (ui-tooltip tbtn)))
+                      (check "Side2 tree row tooltips and prominent terminal-bar tooltip return cached EQ plists"
+                        (and (eq tip1 tip2)
+                             (listp tip1)
+                             (stringp (getf tip1 :title))
+                             (>= (mc::button-max-w tbtn) 240)
+                             (or (null (mc::term-terminal (mc::widget app :terminal-view)))
+                                 (and (listp ttip) (stringp (getf ttip :title))))))
+                      ;; Right-click context menu exposes Rename & Delete/Close
+                      (mc:side2-open-tree-row-menu app p103 200 200)
+                      (let* ((pmenu (generix.session:session-presentation-menu *session*))
+                             (labels (map 'list #'generix.presentation-menu:presentation-menu-item-label
+                                          (generix.presentation-menu:presentation-menu-items pmenu))))
+                        (check "Right-click context menu on tree row exposes Rename and Close/Delete actions"
+                          (and (generix.presentation-menu:presentation-menu-open-p pmenu)
+                               (member "Rename" labels :test #'string=)
+                               (some (lambda (l) (search "Delete" l)) labels)))
+                        (generix.presentation-menu:presentation-menu-close pmenu)))
 
                     ;; 5. Filter :active -> keeps 103 (working), 104 (plain shell 5m), 201 (blocked);
                     ;;    drops 101 (stale 96h), 102 (exited), 202 (stale 60h), OldSpace, EmptySpace, IdleTab!
@@ -534,10 +561,10 @@
                            (progn
                              (pump 2)
                              (mc:set-side2-tree-sort-mode a-det :recent)
-                             (let* ((drows (ui-rows (mc::widget a-det :tree)))
-                                    (tb-row (first (cddr (first drows)))))
-                               (check "Detached scoped-tree-rows respects :recent sort mode"
-                                 (equal (row-child-ids (cddr tb-row)) '((:pane 104) (:pane 103)))))
+                             (let ((drows (ui-rows (mc::widget a-det :tree))))
+                               (check "Detached scoped-tree-rows respects flat :recent sort mode"
+                                 (and (every (lambda (r) (null (cddr r))) drows)
+                                      (equal (row-child-ids drows) '((:pane 104) (:pane 103))))))
                              (mc:set-side2-tree-filter-mode a-det :stale-48h)
                              (let ((drows (ui-rows (mc::widget a-det :tree))))
                                (check "When nothing is stale >48h, :stale-48h shows clean inline empty message"

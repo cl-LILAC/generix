@@ -1942,6 +1942,7 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
     (#x40 #x20   open-meta-run nil)
     (#x44 #x62   generix.workbench:switch-workbench-buffer nil)
     (#x44 #x70   generix.workbench:find-workbench-file nil)
+    (#x44 #x73   generix.workbench:find-workbench-file nil)
     (#x40 #x72   open-meta-run "!")
     (#x41 #x72   reload-generix nil)
     (#x41 #x52   reload-generix nil)

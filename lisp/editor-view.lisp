@@ -18,7 +18,8 @@
    (read-only-message :initarg :read-only-message :initform "Read-only preview"
                       :reader editor-view-read-only-message)
    (on-save :initarg :on-save :initform nil :accessor editor-view-on-save)
-   (on-status :initarg :on-status :initform nil :accessor editor-view-on-status))
+   (on-status :initarg :on-status :initform nil :accessor editor-view-on-status)
+   (scroll-remainder-y :initform 0.0f0 :accessor %ev-scroll-remainder-y))
   (:default-initargs :focusable-p t :weight 1 :min-w 160 :min-h 120 :mode :normal)
   (:documentation "An embedded editor with an optional read-only view and host callbacks."))
 
@@ -227,7 +228,13 @@
 
 (defmethod generix.ui:ui-handle-scroll ((view ui-editor-view) dx dy discrete)
   (declare (ignore dx))
-  (let ((delta (if (zerop discrete) (round dy 8) (* 3 discrete))))
+  (multiple-value-bind (delta next-rem)
+      (if (not (zerop discrete))
+          (values (* 3 (generix.windows:normalize-scroll-steps dy discrete)) 0.0f0)
+          (if (zerop dy)
+              (values 0 (%ev-scroll-remainder-y view))
+              (truncate (+ (%ev-scroll-remainder-y view) (/ (float dy 1.0f0) (float +ev-row-h+ 1.0f0))))))
+    (setf (%ev-scroll-remainder-y view) (float next-rem 1.0f0))
     (unless (zerop delta)
       (when (buffer-scroll-by (editor-view-buffer view) delta (ev-visible-rows view) (ev-wrap-cols view))
         (generix.ui:ui-invalidate view)

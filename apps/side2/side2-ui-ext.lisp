@@ -45,7 +45,9 @@
           side2-rename-object
           side2-begin-rename-target
           side2-commit-rename-target
-          side2-cancel-rename-target))
+          side2-cancel-rename-target
+          side2-tree-row-tooltip
+          side2-open-tree-row-menu))
 
 ;;; ===========================================================================
 ;;; 1. Antigravity (agy) JSONL Transcript Parser & Large Transcript Catch-Up
@@ -1880,6 +1882,258 @@ Falls back to pre-allocated crisp ASCII markers when the active font backend lac
                                         :font *side2-tree-age-font*))))))))
         (call-next-method))))
 
+;;; Cached 0-B steady-state hover tooltips for Side2 navigation tree rows
+
+(defvar *side2-tree-tooltip-cache* (make-hash-table :test #'eq)
+  "Generation-keyed cache mapping side2-nav-tree row objects to stable tooltip plists (0 B hover).")
+(defvar *side2-tree-tooltip-gen* -1
+  "SIDE2-MODEL-GENERATION for which *SIDE2-TREE-TOOLTIP-CACHE* is valid.")
+
+(defun %build-side2-tree-row-tooltip (obj)
+  "Build a Toolkit Tooltip plist for a side2-nav-tree row object OBJ, or NIL."
+  (cond
+    ((typep obj '(or side2-pane side2-terminal side2-agent side2-unread-entry))
+     (let* ((term (cond ((typep obj 'side2-terminal) obj)
+                        ((typep obj 'side2-pane) (side2-pane-terminal obj))
+                        ((typep obj 'side2-agent) (side2-agent-terminal obj))
+                        ((typep obj 'side2-unread-entry) (unread-entry-terminal obj))))
+            (pane (cond ((typep obj 'side2-pane) obj)
+                        ((typep obj 'side2-unread-entry) (unread-entry-pane obj))
+                        (term (side2-terminal-pane term))))
+            (tab (and pane (side2-pane-tab pane)))
+            (space (and tab (side2-tab-space tab)))
+            (daemon (and (typep (or term obj) 'side2-object)
+                         (side2-object-daemon (or term obj))))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (name (or (and term (side2-terminal-display-name term))
+                      (and (typep obj 'side2-agent) (side2-agent-name obj))
+                      (and pane (side2-pane-name pane))
+                      "shell"))
+            (agent (and term (side2-terminal-agent term)))
+            (status (cond ((and agent (side2-agent-question-pending-p agent)) "prompt waiting")
+                          (agent (string-downcase (symbol-name (side2-agent-state agent))))
+                          ((and term (side2-terminal-alive-p term)) "shell")
+                          (term "exited")
+                          (t nil)))
+            (cwd (or (and pane (side2-pane-cwd pane))
+                     (and space (side2-space-cwd space))))
+            (loc (remove nil (list (and ep (endpoint-label ep))
+                                   (and space (side2-space-name space))
+                                   (and tab (not (equal (side2-tab-title tab) name))
+                                        (side2-tab-title tab)))))
+            (parts (remove nil (list (when loc (format nil "~{~A~^ / ~}" loc))
+                                     status
+                                     (when (and cwd (plusp (length cwd))) cwd)))))
+       (list :title name
+             :body (if parts (format nil "~{~A~^ · ~}" parts) "")
+             :shortcut "Right-click: rename / delete · F2: rename")))
+    ((typep obj 'side2-space)
+     (let* ((daemon (side2-object-daemon obj))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (tabs (length (side2-space-tabs obj)))
+            (cwd (side2-space-cwd obj))
+            (parts (remove nil (list (and ep (endpoint-label ep))
+                                     (format nil "~D tab~:P" tabs)
+                                     (when (and cwd (plusp (length cwd))) cwd)))))
+       (list :title (side2-space-name obj)
+             :body (format nil "~{~A~^ · ~}" parts)
+             :shortcut "Right-click: rename / delete · F2: rename")))
+    ((typep obj 'side2-tab)
+     (let* ((space (side2-tab-space obj))
+            (daemon (side2-object-daemon obj))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (shells (length (side2-tab-panes obj)))
+            (parts (remove nil (list (and ep (endpoint-label ep))
+                                     (and space (side2-space-name space))
+                                     (format nil "~D shell~:P" shells)))))
+       (list :title (side2-tab-title obj)
+             :body (format nil "~{~A~^ · ~}" parts)
+             :shortcut "Right-click: rename / delete · F2: rename")))
+    ((typep obj '(or side2-daemon side2-endpoint))
+     (let* ((ep (if (typep obj 'side2-endpoint) obj (side2-daemon-endpoint obj)))
+            (daemon (if (typep obj 'side2-daemon) obj (endpoint-daemon obj)))
+            (title (if ep (endpoint-label ep) "Host"))
+            (body (if daemon
+                      (format nil "~D space~:P · ~D shell~:P"
+                              (length (side2-daemon-spaces daemon))
+                              (length (side2-daemon-terminals daemon)))
+                      (if ep (link-text ep) ""))))
+       (list :title title :body body)))
+    (t nil)))
+
+(defun side2-tree-row-tooltip (obj)
+  "Return the cached Toolkit Tooltip plist for Side2 tree row object OBJ (0 B steady-state)."
+  (when obj
+    (let ((gen (side2-model-generation)))
+      (unless (eql gen *side2-tree-tooltip-gen*)
+        (clrhash *side2-tree-tooltip-cache*)
+        (setf *side2-tree-tooltip-gen* gen))
+      (multiple-value-bind (cached found) (gethash obj *side2-tree-tooltip-cache*)
+        (if found
+            cached
+            (setf (gethash obj *side2-tree-tooltip-cache*)
+                  (%build-side2-tree-row-tooltip obj)))))))
+
+(defmethod ui-tooltip ((row generix.ui::data-row))
+  (if (typep (generix.ui::row-owner row) 'side2-nav-tree)
+      (side2-tree-row-tooltip (ui-object row))
+      (call-next-method)))
+
+;;; Right-click context menu on side2-nav-tree rows (Rename, Delete/Close, Detach, Copy CWD)
+
+(defun %tree-row-menu-context (obj)
+  "Resolve OBJ from a side2-nav-tree row into a plist describing rename/delete/detach/cwd targets, or NIL."
+  (cond
+    ((typep obj 'side2-unread-entry)
+     (%tree-row-menu-context (or (unread-entry-pane obj) (unread-entry-terminal obj))))
+    ((typep obj '(or side2-pane side2-terminal side2-agent))
+     (let* ((term (cond ((typep obj 'side2-terminal) obj)
+                        ((typep obj 'side2-pane) (side2-pane-terminal obj))
+                        ((typep obj 'side2-agent) (side2-agent-terminal obj))))
+            (pane (cond ((typep obj 'side2-pane) obj)
+                        (term (side2-terminal-pane term))))
+            (tab (and pane (side2-pane-tab pane)))
+            (space (and tab (side2-tab-space tab)))
+            (daemon (and (typep (or term obj) 'side2-object)
+                         (side2-object-daemon (or term obj))))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (name (or (and term (side2-terminal-display-name term))
+                      (and (typep obj 'side2-agent) (side2-agent-name obj))
+                      (and pane (side2-pane-name pane))
+                      "shell"))
+            (cwd (or (and pane (side2-pane-cwd pane))
+                     (and space (side2-space-cwd space)))))
+       (when (or term pane)
+         (list :kind :terminal
+               :header (format nil "SHELL  ~A" (display-text name 32))
+               :label name
+               :rename-target (or term pane)
+               :delete-kind :terminal
+               :host ep :space space :tab tab :pane pane :terminal term
+               :detach-fn (when (and term (fboundp 'detach-side2-terminal))
+                            (lambda () (funcall 'detach-side2-terminal term)))
+               :cwd cwd))))
+    ((typep obj 'side2-tab)
+     (let* ((space (side2-tab-space obj))
+            (daemon (side2-object-daemon obj))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (name (or (side2-tab-title obj) "tab"))
+            (cwd (and space (side2-space-cwd space))))
+       (list :kind :tab
+             :header (format nil "TAB  ~A" (display-text name 32))
+             :label name
+             :rename-target obj
+             :delete-kind :tab
+             :host ep :space space :tab obj
+             :detach-fn (when (fboundp 'detach-side2-tab)
+                          (lambda () (funcall 'detach-side2-tab obj)))
+             :cwd cwd)))
+    ((typep obj 'side2-space)
+     (let* ((daemon (side2-object-daemon obj))
+            (ep (and daemon (side2-daemon-endpoint daemon)))
+            (name (or (side2-space-name obj) "space"))
+            (cwd (side2-space-cwd obj)))
+       (list :kind :space
+             :header (format nil "SPACE  ~A" (display-text name 32))
+             :label name
+             :rename-target obj
+             :delete-kind :space
+             :host ep :space obj
+             :detach-fn (when (fboundp 'detach-side2-space)
+                          (lambda () (funcall 'detach-side2-space obj)))
+             :cwd cwd)))
+    (t nil)))
+
+(defun side2-open-tree-row-menu (target object sx sy)
+  "Open the compositor context menu for Side2 navigation tree OBJECT at screen (SX, SY),
+providing Rename, Delete/Close, Detach, and Copy CWD actions."
+  (let* ((app (%resolve-mc-app target))
+         (ctx (%tree-row-menu-context object))
+         (session (and (boundp 'generix.session:*active-session*)
+                       generix.session:*active-session*)))
+    (when (and app ctx session)
+      (let* ((items nil)
+             (rename-target (getf ctx :rename-target))
+             (del-kind (getf ctx :delete-kind))
+             (detach-fn (getf ctx :detach-fn))
+             (cwd (getf ctx :cwd))
+             (delete-label (case del-kind
+                             (:space "Delete Space...")
+                             (:tab "Close Tab...")
+                             (otherwise "Close / Delete Shell..."))))
+        (flet ((add (id kind label &key shortcut action (enabled-p t))
+                 (push (make-instance 'generix.presentation-menu:presentation-menu-item
+                                      :id id :kind kind :label label
+                                      :shortcut shortcut :action action
+                                      :enabled-p enabled-p)
+                       items)))
+          (add :side2-tree-header :header (getf ctx :header) :enabled-p nil)
+          (when rename-target
+            (add :side2-rename :command "Rename" :shortcut "F2"
+                 :action (lambda () (side2-begin-rename-target app rename-target))))
+          (when (and del-kind (fboundp 'side2-open-delete-dialog))
+            (add :side2-delete :command delete-label :shortcut "Del"
+                 :action (lambda ()
+                           (funcall 'side2-open-delete-dialog
+                                    app
+                                    :kind del-kind
+                                    :host (getf ctx :host)
+                                    :space (getf ctx :space)
+                                    :tab (getf ctx :tab)
+                                    :pane (getf ctx :pane)
+                                    :terminal (getf ctx :terminal)))))
+          (when (or detach-fn (and (stringp cwd) (plusp (length cwd))))
+            (add :side2-sep :separator "" :enabled-p nil))
+          (when detach-fn
+            (add :side2-detach :universal "Detach into Window"
+                 :action detach-fn))
+          (when (and (stringp cwd) (plusp (length cwd)))
+            (add :side2-copy-cwd :universal "Copy CWD"
+                 :action (lambda ()
+                           (let* ((s (and (boundp 'generix.session:*active-session*)
+                                          generix.session:*active-session*))
+                                  (eng (and s (generix.session:session-engine s)))
+                                  (be (and eng (generix.tier1:engine-backend eng))))
+                             (when be
+                               (generix.hal:backend-clipboard-set be cwd)))))))
+        (generix.session:open-presentation-menu
+         session sx sy (or rename-target object) (nth-value 0 (present-object object))
+         :label (getf ctx :label)
+         :actions (nreverse items))
+        t))))
+
+(defmethod ui-pointer-action ((row generix.ui::data-row) (button (eql 273)))
+  (let ((table (generix.ui::row-owner row)))
+    (if (and (typep table 'side2-nav-tree) (%tree-row-menu-context (ui-object row)))
+        (values :context-menu "Rename / Delete / Detach")
+        (call-next-method))))
+
+(defmethod ui-handle-pointer :around ((row generix.ui::data-row) phase x y button mods)
+  (let ((table (generix.ui::row-owner row)))
+    (when (and (eq phase :press)
+               (= button 273)
+               (zerop (logand mods #x40))
+               (typep table 'side2-nav-tree))
+      (let* ((obj (ui-object row))
+             (app (tree-owner-app table))
+             (root (ui-root-of table))
+             (win (and root (generix.ui::root-window root)))
+             (entry (and win (generix.windows:window-entry win))))
+        (when (and app (%tree-row-menu-context obj))
+          (setf (ui-value table) obj)
+          (ui-invalidate table)
+          (let ((sx (if (and entry root)
+                        (+ (generix.tier1:surface-entry-x entry)
+                           (generix.ui::root-origin-x root) x)
+                        x))
+                (sy (if (and entry root)
+                        (+ (generix.tier1:surface-entry-y entry)
+                           (generix.ui::root-origin-y root) y)
+                        y)))
+            (when (side2-open-tree-row-menu app obj sx sy)
+              (return-from ui-handle-pointer t)))))))
+  (call-next-method))
+
 ;;; ===========================================================================
 ;;; 3. Auto-Claim & Resize When Browsing to a Terminal
 ;;; ===========================================================================
@@ -2094,6 +2348,7 @@ updating a sole-pane tab's title via SIDE2-UPDATE-TAB-LAYOUT when SYNC-TAB is tr
                       (side2-layout-available-p))
              (side2-update-tab-layout tab (side2-tab-layout tab) :title trimmed
                                       :continuation continuation)))))
+      (setf *side2-tree-tooltip-gen* -1)
       (dolist (app (%live-mission-control-apps))
         (unless (closed-p app) (refresh app)))
       (when (plusp (length trimmed)) trimmed))))

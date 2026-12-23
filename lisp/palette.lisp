@@ -1529,6 +1529,7 @@ starting with ~/."
    (selected-index   :initform 0   :accessor meta-run-selected-index :reader chooser-index)
    (category         :initform :all :reader meta-run-category)
    (picker-empty-text :initform nil :accessor picker-empty-text)
+   (picker-fallback-fn :initform nil :accessor picker-fallback-fn)
    (atlas-navigated :initform nil :accessor atlas-navigated-p)
    (atlas-pending :initform nil :accessor atlas-pending-p)
    (atlas-split :initform nil :accessor atlas-split)
@@ -2359,10 +2360,16 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
 (defun %refilter-meta-run (app &key preserve-selection)
   ;; Dedicated pickers treat prefixes as literal text and search both columns.
   (when (eq :picker (meta-run-category app))
-    (setf (meta-run-results app)
-          (%rank-candidates (%meta-run-all-items app) (meta-run-query app)
-                            :limit *meta-run-result-limit*)
-          (meta-run-selected-index app) 0)
+    (let* ((query (meta-run-query app))
+           (ranked (%rank-candidates (%meta-run-all-items app) query
+                                     :limit *meta-run-result-limit*))
+           (trimmed (string-trim '(#\Space #\Tab) query))
+           (fallback (and (null ranked)
+                          (picker-fallback-fn app)
+                          (plusp (length trimmed))
+                          (funcall (picker-fallback-fn app) trimmed))))
+      (setf (meta-run-results app) (if fallback (list fallback) ranked)
+            (meta-run-selected-index app) 0))
     (return-from %refilter-meta-run))
   (multiple-value-bind (parsed-cat term) (meta-run-parse-query (meta-run-query app))
     (let* ((cats (meta-run-categories))
@@ -2979,17 +2986,21 @@ nothing to run and the dialog stays open."
     (string prefix)
     (t "")))
 
-(defun update-meta-run-picker (win items &optional empty-text)
-  "Replace the rows of the still-open picker WIN, preserving its current search."
+(defun update-meta-run-picker (win items &optional empty-text (fallback-fn nil fallback-supplied-p))
+  "Replace the rows of the still-open picker WIN, preserving its current search.
+When FALLBACK-FN is supplied, it is called with the trimmed query string whenever
+no candidate matches and may return a synthetic PALETTE-ITEM (e.g. create file)."
   (when (and win (eq win (meta-run-window)))
     (let ((app (native-window-app win)))
       (when (eq :picker (meta-run-category app))
         (setf (%meta-run-all-items app) items
               (picker-empty-text app) empty-text)
+        (when fallback-supplied-p
+          (setf (picker-fallback-fn app) fallback-fn))
         (%refilter-meta-run app)
         (setf (native-window-dirty-p win) t)))))
 
-(defun %open-meta-run (session prefix &optional picker-title items empty-text)
+(defun %open-meta-run (session prefix &optional picker-title items empty-text fallback-fn)
   "Open Meta-Run with PREFIX as its query: \"\" for every category, or a prefix
 character such as \"!\" or #\\> with any search term after it. An open Meta-Run
 is given the new query instead. Returns the window, or NIL outside a workspace
@@ -3055,7 +3066,7 @@ session."
                            (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
                      (ui-rebuild-children (%meta-run-header app)
                                           (list (make-instance 'ui-label :text picker-title :weight 1)))
-                     (update-meta-run-picker win items empty-text))
+                     (update-meta-run-picker win items empty-text fallback-fn))
                    (meta-run-refresh-candidates app eng
                                                 :editor-app (and (native-window-live-p editor)
                                                                  (native-window-app editor))
@@ -3068,10 +3079,11 @@ session."
   "Open or refilter Meta-Run with PREFIX and return its window in SESSION."
   (%open-meta-run session prefix))
 
-(defun open-meta-run-picker (title items &optional empty-text)
+(defun open-meta-run-picker (title items &optional empty-text fallback-fn)
   "Open a dedicated Meta-Run search over PALETTE-ITEMs, without shell fallback.
-Return its window for subsequent calls to UPDATE-META-RUN-PICKER."
-  (%open-meta-run generix.session:*active-session* "" title items empty-text))
+Optional FALLBACK-FN takes a non-empty unmatched query and may return a synthetic
+PALETTE-ITEM. Return the picker window for subsequent UPDATE-META-RUN-PICKER calls."
+  (%open-meta-run generix.session:*active-session* "" title items empty-text fallback-fn))
 
 (define-command open-meta-run ((prefix presentation-object))
     (:keybinding "Super-Space")

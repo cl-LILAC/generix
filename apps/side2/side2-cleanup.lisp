@@ -28,6 +28,10 @@
             side2-tree-filter-mode
             set-side2-tree-filter-mode
             cycle-side2-tree-filter-mode
+            side2-tree-search-query
+            set-side2-tree-search-query
+            open-side2-tree-search
+            close-side2-tree-search
             side2-format-age-badge
             side2-format-cleanup-age
             side2-refresh-age-badge-cache
@@ -427,44 +431,232 @@ and removing any empty orphan parent containers."
                              (t nil)))))))))
         (mapcar #'first sorted))))
 
+(defun %flat-row-label (obj multi-host-p)
+  "Format a concise flat-list label for leaf OBJ with space/host context."
+  (let* ((term (%row-terminal obj))
+         (name (or (and term
+                        (fboundp 'side2-terminal-display-name)
+                        (funcall 'side2-terminal-display-name term))
+                   (and term (terminal-name term))
+                   (and (typep obj 'side2-agent) (side2-agent-name obj))
+                   "shell"))
+         (pane (cond ((typep obj 'side2-pane) obj)
+                     (term (side2-terminal-pane term))
+                     (t nil)))
+         (tab (and pane (side2-pane-tab pane)))
+         (space (and tab (side2-tab-space tab)))
+         (daemon (and (typep obj 'side2-object) (side2-object-daemon obj)))
+         (ep (and daemon (side2-daemon-endpoint daemon)))
+         (sp-name (and space (side2-space-name space)))
+         (host-name (and multi-host-p ep (endpoint-label ep)))
+         (ctx (cond ((and host-name sp-name (plusp (length sp-name)))
+                     (format nil "~A/~A" host-name sp-name))
+                    ((and sp-name (plusp (length sp-name))) sp-name)
+                    (host-name host-name)
+                    (t nil)))
+         (raw (if ctx (format nil "~A  [~A]" name ctx) name)))
+    (%question-label (or term obj) (display-text raw 64))))
+
+(defun %flatten-agent-rows (rows)
+  "Extract individual agent/shell leaf rows from tree ROWS for flat non-default sorting."
+  (let* ((seen (make-hash-table :test #'eq))
+         (live-daemons (count-if #'side2-daemon-live-p (side2-daemons)))
+         (multi-host-p (> live-daemons 1))
+         (out nil))
+    (labels ((walk (list)
+               (dolist (row list)
+                 (let ((obj (first row))
+                       (children (cddr row)))
+                   (cond
+                     ((typep obj 'side2-unread-section) nil)
+                     ((or (typep obj 'side2-pane)
+                          (typep obj 'side2-terminal)
+                          (typep obj 'side2-agent))
+                      (let* ((term (%row-terminal obj))
+                             (key (or term obj)))
+                        (unless (gethash key seen)
+                          (setf (gethash key seen) t)
+                          (push (list obj (%flat-row-label obj multi-host-p)) out))))
+                     (children (walk children)))))))
+      (walk rows))
+    (nreverse out)))
+
 (defun %sort-tree-rows (rows sort-mode)
-  "Recursively sort tree ROWS at every level while keeping Unread section pinned at top."
+  "Keep Host -> Space -> Tab -> Shell nesting for :DEFAULT sort; for non-default sorts
+(:ACTIVE, :RECENT, :STALE-48H), flatten into globally sorted individual agent/shell units
+while keeping the Unread section pinned at top."
   (if (eq sort-mode :default)
       rows
-      (labels ((sort-node (row)
-                 (let ((children (cddr row)))
-                   (if children
-                       (list* (first row) (second row)
-                              (%sort-siblings (mapcar #'sort-node children) sort-mode))
-                       row))))
-        (let ((pinned nil)
-              (regular nil))
-          (dolist (r rows)
-            (if (typep (first r) 'side2-unread-section)
-                (push (sort-node r) pinned)
-                (push (sort-node r) regular)))
-          (append (nreverse pinned)
-                  (%sort-siblings (nreverse regular) sort-mode))))))
+      (let ((pinned nil)
+            (regular nil))
+        (dolist (r rows)
+          (if (typep (first r) 'side2-unread-section)
+              (let ((children (cddr r)))
+                (push (if children
+                          (list* (first r) (second r) (%sort-siblings children sort-mode))
+                          r)
+                      pinned))
+              (push r regular)))
+        (append (nreverse pinned)
+                (%sort-siblings (%flatten-agent-rows (nreverse regular)) sort-mode)))))
+
+(defun side2-tree-search-query (target)
+  "Return the current inline sidebar tree filter text for TARGET."
+  (let ((app (%resolve-mc-app target)))
+    (if app (or (tree-search-query app) "") "")))
+
+(defun set-side2-tree-search-query (target query)
+  "Set TARGET's inline sidebar tree filter text to QUERY and refresh."
+  (let* ((app (%resolve-mc-app target))
+         (norm (if (stringp query) query "")))
+    (when app
+      (unless (string= norm (or (tree-search-query app) ""))
+        (setf (tree-search-query app) norm
+              (tree-rows-cache-key app) nil)
+        (let ((input (widget app :tree-search-input)))
+          (when (and input (not (string= norm (or (ui-value input) ""))))
+            (setf (ui-value input) norm)))
+        (refresh app))
+      norm)))
+
+(defun %first-selectable-tree-leaf (rows)
+  "Return the first leaf shell/agent object in tree ROWS, or the first non-empty-sentinel row."
+  (labels ((walk (list)
+             (dolist (row list)
+               (let ((obj (first row))
+                     (children (cddr row)))
+                 (cond
+                   ((eq obj *side2-empty-filter-row*) nil)
+                   ((typep obj '(or side2-pane side2-terminal side2-agent side2-unread-entry))
+                    (return-from walk obj))
+                   (children
+                    (let ((found (walk children)))
+                      (when found (return-from walk found)))))))))
+    (or (walk rows)
+        (let ((first-obj (first (first rows))))
+          (unless (eq first-obj *side2-empty-filter-row*) first-obj)))))
+
+(defun open-side2-tree-search (target &optional initial-query)
+  "Show and focus the inline `/` filter bar above TARGET's Side2 navigation tree."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (ensure-side2-cleanup-controls app)
+      (let ((bar (widget app :tree-search-bar))
+            (input (widget app :tree-search-input)))
+        (when (and bar input)
+          (unless (ui-visible-p bar)
+            (setf (ui-visible-p bar) t))
+          (when (stringp initial-query)
+            (set-side2-tree-search-query app initial-query))
+          (let* ((val (or (tree-search-query app) ""))
+                 (root (or (ui-root-of bar) (ui-app-root app))))
+            (unless (string= val (or (ui-value input) ""))
+              (setf (ui-value input) val))
+            (ui-text-set-caret input (length val))
+            (when root
+              (ui-invalidate root :layout t)
+              (ui-focus root input)))
+          t)))))
+
+(defun close-side2-tree-search (target &key (clear t) (focus-tree t))
+  "Hide TARGET's inline `/` sidebar tree filter bar, optionally clearing the query and refocusing the tree."
+  (let ((app (%resolve-mc-app target)))
+    (when app
+      (let ((bar (widget app :tree-search-bar))
+            (input (widget app :tree-search-input))
+            (tree (widget app :tree)))
+        (when clear
+          (set-side2-tree-search-query app ""))
+        (when (and bar (ui-visible-p bar))
+          (setf (ui-visible-p bar) nil)
+          (let ((root (or (ui-root-of bar) (ui-app-root app))))
+            (when root
+              (ui-repair-root root)
+              (ui-invalidate root :layout t)
+              (when (and focus-tree tree (not (eq (ui-focused-node root) input)))
+                (ui-focus root tree))
+              (when (and focus-tree tree (null (ui-focused-node root)))
+                (ui-focus root tree)))))
+        t))))
+
+(defun %row-matches-search-p (obj label needle)
+  "Case-insensitive substring match of NEEDLE against tree row LABEL and OBJ metadata."
+  (flet ((hit (s) (and (stringp s) (plusp (length s)) (search needle s :test #'char-equal))))
+    (or (hit label)
+        (let* ((term (%row-terminal obj))
+               (pane (cond ((typep obj 'side2-pane) obj)
+                           ((typep obj 'side2-unread-entry) (unread-entry-pane obj))
+                           (term (side2-terminal-pane term))))
+               (tab (cond ((typep obj 'side2-tab) obj)
+                          (pane (side2-pane-tab pane))))
+               (space (cond ((typep obj 'side2-space) obj)
+                            (tab (side2-tab-space tab))))
+               (daemon (and (typep (or term obj) 'side2-object)
+                            (side2-object-daemon (or term obj))))
+               (ep (cond ((typep obj 'side2-endpoint) obj)
+                         (daemon (side2-daemon-endpoint daemon))))
+               (agent (cond ((typep obj 'side2-agent) obj)
+                            (term (side2-terminal-agent term)))))
+          (or (and term (hit (side2-terminal-display-name term)))
+              (and agent (hit (side2-agent-name agent)))
+              (and agent (let ((hk (side2-node-harness-kind obj)))
+                           (and hk (hit (symbol-name hk)))))
+              (and pane (hit (side2-pane-cwd pane)))
+              (and tab (hit (side2-tab-title tab)))
+              (and space (or (hit (side2-space-name space)) (hit (side2-space-cwd space))))
+              (and ep (hit (endpoint-label ep))))))))
+
+(defun %search-filter-tree-rows (rows query)
+  "Filter tree ROWS by trimmed search QUERY, preserving matching subtrees and dropping empty orphans."
+  (let ((needle (string-trim '(#\Space #\Tab #\Newline #\Return) (or query ""))))
+    (if (zerop (length needle))
+        rows
+        (labels ((filter-row (row)
+                   (let ((obj (first row))
+                         (label (second row))
+                         (children (cddr row)))
+                     (cond
+                       (children
+                        (let ((kept (loop for ch in children
+                                          for res = (filter-row ch)
+                                          when res collect res)))
+                          (cond
+                            (kept (list* obj label kept))
+                            ((and (not (typep obj 'side2-unread-section))
+                                  (%row-matches-search-p obj label needle))
+                             row)
+                            (t nil))))
+                       ((%container-object-p obj) nil)
+                       (t (when (%row-matches-search-p obj label needle) row))))))
+          (loop for row in rows
+                for res = (filter-row row)
+                when res collect res)))))
 
 (defun side2-sorted-filtered-tree-rows (app &optional (compact-p (compact-chrome-p app)))
   "Build, filter, sort, and cache navigation tree rows for APP (supporting both full and detached scopes).
-Preserves Host -> Space -> Tab -> Shell nesting and caches by generation + minute-bucket + mode."
+Preserves Host -> Space -> Tab -> Shell nesting for :DEFAULT sort, flattens individual agents/shells for
+non-default sorts, applies inline `/` search filtering, and caches by generation + minute-bucket + mode."
   (let* ((now-ms (side2-now-ms))
          (minute (truncate (the fixnum now-ms) 60000))
          (gen (side2-model-generation))
          (sort-mode (tree-sort-mode app))
          (filter-mode (tree-filter-mode app))
+         (search-q (or (tree-search-query app) ""))
          (dscope (detach-scope app))
-         (key (list gen minute sort-mode filter-mode (not (null compact-p)) dscope)))
+         (key (list gen minute sort-mode filter-mode search-q (not (null compact-p)) dscope)))
     (setf (age-badge-minute-bucket app) minute)
     (side2-refresh-age-badge-cache now-ms)
     (when (equal key (tree-rows-cache-key app))
       (return-from side2-sorted-filtered-tree-rows (tree-rows-cache app)))
     (let* ((base (tree-rows compact-p (layout-bar-open-p app) dscope))
            (filtered (%filter-tree-rows base filter-mode now-ms))
-           (sorted (%sort-tree-rows filtered sort-mode))
+           (searched (%search-filter-tree-rows filtered search-q))
+           (sorted (%sort-tree-rows searched sort-mode))
            (final (cond
                     (sorted sorted)
+                    ((plusp (length (string-trim '(#\Space #\Tab) search-q)))
+                     (list (list *side2-empty-filter-row*
+                                 (format nil "No threads matching \"~A\"" (display-text search-q 24)))))
                     ((eq filter-mode :stale-48h)
                      (list (list *side2-empty-filter-row* "No stale threads (>48h)")))
                     ((eq filter-mode :active)
@@ -533,6 +725,17 @@ Preserves Host -> Space -> Tab -> Shell nesting and caches by generation + minut
              :action (lambda (node)
                        (declare (ignore node))
                        (cycle-side2-tree-filter-mode app)))
+    (control app 'ui-button :tree-search-btn
+             :label "/"
+             :font :ui-small
+             :min-w 24
+             :hint "Filter sidebar tree (/)"
+             :action (lambda (node)
+                       (declare (ignore node))
+                       (let ((bar (widget app :tree-search-bar)))
+                         (if (and bar (ui-visible-p bar))
+                             (close-side2-tree-search app :clear t :focus-tree t)
+                             (open-side2-tree-search app)))))
     (control app 'ui-button :tree-cleanup-btn
              :label "CLEANUP"
              :font :ui-small
@@ -1385,8 +1588,53 @@ Invokes optional ON-COMPLETE with a summary plist (:REMOVED-SHELLS :PRUNED-TABS 
 ;;; 6. Mounting, Chrome Visibility, Refresh & Desktop Command
 ;;; ---------------------------------------------------------------------------
 
+(defclass side2-tree-search-input (ui-text-input)
+  ((owner-app :initarg :owner-app :initform nil :reader search-input-app))
+  (:documentation "Inline `/` filter text input above the Side2 navigation tree."))
+
+(defmethod ui-handle-key ((node side2-tree-search-input) kc ks mods state)
+  (let ((app (search-input-app node)))
+    (cond
+      ((and (= state 1) (= ks #xff1b) app) ; Esc clears & closes
+       (close-side2-tree-search app :clear t :focus-tree t)
+       t)
+      ((and (= state 1) (= ks #xff0d) app) ; Enter jumps to first matching agent/shell
+       (let* ((tree (widget app :tree))
+              (hit (and tree (%first-selectable-tree-leaf (ui-rows tree)))))
+         (close-side2-tree-search app :clear t :focus-tree (null hit))
+         (when hit
+           (setf (ui-value tree) hit)
+           (pick-tree-row app hit)))
+       t)
+      ((and (= state 1) (or (= ks #xff54) (and (logbitp 2 mods) (= ks #x6e))) app) ; Down / Ctrl+N -> tree
+       (let* ((tree (widget app :tree))
+              (root (and tree (or (ui-root-of tree) (ui-app-root app)))))
+         (when root (ui-focus root tree)))
+       t)
+      (t (call-next-method)))))
+
+(defun build-tree-search-bar (app)
+  "Construct the hidden inline `/` search bar mounted right below :TREE-CONTROLS-BAR."
+  (control
+   app 'side2-chrome-bar :tree-search-bar
+   :rule-role :muted :gap 4 :padding 3 :visible-p nil
+   :children
+   (list
+    (make-instance 'ui-label :text "/" :font :ui-bold :color-role :accent)
+    (control app 'side2-tree-search-input :tree-search-input
+             :owner-app app :weight 1 :value ""
+             :on-change (lambda (node val)
+                          (declare (ignore node))
+                          (set-side2-tree-search-query app val)))
+    (control app 'ui-button :tree-search-clear
+             :label "×" :font :ui-small :min-w 22
+             :hint "Clear & close filter (Esc)"
+             :action (lambda (node)
+                       (declare (ignore node))
+                       (close-side2-tree-search app :clear t :focus-tree t))))))
+
 (defun ensure-side2-cleanup-controls (app)
-  "Idempotently mount the sidebar Sort/Filter/Cleanup header bar and the hidden Stale Thread Cleanup modal."
+  "Idempotently mount the sidebar Sort/Filter/Cleanup header bar, inline `/` search bar, and hidden Stale Thread Cleanup modal."
   (let ((outer (widget app :outer))
         (main-col (widget app :main-col)))
     (when (and outer (not (widget app :tree-controls-bar)))
@@ -1394,12 +1642,13 @@ Invokes optional ON-COMPLETE with a summary plist (:REMOVED-SHELLS :PRUNED-TABS 
         (when (typep left-col 'ui-vstack)
           (let* ((kids (ui-children left-col))
                  (view-pos (position :view-bar kids :key #'ui-id))
-                 (bar (build-tree-controls-bar app)))
+                 (bar (build-tree-controls-bar app))
+                 (sbar (build-tree-search-bar app)))
             (ui-rebuild-children
              left-col
              (if view-pos
-                 (append (subseq kids 0 (1+ view-pos)) (list bar) (nthcdr (1+ view-pos) kids))
-                 (cons bar kids)))))))
+                 (append (subseq kids 0 (1+ view-pos)) (list bar sbar) (nthcdr (1+ view-pos) kids))
+                 (list* bar sbar kids)))))))
     (when (and main-col (not (widget app :side2-cleanup-dialog)))
       (let* ((kids (ui-children main-col))
              (tabs-pos (position :tabs kids :key #'ui-id))
@@ -1432,14 +1681,17 @@ Invokes optional ON-COMPLETE with a summary plist (:REMOVED-SHELLS :PRUNED-TABS 
       (%refresh-cleanup-dialog-ui app))))
 
 (defun apply-cleanup-chrome-visibility (app)
-  "Keep the sidebar Sort/Filter/Cleanup header aligned with sidebar visibility."
-  (let ((bar (widget app :tree-controls-bar)))
+  "Keep the sidebar Sort/Filter/Cleanup header and inline search bar aligned with sidebar visibility."
+  (let ((bar (widget app :tree-controls-bar))
+        (sbar (widget app :tree-search-bar)))
     (when bar
       (let* ((scope (detach-scope app))
              (kind (and scope (getf scope :kind)))
              (hide-p (or (term-focused-p app)
                          (and (eq kind :agent) (not (nav-open-p app))))))
-        (setf (ui-visible-p bar) (not hide-p))))))
+        (setf (ui-visible-p bar) (not hide-p))
+        (when (and hide-p sbar (ui-visible-p sbar))
+          (setf (ui-visible-p sbar) nil))))))
 
 (define-command open-side2-cleanup ((target presentation-object)) ()
   "Open the Side2 Stale Thread Cleanup modal on TARGET (or the active/primary Side2 window)."

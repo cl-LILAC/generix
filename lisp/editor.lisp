@@ -1640,6 +1640,8 @@ switching). Return true when handled.")
    (viewport-row-h       :initform 17  :accessor %editor-viewport-row-h)
    (viewport-rows        :initform 24  :accessor %editor-viewport-rows)
    (dragging             :initform nil :accessor %editor-pointer-down-p)
+   (reveal-cursor-p      :initform t   :accessor %editor-reveal-cursor-p)
+   (scroll-remainder-y   :initform 0.0f0 :accessor %editor-scroll-remainder-y)
    ;; Sandbox-first Layer 2 worker state
    (bare-worker          :initform nil :accessor %editor-bare-worker)
    (generix-worker       :initform nil :accessor %editor-generix-worker)
@@ -1660,6 +1662,11 @@ switching). Return true when handled.")
 
 (defmethod initialize-instance :after ((app lisp-editor-app) &key)
   (editor-open-scratch app))
+
+(defmethod (setf editor-current-buffer) :after (buf (app lisp-editor-app))
+  (declare (ignore buf))
+  (setf (%editor-reveal-cursor-p app) t
+        (%editor-scroll-remainder-y app) 0.0f0))
 
 (defmethod app-title ((app lisp-editor-app))
   (let ((buf (editor-current-buffer app)))
@@ -1758,6 +1765,7 @@ switching). Return true when handled.")
     (setf (buffer-cursor-line buf) idx
           (buffer-cursor-col buf) 0
           (buffer-scroll-line buf) (max 0 (- idx 4))
+          (%editor-reveal-cursor-p app) t
           (buffer-scroll-row buf) 0)
     idx))
 
@@ -3303,12 +3311,22 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
 
 (defmethod app-handle-scroll ((app lisp-editor-app) win eng dx dy discrete)
   (declare (ignore eng dx))
-  (let* ((buf (editor-current-buffer app))
-         (delta (* (normalize-scroll-steps dy discrete) 3)))
-    (when (and buf (/= delta 0)
-               (buffer-scroll-by buf delta (%editor-viewport-rows app) (%viewport-wrap-cols app)))
-      (setf (native-window-dirty-p win) t)
-      t)))
+  (let ((buf (editor-current-buffer app)))
+    (when buf
+      (multiple-value-bind (delta next-rem)
+          (if (not (zerop discrete))
+              (values (* (normalize-scroll-steps dy discrete) 3) 0.0f0)
+              (if (zerop dy)
+                  (values 0 (%editor-scroll-remainder-y app))
+                  (let* ((step-px (float (max 8 (%editor-viewport-row-h app)) 1.0f0))
+                         (accum (+ (%editor-scroll-remainder-y app) (/ (float dy 1.0f0) step-px))))
+                    (truncate accum))))
+        (setf (%editor-scroll-remainder-y app) (float next-rem 1.0f0))
+        (when (and (/= delta 0)
+                   (buffer-scroll-by buf delta (%editor-viewport-rows app) (%viewport-wrap-cols app)))
+          (setf (%editor-reveal-cursor-p app) nil
+                (native-window-dirty-p win) t)
+          t)))))
 
 (defun %col-for-pixel-x (line code-x click-x insert-p
                          &optional (font :mono) (scale-fp +canvas-scale-fp-one+))
@@ -3370,6 +3388,7 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
          (multiple-value-bind (line col) (%viewport-position app win eng)
            (let ((clicks (editor-pointer-press app line col)))
              (setf (%editor-pointer-down-p app) t
+                   (%editor-reveal-cursor-p app) t
                    (editor-status-message app)
                    (case clicks
                      (2 "Word selected.")
@@ -3395,14 +3414,16 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
   (if (and (%editor-pointer-down-p app) (editor-dragging-p app))
       (multiple-value-bind (line col) (%viewport-position app win eng)
         (when (editor-pointer-drag app line col)
-          (setf (native-window-dirty-p win) t))
+          (setf (%editor-reveal-cursor-p app) t
+                (native-window-dirty-p win) t))
         t)
       (call-next-method)))
 
 (defmethod app-handle-key ((app lisp-editor-app) win eng kc ks mods st)
   (declare (ignore kc))
   (when (= st +hal-key-pressed+)
-    (setf (%editor-pointer-down-p app) nil)
+    (setf (%editor-pointer-down-p app) nil
+          (%editor-reveal-cursor-p app) t)
     (editor-handle-key app win eng ks mods)))
 
 (defun %row-x (text start col font canvas)
@@ -3496,7 +3517,9 @@ actions and the clipboard; either may be NIL. Returns true when consumed."
             (%editor-viewport-row-h app) row-h
             (%editor-viewport-rows app) vis-rows
             (editor-wrap-cols app) wrap-cols)
-      (buffer-reveal-cursor buf vis-rows wrap-cols hcols)
+      (when (%editor-reveal-cursor-p app)
+        (buffer-reveal-cursor buf vis-rows wrap-cols hcols)
+        (setf (%editor-reveal-cursor-p app) nil))
 
       ;; Sunken Motif data well backdrop + gutter
       (canvas-fill-bevel-rect c well-x well-y well-w well-h
