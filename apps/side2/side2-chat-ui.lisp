@@ -506,6 +506,11 @@ intersected with CANVAS's active physical clip bounds (0 B GC)."
             (y1 (min ch cbottom pry1)))
         (declare (type fixnum x0 y0 x1 y1))
         (when (and (< x0 x1) (< y0 y1) (plusp prw) (plusp prh) (plusp src-w) (plusp src-h))
+          (let ((dl (generix.canvas::%canvas-gpu-dl canvas)))
+            (when (and dl generix.canvas::*gpu-ui-blit-hook*)
+              (funcall (the function generix.canvas::*gpu-ui-blit-hook*)
+                       dl pixels t src-w src-h prx pry prw prh x0 y0 x1 y1 255 nil)
+              (return-from %blit-cached-bgra32 nil)))
           (if (and (= prw src-w) (= prh src-h))
               (loop for py fixnum from y0 below y1
                     for sy fixnum = (the fixnum (- py pry))

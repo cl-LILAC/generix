@@ -68,6 +68,7 @@
      (:file "theme"              :pathname "lisp/theme"              :depends-on ("protocol" "canvas"))
      (:file "shader"             :pathname "lisp/shader"             :depends-on ("canvas" "theme"))
      (:file "shader-hal"         :pathname "lisp/shader-hal"         :depends-on ("hal-abi" "canvas" "shader"))
+     (:file "gpu-ui"             :pathname "lisp/gpu-ui"             :depends-on ("canvas" "icons" "shader" "shader-hal"))
      (:file "overview"           :pathname "lisp/overview"           :depends-on ("sound" "motion" "tier1" "theme"))
      (:file "desktop-menu"       :pathname "lisp/desktop-menu"       :depends-on ("tier1" "theme"))
      (:file "object-shelf"       :pathname "lisp/object-shelf"       :depends-on ("tier1" "notifications"))
@@ -76,7 +77,7 @@
      (:file "overlay"            :pathname "lisp/overlay"            :depends-on ("tier1" "worker" "canvas" "theme"))
      (:file "screenshot-overlay" :pathname "lisp/screenshot-overlay" :depends-on ("async-jobs" "sound" "tier1" "image-codec" "theme"))
      ;; Windows, retained UI toolkit, core apps, editor, shell, terminal, palette, settings
-     (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme"))
+     (:file "windows"            :pathname "lisp/windows"            :depends-on ("tier1" "theme" "gpu-ui"))
      (:file "ui-core"            :pathname "lisp/ui-core"            :depends-on ("windows"))
      (:file "games"             :pathname "lisp/games"             :depends-on ("image-codec"))
      (:file "ui-widgets"         :pathname "lisp/ui-widgets"         :depends-on ("image-codec" "ui-core"))

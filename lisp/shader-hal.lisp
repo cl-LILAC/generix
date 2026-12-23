@@ -33,6 +33,10 @@
    #:hal-shader-import-dmabuf
    #:hal-shader-touch-dmabuf
    #:egl-shader-present-to-hal
+   #:hal-shader-ui-batch-p
+   #:hal-shader-create-pipeline
+   #:hal-shader-upload-atlas
+   #:hal-shader-draw-ui-batch
    ;; Standalone headless surfaceless EGL/GLES shim (backed by glisp/egl)
    #:egl-shader-available-p
    #:egl-shader-renderer-info
@@ -387,6 +391,9 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 (defvar *addr-hal-shader-target-create* nil)
 (defvar *addr-hal-shader-render* nil)
 (defvar *addr-hal-shader-import-dmabuf* nil)
+(defvar *addr-hal-shader-create-pipeline* nil)
+(defvar *addr-hal-shader-upload-atlas* nil)
+(defvar *addr-hal-shader-draw-ui-batch* nil)
 
 (defun %current-hal-lib-tag ()
   (let ((pkg (find-package :generix.hal)))
@@ -404,7 +411,10 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
             (a-des (%lookup-foreign-sym "hal_shader_destroy"))
             (a-tgt (%lookup-foreign-sym "hal_shader_target_create"))
             (a-ren (%lookup-foreign-sym "hal_shader_render"))
-            (a-dma (%lookup-foreign-sym "hal_shader_import_dmabuf")))
+            (a-dma (%lookup-foreign-sym "hal_shader_import_dmabuf"))
+            (a-pip (%lookup-foreign-sym "hal_shader_create_pipeline"))
+            (a-atl (%lookup-foreign-sym "hal_shader_upload_atlas"))
+            (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch")))
         (setf *hal-shader-lib-tag* cur)
         (if (and a-sup a-cre a-des a-tgt a-ren)
             (setf *addr-hal-shader-supported* a-sup
@@ -413,14 +423,20 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-destroy* a-des
                   *addr-hal-shader-target-create* a-tgt
                   *addr-hal-shader-render* a-ren
-                  *addr-hal-shader-import-dmabuf* a-dma)
+                  *addr-hal-shader-import-dmabuf* a-dma
+                  *addr-hal-shader-create-pipeline* a-pip
+                  *addr-hal-shader-upload-atlas* a-atl
+                  *addr-hal-shader-draw-ui-batch* a-ui)
             (setf *addr-hal-shader-supported* nil
                   *addr-hal-shader-gles-version* nil
                   *addr-hal-shader-create* nil
                   *addr-hal-shader-destroy* nil
                   *addr-hal-shader-target-create* nil
                   *addr-hal-shader-render* nil
-                  *addr-hal-shader-import-dmabuf* nil)))))
+                  *addr-hal-shader-import-dmabuf* nil
+                  *addr-hal-shader-create-pipeline* nil
+                  *addr-hal-shader-upload-atlas* nil
+                  *addr-hal-shader-draw-ui-batch* nil)))))
   (not (null *addr-hal-shader-supported*)))
 
 (defun %backend-ctx-sap (backend)
@@ -604,6 +620,81 @@ DMA-BUF export or Tier 0 import is unavailable."
                                        :offset (or offset 0)
                                        :modifier (or modifier 0))
           (ignore-errors (sb-posix:close fd)))))))
+
+(defun hal-shader-ui-batch-p (backend)
+  "Return T when BACKEND's Tier 0 GLES renderer exports the shared-context GPU
+UI instanced batch entrypoints (reusing wlroots' EGL context directly)."
+  (and (hal-shader-supported-p backend)
+       (not (null *addr-hal-shader-create-pipeline*))
+       (not (null *addr-hal-shader-upload-atlas*))
+       (not (null *addr-hal-shader-draw-ui-batch*))))
+
+(defun hal-shader-create-pipeline (backend vert-glsl frag-glsl)
+  "Compile a custom vertex + fragment GLSL pipeline inside BACKEND's Tier 0
+wlroots GLES context. Returns (VALUES HANDLE NIL) or (VALUES NIL ERR-STRING)."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (cond
+      ((null ctx) (values nil "Backend is not a live C HAL backend"))
+      ((not (hal-shader-ui-batch-p backend))
+       (values nil "Loaded HAL library does not export Tier 0 pipeline entrypoints"))
+      ((not (and (stringp vert-glsl) (stringp frag-glsl)))
+       (values nil "Vertex and fragment sources must be strings"))
+      (t
+       (sb-thread:with-recursive-lock (*shader-ffi-lock*)
+         (%ensure-scratch-buffers)
+         (setf (sb-sys:sap-ref-8 *err-scratch-sap* 0) 0)
+         (let ((handle (%foreign-call *addr-hal-shader-create-pipeline* (sb-alien:unsigned 64)
+                                      (sb-sys:system-area-pointer ctx)
+                                      ((sb-alien:c-string :external-format :utf-8) vert-glsl)
+                                      ((sb-alien:c-string :external-format :utf-8) frag-glsl)
+                                      (sb-sys:system-area-pointer *err-scratch-sap*)
+                                      ((sb-alien:unsigned 32) +err-scratch-cap+))))
+           (if (plusp handle)
+               (values handle nil)
+               (let ((err (%read-c-string-from-sap *err-scratch-sap* +err-scratch-cap+)))
+                 (values nil (if (plusp (length err))
+                                 err
+                                 "Tier 0 pipeline compilation failed"))))))))))
+
+(defun hal-shader-upload-atlas (backend existing-tex width height rgba-sap)
+  "Create, update, or destroy (when RGBA-SAP is NULL) an RGBA8 texture inside
+BACKEND's Tier 0 wlroots GLES context. Returns the GL texture ID or 0."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (if (and ctx (hal-shader-ui-batch-p backend))
+        (%foreign-call *addr-hal-shader-upload-atlas* (sb-alien:unsigned 32)
+                       (sb-sys:system-area-pointer ctx)
+                       ((sb-alien:unsigned 32) (or existing-tex 0))
+                       ((sb-alien:unsigned 32) (or width 0))
+                       ((sb-alien:unsigned 32) (or height 0))
+                       (sb-sys:system-area-pointer (or rgba-sap (sb-sys:int-sap 0))))
+        0)))
+
+(defun hal-shader-draw-ui-batch (backend pipe-handle target-tex-handle atlas-tex
+                                 instances-sap instance-count
+                                 &key (clear-p t) (swap-p t) (linear-p nil)
+                                      (cr 0.0f0) (cg 0.0f0) (cb 0.0f0) (ca 1.0f0))
+  "Execute one batched GPU UI shader draw (instanced on GLES 3.x, expanded quad
+VBO on GLES 2.0) directly inside BACKEND's Tier 0 wlroots GLES context into
+TARGET-TEX-HANDLE's ping-pong FBO. Returns T on success or NIL on failure."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (when (and ctx (hal-shader-ui-batch-p backend)
+               (integerp pipe-handle) (plusp pipe-handle)
+               (integerp target-tex-handle) (plusp target-tex-handle))
+      (let ((flags (logior (if clear-p 1 0)
+                           (if swap-p 2 0)
+                           (if linear-p 4 0))))
+        (zerop (%foreign-call *addr-hal-shader-draw-ui-batch* sb-alien:int
+                              (sb-sys:system-area-pointer ctx)
+                              ((sb-alien:unsigned 64) pipe-handle)
+                              ((sb-alien:unsigned 64) target-tex-handle)
+                              ((sb-alien:unsigned 32) (or atlas-tex 0))
+                              (sb-sys:system-area-pointer (or instances-sap (sb-sys:int-sap 0)))
+                              ((sb-alien:unsigned 32) (or instance-count 0))
+                              ((sb-alien:unsigned 32) flags)
+                              (sb-alien:single-float (float cr 1.0f0))
+                              (sb-alien:single-float (float cg 1.0f0))
+                              (sb-alien:single-float (float cb 1.0f0))
+                              (sb-alien:single-float (float ca 1.0f0))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Persistent Disk GLSL Program Binary Cache (Pure-CL SHA-256 + Atomic Write)

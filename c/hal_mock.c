@@ -798,3 +798,48 @@ hal_handle_t hal_shader_import_dmabuf(hal_ctx_t *ctx, hal_handle_t existing_tex_
     (void)modifier;
     return HAL_HANDLE_NULL;
 }
+
+hal_handle_t hal_shader_create_pipeline(hal_ctx_t *ctx,
+                                        const char *vert_glsl,
+                                        const char *frag_glsl,
+                                        char *err_buf, uint32_t err_cap) {
+    (void)ctx;
+    (void)vert_glsl;
+    (void)frag_glsl;
+    if (err_buf && err_cap > 0) {
+        snprintf(err_buf, err_cap, "%s", "Mock backend has no GPU shader pipeline");
+    }
+    return HAL_HANDLE_NULL;
+}
+
+uint32_t hal_shader_upload_atlas(hal_ctx_t *ctx, uint32_t existing_tex,
+                                 uint32_t width, uint32_t height,
+                                 const uint8_t *rgba_pixels) {
+    (void)ctx;
+    (void)existing_tex;
+    (void)width;
+    (void)height;
+    (void)rgba_pixels;
+    return 0;
+}
+
+int hal_shader_draw_ui_batch(hal_ctx_t *ctx, hal_handle_t pipe_id,
+                             hal_handle_t target_tex_id,
+                             uint32_t atlas_tex,
+                             const float *instances,
+                             uint32_t instance_count,
+                             uint32_t flags,
+                             float cr, float cg, float cb, float ca) {
+    (void)ctx;
+    (void)pipe_id;
+    (void)target_tex_id;
+    (void)atlas_tex;
+    (void)instances;
+    (void)instance_count;
+    (void)flags;
+    (void)cr;
+    (void)cg;
+    (void)cb;
+    (void)ca;
+    return -1;
+}

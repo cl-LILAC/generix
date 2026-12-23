@@ -150,7 +150,11 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    ;; When dirty, NIL means the entire backing store. Otherwise these are
    ;; half-open content coordinates, independent of the window's screen position.
    (damage :initform nil :accessor window-damage)
-   (painted-theme :initform nil :accessor window-painted-theme)))
+   (painted-theme :initform nil :accessor window-painted-theme)
+   ;; Phase A GPU shader-drawn UI backing (NIL | :TIER0-SHARED | :EGL)
+   (gpu-dl        :initform nil :accessor %native-window-gpu-dl)
+   (gpu-target-id :initform 0   :accessor %native-window-gpu-target-id)
+   (gpu-mode      :initform nil :accessor %native-window-gpu-mode)))
 
 (defmethod (setf native-window-dirty-p) :after (value (win native-lisp-window))
   (declare (ignore value))
@@ -204,8 +208,16 @@ has NOT been closed or recycled by another window (foreign or native)."
         (setf (surface-entry-texture-id entry) +hal-handle-null+))
       (engine-unregister-window engine (surface-entry-id entry)))
     (when (native-window-canvas win)
+      (generix.canvas::attach-canvas-gpu-dl (native-window-canvas win) nil)
       (destroy-rgba-canvas (native-window-canvas win))
       (setf (native-window-canvas win) nil))
+    (when (plusp (%native-window-gpu-target-id win))
+      (ignore-errors (generix.shader-hal:egl-shader-target-destroy (%native-window-gpu-target-id win)))
+      (setf (%native-window-gpu-target-id win) 0))
+    (when (%native-window-gpu-dl win)
+      (ignore-errors (generix.gpu-ui:gpu-dl-destroy (%native-window-gpu-dl win)))
+      (setf (%native-window-gpu-dl win) nil))
+    (setf (%native-window-gpu-mode win) nil)
     (setf (native-window-hit-boxes win) nil
           (%native-window-hovered-box win) nil)
     (when *on-native-window-destroyed*
@@ -242,20 +254,68 @@ has NOT been closed or recycled by another window (foreign or native)."
          (w (max 64 (surface-entry-width entry)))
          (h (max 64 (surface-entry-height entry)))
          (scale-fp (%output-scale-fp-for-id engine (surface-entry-output-id entry)))
-         (backend (engine-backend engine)))
+         (backend (engine-backend engine))
+         (want-mode (cond
+                      ((not generix.gpu-ui:*gpu-ui-enabled-p*) nil)
+                      ((generix.gpu-ui:gpu-ui-tier0-available-p backend) :tier0-shared)
+                      ((generix.gpu-ui:gpu-ui-available-p backend) :egl)
+                      (t nil)))
+         (have-mode (%native-window-gpu-mode win)))
     (when (or (null (native-window-canvas win))
               (/= w (%native-window-tex-w win))
               (/= h (%native-window-tex-h win))
-              (/= scale-fp (%native-window-scale-fp win)))
+              (/= scale-fp (%native-window-scale-fp win))
+              (not (eq want-mode have-mode)))
       (when (/= (surface-entry-texture-id entry) +hal-handle-null+)
-        (backend-destroy-texture backend (surface-entry-texture-id entry)))
+        (backend-destroy-texture backend (surface-entry-texture-id entry))
+        (setf (surface-entry-texture-id entry) +hal-handle-null+))
+      (when (plusp (%native-window-gpu-target-id win))
+        (ignore-errors (generix.shader-hal:egl-shader-target-destroy (%native-window-gpu-target-id win)))
+        (setf (%native-window-gpu-target-id win) 0))
+      (when (%native-window-gpu-dl win)
+        (ignore-errors (generix.gpu-ui:gpu-dl-destroy (%native-window-gpu-dl win)))
+        (setf (%native-window-gpu-dl win) nil))
+      (setf (%native-window-gpu-mode win) nil)
       (when (native-window-canvas win)
+        (generix.canvas::attach-canvas-gpu-dl (native-window-canvas win) nil)
         (destroy-rgba-canvas (native-window-canvas win)))
       (let* ((canvas (make-rgba-canvas w h :scale-fp scale-fp))
              (pw (canvas-pixel-width canvas))
-             (ph (canvas-pixel-height canvas)))
+             (ph (canvas-pixel-height canvas))
+             (tex +hal-handle-null+))
+        (case want-mode
+          (:tier0-shared
+           ;; Primary path: shared wlroots EGL context (zero second Mesa context, zero DMA-BUF!)
+           (let ((t0-tex (generix.shader-hal:hal-shader-target-create backend pw ph))
+                 (dl (generix.gpu-ui:make-gpu-display-list)))
+             (if (and dl t0-tex (plusp t0-tex))
+                 (progn
+                   (setf tex t0-tex
+                         (%native-window-gpu-dl win) dl
+                         (%native-window-gpu-mode win) :tier0-shared)
+                   (generix.canvas::attach-canvas-gpu-dl canvas dl))
+                 (progn
+                   (when (and t0-tex (plusp t0-tex))
+                     (ignore-errors (backend-destroy-texture backend t0-tex)))
+                   (when dl (ignore-errors (generix.gpu-ui:gpu-dl-destroy dl)))))))
+          (:egl
+           ;; Fallback path: standalone glisp/egl offscreen FBO + readback (Pixman / mock / parity)
+           (let ((dl (generix.gpu-ui:make-gpu-display-list))
+                 (tid (generix.shader-hal:egl-shader-target-create pw ph :filter :nearest)))
+             (if (and dl tid (plusp tid))
+                 (progn
+                   (setf (%native-window-gpu-dl win) dl
+                         (%native-window-gpu-target-id win) tid
+                         (%native-window-gpu-mode win) :egl)
+                   (generix.canvas::attach-canvas-gpu-dl canvas dl))
+                 (progn
+                   (when (and tid (plusp tid))
+                     (ignore-errors (generix.shader-hal:egl-shader-target-destroy tid)))
+                   (when dl (ignore-errors (generix.gpu-ui:gpu-dl-destroy dl))))))))
+        (when (= tex +hal-handle-null+)
+          (setf tex (backend-create-texture backend pw ph)))
         (setf (native-window-canvas win) canvas
-              (surface-entry-texture-id entry) (backend-create-texture backend pw ph)
+              (surface-entry-texture-id entry) tex
               (%native-window-tex-w win) w
               (%native-window-tex-h win) h
               (%native-window-scale-fp win) scale-fp
@@ -685,6 +745,33 @@ has NOT been closed or recycled by another window (foreign or native)."
   (destroy-native-lisp-window w engine))
 
 (defun repaint-native-region (win engine canvas x y width height)
+  (let ((dl (%native-window-gpu-dl win))
+        (mode (%native-window-gpu-mode win)))
+    (when (and dl mode)
+      (let ((w (canvas-width canvas))
+            (h (canvas-height canvas))
+            (backend (engine-backend engine))
+            (tex-id (surface-entry-texture-id (window-entry win))))
+        (generix.gpu-ui:gpu-dl-reset dl)
+        (with-canvas-clip (canvas 0 0 w h)
+          (let* ((app (native-window-app win))
+                 (pane (pane-begin win engine :clear-p (not (%app-covers-pane-p app (active-theme))))))
+            (app-render app pane)
+            (pane-end pane)))
+        (ecase mode
+          (:tier0-shared
+           (generix.gpu-ui:gpu-dl-flush-to-hal dl backend tex-id :clear-p t))
+          (:egl
+           (let ((tid (%native-window-gpu-target-id win)))
+             (when (plusp tid)
+               (generix.gpu-ui:gpu-dl-flush-to-target dl tid)
+               (when (generix.shader-hal:egl-shader-readback-to-canvas tid canvas)
+                 (backend-upload-texture backend tex-id
+                                         0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                                         (canvas-sap canvas) (canvas-stride canvas))))))))
+      (app-content-uploaded (native-window-app win))
+      (engine-mark-dirty engine)
+      (return-from repaint-native-region nil)))
   (with-canvas-clip (canvas x y width height)
     (let* ((app (native-window-app win))
            (pane (pane-begin win engine :clear-p (not (%app-covers-pane-p app (active-theme))))))

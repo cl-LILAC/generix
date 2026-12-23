@@ -101,26 +101,31 @@
   (when canvas
     (ignore-errors (destroy-rgba-canvas canvas)))
   (let* ((fresh-c (make-rgba-canvas w h :scale-fp scale-fp))
-         (fresh-t (backend-create-texture backend
-                                          (canvas-pixel-width fresh-c)
-                                          (canvas-pixel-height fresh-c))))
+         (pw (canvas-pixel-width fresh-c))
+         (ph (canvas-pixel-height fresh-c))
+         (fresh-t (generix.gpu-ui:gpu-ui-attach-overlay backend fresh-c pw ph :transparent-p t)))
+    (when (= fresh-t +hal-handle-null+)
+      (setf fresh-t (backend-create-texture backend pw ph)))
     (values fresh-c fresh-t t)))
 
 (defun %ensure-overlay-surface (backend canvas tex w h scale-fp)
-  "Reuse CANVAS and TEX with 0 B GC when size and HiDPI scale match; recreate otherwise."
+  "Reuse CANVAS and TEX with 0 B GC when size, HiDPI scale, and GPU-UI mode match; recreate otherwise."
   (let ((sfp (if (and (integerp scale-fp) (> scale-fp +canvas-scale-fp-one+))
                  scale-fp
-                 +canvas-scale-fp-one+)))
+                 +canvas-scale-fp-one+))
+        (want-mode (generix.gpu-ui:gpu-ui-desired-mode backend)))
     (declare (type (unsigned-byte 32) sfp))
-    (if (%surface-matches-p canvas tex w h sfp)
+    (if (and (%surface-matches-p canvas tex w h sfp)
+             (eq want-mode (generix.gpu-ui:gpu-ui-overlay-mode canvas)))
         (values canvas tex nil)
         (%recreate-overlay-surface backend canvas tex w h sfp))))
 
 (defun %upload-overlay-surface (backend tex canvas)
-  "Upload CANVAS's full physical backing buffer into HAL texture TEX (0 B GC)."
-  (backend-upload-texture backend tex
-                          0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
-                          (canvas-sap canvas) (canvas-stride canvas)))
+  "Upload CANVAS's full physical backing buffer into HAL texture TEX (or flush GPU-UI display list, 0 B GC)."
+  (or (generix.gpu-ui:gpu-ui-flush-overlay backend tex canvas)
+      (backend-upload-texture backend tex
+                              0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                              (canvas-sap canvas) (canvas-stride canvas))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Overlay State (Pre-Allocated, Strictly 0 B Steady-State GC)

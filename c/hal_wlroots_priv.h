@@ -175,11 +175,15 @@ typedef enum hal_shader_op {
     SHADER_OP_DESTROY,
     SHADER_OP_TARGET_CREATE,
     SHADER_OP_RENDER,
-    SHADER_OP_IMPORT_DMABUF
+    SHADER_OP_IMPORT_DMABUF,
+    SHADER_OP_CREATE_PIPELINE,
+    SHADER_OP_UPLOAD_ATLAS,
+    SHADER_OP_DRAW_UI_BATCH
 } hal_shader_op_t;
 
 struct hal_shader_req {
     hal_shader_op_t             op;
+    const char                 *vert_glsl;
     const char                 *frag_glsl;
     char                       *err_buf;
     uint32_t                    err_cap;
@@ -196,7 +200,14 @@ struct hal_shader_req {
     uint32_t                    stride;
     uint32_t                    offset;
     uint64_t                    modifier;
+    uint32_t                    atlas_tex;
+    const uint8_t              *atlas_pixels;
+    const float                *ui_instances;
+    uint32_t                    ui_count;
+    uint32_t                    ui_flags;
+    float                       clear_rgba[4];
     hal_handle_t                out_handle;
+    uint32_t                    out_u32;
     int                         out_rc;
 };
 
@@ -435,6 +446,10 @@ struct hal_ctx {
     pthread_cond_t               shader_cond;
     struct hal_shader_req       *shader_req;      /* Protected by shader_lock */
     uint32_t                     shader_quad_vbo; /* GLuint VBO (Tier 0 only) */
+    uint32_t                     shader_ui_quad_vbo;
+    uint32_t                     shader_ui_inst_vbo;
+    float                       *shader_ui_gles2_buf;
+    uint32_t                     shader_ui_gles2_cap;
     _Atomic bool                 shader_gles3;    /* GLES >= 3.0 detected on Tier 0 */
     struct hal_shader_slot       shaders[MAX_SHADERS];
 };

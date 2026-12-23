@@ -119,6 +119,16 @@
 (sb-alien:define-alien-routine ("generix_term_osc7502" %term-osc7502) sb-alien:c-string
   (term sb-sys:system-area-pointer))
 
+(declaim (inline %term-cell-cp %term-cell-fg %term-cell-bg %term-cell-attrs))
+(sb-alien:define-alien-routine ("generix_term_cell_cp" %term-cell-cp) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer) (row sb-alien:int) (col sb-alien:int))
+(sb-alien:define-alien-routine ("generix_term_cell_fg" %term-cell-fg) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer) (row sb-alien:int) (col sb-alien:int))
+(sb-alien:define-alien-routine ("generix_term_cell_bg" %term-cell-bg) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer) (row sb-alien:int) (col sb-alien:int))
+(sb-alien:define-alien-routine ("generix_term_cell_attrs" %term-cell-attrs) (sb-alien:unsigned 32)
+  (term sb-sys:system-area-pointer) (row sb-alien:int) (col sb-alien:int))
+
 (sb-alien:define-alien-routine ("generix_term_extract_text" %term-extract-text) sb-alien:int
   (term sb-sys:system-area-pointer)
   (r0 sb-alien:int) (c0 sb-alien:int) (r1 sb-alien:int) (c1 sb-alien:int)
@@ -1088,6 +1098,186 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
   (declare (ignore x y w h))
   (%resize-to-geometry view))
 
+(defconstant +term-col-palette+ (ash 1 24))
+(defconstant +term-col-rgb+     (ash 2 24))
+(defconstant +term-attr-bold+      1)
+(defconstant +term-attr-faint+     2)
+(defconstant +term-attr-underline+ 8)
+(defconstant +term-attr-inverse+   16)
+(defconstant +term-attr-hidden+    32)
+(defconstant +term-attr-strike+    64)
+
+(defparameter *term-cube-levels* #(0 95 135 175 215 255))
+
+(defun %term-resolve-rgb (tagged fallback-rgb pal)
+  (declare (type (unsigned-byte 32) tagged fallback-rgb)
+           (type simple-vector pal)
+           (optimize (speed 3) (safety 1)))
+  (let ((tag (logand tagged #xFF000000)))
+    (cond
+      ((= tag +term-col-rgb+) (logand tagged #xFFFFFF))
+      ((= tag +term-col-palette+)
+       (let ((idx (logand tagged #xFF)))
+         (cond
+           ((< idx 16) (logand (the (unsigned-byte 32) (svref pal idx)) #xFFFFFF))
+           ((< idx 232)
+            (let* ((k (- idx 16))
+                   (lv *term-cube-levels*)
+                   (r (the fixnum (svref lv (truncate k 36))))
+                   (g (the fixnum (svref lv (mod (truncate k 6) 6))))
+                   (b (the fixnum (svref lv (mod k 6)))))
+              (logior (ash r 16) (ash g 8) b)))
+           (t
+            (let ((v (+ 8 (* (- idx 232) 10))))
+              (logior (ash v 16) (ash v 8) v))))))
+      (t (logand fallback-rgb #xFFFFFF)))))
+
+(defun %term-cell-selected-p (view r c)
+  (declare (type fixnum r c) (optimize (speed 3) (safety 1)))
+  (when (%term-sel-active view)
+    (let ((r0 (the fixnum (%term-sel-r0 view)))
+          (c0 (the fixnum (%term-sel-c0 view)))
+          (r1 (the fixnum (%term-sel-r1 view)))
+          (c1 (the fixnum (%term-sel-c1 view))))
+      (when (or (> r0 r1) (and (= r0 r1) (> c0 c1)))
+        (rotatef r0 r1)
+        (rotatef c0 c1))
+      (and (<= r0 r r1)
+           (not (and (= r r0) (< c c0)))
+           (not (and (= r r1) (> c c1)))))))
+
+(defun %paint-terminal-gpu (view handle dl f-reg f-bld ix0 iy0 iw ih cx0 cy0 cx1 cy1
+                            cw ch theme pal focused)
+  "Record terminal cells directly into GPU-DISPLAY-LIST DL (1-draw-call instanced path, 0 B GC)."
+  (declare (type fixnum ix0 iy0 iw ih cx0 cy0 cx1 cy1 cw ch)
+           (type simple-vector pal)
+           (optimize (speed 3) (safety 1)))
+  (let* ((vx0 (max cx0 ix0))
+         (vy0 (max cy0 iy0))
+         (vx1 (min cx1 (+ ix0 iw)))
+         (vy1 (min cy1 (+ iy0 ih)))
+         (rect-hook generix.canvas::*gpu-ui-fill-rect-hook*))
+    (when (and (< vx0 vx1) (< vy0 vy1) rect-hook)
+      (let* ((default-fg (the (unsigned-byte 32) (%rgba->rgb (theme-well-fg theme))))
+             (default-bg (the (unsigned-byte 32) (%rgba->rgb (theme-well-base theme))))
+             (cursor-bg (the (unsigned-byte 32) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))))
+             (sel-bg (the (unsigned-byte 32) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme)))))
+             (rows (the fixnum (%term-rows handle)))
+             (cols (the fixnum (%term-cols handle)))
+             (modes (the (unsigned-byte 32) (%term-modes handle)))
+             (alt-p (not (zerop (logand modes +term-mode-alt-screen+))))
+             (off (if alt-p 0 (the fixnum (%term-scroll-offset handle))))
+             (cur-vis (and (zerop off) (not (zerop (logand modes +term-mode-cursor-visible+)))))
+             (cur-r (the fixnum (%term-cursor-row handle)))
+             (cur-c (the fixnum (%term-cursor-col handle)))
+             (font-bold (or f-bld f-reg))
+             (first-c (max 0 (if (> vx0 ix0) (truncate (- vx0 ix0) cw) 0)))
+             (last-c (min cols (if (> vx1 ix0) (truncate (+ (- vx1 ix0) (1- cw)) cw) 0))))
+        (declare (type fixnum rows cols off cur-r cur-c first-c last-c)
+                 (type (unsigned-byte 32) default-fg default-bg cursor-bg sel-bg))
+        ;; Single interior background fill
+        (funcall (the function rect-hook) dl vx0 vy0 vx1 vy1 (logior (ash default-bg 8) #xFF))
+        (when (< first-c last-c)
+          (dotimes (r rows)
+            (let* ((py (the fixnum (+ iy0 (the fixnum (* r ch)))))
+                   (ry0 (max vy0 py))
+                   (ry1 (min vy1 (the fixnum (+ py ch)))))
+              (declare (type fixnum py ry0 ry1))
+              (when (< ry0 ry1)
+                ;; Pass 1: coalesced non-default cell background runs + glyphs + decorations
+                (let ((bg-run-start -1)
+                      (bg-run-rgb default-bg))
+                  (declare (type fixnum bg-run-start) (type (unsigned-byte 32) bg-run-rgb))
+                  (flet ((flush-bg (end-c)
+                           (when (and (>= bg-run-start 0) (/= bg-run-rgb default-bg))
+                             (let ((rx0 (max vx0 (+ ix0 (* bg-run-start cw))))
+                                   (rx1 (min vx1 (+ ix0 (* end-c cw)))))
+                               (when (< rx0 rx1)
+                                 (funcall (the function rect-hook) dl rx0 ry0 rx1 ry1
+                                          (logior (ash bg-run-rgb 8) #xFF)))))
+                           (setf bg-run-start -1 bg-run-rgb default-bg)))
+                    (loop for c fixnum from first-c below last-c do
+                      (let* ((raw-fg (%term-cell-fg handle r c))
+                             (raw-bg (%term-cell-bg handle r c))
+                             (attrs (%term-cell-attrs handle r c))
+                             (fg (%term-resolve-rgb raw-fg default-fg pal))
+                             (bg (%term-resolve-rgb raw-bg default-bg pal)))
+                        (declare (type (unsigned-byte 32) raw-fg raw-bg attrs fg bg))
+                        (when (and (not (zerop (logand attrs +term-attr-bold+)))
+                                   (= (logand raw-fg #xFF000000) +term-col-palette+)
+                                   (< (logand raw-fg #xFF) 8))
+                          (setf fg (logand (the (unsigned-byte 32) (svref pal (+ 8 (logand raw-fg 7)))) #xFFFFFF)))
+                        (when (not (zerop (logand attrs +term-attr-faint+)))
+                          (setf fg (logior (ash (truncate (* (ldb (byte 8 16) fg) 2) 3) 16)
+                                           (ash (truncate (* (ldb (byte 8 8) fg) 2) 3) 8)
+                                           (truncate (* (ldb (byte 8 0) fg) 2) 3))))
+                        (when (not (zerop (logand attrs +term-attr-inverse+)))
+                          (rotatef fg bg))
+                        (when (%term-cell-selected-p view r c)
+                          (setf bg sel-bg))
+                        (let ((is-cursor (and cur-vis (= r cur-r) (= c cur-c))))
+                          (when (and is-cursor focused)
+                            (setf bg cursor-bg fg default-bg))
+                          (cond
+                            ((= bg default-bg)
+                             (when (>= bg-run-start 0) (flush-bg c)))
+                            ((= bg-run-start -1)
+                             (setf bg-run-start c bg-run-rgb bg))
+                            ((/= bg bg-run-rgb)
+                             (flush-bg c)
+                             (setf bg-run-start c bg-run-rgb bg))))))
+                    (when (>= bg-run-start 0) (flush-bg last-c))))
+                ;; Pass 2: instanced FreeType glyph quads + underlines / strike / hollow cursor
+                (loop for c fixnum from first-c below last-c do
+                  (let* ((cp (%term-cell-cp handle r c))
+                         (attrs (%term-cell-attrs handle r c))
+                         (is-cursor (and cur-vis (= r cur-r) (= c cur-c)))
+                         (has-glyph (and f-reg (zerop (logand attrs +term-attr-hidden+)) (> cp 32)))
+                         (has-uline (not (zerop (logand attrs +term-attr-underline+))))
+                         (has-strike (not (zerop (logand attrs +term-attr-strike+)))))
+                    (when (or has-glyph has-uline has-strike (and is-cursor (not focused)))
+                      (let* ((raw-fg (%term-cell-fg handle r c))
+                             (raw-bg (%term-cell-bg handle r c))
+                             (fg (%term-resolve-rgb raw-fg default-fg pal))
+                             (bg (%term-resolve-rgb raw-bg default-bg pal))
+                             (px (the fixnum (+ ix0 (the fixnum (* c cw))))))
+                        (declare (type (unsigned-byte 32) raw-fg raw-bg fg bg) (type fixnum px))
+                        (when (and (not (zerop (logand attrs +term-attr-bold+)))
+                                   (= (logand raw-fg #xFF000000) +term-col-palette+)
+                                   (< (logand raw-fg #xFF) 8))
+                          (setf fg (logand (the (unsigned-byte 32) (svref pal (+ 8 (logand raw-fg 7)))) #xFFFFFF)))
+                        (when (not (zerop (logand attrs +term-attr-faint+)))
+                          (setf fg (logior (ash (truncate (* (ldb (byte 8 16) fg) 2) 3) 16)
+                                           (ash (truncate (* (ldb (byte 8 8) fg) 2) 3) 8)
+                                           (truncate (* (ldb (byte 8 0) fg) 2) 3))))
+                        (when (not (zerop (logand attrs +term-attr-inverse+)))
+                          (setf fg bg))
+                        (when (and is-cursor focused)
+                          (setf fg default-bg))
+                        (let ((fg-rgba (logior (ash fg 8) #xFF)))
+                          (when has-glyph
+                            (generix.gpu-ui:gpu-ui-record-glyph-codepoint
+                             dl (if (not (zerop (logand attrs +term-attr-bold+))) font-bold f-reg)
+                             cp px py fg-rgba vx0 ry0 vx1 ry1))
+                          (when has-uline
+                            (let ((ux0 (max vx0 px)) (ux1 (min vx1 (+ px cw)))
+                                  (uy (max ry0 (min (1- ry1) (+ py ch -2)))))
+                              (when (< ux0 ux1)
+                                (funcall (the function rect-hook) dl ux0 uy ux1 (1+ uy) fg-rgba))))
+                          (when has-strike
+                            (let ((sx0 (max vx0 px)) (sx1 (min vx1 (+ px cw)))
+                                  (sy (max ry0 (min (1- ry1) (+ py (ash ch -1))))))
+                              (when (< sx0 sx1)
+                                (funcall (the function rect-hook) dl sx0 sy sx1 (1+ sy) fg-rgba))))
+                          (when (and is-cursor (not focused))
+                            (let ((c-rgba (logior (ash cursor-bg 8) #xFF))
+                                  (bx0 (max vx0 px)) (bx1 (min vx1 (+ px cw))))
+                              (when (< bx0 bx1)
+                                (funcall (the function rect-hook) dl bx0 ry0 bx1 (min ry1 (1+ py)) c-rgba)
+                                (funcall (the function rect-hook) dl bx0 (max ry0 (+ py ch -1)) bx1 ry1 c-rgba)
+                                (funcall (the function rect-hook) dl bx0 ry0 (min bx1 (1+ px)) ry1 c-rgba)
+                                (funcall (the function rect-hook) dl (max bx0 (+ px cw -1)) ry0 bx1 ry1 c-rgba)))))))))))))))))
+
 (defmethod ui-render ((view ui-terminal-view) canvas theme root)
   (let* ((x (ui-draw-x view root))
          (y (ui-draw-y view root))
@@ -1098,7 +1288,7 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
          (ground (theme-well-base theme)))
     (cond
       ((and handle cfg (> w 8) (> h 8))
-       ;; Paint only the 4px inset ring; %term-paint fills the interior.
+       ;; Paint only the 4px inset ring; %term-paint (or GPU cell pass) fills the interior.
        (canvas-fill-rect canvas x y w 4 ground)
        (canvas-fill-rect canvas x (- (+ y h) 4) w 4 ground)
        (canvas-fill-rect canvas x (+ y 4) 4 (- h 8) ground)
@@ -1126,36 +1316,40 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                    (if hi-p
                        (generix.canvas::%physical-clip-bounds canvas)
                        (generix.canvas::%clip-bounds canvas))
-                 (let ((pcfg cfg))
-                   (declare (type (sb-alien:alien (* gx-term-paint-cfg)) pcfg))
-                   (setf (sb-alien:slot pcfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
-                         (sb-alien:slot pcfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
-                         (sb-alien:slot pcfg 'draw-fn) (or draw-addr 0)
-                         (sb-alien:slot pcfg 'x) ix0
-                         (sb-alien:slot pcfg 'y) iy0
-                         (sb-alien:slot pcfg 'w) iw
-                         (sb-alien:slot pcfg 'h) ih
-                         (sb-alien:slot pcfg 'clip-x0) cx0
-                         (sb-alien:slot pcfg 'clip-y0) cy0
-                         (sb-alien:slot pcfg 'clip-x1) cx1
-                         (sb-alien:slot pcfg 'clip-y1) cy1
-                         (sb-alien:slot pcfg 'cell-w) cw
-                         (sb-alien:slot pcfg 'cell-h) ch
-                         (sb-alien:slot pcfg 'sel-active) (if (%term-sel-active view) 1 0)
-                         (sb-alien:slot pcfg 'sel-r0) (%term-sel-r0 view)
-                         (sb-alien:slot pcfg 'sel-c0) (%term-sel-c0 view)
-                         (sb-alien:slot pcfg 'sel-r1) (%term-sel-r1 view)
-                         (sb-alien:slot pcfg 'sel-c1) (%term-sel-c1 view)
-                         (sb-alien:slot pcfg 'flags) (if focused 1 0)
-                         (sb-alien:slot pcfg 'fg) (%rgba->rgb (theme-well-fg theme))
-                         (sb-alien:slot pcfg 'bg) (%rgba->rgb ground)
-                         (sb-alien:slot pcfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
-                         (sb-alien:slot pcfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
-                   (let ((ansi (sb-alien:slot pcfg 'ansi)))
-                     (dotimes (i 16)
-                       (setf (sb-alien:deref ansi i) (aref pal i))))
-                   (%term-paint handle (canvas-sap canvas)
-                                (canvas-pixel-width canvas) (canvas-pixel-height canvas) pcfg))
+                 (let ((dl (generix.canvas::%canvas-gpu-dl canvas)))
+                   (if dl
+                       (%paint-terminal-gpu view handle dl f-reg f-bld ix0 iy0 iw ih
+                                            cx0 cy0 cx1 cy1 cw ch theme pal focused)
+                       (let ((pcfg cfg))
+                         (declare (type (sb-alien:alien (* gx-term-paint-cfg)) pcfg))
+                         (setf (sb-alien:slot pcfg 'font) (if f-reg (sb-sys:sap-int f-reg) 0)
+                               (sb-alien:slot pcfg 'font-bold) (if f-bld (sb-sys:sap-int f-bld) 0)
+                               (sb-alien:slot pcfg 'draw-fn) (or draw-addr 0)
+                               (sb-alien:slot pcfg 'x) ix0
+                               (sb-alien:slot pcfg 'y) iy0
+                               (sb-alien:slot pcfg 'w) iw
+                               (sb-alien:slot pcfg 'h) ih
+                               (sb-alien:slot pcfg 'clip-x0) cx0
+                               (sb-alien:slot pcfg 'clip-y0) cy0
+                               (sb-alien:slot pcfg 'clip-x1) cx1
+                               (sb-alien:slot pcfg 'clip-y1) cy1
+                               (sb-alien:slot pcfg 'cell-w) cw
+                               (sb-alien:slot pcfg 'cell-h) ch
+                               (sb-alien:slot pcfg 'sel-active) (if (%term-sel-active view) 1 0)
+                               (sb-alien:slot pcfg 'sel-r0) (%term-sel-r0 view)
+                               (sb-alien:slot pcfg 'sel-c0) (%term-sel-c0 view)
+                               (sb-alien:slot pcfg 'sel-r1) (%term-sel-r1 view)
+                               (sb-alien:slot pcfg 'sel-c1) (%term-sel-c1 view)
+                               (sb-alien:slot pcfg 'flags) (if focused 1 0)
+                               (sb-alien:slot pcfg 'fg) (%rgba->rgb (theme-well-fg theme))
+                               (sb-alien:slot pcfg 'bg) (%rgba->rgb ground)
+                               (sb-alien:slot pcfg 'cursor-bg) (%rgba->rgb (bevel-ramp-hi (theme-active-ramp theme)))
+                               (sb-alien:slot pcfg 'sel-bg) (%rgba->rgb (bevel-ramp-base (theme-active-ramp theme))))
+                         (let ((ansi (sb-alien:slot pcfg 'ansi)))
+                           (dotimes (i 16)
+                             (setf (sb-alien:deref ansi i) (aref pal i))))
+                         (%term-paint handle (canvas-sap canvas)
+                                      (canvas-pixel-width canvas) (canvas-pixel-height canvas) pcfg))))
                  (%juice-render view canvas theme x y w h)))))))
       (t
        (canvas-fill-rect canvas x y w h ground)

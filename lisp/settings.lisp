@@ -22,6 +22,8 @@
   "Render scale multiplier for procedural desktop backdrop shaders (0.25 to 1.0; lower values upscale cleanly on GPU for 4x-16x faster rendering on embedded/HiDPI GPUs).")
 (define-setting :shader-precision (member :auto :mediump :highp) :auto
   "GLSL float/int precision qualifier for compiled shaders (:auto chooses :mediump on GLES 2.0 / ARM64 GPUs and :highp on GLES 3.x desktop GPUs).")
+(define-setting :gpu-ui boolean nil
+  "Render native Generix windows and desktop chrome overlays via the experimental 1-draw-call glisp GPU shader UI pipeline (NIL = classic CPU RGBA-CANVAS).")
 (define-setting :terminal-typing-juice (member :off :subtle :arcade) :subtle
   "Terminal/glish typing particle & caret feedback level (:off, :subtle, or :arcade; 0 B idle when not typing).")
 (define-setting :workbench-show-repl-in-rail boolean nil

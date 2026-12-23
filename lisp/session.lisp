@@ -2306,6 +2306,18 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
   (when (session-engine session)
     (engine-mark-dirty (session-engine session))))
 
+(define-command toggle-gpu-ui () ()
+  "Toggle the experimental 1-draw-call glisp GPU shader UI renderer live across windows and desktop chrome."
+  (setf (setting-value :gpu-ui :by :command)
+        (not (setting-value :gpu-ui))))
+
+(define-session-setting-handler :gpu-ui (session new-val)
+  (setf generix.gpu-ui:*gpu-ui-enabled-p* (not (null new-val)))
+  (when (session-front-panel session)
+    (setf (generix.front-panel::front-cache (session-front-panel session)) nil
+          (front-panel-dirty-p (session-front-panel session)) t))
+  (%sync-chrome-mode session))
+
 (define-session-setting-handler :chrome-mode (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
@@ -2692,7 +2704,8 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
       (unwind-protect
            (progn
              (setf *active-session* session
-                   generix.theme:*minimal-session-p* (and minimal-p t))
+                   generix.theme:*minimal-session-p* (and minimal-p t)
+                   generix.gpu-ui:*gpu-ui-enabled-p* (not (null (setting-value :gpu-ui))))
              ;; Enable unified SSD frame insets for foreign Wayland surfaces (zeroed in minimal mode).
              (unless minimal-p
                (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars)))
@@ -2855,6 +2868,7 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
             (destroy-rgba-canvas (%session-backdrop-canvas session)))))
     (when (fboundp '%release-session-shader-caches)
       (ignore-errors (%release-session-shader-caches session)))
+    (ignore-errors (generix.gpu-ui:gpu-ui-shutdown-hal (session-backend session)))
     (when (or (null *active-session*) (eq *active-session* session))
       (ignore-errors (gx.shader:shutdown-cpu-workers)))
     (when (/= (%session-front-panel-tex session) +hal-handle-null+)

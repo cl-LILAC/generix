@@ -2408,6 +2408,8 @@ reviewer wrote, and the sandbox verdict if there is a current one."
    ;; Foreign: a gx_term_view, then the four int32 of the painted rectangle.
    (view :initform nil :accessor term-view)
    (canvas :initform nil :accessor term-canvas)
+   ;; Reusable offscreen BGRA canvas when parent window renders via GPU-UI.
+   (gpu-canvas :initform nil :accessor term-gpu-canvas)
    ;; One pointer into the canvas per grid row, so an upload allocates nothing.
    (row-saps :initform #() :accessor term-row-saps)
    (key :initform (make-array +tk-size+ :element-type 'fixnum :initial-element -1)
@@ -2471,6 +2473,8 @@ Shift+PageUp/PageDown move through scrollback, and typing returns to the live ta
     (side2-release-terminal-view (term-terminal node) (term-view-id node)))
   (let ((sap (shiftf (term-view node) nil)))
     (when sap (sb-alien:free-alien (sb-alien:sap-alien sap (* (sb-alien:unsigned 8))))))
+  (let ((gc (shiftf (term-gpu-canvas node) nil)))
+    (when gc (ignore-errors (destroy-rgba-canvas gc))))
   (setf (term-canvas node) nil (term-row-saps node) #())
   (fill (term-key node) -1))
 
@@ -2807,6 +2811,11 @@ The grid already maps viewport rows into scrollback for both paint and copy."
                (x1 (min phys-w cr (+ px0 pw)))
                (y1 (min phys-h cb (+ py0 ph))))
           (when (and (< x0 x1) (< y0 y1))
+            (let ((dl (generix.canvas::%canvas-gpu-dl canvas)))
+              (when (and dl generix.canvas::*gpu-ui-fill-rect-hook*)
+                (funcall (the function generix.canvas::*gpu-ui-fill-rect-hook*)
+                         dl x0 y0 x1 y1 (logior (logand rgba #xFFFFFF00) #x62))
+                (return-from %side2-blend-selection-rect-phys nil)))
             (loop for py fixnum from y0 below y1
                   for row-off fixnum = (* py phys-w 4)
                   do (loop for px fixnum from x0 below x1
@@ -2863,10 +2872,51 @@ The grid already maps viewport rows into scrollback for both paint and copy."
                   (sb-sys:signed-sap-ref-32 sap 60) bottom))
           (setf (sb-sys:sap-ref-32 sap 76)
                 (if (and (eq node (ui-focused-node root)) generix.ui::*window-focused-p*) 1 0))
-          (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap canvas))
-                                (canvas-width canvas) (canvas-height canvas)
-                                (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+)
-                                (term-view-id node))
+          (if (generix.canvas::%canvas-gpu-dl canvas)
+              ;; GPU-UI path: paint terminal into a tight offscreen BGRA canvas and blit via GPU textured quad.
+              (let* ((vx0 (sb-sys:signed-sap-ref-32 sap 32))
+                     (vy0 (sb-sys:signed-sap-ref-32 sap 36))
+                     (vx1 (sb-sys:signed-sap-ref-32 sap 40))
+                     (vy1 (sb-sys:signed-sap-ref-32 sap 44))
+                     (tw (max 1 (- vx1 vx0)))
+                     (th (max 1 (- vy1 vy0)))
+                     (sfp (canvas-scale-fp canvas))
+                     (off (term-gpu-canvas node)))
+                (when (or (null off)
+                          (/= (canvas-width off) tw)
+                          (/= (canvas-height off) th)
+                          (/= (canvas-scale-fp off) sfp))
+                  (when off (ignore-errors (destroy-rgba-canvas off)))
+                  (setf off (make-rgba-canvas tw th :scale-fp sfp)
+                        (term-gpu-canvas node) off))
+                (let ((gx (sb-sys:signed-sap-ref-32 sap 24))
+                      (gy (sb-sys:signed-sap-ref-32 sap 28)))
+                  (setf (sb-sys:signed-sap-ref-32 sap 24) (- gx vx0)
+                        (sb-sys:signed-sap-ref-32 sap 28) (- gy vy0)
+                        (sb-sys:signed-sap-ref-32 sap 32) 0
+                        (sb-sys:signed-sap-ref-32 sap 36) 0
+                        (sb-sys:signed-sap-ref-32 sap 40) tw
+                        (sb-sys:signed-sap-ref-32 sap 44) th
+                        (sb-sys:signed-sap-ref-32 sap 48) 0
+                        (sb-sys:signed-sap-ref-32 sap 52) 0
+                        (sb-sys:signed-sap-ref-32 sap 56) tw
+                        (sb-sys:signed-sap-ref-32 sap 60) th)
+                  (unwind-protect
+                       (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap off))
+                                             tw th (sb-sys:sap-int sap) t
+                                             (+ (sb-sys:sap-int sap) +term-view-bytes+)
+                                             (term-view-id node))
+                    (setf (sb-sys:signed-sap-ref-32 sap 24) gx
+                          (sb-sys:signed-sap-ref-32 sap 28) gy
+                          (sb-sys:signed-sap-ref-32 sap 32) vx0
+                          (sb-sys:signed-sap-ref-32 sap 36) vy0
+                          (sb-sys:signed-sap-ref-32 sap 40) vx1
+                          (sb-sys:signed-sap-ref-32 sap 44) vy1)))
+                (canvas-blit-bgra-canvas canvas off vx0 vy0 tw th))
+              (side2-paint-terminal terminal (sb-sys:sap-int (canvas-sap canvas))
+                                    (canvas-width canvas) (canvas-height canvas)
+                                    (sb-sys:sap-int sap) t (+ (sb-sys:sap-int sap) +term-view-bytes+)
+                                    (term-view-id node)))
           (when (term-sel-active node)
             (%side2-paint-selection node canvas theme))
           ;; Between renders the damage is the whole grid area.
@@ -2925,6 +2975,8 @@ steady path allocates nothing."
          (engine (render-engine app)) (key (term-key node))
          (canvas (and win (native-window-canvas win))))
     (cond ((or (null win) (null engine) (null canvas)) nil)
+          ;; GPU-UI windows render via display-list flush rather than raw-SAP upload.
+          ((generix.canvas::%canvas-gpu-dl canvas) (ui-invalidate node))
           ;; A render of the whole window is due: it paints every row.
           ((and (native-window-dirty-p win) (null (generix.windows::window-damage win))) nil)
           ((or (term-sel-active node)

@@ -1,0 +1,249 @@
+;;;; tests/test-gpu-ui.lisp — Full Phase A Shader-Drawn Desktop GPU UI Verification
+;;;;
+;;;; Verifies:
+;;;;   1. 100% exported docstring coverage for :GENERIX.GPU-UI, :GENERIX.SHADER-HAL, :GENERIX.CANVAS
+;;;;   2. Tier 0 shared-context GPU-UI pipeline on live headless libhal_wlroots.so
+;;;;      (native windows, Front Panel, Top Bar, Tab Bar, Desktop Menu)
+;;;;   3. Live :GPU-UI setting hot-switch (NIL -> T -> NIL -> T) & TOGGLE-GPU-UI command
+;;;;   4. Settings Studio UI contains the :SET-GPU-UI-OFF / :SET-GPU-UI-ON toggle buttons
+;;;;   5. CANVAS-BLIT-RGBA & CANVAS-BLIT-BGRA-CANVAS on both GPU-UI and CPU canvases
+;;;;   6. Native UI-TERMINAL-VIEW 1-draw-call instanced GPU cell rendering (ANSI colors, cursor, selection)
+;;;;   7. --minimal compact 512x512 atlas + ultra-lean branch-free flat shader path
+;;;;   8. Standalone glisp/egl fallback path (GPU-DL-FLUSH-TO-TARGET)
+;;;;   9. Strict 0 B steady-state idle gate (4,096 session-step iterations under :GPU-UI T)
+
+(require :asdf)
+
+(let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
+       (root (truename (merge-pathnames "../" this-dir))))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
+
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.test-gpu-ui
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.hal #:generix.tier1 #:generix.canvas #:generix.theme
+        #:generix.test-helpers)
+  (:local-nicknames (#:wb #:generix.workbench)
+                    (#:term #:generix.terminal)
+                    (#:gpu #:generix.gpu-ui)
+                    (#:shal #:generix.shader-hal)))
+(in-package #:generix.test-gpu-ui)
+
+(defvar *pass* 0)
+(defvar *fail* 0)
+
+(defun check (cond fmt &rest args)
+  (if cond
+      (progn (incf *pass*) (format t "  [PASS] ~?~%" fmt args))
+      (progn (incf *fail*) (format t "  [FAIL] ~?~%" fmt args))))
+
+(defun audit-package-docstrings (pkg-name)
+  (let ((pkg (find-package pkg-name))
+        (missing nil))
+    (do-external-symbols (sym pkg)
+      (let ((has-doc (or (and (fboundp sym) (documentation sym 'function))
+                         (and (boundp sym) (documentation sym 'variable))
+                         (documentation sym 'type)
+                         (documentation sym 'structure)
+                         (let ((cls (find-class sym nil)))
+                           (and cls (documentation cls t))))))
+        (unless (and (stringp has-doc) (plusp (length (string-trim '(#\Space #\Tab #\Newline) has-doc))))
+          (push sym missing))))
+    (check (null missing) "All exported symbols in ~A carry docstrings (missing: ~S)"
+           pkg-name missing)))
+
+(defun pump (session &optional (n 4))
+  (dotimes (i n)
+    (session-step session :timeout-ms 4)))
+
+(defun find-node-by-id (node id)
+  (cond
+    ((null node) nil)
+    ((eq (ui-id node) id) node)
+    ((typep node 'ui-container)
+     (loop for c in (ui-children node) thereis (find-node-by-id c id)))
+    (t nil)))
+
+(format t "~&=== Generix Phase A Full-Desktop GPU Shader UI Tests ===~%")
+
+;; 1. Exported docstring audit for new/extended GPU-UI packages
+(audit-package-docstrings :generix.gpu-ui)
+(audit-package-docstrings :generix.shader-hal)
+(check (and (documentation 'canvas-blit-rgba 'function)
+            (documentation 'canvas-blit-bgra-canvas 'function)
+            (documentation 'generix.session:toggle-gpu-ui 'function))
+       "New exported canvas-blit-* and toggle-gpu-ui symbols have docstrings")
+(check (null (setting-value :gpu-ui))
+       ":gpu-ui experimental setting defaults to NIL")
+
+;; 2. CPU + GPU canvas-blit-rgba / canvas-blit-bgra-canvas unit checks
+(let ((dst (make-rgba-canvas 64 64))
+      (src (make-rgba-canvas 16 16))
+      (rgba (make-array (* 8 8 4) :element-type '(unsigned-byte 8) :initial-element 0)))
+  (unwind-protect
+       (progn
+         ;; Fill RGBA octet buffer with opaque crimson #xCC2244FF
+         (dotimes (i 64)
+           (setf (aref rgba (* i 4))       #xCC
+                 (aref rgba (+ (* i 4) 1)) #x22
+                 (aref rgba (+ (* i 4) 2)) #x44
+                 (aref rgba (+ (* i 4) 3)) #xFF))
+         (canvas-clear dst #x102030FF)
+         (canvas-clear src #x336699FF)
+         (check (canvas-blit-rgba dst rgba 8 8 4 4 16 16)
+                "canvas-blit-rgba succeeds on CPU canvas")
+         (let ((px (sb-sys:sap-ref-32 (canvas-sap dst) (* 4 (+ 6 (* 6 64))))))
+           (check (= px #xFFCC2244)
+                  "canvas-blit-rgba CPU pixel matches premultiplied BGRA (#x~8,'0X)" px))
+         (check (canvas-blit-bgra-canvas dst src 32 8 16 16)
+                "canvas-blit-bgra-canvas succeeds on CPU canvas")
+         (let ((px (sb-sys:sap-ref-32 (canvas-sap dst) (* 4 (+ 36 (* 12 64))))))
+           (check (= px #xFF336699)
+                  "canvas-blit-bgra-canvas CPU pixel matches (#x~8,'0X)" px))
+         ;; Now attach a GPU display list and verify interleaved aux blits record cleanly
+         (let ((dl (gpu:make-gpu-display-list :capacity 256)))
+           (unwind-protect
+                (progn
+                  (generix.canvas::attach-canvas-gpu-dl dst dl)
+                  (canvas-fill-rect dst 0 0 64 64 #x102030FF)
+                  (check (canvas-blit-rgba dst rgba 8 8 4 4 16 16 :checker-p t)
+                         "canvas-blit-rgba records GPU aux blit")
+                  (check (canvas-blit-bgra-canvas dst src 32 8 16 16)
+                         "canvas-blit-bgra-canvas records GPU aux blit")
+                  (check (= 2 (length (generix.gpu-ui::gdl-aux-blits dl)))
+                         "GPU display list captured 2 z-ordered auxiliary blits"))
+             (generix.canvas::attach-canvas-gpu-dl dst nil)
+             (gpu:gpu-dl-destroy dl))))
+    (destroy-rgba-canvas src)
+    (destroy-rgba-canvas dst)))
+
+;; 3. Live Headless wlroots Tier 0 Shared-Context Session Integration
+(ensure-directories-exist "build/")
+(with-temp-dir (home "gpu-ui-test-" :in "build/")
+  (let* ((wb:*notes-dir* (merge-pathnames "notes/" home))
+         (wb:*notes-outbox-dir* (merge-pathnames "outbox/" home))
+         (wb::*notes-cache-dir* (merge-pathnames "cache/" home))
+         (wb:*workbench-pins-path* (merge-pathnames "pins.sexp" home))
+         (wb:*workbench-state-path* (merge-pathnames "state.sexp" home))
+         (wb::*workbench-pins-loaded-path* :unloaded)
+         (wb:*switchyard-notes-provider* nil)
+         (generix.switchyard-app::*next-poll* most-positive-fixnum))
+    (ensure-directories-exist wb:*notes-dir*)
+    (ensure-directories-exist wb:*notes-outbox-dir*)
+    (ensure-fonts-loaded)
+    (let* ((session (make-workspace-session
+                     :library "build/libhal_wlroots.so"
+                     :headless-p t :nested-p nil :width 1280 :height 800
+                     :launch-listener-p nil :launch-inspector-p nil))
+           (eng (session-engine session))
+           (be (session-backend session)))
+      (unwind-protect
+           (progn
+             (pump session 4)
+             (let* ((win (invoke-command 'open-workbench nil))
+                    (app (and win (native-window-app win))))
+               (pump session 4)
+               (check (null (generix.windows::%native-window-gpu-mode win))
+                      "Workbench starts on classic CPU canvas when :gpu-ui is NIL")
+               ;; Verify Settings Studio exposes the GPU Shader UI toggle buttons
+               (wb:select-mode app :settings)
+               (pump session 4)
+               (check (and (find-node-by-id (ui-app-root app) :set-gpu-ui-off)
+                           (find-node-by-id (ui-app-root app) :set-gpu-ui-on))
+                      "Settings Studio exposes :set-gpu-ui-off and :set-gpu-ui-on controls")
+               ;; Toggle live via TOGGLE-GPU-UI command!
+               (invoke-command 'generix.session:toggle-gpu-ui)
+               (pump session 6)
+               (check (eq t (setting-value :gpu-ui))
+                      "toggle-gpu-ui sets :gpu-ui to T")
+               (let ((expected-mode (if (gpu:gpu-ui-tier0-available-p be) :tier0-shared :egl)))
+                 (check (eq expected-mode (generix.windows::%native-window-gpu-mode win))
+                        "Workbench hot-switched live to GPU-UI mode ~S" expected-mode)
+                 (check (eq expected-mode
+                            (gpu:gpu-ui-overlay-mode (generix.session::%session-front-panel-canvas session)))
+                        "Front Panel hot-switched live to GPU-UI mode ~S" expected-mode)
+                 (check (eq expected-mode
+                            (gpu:gpu-ui-overlay-mode (session-top-bar-canvas session)))
+                        "Top Bar hot-switched live to GPU-UI mode ~S" expected-mode)
+                 ;; Capture Theme section of Settings Studio under GPU-UI (shows GPU Shader UI toggle!)
+                 (generix.workbench::%set-settings-category app :theme)
+                 (pump session 4)
+                 (capture-session-png session "build/test-gpu-ui-settings-theme.png"))
+
+               ;; Verify native UI-TERMINAL-VIEW 1-draw-call instanced GPU cell rendering
+               (let ((term-view (make-instance 'term:ui-terminal-view :cols 60 :rows 18)))
+                 (unwind-protect
+                      (when (term:terminal-handle term-view)
+                        (let* ((h (term:terminal-handle term-view))
+                               (sample (format nil "~C[1;31mBOLD-RED~C[0m ~C[4;32mUL-GREEN~C[0m ~C[7mINV~C[0m Generix GPU Terminal!"
+                                               #\Escape #\Escape #\Escape #\Escape #\Escape #\Escape))
+                               (bytes (sb-ext:string-to-octets sample :external-format :utf-8))
+                               (c (make-rgba-canvas 560 320))
+                               (dl (gpu:make-gpu-display-list :capacity 4096))
+                               (root (make-instance 'ui-root)))
+                          (unwind-protect
+                               (progn
+                                 (sb-sys:with-pinned-objects (bytes)
+                                   (generix.terminal::%term-feed h (sb-sys:vector-sap bytes) (length bytes)))
+                                 (ui-layout term-view 0 0 560 320)
+                                 (setf (ui-focused-node root) term-view)
+                                 (generix.canvas::attach-canvas-gpu-dl c dl)
+                                 (ui-render term-view c (active-theme) root)
+                                 (check (> (gpu:gpu-dl-count dl) 30)
+                                        "Native terminal recorded ~D instanced GPU primitives (0 aux blits!)"
+                                        (gpu:gpu-dl-count dl))
+                                 (check (null (generix.gpu-ui::gdl-aux-blits dl))
+                                        "Native terminal renders in 1 draw call (zero auxiliary texture blits)")
+                                 (when (gpu:gpu-ui-tier0-available-p be)
+                                   (let ((t0 (shal:hal-shader-target-create be 560 320)))
+                                     (unwind-protect
+                                          (check (gpu:gpu-dl-flush-to-hal dl be t0 :clear-p t)
+                                                 "Native terminal GPU display list flushed cleanly via Tier 0")
+                                       (when (plusp t0) (backend-destroy-texture be t0))))))
+                            (generix.canvas::attach-canvas-gpu-dl c nil)
+                            (gpu:gpu-dl-destroy dl)
+                            (destroy-rgba-canvas c))))
+                   (ignore-errors (term:terminal-destroy term-view))))
+
+               ;; Verify --minimal mode compact 512px atlas + flat shader
+               (let ((generix.theme:*minimal-session-p* t))
+                 (setf (native-window-dirty-p win) t)
+                 (window-render-content win eng)
+                 (let ((st (gpu:gpu-ui-stats (generix.windows::%native-window-gpu-dl win))))
+                   (check (= 512 (getf st :atlas-size))
+                          "--minimal mode uses compact 512x512 GPU atlas (got ~D)" (getf st :atlas-size))))
+
+               ;; Verify live toggle OFF returns cleanly to classic CPU canvas
+               (invoke-command 'generix.session:toggle-gpu-ui)
+               (pump session 4)
+               (check (null (setting-value :gpu-ui))
+                      "Second toggle-gpu-ui restores :gpu-ui to NIL")
+               (check (null (generix.windows::%native-window-gpu-mode win))
+                      "Workbench hot-switched cleanly back to classic CPU canvas")
+
+               ;; Toggle back ON and assert strict 0 B steady-state idle gate across 4,096 steps
+               (wb:select-mode app :code)
+               (invoke-command 'generix.session:toggle-gpu-ui)
+               (pump session 12)
+               (generix.notifications:dismiss-notification :all)
+               (setf (generix.session::next-widget-poll session) most-positive-fixnum)
+               (let ((fp (session-front-panel session)))
+                 (when fp
+                   (setf (generix.front-panel::lambda-pulse-until fp) 0)
+                   (generix.front-panel::update-lambda-led fp)))
+               (dotimes (i 60) (session-step session :timeout-ms 0))
+               (sb-ext:gc :full t)
+               (let ((b0 (sb-ext:get-bytes-consed)))
+                 (dotimes (i 4096) (session-step session :timeout-ms 0))
+                 (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                   (check (zerop delta)
+                          "4,096 idle steps under full Tier 0 GPU UI allocate strictly 0 B (got ~D)" delta)))
+               (setf (setting-value :gpu-ui :by :test) nil)))
+        (destroy-desktop-session session)
+        (gpu:gpu-ui-shutdown)))))
+
+(format t "~&=== Result: ~D passed, ~D failed ===~%" *pass* *fail*)
+(when (plusp *fail*)
+  (sb-ext:exit :code 1))

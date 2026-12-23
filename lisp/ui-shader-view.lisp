@@ -51,6 +51,9 @@
   (declare (type fixnum rx ry rw rh)
            (optimize (speed 3) (safety 1)))
   (when (and dst-canvas src-canvas (plusp rw) (plusp rh))
+    (when (generix.canvas::%canvas-gpu-dl dst-canvas)
+      (return-from blit-bgra-canvas-scaled
+        (canvas-blit-bgra-canvas dst-canvas src-canvas rx ry rw rh)))
     (let ((sw (the fixnum (canvas-pixel-width src-canvas)))
           (sh (the fixnum (canvas-pixel-height src-canvas)))
           (sstride (the fixnum (canvas-stride src-canvas)))
