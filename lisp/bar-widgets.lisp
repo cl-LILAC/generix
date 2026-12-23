@@ -660,21 +660,59 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
    (raw-title         :initform ""  :accessor now-playing-title)
    (raw-artist        :initform ""  :accessor now-playing-artist)
    (track             :initform nil :accessor now-playing-track)
-   (title-display     :initform "No media · Click deck" :accessor np-title-display)
+   (title-display     :initform "No media | Click deck" :accessor np-title-display)
    (artist-display    :initform "Click deck to open"    :accessor np-artist-display)
-   (compact-display   :initform "♫ No media"            :accessor np-compact-display)
+   (compact-display   :initform "No media"              :accessor np-compact-display)
    (raw-levels        :initform (make-array 6 :element-type 'single-float :initial-element 0.0f0) :reader np-raw-levels)
    (level-steps       :initform (make-array 6 :element-type 'fixnum :initial-element 0) :reader np-level-steps)
-   (last-w            :initform 196 :type fixnum :accessor np-last-w)
+   (peak-steps        :initform (make-array 6 :element-type 'fixnum :initial-element 0) :reader np-peak-steps)
+   (progress-permille :initform -1  :type fixnum :accessor np-progress-permille)
+   (last-w            :initform 248 :type fixnum :accessor np-last-w)
    (last-h            :initform 60  :type fixnum :accessor np-last-h)
-   (tall-w            :initform 196 :type fixnum :accessor np-tall-w)
-   (compact-w         :initform 196 :type fixnum :accessor np-compact-w)
+   (tall-w            :initform 0   :type fixnum :accessor np-tall-w)
+   (compact-w         :initform 0   :type fixnum :accessor np-compact-w)
    (cached-tall-w     :initform -1  :type fixnum :accessor np-cached-tall-w)
    (cached-compact-w  :initform -1  :type fixnum :accessor np-cached-compact-w)
-   (max-title-chars   :initform 18  :type fixnum :accessor np-max-title-chars)
-   (max-compact-chars :initform 11  :type fixnum :accessor np-max-compact-chars)
+   (max-title-chars   :initform 24  :type fixnum :accessor np-max-title-chars)
+   (max-compact-chars :initform 22  :type fixnum :accessor np-max-compact-chars)
    (compact-len       :initform 0   :type fixnum :accessor np-compact-len))
-  (:documentation "Front Panel / Top Strip sunken-LCD mini-transport widget with 6-bar micro meter."))
+  (:documentation "Front Panel / Top Strip sunken-LCD mini-transport widget with 6-bar LED meter and bitmap keys."))
+
+;;; 9x9 pixel-art 1-bit transport & deck glyphs (MSB at bit 8 = leftmost pixel).
+;;; Rendered as horizontal runs via CANVAS-FILL-RECT with 0 B heap allocation.
+(defparameter *np-bitmap-prev*
+  (make-array 9 :element-type '(unsigned-byte 16)
+              :initial-contents '(#x182 #x186 #x18e #x19e #x1be #x19e #x18e #x186 #x182)))
+(defparameter *np-bitmap-next*
+  (make-array 9 :element-type '(unsigned-byte 16)
+              :initial-contents '(#x083 #x0c3 #x0e3 #x0f3 #x0fb #x0f3 #x0e3 #x0c3 #x083)))
+(defparameter *np-bitmap-play*
+  (make-array 9 :element-type '(unsigned-byte 16)
+              :initial-contents '(#x040 #x060 #x078 #x07c #x07e #x07c #x078 #x060 #x040)))
+(defparameter *np-bitmap-pause*
+  (make-array 9 :element-type '(unsigned-byte 16)
+              :initial-contents '(#x0c6 #x0c6 #x0c6 #x0c6 #x0c6 #x0c6 #x0c6 #x0c6 #x0c6)))
+(defparameter *np-bitmap-note*
+  (make-array 9 :element-type '(unsigned-byte 16)
+              :initial-contents '(#x03f #x03f #x021 #x021 #x021 #x027 #x0ef #x1ef #x0c6)))
+
+(defun %np-paint-glyph (c rows x y ink)
+  "Blit a 9x9 1-bit pixel glyph at (X, Y) in logical pixels with 0 B allocation."
+  (declare (type (simple-array (unsigned-byte 16) (9)) rows)
+           (type fixnum x y)
+           (type (unsigned-byte 32) ink)
+           (optimize (speed 3) (safety 1)))
+  (dotimes (i 9)
+    (let ((word (aref rows i))
+          (start 0))
+      (declare (type (unsigned-byte 16) word)
+               (type fixnum start))
+      (dotimes (j 10)
+        (unless (and (< j 9) (logbitp (the (integer 0 8) (- 8 j)) word))
+          (when (< start j)
+            (canvas-fill-rect c (the fixnum (+ x start)) (the fixnum (+ y i))
+                              (the fixnum (- j start)) 1 ink))
+          (setf start (the fixnum (1+ j))))))))
 
 (defmethod initialize-instance :after ((w now-playing-widget) &key)
   (setf *now-playing-widget* w))
@@ -694,8 +732,8 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
   "Return widget-local (VALUES X Y BW BH) for ACTION (:prev :play-pause :next :deck) with 0 B consing."
   (declare (type fixnum w h))
   (if (>= h 44)
-      (let* ((bh 18)
-             (by (- h 23))
+      (let* ((bh 19)
+             (by (- h 24))
              (prev-w 24) (play-w 28) (next-w 24) (gap 3)
              (next-x (- w 5 next-w))
              (play-x (- next-x gap play-w))
@@ -705,17 +743,17 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
           (:play-pause (values play-x by play-w bh))
           (:next       (values next-x by next-w bh))
           (:deck       (values 4 4 (max 24 (- w 8)) (max 16 (- by 6))))))
-      (let* ((bh (min 22 (max 14 (- h 4))))
+      (let* ((bh (min 18 (max 14 (- h 2))))
              (by (floor (- h bh) 2))
-             (prev-w 18) (play-w 20) (next-w 18) (gap 2)
-             (next-x (- w 4 next-w))
+             (prev-w 19) (play-w 21) (next-w 19) (gap 2)
+             (next-x (- w 3 next-w))
              (play-x (- next-x gap play-w))
              (prev-x (- play-x gap prev-w)))
         (ecase action
           (:prev       (values prev-x by prev-w bh))
           (:play-pause (values play-x by play-w bh))
           (:next       (values next-x by next-w bh))
-          (:deck       (values 4 2 (max 20 (- prev-x 8)) (max 12 (- h 4))))))))
+          (:deck       (values 3 1 (max 20 (- prev-x 6)) (max 12 (- h 2))))))))
 
 (defun now-playing-button-rect (widget action)
   "Return widget-local (VALUES X Y W H) of transport hit zone ACTION on WIDGET."
@@ -732,7 +770,7 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
     (cond
       ((<= len max-chars) text)
       ((zerop off) (truncate-text text max-chars))
-      (t (let* ((sep "   ·   ")
+      (t (let* ((sep "   |   ")
                 (ring (concatenate 'string text sep text))
                 (span (+ len (length sep)))
                 (pos (mod off span)))
@@ -740,104 +778,106 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
 
 (defun %np-refresh-strings (w)
   "Pre-compute cached display strings on state or scroll change (never called on steady render/poll)."
-  (let* ((tw (np-tall-w w))
-         (cw (np-compact-w w))
-         (max-t (max 8 (floor (max 40 (- tw 46)) 7)))
-         (max-a (max 10 (floor (max 40 (- tw 44)) 6)))
-         (max-c (max 6 (floor (max 28 (- cw 114)) 7))))
-    (setf (np-cached-tall-w w) tw
-          (np-cached-compact-w w) cw
+  (let* ((tw (if (plusp (np-tall-w w)) (np-tall-w w) 248))
+         (cw (if (plusp (np-compact-w w)) (np-compact-w w) 248))
+         ;; Tall: 38px left meter + 14px pixel note + 6px pad = 58px chrome
+         (max-t (max 10 (floor (max 48 (- tw 60)) 7)))
+         (max-a (max 12 (floor (max 48 (- tw 46)) 6)))
+         ;; Compact: 28px meter + 14px note + 68px 3 bitmap buttons = 110px chrome
+         (max-c (max 8 (floor (max 32 (- cw 110)) 6))))
+    (setf (np-cached-tall-w w) (np-tall-w w)
+          (np-cached-compact-w w) (np-compact-w w)
           (np-max-title-chars w) max-t
           (np-max-compact-chars w) max-c)
     (if (not (np-has-media-p w))
         (setf (np-compact-len w) 0
-              (np-title-display w) "No media · Click deck"
+              (np-title-display w) "No media"
               (np-artist-display w) "Click to open deck"
-              (np-compact-display w) (concatenate 'string "♫ " (truncate-text "No media" max-c)))
+              (np-compact-display w) (truncate-text "No media" max-c))
         (let* ((title (now-playing-title w))
                (artist (now-playing-artist w))
                (compact-src (if (plusp (length artist))
-                                (concatenate 'string title " — " artist)
+                                (concatenate 'string title " / " artist)
                                 title))
                (off (np-scroll-offset w))
                (shown-title (%np-marquee-slice title max-t off))
                (shown-compact (%np-marquee-slice compact-src max-c off)))
           (setf (np-compact-len w) (length compact-src)
-                (np-title-display w) (concatenate 'string "♫ " shown-title)
+                (np-title-display w) shown-title
                 (np-artist-display w) (if (plusp (length artist))
                                           (truncate-text artist max-a)
                                           "Unknown Artist")
-                (np-compact-display w) (concatenate 'string "♫ " shown-compact))))))
+                (np-compact-display w) shown-compact)))))
 
 (defun %np-reset-idle (w)
   (let ((raw (np-raw-levels w))
-        (steps (np-level-steps w)))
+        (steps (np-level-steps w))
+        (peaks (np-peak-steps w)))
     (declare (type (simple-array single-float (6)) raw)
-             (type (simple-array fixnum (6)) steps))
+             (type (simple-array fixnum (6)) steps peaks))
     (dotimes (i 6)
       (setf (aref raw i) 0.0f0
-            (aref steps i) 0)))
+            (aref steps i) 0
+            (aref peaks i) 0)))
   (setf (np-has-media-p w) nil
         (now-playing-playing-p w) nil
         (now-playing-title w) ""
         (now-playing-artist w) ""
         (now-playing-track w) nil
+        (np-progress-permille w) -1
         (np-scroll-offset w) 0)
   (%np-refresh-strings w)
   t)
 
-(defun %update-np-levels (raw steps levels playing-p)
-  "Update 6-bar equalizer steps with 0 B allocation for both simple-vector and single-float array inputs."
+(defun %update-np-levels (raw steps peaks levels playing-p)
+  "Update 6-bar equalizer steps and peak-hold caps with 0 B allocation."
   (declare (type (simple-array single-float (6)) raw)
-           (type (simple-array fixnum (6)) steps)
+           (type (simple-array fixnum (6)) steps peaks)
            (optimize (speed 3) (safety 1)))
   (let ((changed nil))
-    (cond
-      ((or (not playing-p) (null levels))
-       (dotimes (i 6)
-         (unless (zerop (aref steps i))
-           (setf (aref raw i) 0.0f0
-                 (aref steps i) 0
-                 changed t))))
-      ((typep levels '(simple-array single-float (*)))
-       (let ((len (length levels)))
-         (declare (type fixnum len))
+    (flet ((apply-level (i v)
+             (declare (type (integer 0 5) i) (type single-float v))
+             (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
+               (unless (= v (aref raw i))
+                 (setf (aref raw i) v))
+               (unless (= step (aref steps i))
+                 (setf (aref steps i) step changed t))
+               (let ((pk (aref peaks i)))
+                 (cond ((>= step pk)
+                        (unless (= step pk) (setf (aref peaks i) step changed t)))
+                       ((plusp pk)
+                        (setf (aref peaks i) (the fixnum (max step (1- pk))) changed t)))))))
+      (cond
+        ((or (not playing-p) (null levels))
          (dotimes (i 6)
-           (let ((v (if (< i len) (aref levels i) 0.0f0)))
-             (declare (type single-float v))
-             (unless (= v (aref raw i))
-               (setf (aref raw i) v)
-               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
-                 (unless (= step (aref steps i))
-                   (setf (aref steps i) step changed t))))))))
-      ((typep levels 'simple-vector)
-       (let ((len (length levels)))
-         (declare (type fixnum len))
-         (dotimes (i 6)
-           (let* ((elem (if (< i len) (svref levels i) 0.0f0))
-                  (v (cond ((typep elem 'single-float) elem)
-                           ((realp elem) (float elem 1.0f0))
-                           (t 0.0f0))))
-             (declare (type single-float v))
-             (unless (= v (aref raw i))
-               (setf (aref raw i) v)
-               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
-                 (unless (= step (aref steps i))
-                   (setf (aref steps i) step changed t))))))))
-      ((vectorp levels)
-       (let ((len (length levels)))
-         (declare (type fixnum len))
-         (dotimes (i 6)
-           (let* ((elem (if (< i len) (aref levels i) 0.0f0))
-                  (v (cond ((typep elem 'single-float) elem)
-                           ((realp elem) (float elem 1.0f0))
-                           (t 0.0f0))))
-             (declare (type single-float v))
-             (unless (= v (aref raw i))
-               (setf (aref raw i) v)
-               (let ((step (max 0 (min 16 (the fixnum (round (* 16.0f0 (max 0.0f0 (min 1.0f0 v)))))))))
-                 (unless (= step (aref steps i))
-                   (setf (aref steps i) step changed t)))))))))
+           (unless (and (zerop (aref steps i)) (zerop (aref peaks i)))
+             (setf (aref raw i) 0.0f0
+                   (aref steps i) 0
+                   (aref peaks i) 0
+                   changed t))))
+        ((typep levels '(simple-array single-float (*)))
+         (let ((len (length levels)))
+           (declare (type fixnum len))
+           (dotimes (i 6)
+             (apply-level i (if (< i len) (aref levels i) 0.0f0)))))
+        ((typep levels 'simple-vector)
+         (let ((len (length levels)))
+           (declare (type fixnum len))
+           (dotimes (i 6)
+             (let* ((elem (if (< i len) (svref levels i) 0.0f0))
+                    (v (cond ((typep elem 'single-float) elem)
+                             ((realp elem) (float elem 1.0f0))
+                             (t 0.0f0))))
+               (apply-level i v)))))
+        ((vectorp levels)
+         (let ((len (length levels)))
+           (declare (type fixnum len))
+           (dotimes (i 6)
+             (let* ((elem (if (< i len) (aref levels i) 0.0f0))
+                    (v (cond ((typep elem 'single-float) elem)
+                             ((realp elem) (float elem 1.0f0))
+                             (t 0.0f0))))
+               (apply-level i v)))))))
     changed))
 
 (defmethod bar-widget-poll ((w now-playing-widget) now ctx)
@@ -857,8 +897,15 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
              (playing-p (not (null (getf info :playing-p))))
              (track (getf info :track))
              (levels (getf info :levels))
+             (pos-sec (getf info :position))
+             (dur-sec (getf info :duration))
+             (progress (if (and (realp pos-sec) (realp dur-sec) (plusp dur-sec))
+                           (max 0 (min 1000 (round (* 1000.0f0 (float pos-sec 1.0f0))
+                                                   (float dur-sec 1.0f0))))
+                           -1))
              (raw (np-raw-levels w))
              (steps (np-level-steps w))
+             (peaks (np-peak-steps w))
              (changed nil)
              (text-changed nil))
         (let ((was-playing (now-playing-playing-p w)))
@@ -878,13 +925,15 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
                   (np-scroll-offset w) 0
                   (np-scroll-deadline w) (+ now 700)
                   changed t text-changed t))
+          (unless (= progress (np-progress-permille w))
+            (setf (np-progress-permille w) progress changed t))
           (when (or (/= (np-tall-w w) (np-cached-tall-w w))
                     (/= (np-compact-w w) (np-cached-compact-w w)))
             (setf changed t text-changed t))
           (unless (eq track (now-playing-track w))
             (setf (now-playing-track w) track changed t))
-          ;; Update 6-bar equalizer steps with 0 B allocation when levels are unchanged
-          (when (%update-np-levels raw steps levels playing-p)
+          ;; Update 6-bar equalizer steps & peak caps with 0 B allocation when unchanged
+          (when (%update-np-levels raw steps peaks levels playing-p)
             (setf changed t))
           (let* ((in-top-p (or (< (np-last-h w) 44) (not (null (member w *top-items* :test #'eq)))))
                  (in-front-p (or (>= (np-last-h w) 44) (not (null (member w *front-items* :test #'eq)))))
@@ -902,13 +951,13 @@ Process CPU is interval usage, where one saturated core is 100%. The first obser
         changed))))
 
 (defmethod bar-widget-render ((widget now-playing-widget) c x y w h theme ctx)
-  "Render dark sunken Motif LCD deck (or crisp flat Litho deck) with 6-bar equalizer meter,
-title/artist, and transport buttons. Allocates 0 B on heap."
+  "Render dark sunken Motif LCD deck (or crisp Litho instrument bay) with 6-bar LED meter,
+peak caps, pixel music glyph, progress hairline, and bitmapped transport keys. Allocates 0 B."
   (declare (ignore ctx))
   (setf (np-last-w widget) w (np-last-h widget) h)
   (if (>= h 44)
-      (setf (np-tall-w widget) w)
-      (setf (np-compact-w widget) w))
+      (setf (np-tall-w widget) (max (np-tall-w widget) w))
+      (setf (np-compact-w widget) (max (np-compact-w widget) w)))
   (let* ((cr (theme-chrome-ramp theme))
          (ar (theme-active-ramp theme))
          (well (theme-well-base theme))
@@ -918,115 +967,156 @@ title/artist, and transport buttons. Allocates 0 B on heap."
          (strip-p (or (eq *zone* :top-strip) (< h 28)))
          (has-media-p (np-has-media-p widget))
          (playing-p (now-playing-playing-p widget))
-         (steps (np-level-steps widget)))
-    (declare (type (simple-array fixnum (6)) steps))
-    ;; Outer frame: flat Litho card / plinth cell / quiet top-strip vs sunken Motif LCD rim
+         (progress (np-progress-permille widget))
+         (steps (np-level-steps widget))
+         (peaks (np-peak-steps widget))
+         (accent (if litho-p (theme-signal-accent theme) (theme-ok-fg theme)))
+         (note-ink (cond (playing-p (if litho-p (theme-chrome-ok-fg theme) (theme-ok-fg theme)))
+                         (has-media-p (if litho-p (theme-chrome-warn-fg theme) (theme-warn-fg theme)))
+                         (t (if litho-p (theme-chrome-muted-fg theme) (theme-muted-fg theme))))))
+    (declare (type (simple-array fixnum (6)) steps peaks)
+             (type fixnum x y w h progress))
+    ;; Outer frame: Litho instrument bay vs sunken Motif LCD rim
     (if litho-p
         (cond
           (tall-p
            (canvas-fill-rect c x y w h (theme-surface-2 theme))
            (canvas-stroke-rect c x y w h 1 (theme-rule-muted theme)))
           (strip-p
-           (canvas-fill-rect c x y w h (theme-surface-0 theme)))
+           (canvas-fill-rect c x y w h (theme-surface-2 theme))
+           (canvas-stroke-rect c x y w h 1 (theme-rule-muted theme)))
           (t
            (canvas-fill-rect c x y w h (theme-chrome-base theme))))
         (generix.ui:paint-bevel c x y w h well (bevel-ramp-hi cr) (bevel-ramp-lo cr)
                                 :bevel 1 :sunken-p t))
-    ;; Left micro 6-bar equalizer meter
-    (let* ((mx (+ x (if tall-p 5 4)))
-           (mh (min (if tall-p 50 22) (max 10 (- h (if tall-p 10 6)))))
+    ;; Left micro 6-bar segmented LED equalizer meter with peak-hold caps
+    (let* ((mx (+ x (if tall-p 5 3)))
+           (mh (min (if tall-p 50 16) (max 10 (- h (if tall-p 10 4)))))
            (my (+ y (floor (- h mh) 2)))
-           (mw (if tall-p 27 23))
+           (mw (if tall-p 29 23))
            (bar-w (if tall-p 3 2))
            (bar-gap 1)
            (inner-h (max 4 (- mh 4)))
            (base-y (+ my mh -2))
            (green-cap (floor (* inner-h 60) 100))
-           (amber-cap (floor (* inner-h 85) 100)))
-      (canvas-fill-rect c mx my mw mh (theme-gutter-bg theme))
+           (amber-cap (floor (* inner-h 85) 100))
+           (bay-bg (theme-gutter-bg theme)))
+      (canvas-fill-rect c mx my mw mh bay-bg)
       (canvas-stroke-rect c mx my mw mh 1 (if litho-p (theme-rule-muted theme) (bevel-ramp-lo cr)))
       (dotimes (i 6)
         (let ((bx (+ mx 2 (* i (+ bar-w bar-gap)))))
           (if playing-p
               (let* ((st (aref steps i))
-                     (fh (max 2 (floor (* inner-h st) 16)))
+                     (pk (aref peaks i))
+                     (fh (if (plusp st) (max 2 (floor (* inner-h st) 16)) 2))
                      (g-h (min fh green-cap))
                      (a-h (max 0 (- (min fh amber-cap) green-cap)))
                      (p-h (max 0 (- fh amber-cap))))
                 (when (plusp g-h)
-                  (canvas-fill-rect c bx (- base-y g-h) bar-w g-h (theme-ok-fg theme)))
+                  (canvas-fill-rect c bx (- base-y g-h) bar-w g-h
+                                    (if (plusp st) (theme-ok-fg theme) (theme-well-dim-bg theme))))
                 (when (plusp a-h)
                   (canvas-fill-rect c bx (- base-y green-cap a-h) bar-w a-h (theme-warn-fg theme)))
                 (when (plusp p-h)
-                  (canvas-fill-rect c bx (- base-y amber-cap p-h) bar-w p-h (theme-err-fg theme))))
+                  (canvas-fill-rect c bx (- base-y amber-cap p-h) bar-w p-h (theme-err-fg theme)))
+                ;; Subtle 1px horizontal LED segmentation scanlines
+                (loop for sy fixnum from (- base-y 3) downto (+ my 2) by 3 do
+                  (canvas-fill-rect c bx sy bar-w 1 bay-bg))
+                ;; Bright 1px peak-hold cap
+                (when (plusp pk)
+                  (let ((ph (max 2 (floor (* inner-h pk) 16))))
+                    (canvas-fill-rect c bx (- base-y ph) bar-w 1
+                                      (cond ((> ph amber-cap) (theme-err-fg theme))
+                                            ((> ph green-cap) (theme-warn-fg theme))
+                                            (t (theme-ok-fg theme)))))))
               ;; Dim flat baseline when paused or idle
               (canvas-fill-rect c bx (- base-y 2) bar-w 2 (theme-well-dim-bg theme))))))
-    ;; Track text
-    (if tall-p
-        (let ((tx (+ x 37)))
-          (canvas-draw-text c (np-title-display widget) tx (+ y 5)
-                            (if litho-p
-                                (if has-media-p (bevel-ramp-fg cr) (theme-chrome-muted-fg theme))
-                                (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme)))
-                            :font :mono-bold)
-          (canvas-draw-text c (np-artist-display widget) tx (+ y 20)
-                            (if litho-p
-                                (theme-chrome-muted-fg theme)
-                                (if has-media-p (theme-well-fg theme) (theme-muted-fg theme)))
-                            :font :ui-small)
-          (when (>= w 168)
-            (canvas-draw-text c (cond (playing-p "PLAY") (has-media-p "PAUS") (t "IDLE"))
-                              tx (+ y h -19)
-                              (if litho-p
-                                  (cond (playing-p (theme-chrome-ok-fg theme))
-                                        (has-media-p (theme-chrome-warn-fg theme))
-                                        (t (theme-chrome-muted-fg theme)))
-                                  (cond (playing-p (theme-ok-fg theme))
-                                        (has-media-p (theme-warn-fg theme))
-                                        (t (theme-muted-fg theme))))
-                              :font :mono-small)))
-        (canvas-draw-text c (np-compact-display widget) (+ x 30) (+ y (max 2 (floor (- h 12) 2)))
-                          (if litho-p
-                              (if has-media-p (bevel-ramp-fg cr) (theme-chrome-muted-fg theme))
-                              (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme)))
-                          :font :mono-small))
-    ;; Right-side clickable transport buttons: [|<] [>]/[||] [>|]
-    (flet ((draw-btn (action label active-p bold-p)
+    ;; Track display (pixel note icon + clipped title/artist + micro progress rail)
+    (multiple-value-bind (prev-lx prev-ly prev-lw prev-lh) (%np-button-bounds w h :prev)
+      (declare (ignore prev-ly prev-lw prev-lh))
+      (if tall-p
+          (let* ((tx (+ x 39))
+                 (text-w (max 16 (- (+ x w) tx 6))))
+            (%np-paint-glyph c *np-bitmap-note* tx (+ y 7) note-ink)
+            (generix.ui:with-widget-clip (c (+ tx 12) y (max 0 (- text-w 12)) (- h 24))
+              (canvas-draw-text c (np-title-display widget) (+ tx 12) (+ y 5)
+                                (if litho-p
+                                    (if has-media-p (bevel-ramp-fg cr) (theme-chrome-muted-fg theme))
+                                    (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme)))
+                                :font :mono-bold))
+            (generix.ui:with-widget-clip (c tx y text-w (- h 24))
+              (canvas-draw-text c (np-artist-display widget) tx (+ y 20)
+                                (if litho-p
+                                    (theme-chrome-muted-fg theme)
+                                    (if has-media-p (theme-well-fg theme) (theme-muted-fg theme)))
+                                :font :ui-small))
+            ;; Micro progress rail between artist and transport row
+            (when (and has-media-p (>= text-w 24))
+              (let ((ry (+ y h -28)))
+                (canvas-fill-rect c tx ry text-w 2 (theme-gutter-bg theme))
+                (when (plusp progress)
+                  (canvas-fill-rect c tx ry (max 2 (floor (* text-w progress) 1000)) 2 accent))))
+            (when (>= w 168)
+              ;; Status LED + mode tag
+              (canvas-fill-rect c tx (+ y h -15) 4 4 note-ink)
+              (canvas-draw-text c (cond (playing-p "PLAY") (has-media-p "PAUS") (t "IDLE"))
+                                (+ tx 7) (+ y h -19) note-ink :font :mono-small)))
+          ;; Compact Top Strip readout
+          (let* ((nx (+ x 29))
+                 (ny (+ y (floor (- h 9) 2)))
+                 (tx (+ nx 12))
+                 (rail-w (max 0 (- (+ x prev-lx) tx 4))))
+            (%np-paint-glyph c *np-bitmap-note* nx ny note-ink)
+            (when (plusp rail-w)
+              (generix.ui:with-widget-clip (c tx y rail-w h)
+                (canvas-draw-text c (np-compact-display widget) tx (+ y (max 1 (floor (- h 12) 2)))
+                                  (if litho-p
+                                      (if has-media-p (bevel-ramp-fg cr) (theme-chrome-muted-fg theme))
+                                      (if has-media-p (theme-syn-kw theme) (theme-muted-fg theme)))
+                                  :font :mono-small))
+              ;; Micro 1px playback progress hairline along bottom edge of readout
+              (when (and has-media-p (>= h 16))
+                (let ((ry (+ y h -2)))
+                  (cond
+                    ((>= progress 0)
+                     (canvas-fill-rect c tx ry rail-w 1 (theme-gutter-bg theme))
+                     (when (plusp progress)
+                       (canvas-fill-rect c tx ry (max 2 (floor (* rail-w progress) 1000)) 1 accent)))
+                    (playing-p
+                     (canvas-fill-rect c tx ry rail-w 1 (theme-well-dim-bg theme))))))))))
+    ;; Right-side clickable bitmapped transport keycaps: [|<] [>]/[||] [>|]
+    (flet ((draw-btn (action glyph active-p)
              (multiple-value-bind (lx ly bw bh) (%np-button-bounds w h action)
                (let* ((bx (+ x lx)) (by (+ y ly))
                       (r (if active-p ar cr))
                       (fg (if litho-p
                               (cond
-                                (strip-p (if active-p (theme-chrome-accent-fg theme) (bevel-ramp-fg cr)))
                                 ((and active-p light-p) (bevel-ramp-fg ar))
+                                (active-p (theme-chrome-accent-fg theme))
                                 (t (bevel-ramp-fg cr)))
-                              (bevel-ramp-fg r))))
+                              (bevel-ramp-fg r)))
+                      (gx (+ bx (floor (- bw 9) 2)))
+                      (gy (+ by (floor (- bh 9) 2))))
                  (if litho-p
-                     (if strip-p
-                         ;; Clean borderless transport controls on Litho Top Strip
-                         (when (and active-p (>= bh 4))
-                           (canvas-fill-rect c bx (+ by bh -2) bw 2 (theme-signal-accent theme)))
-                         ;; Quiet plinth transport buttons
-                         (progn
-                           (canvas-fill-rect c bx by bw bh
-                                             (if (and active-p light-p)
-                                                 (theme-active-base theme)
-                                                 (theme-surface-2 theme)))
-                           (canvas-stroke-rect c bx by bw bh 1
-                                               (if active-p (theme-hairline theme) (theme-rule-muted theme)))
-                           (when (and active-p (>= bh 6))
-                             (canvas-fill-rect c bx (+ by bh -2) bw 2 (theme-signal-accent theme)))))
+                     (progn
+                       (canvas-fill-rect c bx by bw bh
+                                         (cond
+                                           ((and active-p light-p) (theme-active-base theme))
+                                           (active-p (theme-surface-2 theme))
+                                           (strip-p (theme-surface-0 theme))
+                                           (t (theme-surface-2 theme))))
+                       (canvas-stroke-rect c bx by bw bh 1
+                                           (if active-p (theme-hairline theme) (theme-rule-muted theme)))
+                       (when (and active-p (>= bh 6))
+                         (canvas-fill-rect c (+ bx 1) (+ by bh -2) (max 0 (- bw 2)) 2
+                                           (theme-signal-accent theme))))
                      (generix.ui:paint-bevel c bx by bw bh
                                              (bevel-ramp-base r) (bevel-ramp-hi r) (bevel-ramp-lo r)
                                              :bevel 1))
-                 (canvas-draw-text c label
-                                   (+ bx (max 2 (floor (- bw (* 6 (length label))) 2)))
-                                   (+ by (max 1 (floor (- bh 11) 2)))
-                                   fg
-                                   :font (if bold-p :mono-bold :mono-small))))))
-      (draw-btn :prev "|<" nil nil)
-      (draw-btn :play-pause (if playing-p "||" ">") playing-p t)
-      (draw-btn :next ">|" nil nil))))
+                 (%np-paint-glyph c glyph gx (if (and active-p litho-p) (1- gy) gy) fg)))))
+      (draw-btn :prev *np-bitmap-prev* nil)
+      (draw-btn :play-pause (if playing-p *np-bitmap-pause* *np-bitmap-play*) playing-p)
+      (draw-btn :next *np-bitmap-next* nil))))
 
 (defmethod bar-widget-handle-click ((widget now-playing-widget) lx ly button ctx)
   (let ((w (np-last-w widget))
@@ -1074,8 +1164,8 @@ title/artist, and transport buttons. Allocates 0 B on heap."
 (define-bar-widget :now-playing
   :class 'now-playing-widget
   :label "Now Playing"
-  :width 196
-  :min-width 132
+  :width 248
+  :min-width 144
   :zones :both)
 (define-bar-widget :status-brand :zones :top-strip :width 75 :label "GENERIX" :render #'tile)
 (defclass status-activities (compound-bay) ())

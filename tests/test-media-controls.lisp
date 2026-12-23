@@ -220,7 +220,8 @@
                     (*now-playing-provider*
                       (lambda ()
                         (list :title long-title :artist long-artist
-                              :playing-p t :levels cur-levels :track nil))))
+                              :playing-p t :levels cur-levels
+                              :position 95.0f0 :duration 240.0f0 :track nil))))
                (setf (bw::np-deadline np) -1
                      (bw::np-scroll-offset np) 0
                      (bw::np-scroll-deadline np) -1)
@@ -228,6 +229,7 @@
                (let ((t0 (* 100 internal-time-units-per-second)))
                  (bw::poll-widgets fp t0)
                  (session-sync-workspace s :force t)
+                 (capture-preview s "build/now-playing-top-preview.png")
                  (let ((initial-compact (copy-seq (bw::np-compact-display np)))
                        (top-box (find np (fp::top-widget-boxes fp) :key #'presentation-box-object)))
                    ;; Advance 1.1 seconds in ticks -> must trigger scroll in compact top strip!
@@ -236,14 +238,17 @@
                    (bw::poll-widgets fp (+ t0 (floor (* 11 internal-time-units-per-second) 10)))
                    (let ((scrolled-compact (copy-seq (bw::np-compact-display np)))
                          (dirty-after-poll (generix.session::session-top-bar-dirty-p s))
-                         (steps-b (copy-seq (bw::np-level-steps np))))
-                     (check "Top-bar compact :now-playing scrolls long title, reacts to levels, and dirties top bar"
+                         (steps-b (copy-seq (bw::np-level-steps np)))
+                         (peaks-b (copy-seq (bw::np-peak-steps np))))
+                     (check "Top-bar compact :now-playing scrolls long title, reacts to levels, tracks peaks & progress, and dirties top bar"
                        (and top-box
                             (< (presentation-box-h top-box) 34)
                             (plusp (bw::np-scroll-offset np))
                             (not (string= initial-compact scrolled-compact))
                             dirty-after-poll
-                            (>= (aref steps-b 0) 13)))))
+                            (>= (aref steps-b 0) 13)
+                            (>= (aref peaks-b 0) (aref steps-b 0))
+                            (<= 390 (bw::np-progress-permille np) 400)))))
                  ;; Verify poll-session-widgets passes raw ticks (no double ms division) and schedules fast ~100ms when playing
                  (let ((before-rt (get-internal-real-time)))
                    (setf (bw::np-deadline np) -1
