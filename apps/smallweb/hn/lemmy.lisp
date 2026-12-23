@@ -135,7 +135,9 @@
     (let ((rows (make-array 150 :fill-pointer 0)))
       (unless (and (sensitive-p s) (not (sensitive-p subject)))
         (loop for page from 1 to 3
-              for url = (format nil "comment/list?post_id=~A&sort=Hot&limit=50&page=~D" number page)
+              ;; Without TYPE_, 0.19 falls back to the server's default listing, often
+              ;; Local. A post from another server would then look like it had no replies.
+              for url = (format nil "comment/list?post_id=~A&type_=All&sort=Hot&limit=50&page=~D" number page)
               for batch = (lemmy-rows (funcall read-json url) "comments" 50)
               do (loop for row across batch do (vector-push row rows))
               while (= 50 (length batch))))

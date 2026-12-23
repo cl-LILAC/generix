@@ -7,7 +7,7 @@
 (defun lemmy-url (host path) (f::cat "https://" host ".example.org/api/v3/" path))
 (defparameter +community+ "community?name=mesh%40radio.example.org")
 (defparameter +listing+ "post/list?community_id=19&type_=All&sort=Hot&limit=25&page=1")
-(defparameter +comments+ "comment/list?post_id=42&sort=Hot&limit=50&page=1")
+(defparameter +comments+ "comment/list?post_id=42&type_=All&sort=Hot&limit=50&page=1")
 (defparameter +north+ '("north.example.org" :community "mesh@radio.example.org" :hot 1))
 
 (defun lemmy-http (&optional path response)
@@ -24,7 +24,7 @@
                     (list "south" "post/list?type_=All&sort=Hot&limit=25&page=1" "south")
                     (list "south" "post?id=42" "south-post") (list "south" +comments+ "south-comments"))
               collect (cons (lemmy-url host route) (lemmy-fixture file)))
-            (list (cons (lemmy-url "north" "comment/list?post_id=44&sort=Hot&limit=50&page=1")
+            (list (cons (lemmy-url "north" "comment/list?post_id=44&type_=All&sort=Hot&limit=50&page=1")
                         (f::utf8 "{\"comments\":[]}"))))))
 
 (defun lemmy-result (http &optional (subject +north+))
@@ -43,6 +43,8 @@
            (equal (hn::local-post-url post) "https://north.example.org/post/42")
            (equal (hn::permalink post) "https://radio.example.org/post/342")
            (every (lambda (url) (f::prefix (lemmy-url "north" "") url)) (f::calls http))))
+    (run-check "Replies to a federated post are requested from every server, not only the local one"
+      (some (lambda (url) (search "comment/list?post_id=42&type_=All&" url)) (f::calls http)))
     (run-check "Lemmy restores an out-of-order child, a deleted reply and a missing parent"
       (and (= 4 (hn::reply-count comments))
            (equal '(0 1 0 0 1) (mapcar #'hn:comment-depth comments))
