@@ -36,15 +36,18 @@
     (make-build-result :status status :project (project-label project) :exit-code exit-code
                        :elapsed-ms elapsed-ms :lines (coerce lines 'vector) :truncated-p cut)))
 
+(declaim (ftype function dispatch-resident-build))
+
 (defmethod build-finished :after ((session session:desktop-session) (source (eql :microbench))
                                   status &key project exit-code elapsed-ms output-lines)
   (when (and (sh:available-p session) (member status '(:success :failed)))
     (let ((result nil))
-      (do-studios (app session)
-        (when (by-op (armed app) :build)
-          (unless result
-            (setf result (snapshot-build status project exit-code elapsed-ms output-lines)))
-          (dispatch-event app result))))))
+      (flet ((ensure-snapshot ()
+               (or result (setf result (snapshot-build status project exit-code elapsed-ms output-lines)))))
+        (do-studios (app session)
+          (when (by-op (armed app) :build)
+            (dispatch-event app (ensure-snapshot))))
+        (dispatch-resident-build session #'ensure-snapshot)))))
 
 ;; Stable identities let Step continue the same sample without touching a
 ;; compiler, a device, the run journal, or the notification service.

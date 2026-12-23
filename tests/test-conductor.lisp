@@ -1078,6 +1078,7 @@
 
 (load (merge-pathnames "conductor-events.lisp" *load-truename*))
 (load (merge-pathnames "conductor-modules.lisp" *load-truename*))
+(load (merge-pathnames "conductor-resident.lisp" *load-truename*))
 
 (generix.test-helpers:with-checks ("Conductor")
   (test-event-graph)
@@ -1086,6 +1087,7 @@
   (test-instrument-data)
   (test-module-graph)
   (test-module-documents)
+  (test-resident-ledger)
   (let ((s (session:make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                            :width 1140 :height 760 :refresh-hz 60 :launch-listener-p nil
                                            :launch-inspector-p nil)))
@@ -1109,5 +1111,6 @@
            (let* ((mod-win (new-window)) (mod-app (win:native-window-app mod-win)))
              (pump s)
              (test-module-board s mod-win mod-app)
-             (close-test-window s mod-win)))
+             (close-test-window s mod-win))
+           (test-resident-lifecycle s))
       (session:destroy-desktop-session s))))

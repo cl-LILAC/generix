@@ -572,7 +572,7 @@
                (< (- now (press-time b)) (floor internal-time-units-per-second 3)))
           (select-node app node)
           (case (part-op node)
-            (:module (if (or (armed app) (reviewing app))
+            (:module (if (or (live-armed app) (reviewing app))
                          (enter-module-trace app node)
                          (enter-module-edit app node)))
             ((:module-in :module-out)
@@ -586,7 +586,7 @@
          (t
           (unless (and (> (length (selected-ids app)) 1) (node-selected-p app node))
             (select-node app node))
-          (when (and (not (armed app)) (not (tracing-module-p app)))
+          (when (and (not (live-armed app)) (not (tracing-module-p app)))
             (setf (grip b) (make-drag :what (part-id node) :x x :y y)))))))
     (setf (last-click b) (and node (not port) (not shift) (part-id node)) (press-time b) now)
     (values t b)))
@@ -1036,7 +1036,7 @@
                          x (+ y (if small 4 (px b 7))) w (theme-well-fg theme)
                          (if small :mono-small :ui-bold))
             (when (> h 65)
-              (let* ((app (owner b)) (live (and (armed app) (not (reviewing app)) (not (module-view app)))))
+              (let* ((app (owner b)) (live (and (live-armed app) (not (reviewing app)) (not (module-view app)))))
                 (paint-reading c theme node record (+ x 18) jack (- w 36) ink
                                (and live (or (meter app) (and record (reading-hold-ms record) 0))))))
             (center-text c (cond (record (reading-label record)) (skipped "Skipped")

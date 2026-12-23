@@ -4,8 +4,10 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.theme #:generix.canvas)
   (:local-nicknames (#:patch #:generix.patch) (#:sh #:generix.shelf)
                     (#:win #:generix.windows) (#:wm #:generix.tier1)
-                    (#:session #:generix.session) (#:json #:generix.json))
+                    (#:session #:generix.session) (#:json #:generix.json)
+                    (#:fp #:generix.front-panel))
   (:export #:conductor #:conductor-app #:open-conductor #:open-for-target
+           #:open-conductor-resident #:stop-all-conductor-rules
            #:swatch-hue))
 (in-package #:generix.conductor)
 
