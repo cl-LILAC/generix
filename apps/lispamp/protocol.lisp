@@ -58,6 +58,8 @@ POLL-STATE returns the current track or NIL. Seek is absolute in seconds and vol
   ((name :initarg :name :reader source-name)
    (track :initform nil :accessor deck-track)
    (volume :initarg :volume :initform 0.75f0 :accessor deck-volume)
+   (audible-volume :initform 0.75f0 :accessor last-audible-volume)
+   (stopped :initform nil :accessor stopped-p)
    (desired-volume :initform nil :accessor deck-desired-volume)
    (volume-lock-until :initform 0 :accessor deck-volume-lock-until)
    (volume-generation :initform 0 :accessor deck-volume-generation)

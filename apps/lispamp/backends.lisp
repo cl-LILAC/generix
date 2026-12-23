@@ -1,7 +1,7 @@
 (in-package #:generix.lispamp)
 
 (defparameter *ytm-home* "https://music.youtube.com/")
-(defparameter *nyxt-offline* "Nyxt not connected — click [Open YTM in Nyxt]")
+(defparameter *nyxt-offline* "Nyxt not connected | Choose Sources, then Open YTM in Nyxt")
 
 (defun ytm-url-p (url)
   (and (stringp url) (<= (length url) 4096)
@@ -24,7 +24,7 @@
   (list (make-audio-bookmark :label "Synthwave mixes" :kind :mix
                              :url "https://music.youtube.com/search?q=synthwave+mix")
         (make-audio-bookmark :label "Liked Music" :url "https://music.youtube.com/playlist?list=LM")
-        (make-audio-bookmark :label "Library · Playlists" :kind :library
+        (make-audio-bookmark :label "Library / Playlists" :kind :library
                              :url "https://music.youtube.com/library/playlists")
         (make-audio-bookmark :label "Explore" :kind :browse :url "https://music.youtube.com/explore")))
 
@@ -50,6 +50,7 @@
 (defun note-user-volume (b value)
   "Optimistically record a user-requested volume and lock out stale in-flight polls."
   (let ((v (fraction value)))
+    (when (plusp (deck-volume b)) (setf (last-audible-volume b) (deck-volume b)))
     (setf (deck-volume b) v
           (deck-desired-volume b) v
           (deck-volume-lock-until b) (+ (get-internal-real-time) (* 2 internal-time-units-per-second))
@@ -91,6 +92,8 @@
        desired)
       ;; Otherwise accept the backend's volume (e.g., deliberate mid-track browser change).
       (t
+       (when (and (zerop volume) (plusp (deck-volume b)))
+         (setf (last-audible-volume b) (deck-volume b)))
        (when desired
          (setf (deck-desired-volume b) volume))
        (setf (deck-volume b) volume)))))
@@ -144,12 +147,27 @@
             do (setf url src best area)
           finally (return url))))
 
+;; Queue rows expose a time label, not the media element's numeric
+;; duration. Ignore missing, live or malformed labels.
+(defun queue-duration (value)
+  (cond ((realp value) (seconds-value value))
+        ((and (stringp value) (<= 4 (length value) 9))
+         (let ((fields (uiop:split-string value :separator '(#\:))))
+           (if (and (<= 2 (length fields) 3)
+                    (every (lambda (f) (and (plusp (length f)) (every #'digit-char-p f))) fields)
+                    (every (lambda (f) (and (= 2 (length f)) (< (parse-integer f) 60))) (cdr fields)))
+               (loop with total = 0 for f in fields do (setf total (+ (* 60 total) (parse-integer f)))
+                     finally (return total))
+               0)))
+        (t 0)))
+
 (defun parse-queue (rows)
   (when (typep rows 'simple-vector)
     (loop for row across rows repeat 24
           for index = (json:json-field row "index") for title = (clean-text (json:json-field row "title"))
           when (and (typep index '(integer 0 65535)) (plusp (length title)))
             collect (make-audio-track :title title :artist (clean-text (json:json-field row "artist"))
+                                      :duration-sec (queue-duration (json:json-field row "duration"))
                                       :queue-index index :source-name "NYXT · YTM"))))
 
 (defun parse-nyxt-media-json (json)
@@ -198,10 +216,12 @@
                   (setf (ps:@ queue length) 0))
                  ((and (< (ps:@ queue length) 24) (> (ps:chain row (get-client-rects) length) 0))
                   (let ((name (ps:chain row (query-selector \".song-title, .title\")))
-                        (artist (ps:chain row (query-selector \".byline, .subtitle\"))))
+                        (artist (ps:chain row (query-selector \".byline, .subtitle\")))
+                        (duration (ps:chain row (query-selector \".duration, .song-duration\"))))
                     (when name
                       (ps:chain queue (push (ps:create \"index\" index
                         \"title\" (ps:chain name text-content (trim) (slice 0 512))
+                        \"duration\" (and duration (ps:chain duration text-content (trim) (slice 0 10)))
                         \"artist\" (and artist (ps:chain artist text-content (trim) (slice 0 512)))))))))))))
        (ps:chain (aref window \"JSON\")
          (stringify (ps:create \"title\" (or (and d (ps:@ d title)) (ps:@ document title))
@@ -341,6 +361,26 @@
 ;;; path with a busctl result so controls never need to guess their target.
 (defstruct mpris-player instance track volume shuffle repeat ytm-p service track-id)
 
+;; Live updates can inherit a selected 0.3 player. Keep its layout readable
+;; until the next poll supplies authoritative status and capability flags.
+(defstruct (reported-player (:include mpris-player)) status denied)
+
+(defun player-allows-p (player op)
+  (when player
+    (let ((denied (and (reported-player-p player) (reported-player-denied player))))
+      (and (not (member :all denied))
+           (not (member (if (eq op :play-pause)
+                            (if (track-playing-p (mpris-player-track player)) :pause :play)
+                            op)
+                        denied))
+           (case op
+             (:volume (numberp (mpris-player-volume player)))
+             (:seek (and (plusp (track-duration-sec (mpris-player-track player)))
+                         (or (null (mpris-player-service player)) (not (null (mpris-player-track-id player))))))
+             (:shuffle (not (eq :unavailable (mpris-player-shuffle player))))
+             (:repeat (not (eq :unavailable (mpris-player-repeat player))))
+             (t t))))))
+
 (defun run-player-command (argv &rest options)
   (when (find-executable-in-path (first argv))
     (apply #'async:run-bounded-command argv options)))
@@ -369,10 +409,10 @@
   (if (realp microseconds) (float (seconds-value (/ microseconds 1000000)) 1f0) 0f0))
 
 (defun mpris-snapshot (instance status &key artist title album position duration volume
-                                          art shuffle repeat url service track-id)
+                                          art shuffle repeat url service track-id denied)
   (when (and (plusp (length instance))
              (member status '("Playing" "Paused" "Stopped") :test #'equal))
-    (make-mpris-player
+    (make-reported-player :status status :denied denied
      :instance instance :service service :track-id track-id :ytm-p (ytm-url-p url)
      :volume (when (and (realp volume) (>= volume 0)) (fraction volume))
      :shuffle shuffle :repeat repeat
@@ -394,6 +434,13 @@
 (defun player-number (s)
   (ignore-errors (let ((n (json:parse-json s))) (when (realp n) n))))
 
+;; A missing optional MPRIS property is different from a switch set to
+;; Off. Keep that distinction on the private snapshot only.
+(defun switch-state (value yes no)
+  (cond ((member value yes :test #'equalp) t)
+        ((member value no :test #'equalp) nil)
+        (t :unavailable)))
+
 (defun playerctl-players (b)
   (let ((text (player-command b (list "playerctl" "--all-players" "metadata" "--format" *player-format*))))
     (when text
@@ -404,8 +451,8 @@
                              (mpris-snapshot name status :artist artist :title title :album album
                                :position (player-number pos) :duration (player-number len)
                                :volume (player-number vol) :art art :url url
-                               :shuffle (not (null (member shuffle '("true" "On") :test #'string-equal)))
-                               :repeat (not (null (member repeat '("Playlist" "Track") :test #'string-equal))))))
+                               :shuffle (switch-state shuffle '("true" "On") '("false" "Off"))
+                               :repeat (switch-state repeat '("Playlist" "Track") '("None")))))
             when player collect player))))
 
 ;;; Firefox advertises its active media session even on desktops without
@@ -436,14 +483,19 @@
          (artists (bus-value metadata "xesam:artist"))
          (id (bus-value metadata "mpris:trackid")))
     (mpris-snapshot (subseq service (length *mpris-prefix*)) (bus-value props "PlaybackStatus")
-      :service service :track-id (when (and (stringp id) (uiop:string-prefix-p "/" id)) id)
+      :service service :track-id (when (and (stringp id) (uiop:string-prefix-p "/" id)
+                                             (not (equal "/org/mpris/MediaPlayer2/TrackList/NoTrack" id))) id)
+      :denied (loop for (field op) in '(("CanControl" :all) ("CanSeek" :seek) ("CanPlay" :play)
+                                        ("CanPause" :pause) ("CanGoNext" :next) ("CanGoPrevious" :prev))
+                    when (eq :false (bus-value props field)) collect op)
       :artist (when (typep artists 'simple-vector)
                 (format nil "~{~A~^, ~}" (loop for a across artists repeat 16 when (stringp a) collect a)))
       :title (bus-value metadata "xesam:title") :album (bus-value metadata "xesam:album")
       :url (bus-value metadata "xesam:url") :art (bus-value metadata "mpris:artUrl")
       :duration (bus-value metadata "mpris:length") :position (bus-value props "Position")
-      :volume (bus-value props "Volume") :shuffle (eq t (bus-value props "Shuffle"))
-      :repeat (not (null (member (bus-value props "LoopStatus") '("Track" "Playlist") :test #'equal))))))
+      :volume (bus-value props "Volume") :shuffle (if (json:json-field props "Shuffle")
+                                                      (eq t (bus-value props "Shuffle")) :unavailable)
+      :repeat (switch-state (bus-value props "LoopStatus") '("Track" "Playlist") '("None")))))
 
 (defun bus-players (b)
   (let ((names (bus-reply b "as" "org.freedesktop.DBus" "/org/freedesktop/DBus"
@@ -465,16 +517,25 @@
                      (find (player-instance b) players :key #'mpris-player-instance :test #'equal)
                      (first players)))
          (track (when player (mpris-player-track player))))
+    ;; A volume override belongs to one player. A second browser taking
+    ;; focus at 100% is not the old browser resetting on a track change.
+    (when (and (selected-player b)
+               (not (equal (player-instance b) (and player (mpris-player-instance player)))))
+      (setf (deck-desired-volume b) nil (deck-volume-lock-until b) 0
+            (deck-track-change-grace-until b) 0 (deck-track-reapply-count b) 0
+            (last-audible-volume b) 0.75f0))
     (setf (selected-player b) player
+          (stopped-p b) (and player (equal (reported-player-status player) "Stopped"))
           (deck-status b) (if player
                               (format nil "MPRIS | ~:[~;YouTube Music | ~]~A" (mpris-player-ytm-p player)
                                       (clean-text (player-instance b)))
                               "No MPRIS player available")
-          (deck-shuffle-p b) (and player (mpris-player-shuffle player))
-          (deck-repeat-p b) (and player (mpris-player-repeat player)))
+          (deck-shuffle-p b) (and player (eq t (mpris-player-shuffle player)))
+          (deck-repeat-p b) (and player (eq t (mpris-player-repeat player))))
     (when player
       (sync-polled-volume b (mpris-player-volume player) start-gen (track-transition-p prev-track track)
-                          :reapply-fn (lambda (v) (send-control b :volume v))))
+                          :reapply-fn (when (player-allows-p player :volume)
+                                        (lambda (v) (send-control b :volume v)))))
     (setf (deck-track b) track)))
 
 (defun bus-control (b player op arg)
@@ -552,7 +613,7 @@
   (deck-track b))
 
 (defmethod initialize-instance :after ((b mock-audio-deck-backend) &key (playing-p t))
-  (setf (deck-status b) "Demo · synthesized stereo"
+  (setf (deck-status b) "Demo | synthesized stereo"
         (track-position-sec (demo-select b 0 playing-p)) 167f0))
 
 (defmethod deck-poll-state ((b mock-audio-deck-backend))

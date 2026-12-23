@@ -234,6 +234,17 @@
     (run-check "Paused Firefox stays selected and a lookalike origin loses the YTM label"
       (and (equal "Red Shift" (amp:track-title (amp:deck-poll-state b)))
            (not (amp:track-playing-p (amp:deck-track b))) (not (search "YouTube Music" (amp:deck-status b)))))
+    (let ((before (amp::selected-player b)))
+      (amp::note-user-volume b 0.23f0)
+      (setf state "Stopped")
+      (amp:deck-poll-state b)
+      (run-check "A stopped browser publishes a distinct transport state"
+        (and (amp::stopped-p b) (not (amp:track-playing-p (amp:deck-track b)))))
+      (setf state "Playing" (amp::selected-player b) (amp::mpris-snapshot "radio" "Paused" :volume 0.23f0))
+      (amp:deck-poll-state b)
+      (run-check "A new player never inherits another player's volume lock"
+        (and (equal (amp::mpris-player-instance before) (amp::player-instance b))
+             (null (amp::deck-desired-volume b)) (= (amp:deck-volume b) 0.625f0))))
     (setf truncated t)
     (amp:deck-poll-state b)
     (let ((before calls))
@@ -321,7 +332,7 @@
                      {\"src\":\"small\",\"sizes\":\"96x96\"},
                      {\"src\":\"full\",\"sizes\":\"128x128 512x512\"},
                      {\"src\":\"mid\",\"sizes\":\"320x320\"}],
-                     \"queue\":[{\"index\":5,\"title\":\"Sunrise\",\"artist\":\"Ko\"}]}")
+                     \"queue\":[{\"index\":5,\"title\":\"Sunrise\",\"artist\":\"Ko\",\"duration\":\"3:17\"}]}")
          (form nil)
          (b (make-instance 'amp:nyxt-ytm-backend :transport
               (lambda (endpoint op source)
@@ -337,6 +348,10 @@
     (run-check "Like reports DOM state and clicks the player control"
       (and (amp:deck-liked-p b) (amp:deck-toggle-like b)
            (search "like-button" form) (search "(click)" form)))
+    (run-check "Queue lengths accept clock labels and ignore invalid or live rows"
+      (and (= 197 (amp:track-duration-sec (first (amp:deck-queue b))))
+           (= 3705 (amp::queue-duration "1:01:45"))
+           (every #'zerop (mapcar #'amp::queue-duration '(nil "Live" "4:60" "2:0" "0:12:999")))))
     (run-check "Jump uses the rendered DOM index and checks the queued title"
       (let ((track (first (amp:deck-queue b))))
         (and (equal "Ko" (amp:track-artist track)) (amp:deck-jump b track)
@@ -438,7 +453,8 @@
     (pump s)))
 
 (defun late-player-tests (s)
-  (let* ((ready nil) (queries 0)
+  (let* ((ready nil) (queries 0) (props (firefox-properties "Paused"))
+         (bus-name "org.mpris.MediaPlayer2.firefox")
          (generix.nyxt-bridge:*nyxt-transport* (lambda (&rest args) (declare (ignore args)) "(\"missing\")"))
          (amp::*player-runner*
            (lambda (argv &rest args)
@@ -447,9 +463,9 @@
                    ((member "ListNames" argv :test #'equal)
                     (incf queries)
                     (values (if ready
-                                "{\"type\":\"as\",\"data\":[[\"org.mpris.MediaPlayer2.firefox\"]]}"
+                                (format nil "{\"type\":\"as\",\"data\":[[~S]]}" bus-name)
                                 "{\"type\":\"as\",\"data\":[[]]}") "" 0 nil))
-                   (t (values (firefox-properties "Paused") "" 0 nil)))))
+                   (t (values props "" 0 nil)))))
          (win (amp:open-lispamp)) (app (native-window-app win))
          (nyxt (amp:lispamp-backend app)))
     (flet ((settle ()
@@ -464,6 +480,16 @@
       (run-check "Refocusing the default deck discovers a late Firefox player and updates Now Playing"
         (and (= queries 2) (typep (amp:lispamp-backend app) 'amp:mpris-cockpit-backend)
              (equal "Red Shift" (getf (amp:lispamp-now-playing-snapshot) :title))))
+      (run-check "Firefox gets a readable source, transport and standby recovery"
+        (flet ((node (id) (amp::widget app id)))
+          (and (equal "YouTube Music / Firefox" (ui-label-text (node :source)))
+               (equal "Red Shift" (ui-label-text (node :ticker)))
+               (equal "" (ui-label-text (node :notice)))
+               (equal "PAUSED" (ui-label-text (node :playing)))
+               (ui-value (node :pause)) (ui-enabled-p (node :seek))
+               (ui-enabled-p (node :volume)) (ui-visible-p (node :raise-player))
+               (not (ui-enabled-p (node :shuffle))) (not (ui-enabled-p (node :repeat)))
+               (not (ui-visible-p (node :like))) (not (ui-visible-p (node :up-next))))))
       (capture s "build/lispamp-firefox.png")
       (check-idle s (ui-app-root app))
       (let ((root (ui-app-root app)) (canvas (native-window-canvas win))
@@ -473,12 +499,46 @@
           (dotimes (i 185) (ui-render root canvas theme root))
           (let ((bytes (- (settled-heap-bytes) before)))
             (run-check (format nil "185 paused Firefox paints allocated ~D B" bytes) (zerop bytes)))))
+      (setf props "{\"type\":\"a{sv}\",\"data\":[{
+                     \"PlaybackStatus\":{\"data\":\"Stopped\"},\"CanGoNext\":{\"data\":false},
+                     \"CanPlay\":{\"data\":true},\"CanGoPrevious\":{\"data\":true},
+                     \"CanSeek\":{\"data\":false},\"Shuffle\":{\"data\":false},
+                     \"Position\":{\"data\":2500000},\"LoopStatus\":{\"data\":\"None\"}}]}"
+            (amp::remaining-p app) t)
+      (amp::request-deck app :poll)
+      (settle)
+      (flet ((node (id) (amp::widget app id)))
+        (run-check "A stream with no duration keeps elapsed time and blank total"
+          (and (equal "00:02" (ui-label-text (node :clock))) (not (ui-enabled-p (node :clock)))
+               (equal "--:--" (ui-label-text (node :duration))) (not (ui-enabled-p (node :seek)))))
+        (run-check "Stopped Firefox respects explicit denials and optional controls set to off"
+          (and (ui-value (node :stop)) (equal "STOPPED" (ui-label-text (node :playing)))
+               (ui-enabled-p (node :shuffle)) (ui-enabled-p (node :repeat))
+               (ui-enabled-p (node :play)) (ui-enabled-p (node :prev))
+               (not (ui-enabled-p (node :next))) (not (ui-enabled-p (node :mini-next)))
+               (not (ui-enabled-p (node :mute))) (not (ui-enabled-p (node :volume)))
+               (equal "--" (ui-label-text (node :vol-text)))
+               (not (amp:lispamp-handle-media-command :next app))
+               (not (amp::request-deck app :volume 0.8f0)) (not (amp::busy-p app)))))
+      (setf bus-name "org.mpris.MediaPlayer2.radio"
+            props "{\"type\":\"a{sv}\",\"data\":[{
+                    \"PlaybackStatus\":{\"data\":\"Paused\"},\"CanControl\":{\"data\":false},
+                    \"Volume\":{\"data\":0.4}}]}")
+      (amp::request-deck app :poll)
+      ;; Pretend a click was waiting while discovery switched services.
+      (setf (amp::pending app) (list (list :prev nil)))
+      (settle)
+      (run-check "A new read-only MPRIS target drops stale input and disables all transports"
+        (and (= queries 4) (null (amp::pending app))
+             (equal "MPRIS / radio" (ui-label-text (amp::widget app :source)))
+             (every (lambda (id) (not (ui-enabled-p (amp::widget app id))))
+                    '(:play :pause :mini-play :stop :prev :next :volume :mute :seek :shuffle :repeat))))
       (amp::choose-source app nyxt :poll)
       (settle)
       (setf (amp::deck-focused-p app) nil)
       (settle)
       (run-check "Manual Nyxt selection prevents rediscovery even when the buffer is missing"
-        (and (= queries 2) (eq nyxt (amp:lispamp-backend app)) (null (amp::current-track app)))))
+        (and (= queries 4) (eq nyxt (amp:lispamp-backend app)) (null (amp::current-track app)))))
     (amp:toggle-lispamp)
     (pump s)))
 
@@ -521,6 +581,90 @@
       (run-check "Window close releases a live reader and rejects further commands"
         (and (= 4 (starts tap) (stops tap)) (null (amp::current-tap app))
              (not (amp:lispamp-handle-media-command :play app)))))))
+
+(defun player-layout-tests ()
+  ;; Render without a window to exercise exact Workbench split widths, even
+  ;; below the host's minimum floating size. No audio clock or browser.
+  (let* ((original (generix.theme:active-theme))
+         (app (make-instance 'amp:lispamp-app
+                :backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0) :playing-p nil)))
+         (root (ui-app-root app)) (canvas (generix.canvas:make-rgba-canvas 1280 720)))
+    (labels ((node (id) (amp::widget app id))
+             (reachable (id)
+               (let ((n (node id)))
+                 (and (plusp (ui-w n)) (plusp (ui-h n))
+                      (<= 0 (ui-x n) (+ (ui-x n) (ui-w n)) (ui-w root))
+                      (<= 0 (ui-y n) (+ (ui-y n) (ui-h n)) (ui-h root))
+                      (eq n (ui-hit-test root (+ (ui-x n) (floor (ui-w n) 2))
+                                              (+ (ui-y n) (floor (ui-h n) 2)))))))
+             (arrange (w h)
+               (generix.ui::ensure-layout root w h)
+               (ui-render root canvas (generix.theme:active-theme) root))
+             (paints (name)
+               (let ((theme (generix.theme:active-theme)))
+                 (dotimes (i 6) (ui-render root canvas theme root))
+                 (let ((before (settled-heap-bytes)))
+                   (dotimes (i 100) (ui-render root canvas theme root))
+                   (let ((n (- (settled-heap-bytes) before)))
+                     (run-check (format nil "100 ~A paints allocated ~D B" name n) (zerop n)))))))
+      (unwind-protect
+           (progn
+             (loop repeat 200 while (amp::loading-key app)
+                   do (amp::publish-cover app) (sleep 0.002))
+             (assert (amp:album-art app))
+             (dolist (theme (generix.theme:list-themes))
+               (generix.theme:set-active-theme theme)
+               (run-check (format nil "Full and narrow layouts hit every control on ~A" (generix.theme:theme-name theme))
+                 (loop for (w h) in '((288 372) (360 392) (507 385) (508 365) (586 345) (588 292)
+                                        (625 300) (772 320) (860 348) (1220 655))
+                       always (progn
+                                (arrange w h)
+                                (every #'reachable '(:col :dock-amp :shade :art :source :like :clock :scope
+                                                   :seek :prev :play :pause :stop :next :repeat :shuffle
+                                                   :mute :volume :pl :visual))))))
+             (generix.theme:set-active-theme original)
+             (arrange 360 392)
+             (run-check "A narrow title wraps at a word boundary before scrolling"
+               (and (plusp (amp::line-break-at (node :ticker))) (zerop (amp::ticker-span (node :ticker)))))
+             (paints "narrow two-line")
+             (let ((before (amp:deck-volume (amp:lispamp-backend app))))
+               (ui-handle-pointer (node :volume) :press (+ 4 (ui-x (node :volume))) (ui-y (node :volume)) 272 0)
+               (let ((generix.ui::*captured-target* (node :volume)))
+                 (ui-handle-pointer (node :volume) :cancel 0 0 272 0))
+               (run-check "Cancelling a fader drag restores the original volume"
+                 (= before (amp:deck-volume (amp:lispamp-backend app)))))
+             (let ((key (node :play)))
+               (ui-handle-pointer key :press (+ 4 (ui-x key)) (+ 4 (ui-y key)) 272 0)
+               (run-check "Pressed keys have a real captured state" (ui-pressed-p key))
+               (ui-handle-pointer key :release 0 0 272 0)
+               (run-check "Releasing outside does not send Play"
+                 (not (amp:track-playing-p (amp::current-track app)))))
+             (amp::toggle-drawer app)
+             (dolist (tab '(:recent :up-next :pinned :sources))
+               (amp::set-drawer-tab app tab)
+               (arrange 288 594)
+               (run-check (format nil "Drawer actions fit a narrow pane on ~A" tab)
+                 (and (every #'reachable '(:recent :up-next :pinned :sources :close-drawer :log))
+                      (case tab
+                        (:pinned (every #'reachable '(:url :pin :search)))
+                        (:sources (every #'reachable (cons :open-ytm (amp::sources app))))
+                        (t t)))))
+             (run-check "Source actions stay reachable on a short output"
+               (loop for (w h) in '((288 438) (485 448) (588 420) (860 420))
+                     always (progn (arrange w h)
+                                   (every #'reachable (append '(:clock :prev :next :art :mute :volume :source
+                                                                 :seek :open-ytm :close-drawer)
+                                                               (amp::sources app))))))
+             (amp::set-drawer-tab app :up-next) (arrange 860 555)
+             (paints "queue")
+             (amp::toggle-shade app)
+             (arrange 350 28)
+             (run-check "Shade keeps the meter and all mini keys clickable"
+               (every #'reachable '(:mini-open :mini-scope :mini-prev :mini-play :mini-next :unshade)))
+             (paints "shade"))
+        (generix.theme:set-active-theme original)
+        (app-window-closing app nil)
+        (generix.canvas:destroy-rgba-canvas canvas)))))
 
 (defun desktop-tests (s directory)
   (let* ((amp:*daily-notes-directory* directory) (cal:*daily-notes-directory* directory)
@@ -575,10 +719,10 @@
              (eq (ui-object (node :art)) (amp:album-art app))
              (= (amp:dominant-accent (amp:album-art app)) (amp::deck-tint app))))
       (let ((art (node :art)) (scope (node :scope)))
-        (run-check "Hero album art bay is prominent while spectrum scope is a compact minor detail"
+        (run-check "Large square sleeve and a full-width twenty-band display share the readout"
           (and (>= (ui-w art) 152) (>= (ui-h art) 152)
-               (<= 140 (ui-w scope) 180) (<= 38 (ui-h scope) 60)
-               (> (* (ui-w art) (ui-h art)) (* 2 (ui-w scope) (ui-h scope))))))
+               (= (ui-w art) (ui-h art)) (>= (ui-w scope) 320) (>= (ui-h scope) 42)
+               (< (+ (ui-x art) (ui-w art)) (ui-x scope)))))
       (let* ((img (amp:album-art app))
              (c1 (generix.canvas:make-rgba-canvas 200 200))
              (c2 (generix.canvas:make-rgba-canvas 200 200 :scale-fp (* 2 generix.canvas:+canvas-scale-fp-one+))))
@@ -596,6 +740,7 @@
                      (zerop bytes)))))
           (generix.canvas:destroy-rgba-canvas c1)
           (generix.canvas:destroy-rgba-canvas c2)))
+      (capture s "build/lispamp-playing.png")
       (click :clock)
       (run-check "Clock switches to remaining time" (equal "-01:13" (ui-label-text (node :clock))))
       (click :clock)
@@ -607,7 +752,9 @@
       (run-check "Buttons and shortcuts navigate the playlist"
         (equal "Sprite DMA" (getf (amp:lispamp-now-playing-snapshot) :title)))
       (click :stop)
-      (run-check "Stop resets the counter" (equal "00:00" (ui-label-text (node :clock))))
+      (run-check "Stop resets the counter and lights its own transport key"
+        (and (equal "00:00" (ui-label-text (node :clock))) (ui-value (node :stop))
+             (not (ui-value (node :pause))) (equal "STOPPED" (ui-label-text (node :playing)))))
       (run-check "Media hook handles transports and lets other commands fall through"
         (and (amp:lispamp-handle-media-command :prev) (amp:lispamp-handle-media-command :play)
              (not (amp:lispamp-handle-media-command :unhandled))))
@@ -615,6 +762,12 @@
       (run-check "Seek and volume sliders publish new values"
         (and (< 116 (amp:track-position-sec (amp:deck-track backend)) 124)
              (< 0.45 (amp:deck-volume backend) 0.55)))
+      (click :mute)
+      (run-check "Bitmap mute key silences the selected player"
+        (and (zerop (amp:deck-volume backend)) (ui-value (node :mute))))
+      (key #\m)
+      (run-check "M restores the selected player's previous volume"
+        (and (< 0.45 (amp:deck-volume backend) 0.55) (not (ui-value (node :mute)))))
       (click :shuffle) (click :repeat)
       (run-check "Shuffle and repeat toggle" (and (amp:deck-shuffle-p backend) (amp:deck-repeat-p backend)))
       (click :scope)
@@ -636,13 +789,25 @@
                (equal '(:audio-track :audio-bookmark :audio-source)
                       (loop for n in (list chip pin (node backend))
                             collect (agent:packet-kind (agent:serialize-for-agent (ui-object n))))))))
-      (let* ((queue (ui-children (node :queue))) (row (second queue))
+      (click :source)
+      (run-check "The source name opens a picker for the live player"
+        (and (eq :sources (amp::drawer-tab app)) (ui-value (node backend))))
+      (capture s "build/lispamp-sources.png")
+      (click :up-next)
+      (capture s "build/lispamp-queue.png")
+      (let* ((queue (ui-children (node :queue))) (row (first (ui-children (second queue))))
              (next (amp:track-title (ui-object row))))
+        (let ((current (amp::current-track app)))
+          (click (second (ui-children (second queue))))
+          (run-check "Log on a queued song records it without changing playback"
+            (and (eq current (amp::current-track app))
+                 (search next (uiop:read-file-string (first (uiop:directory-files directory)))))))
         (click row)
         (run-check "Up Next opens a typed queue item and advances playback"
           (and (eq 'amp:audio-track (ui-ptype row)) (equal next (amp:track-title (amp:deck-track backend)))))
-        (click (second (ui-children (node :queue)))))
+        (click (first (ui-children (second (ui-children (node :queue)))))))
       (let ((url "https://music.youtube.com/search?q=jazz"))
+        (click :pinned)
         (click :url)
         (setf (ui-value (node :url)) url)
         (click :pin)
@@ -656,9 +821,9 @@
       (pump s)
       (capture s "build/lispamp-deck.png")
       (key #\c)
-      (run-check "C selects phosphor" (eq :phosphor (amp:visualizer-palette app)))
+      (run-check "C selects Amber" (eq :amber (amp:visualizer-palette app)))
       (click :col)
-      (run-check "Col selects crimson" (eq :crimson (amp:visualizer-palette app)))
+      (run-check "Palette key selects Ice" (eq :ice (amp:visualizer-palette app)))
       (key #\c) (click :like) (key #\v) (key #\v)
       (dotimes (i 12) (amp::animate-deck app (get-internal-real-time)))
       (pump s)
@@ -668,13 +833,29 @@
              (amp:deck-liked-p backend) (ui-value (node :like))))
       (capture s "build/lispamp-vu-art.png")
       (click :like) (key #\c)
+      (run-check "Phosphor is still available" (eq :phosphor (amp:visualizer-palette app)))
+      (key #\c)
+      (run-check "Crimson is still available" (eq :crimson (amp:visualizer-palette app)))
+      (key #\c)
       (run-check "Like toggles off and palette cycles back to classic"
         (and (not (amp:deck-liked-p backend)) (eq :winamp (amp:visualizer-palette app))))
+      (run-check "The title and artist fit on separate lines"
+        (and (zerop (amp::ticker-span (node :ticker)))
+             (equal "Glass Meridian" (ui-label-text (node :artist)))
+             (equal "Neon Cartography" (ui-label-text (node :album)))))
+      (amp::set-text app :ticker "Midnight on the Ring Road (Extended 12-inch live mix, side two)")
+      (pump s)
       (dotimes (i 55) (amp::animate-deck app (get-internal-real-time)))
       (run-check "Long titles scroll after a short hold" (plusp (amp::ticker-offset (node :ticker))))
       (key #\s)
       (run-check "Windowshade is a 28 px strip" (and (amp::shaded-p app) (= 28 (ui-h (node :mini)))))
       (capture s "build/lispamp-shade.png")
+      (click :mini-scope)
+      (run-check "A click on the shade meter turns it off and stops the monitor"
+        (and (eq :off (amp:visualizer-mode app)) (not (amp::visualizing-p app))))
+      (click :mini-scope)
+      (run-check "The shade meter can be turned back on directly"
+        (and (eq :spectrum (amp:visualizer-mode app)) (amp::visualizing-p app)))
       (click :mini-next) (click :unshade)
       (run-check "Unshade restores the open drawer" (and (not (amp::shaded-p app)) (amp::drawer-p app)))
       (key #\l) (key #\Space)
@@ -682,6 +863,7 @@
         (and (null (amp::current-tap app)) (not (amp::deck-active-p s)) (not (amp::drawer-p app))))
       (check-idle s root)
       (key #\l)
+      (click :recent)
       (let* ((row (first (ui-children (node :history)))) (chip (first (ui-children row))))
         (click (second (ui-children row)))
         (run-check "Per-track Log targets the selected presentation"
@@ -703,6 +885,7 @@
         (let ((viewer (native-window-app (first (session-native-windows s)))))
           (and (typep viewer 'generix.image-studio:image-viewer-app)
                (eq (amp:album-art app) (viewport-image (generix.image-studio::viewer-viewport viewer))))))
+      (click :pinned)
       (click :url)
       (setf (ui-value (node :url)) "chip tunes + jazz")
       (click :search)
@@ -718,12 +901,19 @@
   (let* ((amp::*scene-file* (merge-pathnames "test-visuals.sexp" dir))
          (win (amp:open-lispamp :backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0))))
          (app (native-window-app win)) (eng (session-engine s))
-         (scope (amp::widget app :scope)) (state (amp::rack app)))
+         (key (amp::widget app :visual)) (state (amp::rack app)))
     (pump s)
-    (ui-handle-pointer scope :press (+ (ui-x scope) (ui-w scope) -15) (+ (ui-y scope) (ui-h scope) -9) 272 0)
+    (let ((x (+ (ui-x key) 10)) (y (+ (ui-y key) 12)))
+      (ui-handle-pointer key :press x y 272 0)
+      (ui-handle-pointer key :release x y 272 0))
     (pump s)
     (let ((view (amp::visuals-view state)))
-      (run-check "Expand opens an inline GLisp view" (and view (amp::inline-visual-p app)))
+      (run-check "Visuals opens an inline GLisp view" (and view (amp::inline-visual-p app)))
+      (let ((first (amp::visuals-scene state)))
+        (generix.ui::activate (amp::widget app :scope))
+        (run-check "Clicking the small display keeps the active GLisp scene"
+          (and (eq (amp:visualizer-mode app) :scope) (eq first (amp::visuals-scene state))))
+        (setf (amp:visualizer-mode app) :spectrum))
       (dotimes (i 34) (amp::animate-deck app (get-internal-real-time)))
       (run-check "Analyzer history retains separate stereo samples and earlier FFT bands"
         (and (= (aref (amp::visuals-xy state) 13) (aref (amp::stereo-buffer app) 13))
@@ -748,7 +938,9 @@
                (eq (ui-root-of view) (ui-app-root (native-window-app detached)))))
         (window-handle-key detached eng 0 #x66 0 1)
         (pump s)
-        (run-check "F enters fullscreen" (amp::visual-fullscreen-p detached))
+        (run-check "Fullscreen leaves the entire output to the picture"
+          (and (amp::visual-fullscreen-p detached) (not (ui-visible-p (amp::widget app :visual-tools)))
+               (not (ui-visible-p (amp::widget app :trim-panel)))))
         (window-handle-key detached eng 0 #xff1b 0 1)
         (pump s)
         (run-check "Escape restores the scene strip"
@@ -814,9 +1006,14 @@
                (null (amp::visuals-preview state)) (null (shader-view-canvas preview))))
         (invoke-command 'close-window (window-entry (session-workbench-win s))))
       (invoke-command 'close-window (window-entry (amp::visuals-window state)))
-      (run-check "Closing the detached window while shaded stops monitoring"
-        (and (not (amp::visualizing-p app)) (not (amp::visuals-window state))
+      (run-check "Closing detached GLisp releases textures and preserves the shade meter"
+        (and (amp::visualizing-p app) (not (amp::visuals-window state))
              (not (amp::view-inputs view))))
+      (setf (amp:visualizer-mode app) :off)
+      (amp::sync-monitor app)
+      (run-check "Turning off the last visible meter stops monitoring"
+        (not (amp::visualizing-p app)))
+      (amp::cycle-visualizer app)
       (amp::toggle-shade app)
       (amp::show-inline app)
       (amp:lispamp-handle-media-command :pause app)
@@ -860,21 +1057,28 @@
         (key #\g)
         (pump s)
         (let ((visual (amp::visuals-view (amp::rack app)))
+              (trim (amp::widget app :trim-panel))
               (slot (amp::music-frame-player frame)))
-          (run-check "Embedded inline GLisp uses the free height below the transport"
-            (and (> (ui-h visual) 140)
-                 (<= (- (+ (ui-y slot) (ui-h slot)) (ui-y visual) (ui-h visual)) 12))))
+          (run-check "Embedded inline GLisp and its slider fill the free height below the transport"
+            (and (> (ui-h visual) 140) (ui-visible-p trim)
+                 (<= 0 (- (ui-y trim) (ui-y visual) (ui-h visual)) 5)
+                 (<= 0 (- (+ (ui-y slot) (ui-h slot)) (ui-y trim) (ui-h trim)) 12)))
+          (capture s "build/lispamp-embedded.png"))
         (key #\g)
         (move-player)
         (run-check "Detach moves the same transport, backend and track into a real window"
           (and (eq :floating (amp::player-location frame)) (eq (ui-root-of transport) (ui-app-root app))
                (eq (amp:lispamp-backend app) amp::*initial-backend*) (eq track (amp::current-track app))
                (eq tap (amp::current-tap app)) (native-window-live-p (amp::app-window app))))
-        (move-player)
+        (run-check "A floating deck exposes the Workbench docking key"
+          (ui-visible-p (amp::widget app :dock-amp)))
+        (generix.ui::activate (amp::widget app :dock-amp))
+        (pump s 4)
         (run-check "Dock retains the live player and removes only its frame"
           (and (eq :embedded (amp::player-location frame)) (not (amp::app-window app))
                (eq app (amp::active-deck)) (eq (ui-root-of transport) root) (not (amp::closed-p app))
-               (eq track (amp::current-track app)) (native-window-live-p win)))
+               (eq track (amp::current-track app)) (native-window-live-p win)
+               (not (ui-visible-p (amp::widget app :dock-amp)))))
         (generix.workbench:select-mode wb :code)
         (pump s)
         (run-check "Hidden players stop monitoring and still accept media keys"
@@ -918,9 +1122,32 @@
           (run-check "Closing the embedded host releases its player"
             (and (amp::closed-p app) (not (amp::active-deck)))))))))
 
+(defun direct-dock-test (s)
+  ;; The regular player's title key can open a fresh Workbench, even if the
+  ;; saved mode is LispAmp. It must transfer the only transport exactly once.
+  (let* ((backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0) :playing-p nil))
+         (window (amp:open-lispamp :backend backend)) (deck (native-window-app window)))
+    (pump s)
+    (amp::select-drawer-page deck :pinned)
+    (setf (ui-value (amp::widget deck :url)) "unsent search")
+    (let ((original (amp::current-track deck)))
+      (generix.ui::activate (amp::widget deck :dock-amp))
+      (pump s 5)
+      (let* ((host (session-workbench-win s)) (wb (native-window-app host))
+             (frame (gethash wb amp::*music-frames*)))
+        (run-check "Dock from a standalone player opens Workbench with the same track and draft"
+          (and (not (native-window-live-p window)) (eq deck (amp::active-deck))
+               (eq deck (amp::music-frame-deck frame)) (eq :embedded (amp::player-location frame))
+               (eq :player (amp::music-frame-page frame)) (eq backend (amp:lispamp-backend deck))
+               (eq original (amp::current-track deck)) (amp::drawer-p deck)
+               (eq :pinned (amp::drawer-tab deck)) (equal "unsent search" (ui-value (amp::widget deck :url)))))
+        (invoke-command 'close-window (window-entry host))
+        (pump s)
+        (run-check "No duplicate player survives closing the new Workbench" (not (amp::active-deck)))))))
+
 (with-checks ("LispAmp desktop")
   (with-temp-dir (dir "lispamp-ui-" :in "build/")
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1120 :height 760 :launch-listener-p nil :launch-inspector-p nil)))
-      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (visualizer-tests s dir) (workspace-tests s))
+      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (player-layout-tests) (visualizer-tests s dir) (workspace-tests s) (direct-dock-test s))
         (destroy-desktop-session s)))))

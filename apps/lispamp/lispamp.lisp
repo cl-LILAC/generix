@@ -8,9 +8,11 @@
    (sources :accessor sources)
    (fallback :initform nil :accessor discovery-fallback)
    (track :initform nil :accessor current-track)
+   (displayed-player :initform nil :accessor displayed-player)
    (history :initform nil :accessor lispamp-history)
    (bookmarks :initform (default-bookmarks) :accessor lispamp-bookmarks)
    (closed :initform nil :accessor closed-p)
+   (drawer-tab :initform :recent :accessor drawer-tab)
    (remaining :initform nil :accessor remaining-p)
    (elapsed :initform -1 :accessor last-second)
    (palette :initform :winamp :accessor visualizer-palette)
@@ -48,7 +50,8 @@
 
 (defvar *docking* nil)
 (defvar *embedded-players* (make-hash-table :test #'eq :weakness :key))
-(declaim (ftype function player-closed show-hosted-player attach-patch-feed refresh-patch-image))
+(declaim (ftype function player-closed show-hosted-player attach-patch-feed refresh-patch-image
+                build-main build-mini select-drawer-page sync-face dock-from-deck upgrade-player))
 
 (defun widget (app id) (ui-widget app id))
 (defun player-root (app) (or (ui-root-of (widget app :main)) (ui-app-root app)))
@@ -60,46 +63,70 @@
 (defun drawer-p (app) (ui-visible-p (widget app :drawer)))
 (defun demo-p (app) (typep (lispamp-backend app) 'mock-audio-deck-backend))
 
-(defun button (app id title fn &key (weight 0) (width 0) hint)
-  (let (btn)
-    (setf btn (make-instance 'ui-button :id id :text title :min-w width :min-h 24
-                             :weight weight :font :mono-bold :align :center :hint hint
-                             :active-fn (lambda () (ui-value btn))
-                             :on-click fn))
-    (register-widget app id btn)))
-
 (defun row (&rest children)
   (make-instance 'ui-hstack :gap 4 :padding 0 :children children))
 
-(defun label (text)
-  (make-instance 'ui-label :text text :font :ui-bold))
-
 ;;; Clipped by UI-NODE. Keep long metadata out of the layout calculation.
 (defclass lcd-text (ui-node)
-  ((role :initarg :role :reader lcd-role)
-   (font :initarg :font :reader lcd-font)
+  ((app :initarg :app :reader lcd-app)
+   (role :initarg :role :reader lcd-role)
+   (font :initarg :font :accessor lcd-font)
+   (break-at :initform 0 :accessor line-break-at)
    (offset :initform 0 :accessor ticker-offset)
    (hold :initform 0 :accessor ticker-hold)
    (span :initform 0 :accessor ticker-span)))
 
 (defun lcd (app id text &key (role :well) (font :mono) (width 0) (height 22) (weight 1))
-  (register-widget app id (make-instance 'lcd-text :id id :text text :role role :font font
+  (register-widget app id (make-instance 'lcd-text :app app :id id :text text :role role :font font
                                         :weight weight :min-w width :min-h height)))
 
+;; Store a character boundary, not substrings. The first line stays put
+;; while unusually long titles continue scrolling on the second line.
+(defun title-break (text font width)
+  (let ((lo 0) (hi (length text)))
+    (loop while (> (- hi lo) 1)
+          for mid = (floor (+ lo hi) 2)
+          do (if (<= (measure-text text :font font :end mid) width)
+                 (setf lo mid) (setf hi mid)))
+    (let* ((space (position #\Space text :from-end t :end (1+ lo)))
+           (previous (and space (position #\Space text :from-end t :end space))))
+      (cond ((and previous (> space (* 2 (- (length text) space)))
+                  (<= (measure-text text :font font :start (1+ previous)) width))
+             (1+ previous))
+            ((and space (plusp space)) (1+ space))
+            (t lo)))))
+
 (defmethod ui-layout ((n lcd-text) x y w h)
-  (declare (ignore x y h))
-  (let ((size (measure-text (ui-label-text n) :font (lcd-font n))))
-    (setf (ticker-span n) (if (> size (- w 14)) (+ 44 size) 0))
-    (when (zerop (ticker-span n)) (setf (ticker-offset n) 0))))
+  (declare (ignore x y))
+  (let* ((font (lcd-font n)) (text (ui-label-text n)) (available (max 0 (- w 14)))
+         (size (measure-text text :font font))
+         (split (if (and (eq (ui-id n) :ticker) (consp font) (>= h (* 2 (1+ (cdr font))))
+                         (> size available))
+                    (title-break text font available) 0))
+         (tail (if (zerop split) size (measure-text text :font font :start split)))
+         (span (if (> tail available) (+ 44 tail) 0)))
+    (unless (and (= split (line-break-at n)) (= span (ticker-span n)))
+      (setf (line-break-at n) split (ticker-span n) span (ticker-offset n) 0 (ticker-hold n) 54))))
 
 (defmethod ui-render ((n lcd-text) c theme root)
+  (when (and (eq :source-info (ui-id n)) (plusp (ticker-span n))) (return-from ui-render))
   (let* ((font (lcd-font n)) (left (+ 7 (ui-draw-x n root))) (x (- left (ticker-offset n)))
-         (y (+ (ui-draw-y n root) (max 1 (floor (- (ui-h n) (if (consp font) (+ (cdr font) 3) 15)) 2))))
-         (color (theme-role-color theme (lcd-role n))))
+         (split (line-break-at n))
+         (line (if (consp font) (+ (cdr font) 2) 16))
+         (y (+ (ui-draw-y n root) (max 0 (floor (- (ui-h n) (if (plusp split) (* 2 line) line)) 2))))
+         (color (case (lcd-role n)
+                  (:display (glass-text theme)) (:detail (glass-detail theme))
+                  (:accent (deck-light (lcd-app n))) (:counter #xffca7aff)
+                  (:state (if (playing-p (current-track (lcd-app n)))
+                              (deck-light (lcd-app n)) #xffca7aff))
+                  (t (theme-role-color theme (lcd-role n))))))
     (with-widget-clip (c left (ui-draw-y n root) (max 0 (- (ui-w n) 14)) (ui-h n))
-      (canvas-draw-text c (ui-label-text n) x y color :font font)
+      (when (plusp split)
+        (canvas-draw-text c (ui-label-text n) left y color :font font :end split)
+        (incf y line))
+      (canvas-draw-text c (ui-label-text n) x y color :font font :start split)
       (when (and (plusp (ticker-offset n)) (< (+ x (ticker-span n)) (+ left (ui-w n))))
-        (canvas-draw-text c (ui-label-text n) (+ x (ticker-span n)) y color :font font)))))
+        (canvas-draw-text c (ui-label-text n) (+ x (ticker-span n)) y color :font font :start split)))))
 
 (defun set-text (app id text)
   (let ((n (widget app id)))
@@ -107,9 +134,11 @@
       (when (typep n 'lcd-text) (setf (ticker-offset n) 0 (ticker-hold n) 54))
       (setf (ui-label-text n) text))))
 
-(defun message-line (app text) (set-text app :notice text))
+(defun message-line (app text)
+  (set-text app :notice text)
+  (setf (ui-node-tooltip (widget app :notice)) text))
 
-(defclass deck-clock (ui-button) ())
+(defclass deck-clock (ui-button) ((app :initarg :app :reader clock-app)))
 (defparameter *segments* #(#x3f #x06 #x5b #x4f #x66 #x6d #x7d #x07 #x7f #x6f))
 
 (defun draw-digit (canvas x y size mask lit dim)
@@ -123,10 +152,10 @@
 (defmethod ui-measure ((n deck-clock) w h) (declare (ignore w h)) (values 116 48))
 (defmethod ui-render ((n deck-clock) c theme root)
   (let* ((text (ui-label-text n)) (units (- (* (length text) 8) 4))
-         (size (max 1 (min 5 (floor (ui-w n) units) (floor (- (ui-h n) 4) 11))))
+         (size (max 1 (min 6 (floor (+ (ui-w n) 2) (- units 2)) (floor (ui-h n) 11))))
          (x (+ (ui-draw-x n root) (floor (- (ui-w n) (* size units)) 2)))
          (y (+ (ui-draw-y n root) (floor (- (ui-h n) (* size 11)) 2)))
-         (color (if (eql (char text 0) #\-) (theme-warn-fg theme) (theme-ok-fg theme))))
+         (color (deck-light (clock-app n))))
     (loop for ch across text do
       (if (eql ch #\:)
           (progn
@@ -135,7 +164,7 @@
             (incf x (* 4 size)))
           (progn
             (draw-digit c x y size (if (eql ch #\-) #x40 (svref *segments* (digit-char-p ch)))
-                        color (theme-gutter-bg theme))
+                        color (mix-rgba (glass theme) color 0.12f0))
             (incf x (* 8 size)))))))
 
 (defmethod ui-pointer-action ((n deck-clock) (button (eql 272)))
@@ -154,7 +183,8 @@
           (ui-ptype bay) (when cover 'img:generix-image))
     (ui-invalidate bay)
     (refresh-patch-image app)
-    (ui-invalidate (widget app :scope))))
+    (ui-invalidate (widget app :main))
+    (ui-invalidate (widget app :mini))))
 
 (defun start-cover-load (app)
   (let ((key (art-key app)) (dir *art-cache-dir*) (runner *art-runner*))
@@ -185,13 +215,25 @@
 (defun deck-tint (app)
   (if (current-cover app) (cover-accent (current-cover app)) #x59e5caff))
 
+(defun palette-name (app)
+  (ecase (visualizer-palette app)
+    (:winamp "Classic") (:amber "Amber") (:ice "Ice") (:album "Cover")
+    (:phosphor "Phosphor") (:crimson "Crimson")))
+
+(defun deck-light (app)
+  (ecase (visualizer-palette app)
+    (:winamp #x88ffcbff) (:amber #xffd07aff) (:ice #x92ecffff)
+    (:phosphor #x98ff8bff) (:crimson #xff8792ff)
+    (:album (mix-rgba (deck-tint app) #xffffffff 0.34f0))))
+
 (defun cycle-palette (app)
-  (let ((new (ecase (visualizer-palette app)
-               (:winamp :phosphor) (:phosphor :crimson) (:crimson :album) (:album :winamp))))
-    (setf (visualizer-palette app) new)
-    (set-text app :palette (symbol-name new))
-    (ui-invalidate (widget app :scope))
-    (ui-invalidate (widget app :beat))))
+  (setf (visualizer-palette app)
+        (ecase (visualizer-palette app)
+          (:winamp :amber) (:amber :ice) (:ice :album) (:album :phosphor)
+          (:phosphor :crimson) (:crimson :winamp)))
+  (set-text app :col (palette-name app))
+  (ui-invalidate (widget app :main))
+  (ui-invalidate (widget app :mini)))
 
 (defclass beat-light (ui-node)
   ((app :initarg :app :reader light-app))
@@ -200,17 +242,16 @@
 (defmethod ui-render ((n beat-light) c theme root)
   (let* ((app (light-app n)) (on (playing-p (current-track app))))
     (lamp c (+ (ui-draw-x n root) (floor (ui-w n) 2)) (+ (ui-draw-y n root) (floor (ui-h n) 2))
-          (theme-well-base theme) (meter-ink (visualizer-palette app) (deck-tint app) 6)
-          (if on (+ 0.20f0 (* 0.8f0 (analyzer-beat (analyzer-of app)))) 0f0))))
+          (glass theme) (if on (deck-light app) #xffbd65ff)
+          (if on (+ 0.64f0 (* 0.36f0 (analyzer-beat (analyzer-of app)))) 0.82f0))))
 
 (defclass vinyl-bay (ui-button)
-  ((app :initarg :app :reader bay-app))
-  (:default-initargs :min-w 160 :min-h 160))
+  ((app :initarg :app :reader bay-app)))
 (defmethod ui-measure ((n vinyl-bay) w h) (declare (ignore w h)) (values 160 160))
 (defmethod ui-pointer-action ((n vinyl-bay) (button (eql 272)))
   (values :open "Open cover in Image Viewer"))
 
-(defun blit-cover (c image x y side)
+(defun blit-cover (c image x y side &optional pixel-art-p)
   "Fast HiDPI-safe center-crop bilinear blit directly into CANVAS-SAP (0 B allocation)."
   (declare (type fixnum x y side)
            (optimize (speed 3) (safety 1)))
@@ -253,7 +294,7 @@
                        (fy (max 0 (min max-f fy-raw)))
                        (iy0 (the fixnum (+ src-oy (ash fy -8))))
                        (iy1 (min max-y (the fixnum (1+ iy0))))
-                       (wy (logand fy 255))
+                       (wy (if pixel-art-p (if (logbitp 7 fy) 256 0) (logand fy 255)))
                        (wyi (the fixnum (- 256 wy)))
                        (row0 (the fixnum (* iy0 iw)))
                        (row1 (the fixnum (* iy1 iw)))
@@ -267,7 +308,7 @@
                            (fx (max 0 (min max-f fx-raw)))
                            (ix0 (the fixnum (+ src-ox (ash fx -8))))
                            (ix1 (min max-x (the fixnum (1+ ix0))))
-                           (wx (logand fx 255))
+                           (wx (if pixel-art-p (if (logbitp 7 fx) 256 0) (logand fx 255)))
                            (wxi (the fixnum (- 256 wx)))
                            (w00 (the fixnum (* wxi wyi)))
                            (w10 (the fixnum (* wx wyi)))
@@ -303,84 +344,73 @@
 
 (defmethod ui-render ((n vinyl-bay) c theme root)
   (let* ((app (bay-app n)) (image (album-art app))
-         (side (max 60 (min (ui-w n) (ui-h n))))
+         (side (max 1 (min (ui-w n) (ui-h n))))
          (x (+ (ui-draw-x n root) (floor (- (ui-w n) side) 2)))
          (y (+ (ui-draw-y n root) (floor (- (ui-h n) side) 2)))
          (r (if (eq n (ui-hovered-node root)) (theme-active-ramp theme) (theme-chrome-ramp theme))))
-    (paint-bevel c x y side side (theme-gutter-bg theme)
+    (paint-bevel c x y side side (glass theme)
                  (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
     (if image
-        (blit-cover c image (+ x 2) (+ y 2) (- side 4))
+        (blit-cover c image (+ x 5) (+ y 5) (- side 10) (demo-p app))
         (let* ((cx (+ x (floor side 2))) (cy (+ y (floor side 2)))
                (rad (max 22 (floor (- side 12) 2)))
                (angle (disc-angle app))
                (arc-r (round (* rad 0.76f0)))
                (dot-r (max 1 (round rad 28)))
                (label-r (max 11 (round (* rad 0.36f0)))))
-          (canvas-fill-disc c cx cy rad (theme-muted-fg theme))
-          (canvas-fill-disc c cx cy (max 1 (- rad 2)) (theme-well-base theme))
-          (canvas-fill-disc c cx cy (round (* rad 0.86f0)) (theme-gutter-bg theme))
-          (canvas-fill-disc c cx cy (round (* rad 0.82f0)) (theme-well-base theme))
+          (canvas-fill-disc c cx cy rad #x8695a0ff)
+          (canvas-fill-disc c cx cy (max 1 (- rad 2)) #x202b36ff)
+          (canvas-fill-disc c cx cy (round (* rad 0.86f0)) #x111b25ff)
+          (canvas-fill-disc c cx cy (round (* rad 0.82f0)) #x202b36ff)
           (when (>= side 110)
-            (canvas-fill-disc c cx cy (round (* rad 0.68f0)) (theme-gutter-bg theme))
-            (canvas-fill-disc c cx cy (round (* rad 0.64f0)) (theme-well-base theme))
-            (canvas-fill-disc c cx cy (round (* rad 0.50f0)) (theme-gutter-bg theme))
-            (canvas-fill-disc c cx cy (round (* rad 0.47f0)) (theme-well-base theme)))
+            (canvas-fill-disc c cx cy (round (* rad 0.68f0)) #x111b25ff)
+            (canvas-fill-disc c cx cy (round (* rad 0.64f0)) #x202b36ff)
+            (canvas-fill-disc c cx cy (round (* rad 0.50f0)) #x111b25ff)
+            (canvas-fill-disc c cx cy (round (* rad 0.47f0)) #x202b36ff))
           (dotimes (i 7)
             (let ((p (logand 2047 (+ angle (* i 13)))))
               (canvas-fill-disc c (+ cx (round (* arc-r (aref *sine-table* p))))
                                 (+ cy (round (* arc-r (aref *sine-table* (logand 2047 (+ p 512))))))
                                 dot-r (mix-rgba (theme-well-base theme) (theme-well-fg theme) (/ (1+ i) 9f0)))))
-          (canvas-fill-disc c cx cy label-r (bevel-ramp-base (theme-active-ramp theme)))
-          (if (>= side 120)
-              (canvas-draw-text c "λ" (- cx 9) (- cy 16) (bevel-ramp-fg (theme-active-ramp theme))
-                                :font '(:mono-bold . 28))
-              (canvas-draw-text c "λ" (- cx 5) (- cy 10) (bevel-ramp-fg (theme-active-ramp theme))
-                                :font '(:mono-bold . 16)))))))
+          (canvas-fill-disc c cx cy label-r #xb05260ff)
+          (let ((size (if (>= label-r 22) 2 1)))
+            (paint-glyph c :lambda (- cx (* 8 size)) (- cy (* 8 size)) #xfff6eaff size))))))
 
 (defclass ui-spectrum-scope (ui-button)
   ((app :initarg :app :reader scope-app))
-  (:default-initargs :min-w 148 :min-h 44 :weight 0)
+  (:default-initargs :weight 0)
   (:documentation "Clickable LispAmp visualization that cycles between analyzer views."))
-(defmethod ui-measure ((n ui-spectrum-scope) w h) (declare (ignore w h)) (values 160 52))
 (defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 272)))
-  (values :cycle "Click for meters, [+] for GLisp, right-click to edit"))
+  (if (eq (ui-id n) :mini-scope)
+      (values :toggle "Toggle the shade meter")
+      (values :cycle "Cycle meters, right-click to edit visuals")))
 (defmethod ui-pointer-action ((n ui-spectrum-scope) (button (eql 273)))
-  (values :edit "Edit in Shader Playground"))
+  (values :edit "Edit in Remix or Afterimage"))
 (defmethod ui-handle-pointer ((n ui-spectrum-scope) phase x y button mods)
-  (cond ((and (eq phase :press) (= button 273)) (edit-visual (scope-app n)) t)
-        ((and (eq phase :press) (= button 272)
-              (> x (- (+ (ui-x n) (ui-w n)) 45))
-              (> y (- (+ (ui-y n) (ui-h n)) 22)))
-         (toggle-visual (scope-app n)) t)
-        (t (call-next-method))))
+  (if (and (eq phase :press) (= button 273))
+      (progn (edit-visual (scope-app n)) t)
+      (call-next-method)))
 
 (defmethod ui-render ((n ui-spectrum-scope) c theme root)
   (let* ((app (scope-app n)) (a (analyzer-of app)) (mode (visualizer-mode app))
-         (palette (visualizer-palette app)) (tint (deck-tint app)) (ink (meter-ink palette tint 6))
-         (dx (ui-draw-x n root)) (dy (ui-draw-y n root)) (nw (ui-w n)) (nh (ui-h n))
-         (cr (theme-chrome-ramp theme))
-         (x (+ 4 dx)) (y (+ 3 dy)) (w (- nw 8)) (h (- nh 19)))
-    (paint-bevel c dx dy nw nh (theme-well-base theme)
-                 (bevel-ramp-hi cr) (bevel-ramp-lo cr) :bevel 1 :sunken-p t)
-    (when (and (> w 80) (> h 24))
-      (ecase mode
-        (:spectrum (paint-spectrum a c theme x y w h palette tint))
-        (:scope (paint-scope a c theme x y w h ink))
-        (:vu (paint-vu a c x y w h ink))
-        (:off (canvas-draw-text c (if (< w 130) "VIS OFF" "VISUALIZER OFF")
-                                (+ x 5) (+ y (max 4 (floor (- h 12) 2)))
-                                (theme-muted-fg theme) :font (if (< w 175) :mono-small :mono))))
-      (canvas-draw-text c (if (< w 190)
-                              (ecase mode (:spectrum "SPEC 20B") (:scope "SCOPE") (:vu "VU L/R") (:off "OFF"))
-                              (ecase mode (:spectrum "SPECTRUM   20 BAND") (:scope "SCOPE   128 SAMPLES")
-                                     (:vu "VU   STEREO") (:off "Click to enable")))
-                        x (+ y h 1) (theme-muted-fg theme) :font :mono-small)
-      (canvas-draw-text c "[+]" (+ x w -30) (+ y h 1) ink :font :mono-small))))
+         (palette (visualizer-palette app)) (tint (deck-tint app)) (ink (deck-light app))
+         (x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n)))
+    (when (and (> w 30) (> h 9))
+      (cond ((eq mode :off)
+             (canvas-draw-text c (if (< w 190) "OFF" "Meters off   Click to enable")
+                               (+ x 3) (+ y (max 0 (floor (- h 15) 2)))
+                               (glass-detail theme) :font :mono-small))
+            ((or (eq :spectrum mode) (eq :mini-scope (ui-id n)) (< h 24) (< w 86))
+             (paint-spectrum a c theme x y w h palette tint))
+            ((eq :scope mode) (paint-scope a c theme x y w h ink))
+            (t (paint-vu a c x y w h ink))))))
 
 ;;; Session history and pinned player locations.
-(defclass history-chip (ui-presentation-chip) ())
-(defmethod ui-measure ((n history-chip) w h) (declare (ignore w h)) (values 176 27))
+(defclass track-chip (ui-presentation-chip)
+  ((app :initarg :app :reader chip-app)
+   (length-label :initarg :length-label :initform nil :reader length-label)))
+(defclass history-chip (track-chip) ())
+(defmethod ui-measure ((n track-chip) w h) (declare (ignore w h)) (values 96 34))
 (defmethod ui-pointer-action ((n history-chip) (button (eql 272))) (values :inspect "Inspect track"))
 (defmethod ui-pointer-action ((n history-chip) (button (eql 274))) (values :splice "Insert in Workbench REPL"))
 
@@ -413,18 +443,28 @@
 
 (defun short-caption (track)
   (if (plusp (length (track-artist track)))
-      (format nil "~A — ~A" (track-artist track) (track-title track))
+      (format nil "~A / ~A" (track-artist track) (track-title track))
       (track-title track)))
 
-(defun history-row (app track)
-  (row (make-instance 'history-chip :weight 1 :text (short-caption track)
-                      :object track :ptype 'audio-track
-                      :action (lambda (n)
-                                (invoke-command 'open-inspector nil)
-                                (invoke-command 'inspect-anything (ui-object n))))
-       (make-instance 'ui-button :text "Log" :id :history-log :font :mono-bold :align :center
-                      :hint "Log track to daily note"
-                      :on-click (lambda () (log-selection app track)))))
+(declaim (ftype function request-deck choose-source time-string))
+(defun track-row (app track history)
+  (make-instance 'ui-hstack :padding 0 :gap 0
+    :children
+    (list
+     (make-instance (if history 'history-chip 'track-chip)
+       :app app :weight 1 :text (short-caption track) :object track :ptype 'audio-track
+       :length-label (when (plusp (track-duration-sec track)) (time-string (track-duration-sec track)))
+       :tooltip (if history "Inspect track. Middle-click to insert it in the Workbench REPL."
+                    (short-caption track))
+       :action (if history
+                   (lambda (n)
+                     (invoke-command 'open-inspector nil)
+                     (invoke-command 'inspect-anything (ui-object n)))
+                   (lambda (n) (request-deck app :jump (ui-object n)))))
+     (make-instance 'player-key :app app :mark :log :style :link :min-w 65
+                    :text "Log" :id (if history :history-log :queue-log)
+                    :hint "Log this track to today's note" :tooltip "Log this track to today's note"
+                    :on-click (lambda () (log-selection app track))))))
 
 (defun same-track-p (a b)
   (and a b (equal (track-title a) (track-title b)) (equal (track-artist a) (track-artist b))
@@ -435,10 +475,8 @@
     (let ((copy (copy-audio-track track)))
       (push copy (lispamp-history app))
       (let ((list (widget app :history)))
-        (ui-rebuild-children list (cons (history-row app copy) (ui-children list)))
+        (ui-rebuild-children list (cons (track-row app copy t) (ui-children list)))
         (setf (ui-scroll-y (ui-parent list)) 0)))))
-
-(declaim (ftype function request-deck choose-source))
 
 (defun open-ytm (app &optional mark)
   ;; The player button and mix links always address Nyxt, including while
@@ -450,7 +488,8 @@
   (let ((list (widget app :pins)))
     (ui-rebuild-children list
       (loop for mark in (lispamp-bookmarks app)
-            collect (make-instance 'ui-presentation-chip :object mark :ptype 'audio-bookmark
+            collect (make-instance 'track-chip :app app :object mark :ptype 'audio-bookmark
+                                   :tooltip "Open this YouTube Music bookmark in Nyxt"
                                    :text (bookmark-label mark) :min-h 27
                                    :action (lambda (n) (open-ytm app (ui-object n))))))
     (setf (ui-scroll-y (ui-parent list)) 0)))
@@ -483,48 +522,8 @@
     (let ((items (widget app :queue)))
       (setf (displayed-queue app) queue)
       (ui-rebuild-children items
-        (if queue
-            (loop for track in queue collect
-              (make-instance 'ui-presentation-chip :object track :ptype 'audio-track
-                             :text (track-title track) :min-h 27
-                             :action (lambda (n) (request-deck app :jump (ui-object n)))))
-            (list (label "No visible tracks"))))
+        (loop for track in queue collect (track-row app track nil)))
       (setf (ui-scroll-y (ui-parent items)) 0))))
-
-(defun source-key (app source)
-  (let ((key (button app source
-                     (etypecase source
-                       (nyxt-ytm-backend "Nyxt YT Music")
-                       (mpris-cockpit-backend "MPRIS2")
-                       (mock-audio-deck-backend "Demo / Mock")
-                       (audio-source (source-name source)))
-                     (lambda () (choose-source app source :poll)) :weight 1)))
-    (setf (ui-object key) source (ui-ptype key) 'audio-source)
-    key))
-
-(defun list-pane (app id title)
-  (let ((items (register-widget app id (make-instance 'ui-vstack :id id :gap 2 :padding 2))))
-    (make-instance 'ui-vstack :padding 4 :raised-p t :weight 1
-      :children (list (label title)
-                      (make-instance 'ui-scroll-view :shrink-p t :min-w 100 :min-h 84
-                                     :weight 1 :children (list items))))))
-
-(defun build-drawer (app)
-  (let* ((history (list-pane app :history "Session history"))
-         (queue (list-pane app :queue "Up Next"))
-         (pins (list-pane app :pins "Pinned YTM mixes"))
-         (lists (row history queue pins))
-         (url (register-widget app :url
-                (make-instance 'ui-text-input :id :url :weight 1
-                               :action (lambda (n) (declare (ignore n)) (search-ytm app))))))
-    (setf (ui-weight lists) 1 (ui-weight history) 3 (ui-weight queue) 2)
-    (register-widget app :drawer
-      (make-instance 'ui-vstack :id :drawer :visible-p nil :weight 1 :gap 6 :padding 4 :raised-p t
-        :children (list (apply #'row (label "Source")
-                               (mapcar (lambda (s) (source-key app s)) (sources app)))
-                        lists (row (label "Quick Search") url
-                                   (button app :search "Search YTM" (lambda () (search-ytm app)))
-                                   (button app :pin "+ Pin URL" (lambda () (pin-url app)))))))))
 
 ;;; Publication. The worker never changes UI nodes. The poller has no timer,
 ;;; socket or per-step allocation when the track is paused or absent.
@@ -537,11 +536,12 @@
          (duration (if track (track-duration-sec track) 0)) (second (floor pos)))
     (when (or force (/= second (last-second app)))
       (setf (last-second app) second)
-      (let ((elapsed (time-string pos)))
-        (set-text app :clock (if (remaining-p app) (time-string (- duration pos) t) elapsed))
-        (set-text app :elapsed elapsed)
-        (set-text app :mini-time elapsed)
-        (set-text app :duration (time-string duration)))
+      (let ((remaining (and (remaining-p app) (plusp duration))))
+        (setf (ui-enabled-p (widget app :clock)) (plusp duration))
+        (set-text app :clock (if remaining (time-string (- duration pos) t) (time-string pos)))
+        (set-text app :elapsed (if remaining "REMAINING" "ELAPSED"))
+        (set-text app :mini-time (ui-label-text (widget app :clock)))
+        (set-text app :duration (if (plusp duration) (time-string duration) "--:--")))
       (setf (ui-value (widget app :seek))
             (if (plusp duration) (min 1000 (round (* 1000 pos) duration)) 0)))))
 
@@ -553,7 +553,7 @@
 
 (defun visualizing-p (app)
   (and (playing-p (current-track app)) (not (closed-p app))
-       (or (and (not (dormant-p app)) (not (eq :off (visualizer-mode app))) (not (shaded-p app)))
+       (or (and (not (dormant-p app)) (not (eq :off (visualizer-mode app))))
            (visual-active-p app))))
 
 (defun sync-monitor (app)
@@ -571,44 +571,45 @@
   (attach-patch-feed app)
   (unless (visualizing-p app) (reset-analyzer (analyzer-of app)))
   (ui-invalidate (widget app :beat))
+  (ui-invalidate (widget app :mini-scope))
   (ui-invalidate (widget app :scope)))
 
-(defun cycle-visualizer (app)
-  (when (cycle-scene-if-open app) (return-from cycle-visualizer t))
+(defun cycle-meters (app)
   (setf (visualizer-mode app)
         (ecase (visualizer-mode app) (:spectrum :scope) (:scope :vu) (:vu :off) (:off :spectrum)))
   (sync-monitor app))
 
+(defun toggle-mini-meter (app)
+  (setf (visualizer-mode app) (if (eq :off (visualizer-mode app)) :spectrum :off))
+  (sync-monitor app))
+
+(defun cycle-visualizer (app)
+  (or (cycle-scene-if-open app) (cycle-meters app)))
+
+(defun publish-volume (app volume)
+  (let ((pct (round (* 100 volume))))
+    (set-text app :vol-text (if (ui-enabled-p (widget app :volume)) (format nil "~D" pct) "--"))
+    (setf (ui-value (widget app :mute)) (zerop volume)
+          (ui-value (widget app :volume)) pct)))
+
 (defun publish-state (app track)
-  (let* ((b (lispamp-backend app)) (playing (playing-p track))
-         ;; Give the first title a clean leading pause before the album scrolls in.
-         (name (if track
-                   (if (plusp (length (track-album track)))
-                       (format nil "~A            (~A)" (short-caption track) (track-album track))
-                       (short-caption track))
-                   "Select a player or open YouTube Music"))
-         (volume (round (* 100 (deck-volume b)))))
-    (setf (current-track app) track)
+  (let* ((b (lispamp-backend app))
+         (target (and (typep b 'mpris-cockpit-backend) (player-instance b))))
+    ;; A poll can pick a different service while the user is dragging a
+    ;; fader. Retire commands and the monitor associated with the old target.
+    (when (and (displayed-player app) (not (equal target (displayed-player app))))
+      (setf (pending app) (delete-if-not (lambda (item) (eq (first item) :poll)) (pending app)))
+      (detach-tap app))
+    (setf (displayed-player app) target (current-track app) track)
     (when track
       (setf (await-player app) nil)
+      (when (playing-p track) (setf (stopped-p b) nil))
       (remember-track app track))
     (dolist (source (sources app)) (setf (ui-value (widget app source)) (eq b source)))
     (sync-cover app track)
     (sync-queue app (deck-queue b))
-    (setf (ui-enabled-p (widget app :like)) (and track (not (typep b 'mpris-cockpit-backend)))
-          (ui-value (widget app :like)) (deck-liked-p b))
-    (set-text app :like (if (deck-liked-p b) "Liked" "Like"))
-    (set-text app :ticker name)
-    (set-text app :mini-track (if track (short-caption track) (source-name b)))
-    (set-text app :source (source-name b))
-    (set-text app :playing (cond (playing "▶ PLAY") (track "Ⅱ PAUSE") (t "STANDBY")))
-    (set-text app :vol-text (format nil "VOL ~3D" volume))
-    (setf (ui-value (widget app :volume)) volume
-          (ui-value (widget app :play)) playing
-          (ui-value (widget app :mini-play)) playing
-          (ui-value (widget app :shuffle)) (deck-shuffle-p b)
-          (ui-value (widget app :repeat)) (deck-repeat-p b))
-    (message-line app (deck-status b))
+    (sync-face app b track)
+    (publish-volume app (deck-volume b))
     (refresh-clock app t)
     (sync-monitor app)))
 
@@ -636,11 +637,14 @@
 
 (defun request-deck (app op &optional arg)
   (let ((b (lispamp-backend app)))
+    (when (and (typep b 'mpris-cockpit-backend)
+               (member op '(:play :pause :stop :play-pause :next :prev :seek :volume :shuffle :repeat))
+               (not (player-allows-p (selected-player b) op)))
+      (return-from request-deck nil))
+    (when (member op '(:play :pause :stop :play-pause :next :prev :seek :jump))
+      (setf (stopped-p b) (eq op :stop)))
     (when (eq op :volume)
-      (let* ((v (note-user-volume b arg))
-             (pct (round (* 100 v))))
-        (set-text app :vol-text (format nil "VOL ~3D" pct))
-        (setf (ui-value (widget app :volume)) pct)))
+      (publish-volume app (note-user-volume b arg)))
     (cond
       ((demo-p app) (publish-state app (run-operation b op arg)))
       ((busy-p app)
@@ -654,6 +658,11 @@
        (async:submit-async-job (lambda () (run-operation b op arg))
                                :name "LispAmp transport" :channel (replies app) :timeout 8))))
   t)
+
+(defun toggle-mute (app)
+  (let ((b (lispamp-backend app)))
+    (when (current-track app)
+      (request-deck app :volume (if (plusp (deck-volume b)) 0f0 (last-audible-volume b))))))
 
 (defun refresh-player (app)
   ;; An empty default deck may have opened before a browser started playing.
@@ -692,19 +701,24 @@
                  (publish-state app (second reply)))))
         (when (pending app) (apply #'request-deck app (pop (pending app))))))))
 
+(defun advance-ticker (ticker)
+  (when (plusp (ticker-span ticker))
+    (if (plusp (ticker-hold ticker)) (decf (ticker-hold ticker))
+        (progn
+          (setf (ticker-offset ticker) (mod (1+ (ticker-offset ticker)) (ticker-span ticker)))
+          (when (zerop (ticker-offset ticker)) (setf (ticker-hold ticker) 54))
+          (ui-invalidate ticker)))))
+
 (defun animate-deck (app now)
-  (let* ((track (current-track app)) (b (lispamp-backend app)) (demo (demo-p app))
-         (ticker (widget app (if (shaded-p app) :mini-track :ticker))))
+  (let* ((track (current-track app)) (b (lispamp-backend app)) (demo (demo-p app)))
     (setf (next-frame app) (+ now (floor internal-time-units-per-second 30)))
     (when demo
       (let ((new (deck-poll-state b)))
         (unless (eq new track) (publish-state app new))))
     (refresh-clock app)
-    (when (plusp (ticker-span ticker))
-      (cond ((plusp (ticker-hold ticker)) (decf (ticker-hold ticker)))
-            (t
-             (setf (ticker-offset ticker) (mod (1+ (ticker-offset ticker)) (ticker-span ticker)))
-             (ui-invalidate ticker))))
+    (if (shaded-p app)
+        (advance-ticker (widget app :mini-track))
+        (dolist (id '(:ticker :artist :album)) (advance-ticker (widget app id))))
     (unless (or (album-art app) (shaded-p app))
       (setf (disc-angle app) (logand 2047 (+ 15 (disc-angle app))))
       (ui-invalidate (widget app :art)))
@@ -716,13 +730,17 @@
                   (and tap (tap-snapshot tap stereo)))
           (analyze-frame (analyzer-of app) stereo)
           (advance-visuals app)
-          (ui-invalidate (widget app :beat))
-          (ui-invalidate (widget app :scope)))))))
+          (if (shaded-p app)
+              (ui-invalidate (widget app :mini-scope))
+              (progn
+                (ui-invalidate (widget app :beat))
+                (ui-invalidate (widget app :scope)))))))))
 
 (defun poll-decks (session)
   (dolist (w (session:session-native-windows session))
     (let ((app (hosted-deck w)))
       (when (and app (not (closed-p app)))
+        (unless (widget app :face) (upgrade-player app))
         (when (loading-key app) (publish-cover app))
         ;; A user can resume playback in the browser. Refresh once on
         ;; returning to the deck, without polling a paused player on a timer.
@@ -791,7 +809,7 @@
              (unless (full-height app) (setf (full-height app) height)))
            (wm:engine-set-floating engine sid t :width width
              :height (if (or (drawer-p app) (inline-visual-p app))
-                         (max height (min (if (drawer-p app) 600 720) (- (wm:engine-output-height engine) 165)))
+                         (max height (min (if (drawer-p app) 600 720) (- (wm:engine-output-height engine) 100)))
                          (prog1 (or (full-height app) height) (setf (full-height app) nil))))))))))
 
 (defun toggle-shade (app)
@@ -805,90 +823,11 @@
 (defun toggle-drawer (app)
   (when (inline-visual-p app) (hide-inline app))
   (when (shaded-p app) (toggle-shade app))
+  (when (drawer-p app)
+    (message-line app (if (current-track app) "" (deck-status (lispamp-backend app)))))
   (setf (ui-visible-p (widget app :drawer)) (not (drawer-p app))
         (ui-value (widget app :pl)) (drawer-p app))
   (resize-deck app nil))
-
-(defun transport-key (app id label &optional (op id))
-  (button app id label (lambda () (request-deck app op)) :width 36 :weight 1))
-
-(defun make-art-bay (app)
-  (let ((art (register-widget app :art
-               (make-instance 'vinyl-bay :app app :id :art :weight 1
-                 :action (lambda (n)
-                           (declare (ignore n))
-                           (when (album-art app)
-                             (invoke-command 'generix.image-studio:open-image-viewer (album-art app))))))))
-    (make-instance 'ui-vstack :padding 6 :gap 0 :well-p t :weight 0 :children (list art))))
-
-(defun make-track-bank (app)
-  (let ((clock (register-widget app :clock
-                 (make-instance 'deck-clock :id :clock :text "00:00" :weight 0
-                   :action (lambda (n)
-                             (declare (ignore n))
-                             (setf (remaining-p app) (not (remaining-p app)))
-                             (refresh-clock app t)))))
-        (scope (register-widget app :scope
-                 (make-instance 'ui-spectrum-scope :id :scope :app app :text "Visualizer"
-                   :action (lambda (n) (declare (ignore n)) (cycle-visualizer app))))))
-    (make-instance 'ui-vstack :padding 8 :gap 6 :well-p t :weight 1
-      :children
-      (list (row (lcd app :source "NYXT · YTM" :font :mono-bold :role :kw :width 105)
-                 (lcd app :palette "WINAMP" :role :muted :width 88 :weight 0)
-                 (register-widget app :beat (make-instance 'beat-light :app app))
-                 (lcd app :playing "STANDBY" :role :ok :width 85 :weight 0))
-            (lcd app :ticker "LispAmp" :role :ok :font '(:mono-bold . 18) :height 34)
-            (row clock scope
-                 (make-instance 'ui-vstack :weight 1 :gap 2 :padding 2
-                   :children (list (lcd app :format "48 kHz · STEREO · CL-FFT" :role :num :font :mono-bold)
-                                   (lcd app :vol-text "VOL  75" :role :well)))
-                 (make-instance 'ui-vstack :gap 4 :padding 0 :weight 0
-                   :children (list (button app :like "Like" (lambda () (request-deck app :like)) :width 58)
-                                   (button app :col "Col" (lambda () (cycle-palette app)) :width 58))))
-            (lcd app :hint "SPACE play   N / P skip   V view   G GLisp   C color   S shade" :font :mono-small :role :muted :height 18)))))
-
-(defun build-main (app)
-  (let* ((face (row (make-art-bay app) (make-track-bank app)))
-         (seek (register-widget app :seek
-                 (make-instance 'ui-slider :id :seek :max 1000 :weight 1
-                   :action (lambda (n)
-                             (when (current-track app)
-                               (request-deck app :seek
-                                (* (/ (ui-value n) 1000f0) (track-duration-sec (current-track app)))))))))
-         (volume (register-widget app :volume
-                   (make-instance 'ui-slider :id :volume :min-w 65 :weight 3
-                     :action (lambda (n) (request-deck app :volume (/ (ui-value n) 100f0))))))
-         (transport
-           (row (transport-key app :prev "|<") (transport-key app :play ">")
-                (transport-key app :pause "||") (transport-key app :stop "[]")
-                (transport-key app :next ">|") (transport-key app :shuffle "SHF")
-                (transport-key app :repeat "REP") (label "Vol") volume
-                (button app :pl "PL" (lambda () (toggle-drawer app)))
-                (button app :ytm "YTM" (lambda () (open-ytm app)))
-                (button app :log "Log" (lambda () (log-selection app (current-track app))))
-                (button app :shade "Shade" (lambda () (toggle-shade app))))))
-    (setf (ui-min-h transport) 34 (ui-weight face) 1)
-    (register-widget app :main
-      (make-instance 'ui-vstack :id :main :padding 8 :gap 6 :raised-p t
-        :children
-        (list face
-              (row (register-widget app :elapsed (label "00:00")) seek
-                   (register-widget app :duration (label "00:00")))
-              transport
-              (row (make-instance 'ui-readout-strip :weight 1 :padding 2
-                     :children (list (lcd app :notice "" :role :well :font :mono-small)))
-                   (button app :open-ytm "Open YTM in Nyxt" (lambda () (open-ytm app))))
-              (build-drawer app))))))
-
-(defun build-mini (app)
-  (register-widget app :mini
-    (make-instance 'ui-hstack :id :mini :visible-p nil :padding 2 :gap 3 :well-p t
-      :children (list (lcd app :mini-time "00:00" :role :ok :width 60 :weight 0 :font :mono-bold)
-                      (lcd app :mini-track "" :font :mono-bold :width 144 :weight 6)
-                      (transport-key app :mini-prev "|<" :prev)
-                      (transport-key app :mini-play ">" :play-pause)
-                      (transport-key app :mini-next ">|" :next)
-                      (button app :unshade "Unshade" (lambda () (toggle-shade app)))))))
 
 (defmethod initialize-instance :after ((app lispamp-app) &key auto-select-p)
   (let ((backend (lispamp-backend app)))
@@ -898,6 +837,7 @@
   (ui-attach (ui-app-root app) (build-main app))
   (ui-attach (ui-app-root app) (build-mini app))
   (rebuild-pins app)
+  (sync-face app (lispamp-backend app) nil)
   (message-line app "Connecting to player...")
   (when (and auto-select-p (typep (lispamp-backend app) 'nyxt-ytm-backend))
     (setf (discovery-fallback app)
@@ -917,7 +857,7 @@
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
            (#x67 (toggle-visual app)) (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
-           (#x63 (cycle-palette app))
+           (#x63 (cycle-palette app)) (#x6d (toggle-mute app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
            ((#x2b #xffab) (volume-step app 0.05f0)) ((#x2d #xffad) (volume-step app -0.05f0))
            (otherwise (return-from deck-key nil)))
@@ -928,7 +868,7 @@
 
 (defvar *initial-backend* nil)
 
-(define-application lispamp (:title "LispAmp   ·   Audio Deck")
+(define-application lispamp (:title "LispAmp | Audio Deck")
   "Nyxt YouTube Music, MPRIS and an interactive stereo analyzer."
   (make-instance 'lispamp-app :auto-select-p (null *initial-backend*)
                               :backend (or *initial-backend* (make-instance 'nyxt-ytm-backend))))
@@ -949,7 +889,7 @@
   (let* ((*initial-backend* backend) (win (session:open-session-tool 'lispamp)))
     (when win
       (let* ((engine (session:session-engine session:*active-session*))
-             (height 360) (width (max 640 (min 924 (- (wm:engine-output-width engine) 32)))))
+             (height 384) (width (max 320 (min 878 (- (wm:engine-output-width engine) 32)))))
         (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
                                 :width width :height height :y 62))
       win)))
@@ -1003,10 +943,17 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.3.1")
+  "0.4.0")
 
 (defun lispamp-package-self-check ()
-  "Check MPRIS discovery and the GLisp scene library without contacting a player."
+  "Check the bitmap controls, sleeves, MPRIS discovery and GLisp library offline."
+  (assert (and (= 28 (length *deck-bitmaps*))
+               (= 28 (length (remove-duplicates *deck-bitmaps* :key #'car)))))
+  (dolist (item *deck-bitmaps*)
+    (assert (and (= 16 (length (cdr item))) (some #'plusp (cdr item))
+                 (every (lambda (row) (typep row '(unsigned-byte 16))) (cdr item)))))
+  (let ((sheet (img:decode-png-octets *sleeves*)))
+    (assert (and (= 384 (img:image-width sheet)) (= 96 (img:image-height sheet)))))
   (check-scene-library)
   (assert (equal "LispAmp" (generix.workbench:extension-label (generix.workbench:find-workbench-mode :shaders))))
   (let* ((deck (make-instance 'mpris-cockpit-backend

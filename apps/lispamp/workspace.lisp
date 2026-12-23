@@ -10,7 +10,7 @@
 
 (defclass player-frame (ui-vstack)
   ((frame :initarg :frame :reader containing-frame))
-  (:default-initargs :focusable-p t :weight 1 :padding 0 :gap 4 :min-w 620 :min-h 260))
+  (:default-initargs :focusable-p t :weight 1 :padding 0 :gap 4 :min-w 288 :min-h 260))
 
 (defmethod ui-handle-key ((n player-frame) kc ks mods state)
   (declare (ignore kc))
@@ -69,7 +69,8 @@
   (when (inline-visual-p deck) (suspend-inline deck))
   ;; The player lives inside a vertical stack in Workbench. Let the
   ;; transport take its full share so GLisp gets all remaining height.
-  (setf (ui-weight (widget deck :main)) 1)
+  (setf (ui-weight (widget deck :main)) 1
+        (ui-visible-p (widget deck :dock-amp)) (eq destination (ui-app-root deck)))
   (ui-attach destination (widget deck :main))
   (ui-attach destination (widget deck :mini))
   (when (inline-visual-p deck)
@@ -102,8 +103,8 @@
     (setf (dormant-p app) nil)
     (transfer-player app (ui-app-root app))
     (wm:engine-set-floating engine (wm:surface-entry-id (win:window-entry win)) t
-                            :width (max 640 (min 924 (- (wm:engine-output-width engine) 32)))
-                            :height (if (or (drawer-p app) (inline-visual-p app)) 600 360) :y 62)
+                            :width (max 320 (min 878 (- (wm:engine-output-width engine) 32)))
+                            :height (if (or (drawer-p app) (inline-visual-p app)) 650 384) :y 62)
     (when (shaded-p app) (resize-deck app t))
     (sync-monitor app)
     (session:reveal-window win)))
@@ -194,7 +195,7 @@
 
 (defun enter-workspace (wb)
   (let ((f (gethash wb *music-frames*)))
-    (when (and f (not *editing-visual*))
+    (when (and f (not *editing-visual*) (not *docking*))
       (select-page wb (if generix.workbench::*shader-playground-requested*
                           :backdrop (music-frame-page f))))))
 
@@ -272,6 +273,25 @@
                                             (generix.workbench::status wb "Install Afterimage to use the patch editor.")))
                          :id :open-afterimage))))))
 
+(defun dock-from-deck (app)
+  ;; A player can only belong to one frame. Do not silently replace someone
+  ;; else's player or let the Workbench entry hook create a second deck.
+  (let* ((*docking* app)
+         (owner (gethash app *player-owners*))
+         (win (if owner (app-window (music-frame-workbench owner))
+                  (invoke-command 'generix.workbench:pop-out-super-workbench nil)))
+         (wb (and win (win:native-window-app win))))
+    (when wb
+      (generix.workbench:select-mode wb :shaders)
+      (let ((frame (gethash wb *music-frames*)))
+        (cond ((or (not frame) (and (player-location frame) (not (eq app (music-frame-deck frame)))))
+               (message-line app "Workbench already has a player"))
+              (t
+               (own-player frame app)
+               (dock-player frame)
+               (select-page wb :player)
+               (session:reveal-window win)))))))
+
 (defun edit-visual (app)
   (let* ((state (rack app)) (win (visuals-window state)))
     (when (and win (visual-fullscreen-p win)) (toggle-visual-fullscreen app))
@@ -303,11 +323,87 @@
         (setf (music-frame-page (gethash wb *music-frames*)) :remix)
         (generix.workbench:select-mode wb :shaders)))))
 
+;; Live packages may arrive while the deck is shaded, embedded, or driving
+;; a detached patch. Replace the controls only. Never reinitialize the
+;; backend, poll the browser, or recompile the active program.
+(defun clear-player-ids (app node)
+  ;; The widget table would otherwise retain the whole retired subtree
+  ;; through any of its IDs that do not exist on the replacement panel.
+  (when (and (ui-id node) (eq node (widget app (ui-id node))))
+    (register-widget app (ui-id node) nil))
+  (when (typep node 'ui-container)
+    (dolist (child (ui-children node)) (clear-player-ids app child))))
+
+(defun restore-visual-tools (app state panel)
+  ;; Epoch rollback has restored the earlier constructors. Borrow only
+  ;; their toolbar. The original GLisp view keeps its textures and clock.
+  (let ((view (visuals-view state)))
+    (dolist (child (ui-children panel))
+      (unless (eq child view) (clear-player-ids app child)))
+    (let ((tools (first (ui-children (visual-panel app)))))
+      (setf (visuals-view state) view (visuals-panel state) panel)
+      (ui-rebuild-children panel (list tools view))
+      (when (visuals-window state) (set-text app :pop-visual "Dock")))))
+
+(defun upgrade-player (app &optional earlier)
+  (let* ((old (widget app :main)) (mini (widget app :mini))
+         (parent (and old (ui-parent old))))
+    (when (and parent (not (closed-p app)) (eq earlier (not (null (widget app :face)))))
+      (let* ((shade (shaded-p app)) (tracks (drawer-p app))
+             (url (ui-value (widget app :url))) (inline (inline-visual-p app))
+             (visuals (visuals-of app)) (panel (and visuals (visuals-panel visuals))))
+        (when (and panel (not (visuals-window visuals))) (ui-detach panel))
+        (dolist (node (list old mini)) (clear-player-ids app node) (ui-detach node))
+        (when (typep parent 'player-frame) (setf (ui-min-w parent) (if earlier 620 288)))
+        (let ((main (build-main app)) (strip (build-mini app)))
+          (ui-attach parent main)
+          (ui-attach parent strip)
+          (when (and panel (not (visuals-window visuals))) (ui-attach main panel))
+          (setf (ui-weight main) (ui-weight old)
+                (ui-visible-p main) (not shade) (ui-visible-p strip) shade
+                (ui-visible-p (widget app :drawer)) tracks (ui-value (widget app :pl)) tracks
+                (ui-value (widget app :url)) url (displayed-queue app) :initial)
+          (when inline (setf (ui-weight (first (ui-children main))) 0))
+          (if earlier
+              (progn
+                (when (member (visualizer-palette app) '(:amber :ice))
+                  (setf (visualizer-palette app) :winamp))
+                (set-text app :palette (symbol-name (visualizer-palette app)))
+                (when panel (restore-visual-tools app visuals panel)))
+              (progn
+                (setf (ui-visible-p (widget app :dock-amp)) (eq parent (ui-app-root app))
+                      (ui-value (widget app :visual)) (or inline (and panel (not (null (visuals-window visuals))))))
+                (when (plusp (length url)) (set-drawer-tab app :pinned))
+                (upgrade-visual-tools app)))
+          (rebuild-pins app)
+          (ui-rebuild-children (widget app :history)
+            (loop for track in (lispamp-history app)
+                  collect (if earlier (funcall 'history-row app track) (track-row app track t))))
+          (when (current-cover app) (set-cover app (current-cover app)))
+          (publish-state app (current-track app))
+          (ui-invalidate parent :layout t))))))
+
+;; CLOS lazily updates existing instances on the next access. When a
+;; pre-bitmap package replaces these class definitions its own constructors
+;; are available again, but it has no code to retire our controls.
+(defmethod update-instance-for-redefined-class :after
+    ((app lispamp-app) added discarded values &rest args)
+  (declare (ignore added values args))
+  (when (and (member 'drawer-tab discarded) (fboundp 'history-row))
+    (upgrade-player app t)))
+
+(defmethod update-instance-for-redefined-class :after
+    ((view visual-view) added discarded values &rest args)
+  (declare (ignore added args))
+  (when (and (member 'untrimmed discarded) (getf values 'untrimmed))
+    (setf (shader-view-uniform-fn view) (getf values 'untrimmed))))
+
 (install-workspace)
 (when session:*active-session*
   (dolist (window (session:session-native-windows session:*active-session*))
     (let ((app (hosted-deck window)))
       (when app
+        (upgrade-player app)
         (upgrade-visual-tools app)
         (when (and (gethash app *player-owners*) (not (app-window app)))
           (setf (ui-weight (widget app :main)) 1)

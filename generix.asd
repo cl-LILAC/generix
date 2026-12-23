@@ -316,18 +316,21 @@
                  (:file "lispcalc")))))
 
 (asdf:defsystem "generix/lispamp"
-  :description "LispAmp audio deck, Nyxt YouTube Music and MPRIS controls, and pure Lisp spectrum analyzer"
-  :version "0.3.1"
+  :description "LispAmp bitmap player with YouTube Music, MPRIS, stereo meters and GLisp visuals"
+  :version "0.4.0"
   :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :components
   ((:module "apps/lispamp"
     :serial t
     :components ((:file "protocol")
+                 (:static-file "sleeves.png")
                  (:file "artwork")
                  (:file "fft")
                  (:file "backends")
                  (:file "meters")
+                 (:file "buttons")
                  (:file "lispamp")
+                 (:file "faceplate")
                  (:file "scenes")
                  (:file "visualizer")
                  (:file "remix")

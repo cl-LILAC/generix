@@ -1,4 +1,4 @@
-;;;; All I/O, decoding, procedural painting and color analysis run on workers.
+;;;; All I/O, decoding and color analysis run on workers.
 (in-package #:generix.lispamp)
 
 (defvar *art-cache-dir* nil "Override the default ~/.cache/generix/lispamp/art/ directory.")
@@ -28,37 +28,20 @@
                    (setf best score result (aref colors bin)))))
     result))
 
-(defun synthwave-cover (index)
-  "Paint a striped sun above the mountains and a perspective grid. Keep the full image for the loupe."
-  (let* ((size 224) (buf (make-array (* 4 size size) :element-type '(unsigned-byte 8)))
-         (offset (* 17 index)))
-    (dotimes (y size)
-      (dotimes (x size)
-        (let* ((dx (- x 112)) (dy (- y 93)) (d (isqrt (+ (* dx dx) (* dy dy))))
-               (halo (max 0 (- 94 d))) (z (- y 144))
-               (ridge (- 145 (floor (abs dx) 4)
-                         (round (* 9 (sin (* 0.08 (+ x offset)))))
-                         (round (* 5 (cos (* 0.19 x))))))
-               (i (* 4 (+ (* y size) x))))
-          (multiple-value-bind (r g b)
-              (cond
-                ((plusp z)
-                 (let* ((stride (+ 7 (floor z 2)))
-                        (v (mod dx stride))
-                        (grid (min v (- stride v))))
-                   (cond ((member z '(2 5 10 17 27 41 42 61 62)) (values 255 40 197))
-                         ((< grid 2) (values 67 197 255))
-                         ((< grid 4) (values 76 40 164))
-                         (t (values 24 8 (+ 60 (- 80 z)))))))
-                ((> y ridge) (if (<= y (+ ridge 2)) (values 80 209 255) (values 30 8 69)))
-                ((and (< d 57) (or (< dy 0) (> (mod dy 10) (floor dy 13))))
-                 (values 255 (min 252 (- 255 (* 2 (- y 36)))) (+ 47 (max 0 (* 2 dy)))))
-                ((zerop (mod (+ (* x x 23) (* 13 y y) (* x y) offset) 659)) (values 255 237 247))
-                (t (values (min 255 (+ 22 y (* 2 halo))) (+ 6 (floor halo 3))
-                           (min 245 (+ 70 y (floor halo 2))))))
-            (setf (aref buf i) (if (oddp index) b r) (aref buf (+ i 1)) g
-                  (aref buf (+ i 2)) (if (oddp index) r b) (aref buf (+ i 3)) 255)))))
-    (img:make-generix-image size size buf :name "LispAmp · Neon Horizon")))
+;; Embed the four original 96 px sleeves in the FASL. A dumped desktop
+;; and a live package both work without access to the source tree.
+(defmacro sleeve-sheet ()
+  (with-open-file (s (merge-pathnames "sleeves.png" (or *compile-file-truename* *load-truename*))
+                     :element-type '(unsigned-byte 8))
+    (let ((bytes (make-array (file-length s) :element-type '(unsigned-byte 8))))
+      (read-sequence bytes s)
+      bytes)))
+(defparameter *sleeves* (sleeve-sheet))
+
+(defun demo-sleeve (index)
+  (img:image-crop (img:decode-png-octets *sleeves*) (* 96 (mod index 4)) 0 96 96
+                  :name (aref #("Neon Cartography" "Four Channels" "At the Lantern" "Night Bus")
+                              (mod index 4))))
 
 (defun unpack-file-url (url)
   ;; Treat '+' literally and decode UTF-8 percent escapes exactly once.
@@ -144,7 +127,7 @@
 (defun load-cover (key)
   "Worker entry point. Integers identify built-in demo albums, never network URLs."
   (or (cache-cover key)
-      (let ((image (cond ((typep key '(integer 0)) (synthwave-cover key))
+      (let ((image (cond ((typep key '(integer 0)) (demo-sleeve key))
                          ((and (stringp key) (<= (length key) 4096))
                           (if (https-art-p key) (fetch-art key)
                               (let ((path (unpack-file-url key))) (when path (decode-art path))))))))

@@ -70,6 +70,9 @@
    (consume :initform nil :accessor view-feed)
    (cleanup :initform nil :accessor view-cleanup)
    (controls :initform nil :accessor view-controls)
+   (trims :initform nil :accessor view-trims)
+   (selected-trim :initform nil :accessor selected-trim)
+   (untrimmed :initform nil :accessor untrimmed-uniforms)
    (inputs :initform nil :accessor view-inputs))
   (:default-initargs :playing-p t :mouse-enabled-p t :fps-cap 30))
 
@@ -85,7 +88,8 @@
 (defun discard-patch (view)
   (when (and view (view-cleanup view))
     (let ((cleanup (view-cleanup view)))
-      (setf (view-cleanup view) nil (view-feed view) nil
+      (setf (untrimmed-uniforms view) nil (view-trims view) nil (selected-trim view) nil
+            (view-cleanup view) nil (view-feed view) nil
             (shader-view-uniform-fn view) nil (shader-view-on-render view) nil)
       (funcall cleanup))))
 
@@ -228,14 +232,18 @@
         (setf (win:native-window-dirty-p (visuals-window state)) t))
       (when (visuals-preview state) (shader-view-poll (visuals-preview state))))))
 
+(declaim (ftype function prepare-trims))
 (defun choose-scene (app scene)
   (let* ((state (rack app)) (view (visuals-view state)))
     (handler-case
         (progn
           (when view (set-view-scene view scene))
           (setf (visuals-scene state) scene)
+          (when (current-track app) (message-line app ""))
           (attach-patch-feed app)
-          (when view (set-text app :scene-name (scene-title scene)))
+          (when view
+            (set-text app :scene-name (scene-title scene))
+            (prepare-trims view scene))
           t)
       (error (e) (message-line app (princ-to-string e)) nil))))
 
@@ -261,7 +269,10 @@
   ;; Expand the retained shader view over the entire output, including
   ;; its two-pixel inset, for both the Full button and Super+F.
   (let* ((win (win:pane-ctx-window pane)) (full (visual-fullscreen-p win))
-         (tools (widget (parent-deck window) :visual-tools)))
+         (tools (widget (parent-deck window) :visual-tools))
+         (trim (widget (parent-deck window) :trim-panel))
+         (show (and (not full) (not (null (view-trims (visuals-view (rack (parent-deck window)))))))))
+    (when (and trim (not (eq (ui-visible-p trim) show))) (setf (ui-visible-p trim) show))
     (unless (eq (ui-visible-p tools) (not full)) (setf (ui-visible-p tools) (not full)))
     (if (not full)
         (call-next-method)
@@ -292,7 +303,8 @@
 
 (defun hide-inline (app)
   (suspend-inline app)
-  (setf (ui-visible-p (visuals-panel (rack app))) nil
+  (setf (ui-value (widget app :visual)) nil
+        (ui-visible-p (visuals-panel (rack app))) nil
         (ui-weight (first (ui-children (widget app :main)))) 1)
   (resize-deck app nil)
   (sync-monitor app))
@@ -302,7 +314,8 @@
     (when (eq win (visuals-window state))
       (release-view (visuals-view state))
       (ui-detach (visuals-panel state))
-      (setf (visuals-window state) nil
+      (setf (ui-value (widget app :visual)) nil
+            (visuals-window state) nil
             (ui-visible-p (visuals-panel state)) nil)
       (unless (closed-p app) (sync-monitor app)))))
 
@@ -344,49 +357,81 @@
             (message-line app "Open Afterimage and save a patch first.")))
     (error (e) (message-line app (princ-to-string e)))))
 
-(defun patch-button (app)
-  (button app :patch "Patches" (lambda () (next-patch app)) :hint "Cycle Afterimage patches"))
+(declaim (ftype function trim-panel))
+(defclass scene-strip (ui-container) ())
+(defmethod ui-measure ((n scene-strip) w h)
+  (declare (ignore h))
+  (values 256 (if (< w 550) 59 29)))
+
+(defmethod ui-layout ((n scene-strip) x y w h)
+  (declare (ignore h))
+  (let* ((two (< w 550)) (left x) (top y)
+         (tool-width (if two w (if (> w 715) 453 354)))
+         (title-width (if two w (- w tool-width 5))))
+    (loop for child in (ui-children n)
+          for i from 0
+          do (when (and two (= i 3)) (setf left x top (+ y 31)))
+             (let ((width
+                     (case i
+                       ((0 2) 28)
+                       (1 (- title-width 62))
+                       (t (let* ((unit (- tool-width 15))
+                                 (start (nth (- i 3) '(0 19 40 55 75 90)))
+                                 (end (nth (- i 3) '(19 40 55 75 90 100))))
+                            (- (floor (* unit end) 100) (floor (* unit start) 100)))))))
+               (ui-layout child left top width 28)
+               (incf left (+ width (if (and (not two) (= i 2)) 5 3)))))))
+
+(defun visual-tools (app state)
+  (flet ((key (id glyph caption fn hint)
+           (cap app id glyph caption fn :hint hint :style :caption)))
+    (register-widget app :visual-tools
+      (make-instance 'scene-strip :id :visual-tools
+        :children
+        (list (cap app :back-scene :prev "Previous visual" (lambda () (step-scene app t)))
+              (lcd app :scene-name (scene-title (visuals-scene state)) :role nil :font :mono-bold)
+              (cap app :next-scene :next "Next visual (V)" (lambda () (step-scene app)))
+              (key :corona :sleeve "Corona"
+                   (lambda ()
+                     (choose-scene app (make-patch-scene :key "@Corona" :title "Preset / Corona")))
+                   "Play the Corona preset from Afterimage")
+              (key :patch :tracks "Patches" (lambda () (next-patch app)) "Cycle Afterimage patches")
+              (key :edit-visual :paint "Edit" (lambda () (edit-visual app)) "Edit in Remix or Afterimage")
+              (key :pop-visual :float "Detach"
+                   (lambda ()
+                     (if (visuals-window state)
+                         (progn
+                           (invoke-command 'close-window-without-parking (win:window-entry (visuals-window state)))
+                           (show-inline app))
+                         (detach-visual app)))
+                   "Detach or return the visualizer")
+              (key :full-visual :expand "Full"
+                   (lambda ()
+                     (unless (visuals-window state) (detach-visual app))
+                     (toggle-visual-fullscreen app)) "Fullscreen (F), Escape to leave")
+              (cap app :hide-visual :close "Close visualizer"
+                   (lambda ()
+                     (if (visuals-window state)
+                         (invoke-command 'close-window-without-parking (win:window-entry (visuals-window state)))
+                         (hide-inline app)))))))))
 
 (defun upgrade-visual-tools (app)
-  ;; Decks already on screen keep their compiled program and visualizer.
-  (let* ((tools (widget app :visual-tools)) (children (when tools (ui-children tools)))
-         (pos (position (widget app :edit-visual) children)))
-    (when (and pos (not (widget app :patch)))
-      (ui-rebuild-children tools
-        (append (subseq children 0 pos) (list (patch-button app)) (nthcdr pos children)))
-      (ui-invalidate tools :layout t))))
+  ;; Reuse an open view, including its GL textures and any live patch.
+  (let* ((state (visuals-of app)) (panel (and state (visuals-panel state))))
+    (when (and panel (not (widget app :trim-panel)))
+      (let ((view (visuals-view state)))
+        (ui-rebuild-children panel (list (visual-tools app state) view (trim-panel app view)))
+        (when (visuals-window state) (set-text app :pop-visual "Dock"))
+        (when (shader-view-shader view) (prepare-trims view (visuals-scene state)))))))
 
 (defun visual-panel (app)
   (let* ((state (rack app))
          (view (make-instance 'visual-view :id :visual-view :app app
-                                           :tooltip "Right-click to edit in Remix or Afterimage"))
-         (tools
-           (register-widget app :visual-tools
-             (row (button app :back-scene "<" (lambda () (step-scene app t)))
-                  (lcd app :scene-name (scene-title (visuals-scene state)) :role :kw :font :mono-bold)
-                  (button app :next-scene ">" (lambda () (step-scene app)) :hint "Next visualizer (V)")
-                  (patch-button app)
-                  (button app :edit-visual "Edit" (lambda () (edit-visual app))
-                          :hint "Edit in Remix or Afterimage")
-                  (button app :pop-visual "Detach"
-                    (lambda ()
-                      (if (visuals-window state)
-                          (progn
-                            (invoke-command 'close-window-without-parking (win:window-entry (visuals-window state)))
-                            (show-inline app))
-                          (detach-visual app))))
-                  (button app :full-visual "Full"
-                    (lambda ()
-                      (unless (visuals-window state) (detach-visual app))
-                      (toggle-visual-fullscreen app)) :hint "Fullscreen (F), Escape to leave")
-                  (button app :hide-visual "X"
-                    (lambda ()
-                      (if (visuals-window state)
-                          (invoke-command 'close-window-without-parking (win:window-entry (visuals-window state)))
-                          (hide-inline app))))))))
+                                           :tooltip "Right-click to edit in Remix or Afterimage")))
     (setf (visuals-view state) view
           (visuals-panel state) (make-instance 'ui-vstack :weight 1 :padding 0 :gap 3
-                                  :visible-p nil :children (list tools view)))))
+                                  :visible-p nil :children
+                                  (list (visual-tools app state) view (trim-panel app view))))))
 
 (defun show-inline (app)
   (let* ((state (rack app)) (panel (or (visuals-panel state) (visual-panel app))))
@@ -394,10 +439,12 @@
     (when (drawer-p app) (toggle-drawer app))
     (when (or (shader-view-shader (visuals-view state)) (choose-scene app (visuals-scene state)))
       (ui-attach (widget app :main) panel)
-      (setf (ui-visible-p panel) t
+      (setf (ui-value (widget app :visual)) t
+            (ui-visible-p panel) t
             (ui-visible-p (widget app :visual-tools)) t
             (ui-weight (first (ui-children (widget app :main)))) 0)
       (set-text app :pop-visual "Detach")
+      (setf (ui-visible-p (widget app :trim-panel)) (not (null (selected-trim (visuals-view state)))))
       (resize-deck app nil)
       (sync-monitor app))))
 
@@ -426,3 +473,99 @@
           ((or (= ks #x66) (and (= ks #xff1b) (visual-fullscreen-p win)))
            (toggle-visual-fullscreen app) t)
           (t (call-next-method)))))
+
+;;; Temporary trims sit after the real audio mappings. The same adjustment
+;;; reaches the CPU and GPU. Nothing is written to a patch or Remix draft.
+(defstruct trim spec label lo hi (amount 0f0 :type single-float))
+
+(defun module-uniform-p (spec)
+  ;; Afterimage's V<length>-<module>-<port> aliases can include deliberately
+  ;; private controls. Never treat these aliases as public slider names.
+  (let* ((name (symbol-name (gx.shader:shader-uniform-name spec)))
+         (dash (position #\- name)))
+    (and dash (> dash 1) (char= #\V (char name 0))
+         (loop for i from 1 below dash always (digit-char-p (char name i))))))
+
+(defun instrument-ports (scene)
+  ;; Older installations support the five-value playback bridge without
+  ;; the instrument API. In that case only standalone uniforms are public.
+  (let* ((pkg (find-package :generix.afterimage))
+         (fn (and pkg (find-symbol "INSTRUMENT-SNAPSHOT" pkg))))
+    (when (and fn (fboundp fn))
+      (ignore-errors (getf (funcall fn (patch-scene-key scene)) :ports)))))
+
+(defun scene-trims (scene program)
+  (let* ((specs (gx.shader:shader-uniform-specs program))
+         (composite (and (patch-scene-p scene) (some #'module-uniform-p specs)))
+         (ports (and composite (instrument-ports scene))))
+    (loop for spec in specs
+          for name = (gx.shader:shader-uniform-name spec)
+          for port = (find name ports :key (lambda (p) (getf p :id)))
+          when (and (eq :float (gx.shader:shader-uniform-type spec)) (or (not composite) port))
+          collect (multiple-value-bind (lo hi) (bounds spec)
+                    (make-trim :spec spec :lo lo :hi hi
+                               :label (or (getf port :label) (string-capitalize name)))))))
+
+(defun trimmed-uniforms (view program theme)
+  (multiple-value-bind (cpu gpu) (funcall (untrimmed-uniforms view) view program theme)
+    ;; Both generators build fresh per-frame values. Keep the samplers and
+    ;; other uniforms intact, including the original CPU and EGL ordering.
+    (dolist (trim (view-trims view))
+      (unless (zerop (trim-amount trim))
+        (let* ((spec (trim-spec trim))
+               (cv (assoc (gx.shader:shader-uniform-name spec) cpu))
+               (gv (assoc (gx.shader:shader-uniform-glsl-name spec) gpu :test #'equal)))
+          (when (and cv gv)
+            (let ((v (min (trim-hi trim) (max (trim-lo trim) (+ (cdr cv) (trim-amount trim))))))
+              (setf (cdr cv) v (third gv) v))))))
+    (values cpu gpu)))
+
+(defun show-trim (view)
+  (let* ((app (view-deck view)) (trim (selected-trim view)) (panel (widget app :trim-panel)))
+    (setf (ui-visible-p panel) (not (null trim)))
+    (when trim
+      (set-text app :trim-name (trim-label trim))
+      (setf (ui-node-tooltip (widget app :trim-name))
+            (format nil "~A. Click to choose the next control." (trim-label trim)))
+      (set-text app :trim-value (format nil "~,3@F" (trim-amount trim)))
+      (setf (ui-value (widget app :trim-value-slider))
+            (+ 500 (round (* 500 (trim-amount trim)) (- (trim-hi trim) (trim-lo trim))))
+            (ui-enabled-p (widget app :trim-reset))
+            (some (lambda (tr) (not (zerop (trim-amount tr)))) (view-trims view))))))
+
+(defun prepare-trims (view scene)
+  (let ((trims (scene-trims scene (shader-view-shader view))))
+    (setf (ui-value (widget (view-deck view) :corona))
+          (and (patch-scene-p scene) (equal "@Corona" (patch-scene-key scene)))
+          (view-trims view) trims (selected-trim view) (first trims)
+          (untrimmed-uniforms view) (shader-view-uniform-fn view))
+    (when trims (setf (shader-view-uniform-fn view) #'trimmed-uniforms))
+    (show-trim view)))
+
+(defun trim-panel (app view)
+  (register-widget app :trim-panel
+    (make-instance 'ui-hstack :id :trim-panel :gap 4 :padding 2 :visible-p nil
+      :children
+      (list
+       (cap app :trim-name :down "Control" (lambda ()
+             (setf (selected-trim view)
+                   (or (second (member (selected-trim view) (view-trims view))) (first (view-trims view))))
+             (show-trim view))
+            :style :caption :width 94 :weight 1 :hint "Select the next live control")
+       (register-widget app :trim-value-slider
+         (make-instance 'player-fader :app app :id :trim-value-slider :max 1000 :min-w 58
+           :weight 4 :value 500 :tooltip "Add to the live value. Center restores the original mapping."
+           :action (lambda (n)
+                     (let ((tr (selected-trim view)))
+                       (when tr
+                         (setf (trim-amount tr)
+                               (* (/ (- (ui-value n) 500) 500f0) (- (trim-hi tr) (trim-lo tr))))
+                         (show-trim view)
+                         (shader-view-mark-dirty view))))))
+       (lcd app :trim-value "" :role nil :font :mono-bold :weight 0 :width 72)
+       (cap app :trim-reset :repeat "Reset"
+            (lambda ()
+              (dolist (tr (view-trims view)) (setf (trim-amount tr) 0f0))
+              (show-trim view)
+              (shader-view-mark-dirty view))
+            :width 52 :style :caption :hint "Reset all live adjustments")))))
