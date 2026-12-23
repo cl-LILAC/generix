@@ -56,6 +56,7 @@ struct kms_fb {
 struct kms_output {
     bool                 in_use;
     bool                 enabled;
+    bool                 announced;
     bool                 modeset_done;
     bool                 flip_pending;
     bool                 vrr_supported;
@@ -70,7 +71,7 @@ struct kms_output {
     drmModeModeInfo      mode;
     drmModeCrtcPtr       saved_crtc;
 
-    /* Logical/physical geometry */
+    /* Logical position (x, y) & physical mode dimensions (width, height) */
     int32_t              x;
     int32_t              y;
     uint32_t             width;
@@ -84,8 +85,9 @@ struct kms_output {
     char                 model[128];
     char                 serial[128];
 
-    /* Cached connector modes for hal_probe_output */
+    /* Cached connector modes for hal_probe_output & live mode switching */
     hal_output_mode_t    modes[KMS_MAX_MODES_CACHE];
+    drmModeModeInfo      drm_modes[KMS_MAX_MODES_CACHE];
     uint32_t             mode_count;
 
     /* GBM + EGL scanout surface (bare-metal mode) */
@@ -102,6 +104,7 @@ struct kms_output {
     struct gbm_bo       *cursor_bo;
     bool                 cursor_visible;
     uint32_t             cursor_shape;
+    float                cursor_scale;
 };
 
 struct kms_texture_slot {
@@ -159,7 +162,8 @@ enum kms_gl_op {
     KMS_GL_OP_UPLOAD_ATLAS,
     KMS_GL_OP_DRAW_UI_BATCH,
     KMS_GL_OP_CAPTURE_RGBA,
-    KMS_GL_OP_DESTROY_TEX
+    KMS_GL_OP_DESTROY_TEX,
+    KMS_GL_OP_APPLY_OUTPUT_CONFIG
 };
 
 struct kms_gl_req {
@@ -201,6 +205,9 @@ struct kms_gl_req {
     hal_handle_t                output_id;
     uint8_t                    *capture_out;
     uint32_t                    capture_cap;
+
+    const hal_output_config_t  *output_heads;
+    uint32_t                    output_head_count;
 };
 
 struct hal_ctx {
@@ -275,6 +282,7 @@ struct hal_ctx {
     GLint                       rect_u_fill;
     GLint                       rect_u_border;
     GLint                       rect_u_bw;
+    GLint                       rect_u_xform;
 
     GLuint                      prog_quad;
     GLint                       quad_u_res;
@@ -282,6 +290,7 @@ struct hal_ctx {
     GLint                       quad_u_uv;
     GLint                       quad_u_tex;
     GLint                       quad_u_bgra;
+    GLint                       quad_u_xform;
 
     GLuint                      unit_quad_vbo;
     GLuint                      ui_inst_vbo;
@@ -326,6 +335,7 @@ struct hal_ctx {
     char                        bridge_sock_path[256];
     char                        bridge_wayland_display[64];
     char                        bridge_xwayland_display[64];
+    int                         xw_scale_native;
     pthread_mutex_t             foreign_lock;
     uint32_t                    foreign_gen;
     uint32_t                    focused_foreign_bridge_id;
@@ -337,6 +347,7 @@ struct hal_ctx {
 struct kms_foreign_surface {
     bool         in_use;
     bool         pending_destroy;
+    bool         is_popup;
     bool         has_buffer;
     bool         buffer_is_dmabuf;
     bool         buffer_opaque;
@@ -344,6 +355,9 @@ struct kms_foreign_surface {
     uint32_t     gen;
     hal_handle_t handle;
     uint32_t     bridge_id;
+    uint32_t     parent_bridge_id;
+    int32_t      popup_rel_x;
+    int32_t      popup_rel_y;
     uint32_t     buf_w;
     uint32_t     buf_h;
 
@@ -396,6 +410,20 @@ static inline uint32_t kms_handle_gen(hal_handle_t h) {
     return (uint32_t)(h >> 32);
 }
 
+static inline void kms_output_logical_size(const struct kms_output *o,
+                                           uint32_t *out_w, uint32_t *out_h) {
+    float sc = (o && o->scale > 0.1f) ? o->scale : 1.0f;
+    uint32_t pw = o ? o->width : 0u;
+    uint32_t ph = o ? o->height : 0u;
+    if (o && (o->transform & 1u)) {
+        uint32_t tmp = pw; pw = ph; ph = tmp;
+    }
+    uint32_t lw = pw ? (uint32_t)((float)pw / sc + 0.5f) : 0u;
+    uint32_t lh = ph ? (uint32_t)((float)ph / sc + 0.5f) : 0u;
+    if (out_w) *out_w = lw ? lw : 1u;
+    if (out_h) *out_h = lh ? lh : 1u;
+}
+
 /* Shared ring/wake & libseat device helpers (hal_kms.c) */
 void kms_push_event(hal_ctx_t *ctx, const hal_event_t *ev);
 void kms_ring_push_string(hal_ctx_t *ctx, const char *s, uint32_t *out_off, uint32_t *out_len);
@@ -404,6 +432,8 @@ bool kms_gl_submit_req(hal_ctx_t *ctx, struct kms_gl_req *req);
 int  kms_seat_open_dev(hal_ctx_t *ctx, const char *path);
 void kms_seat_close_dev(hal_ctx_t *ctx, int fd);
 void kms_get_desktop_bounds(hal_ctx_t *ctx, float *min_x, float *min_y, float *max_x, float *max_y);
+int  kms_apply_output_config_on_render_thread(hal_ctx_t *ctx,
+                                              const hal_output_config_t *heads, uint32_t count);
 
 /* GLES compositor & shader engine (hal_kms_gl.c) */
 bool kms_gl_init(hal_ctx_t *ctx);
@@ -425,7 +455,7 @@ void kms_input_dispatch(hal_ctx_t *ctx);
 void kms_input_on_seat_active(hal_ctx_t *ctx, bool active);
 void kms_input_apply_xkb(hal_ctx_t *ctx);
 void kms_input_apply_pointer_policy(hal_ctx_t *ctx);
-void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape);
+void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale);
 
 /* Out-of-process foreign-surface bridge server (hal_kms_bridge.c) */
 bool kms_bridge_init(hal_ctx_t *ctx);
@@ -442,6 +472,10 @@ void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t
 void kms_bridge_forward_pointer_axis(hal_ctx_t *ctx, uint32_t source, int32_t discrete,
                                      float dx, float dy);
 void kms_bridge_forward_clipboard_text(hal_ctx_t *ctx, const char *utf8, uint32_t len);
+void kms_bridge_forward_clipboard_data(hal_ctx_t *ctx, const char *mime_type,
+                                       const uint8_t *data, uint32_t len);
+void kms_bridge_forward_xkb(hal_ctx_t *ctx);
+void kms_bridge_forward_xwayland_scale(hal_ctx_t *ctx, int native_p);
 const char *hal_kms_get_bridge_socket(hal_ctx_t *ctx);
 
 #endif /* GENERIX_HAL_KMS_PRIV_H */

@@ -8,6 +8,10 @@
  * cleanly unmaps all bridged surfaces and keeps the Generix desktop alive.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "hal_kms_priv.h"
 #include "hal_kms_bridge_proto.h"
 
@@ -196,7 +200,9 @@ void kms_bridge_disconnect_client(hal_ctx_t *ctx) {
         for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
             struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
             if (fs->in_use && !fs->pending_destroy) {
-                unmap_handles[unmap_count++] = fs->handle;
+                if (!fs->is_popup) {
+                    unmap_handles[unmap_count++] = fs->handle;
+                }
                 fs->pending_destroy = true;
                 fs->has_buffer = false;
                 fs->placed = false;
@@ -235,6 +241,11 @@ void kms_bridge_accept(hal_ctx_t *ctx) {
     pthread_mutex_unlock(&ctx->foreign_lock);
 
     kms_bridge_send_output_info(ctx);
+    kms_bridge_forward_xkb(ctx);
+    pthread_mutex_lock(&ctx->input_lock);
+    int xw_native = ctx->xw_scale_native;
+    pthread_mutex_unlock(&ctx->input_lock);
+    kms_bridge_forward_xwayland_scale(ctx, xw_native);
 }
 
 static void handle_bridge_msg(hal_ctx_t *ctx, const kms_bridge_hdr_t *hdr,
@@ -378,7 +389,7 @@ static void handle_bridge_msg(hal_ctx_t *ctx, const kms_bridge_hdr_t *hdr,
             if (fs->buf_w != c->width || fs->buf_h != c->height) {
                 fs->buf_w = c->width;
                 fs->buf_h = c->height;
-                emit_commit = true;
+                emit_commit = !fs->is_popup;
             }
             handle = fs->handle;
             atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
@@ -445,7 +456,7 @@ static void handle_bridge_msg(hal_ctx_t *ctx, const kms_bridge_hdr_t *hdr,
                 if (fs->buf_w != c->width || fs->buf_h != c->height) {
                     fs->buf_w = c->width;
                     fs->buf_h = c->height;
-                    emit_commit = true;
+                    emit_commit = !fs->is_popup;
                 }
                 handle = fs->handle;
                 atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
@@ -539,6 +550,118 @@ static void handle_bridge_msg(hal_ctx_t *ctx, const kms_bridge_hdr_t *hdr,
         ctx->clip_text[len] = '\0';
         ctx->clip_text_len = len;
         pthread_mutex_unlock(&ctx->clip_lock);
+        break;
+    }
+
+    case KMS_B2K_POPUP_MAP: {
+        if (recv_fd >= 0) close(recv_fd);
+        if (hdr->payload_len < sizeof(kms_b2k_popup_map_t) || hdr->bridge_id == 0) break;
+        const kms_b2k_popup_map_t *pm = (const kms_b2k_popup_map_t *)payload;
+
+        pthread_mutex_lock(&ctx->foreign_lock);
+        struct kms_foreign_surface *fs = find_by_bridge_id_locked(ctx, hdr->bridge_id);
+        if (!fs) {
+            for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+                if (!ctx->foreign_surfaces[i].in_use && !ctx->foreign_surfaces[i].pending_destroy) {
+                    fs = &ctx->foreign_surfaces[i];
+                    memset(fs, 0, sizeof(*fs));
+                    fs->in_use = true;
+                    fs->is_popup = true;
+                    fs->gen = ++ctx->foreign_gen;
+                    fs->handle = kms_make_handle(fs->gen, i);
+                    fs->bridge_id = hdr->bridge_id;
+                    fs->pending_dmabuf_fd = -1;
+                    fs->shm_fd = -1;
+                    break;
+                }
+            }
+        }
+        if (fs) {
+            fs->is_popup = true;
+            fs->parent_bridge_id = pm->parent_bridge_id;
+            fs->popup_rel_x = pm->rel_x;
+            fs->popup_rel_y = pm->rel_y;
+            if (pm->width > 0) fs->buf_w = pm->width;
+            if (pm->height > 0) fs->buf_h = pm->height;
+            atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+        break;
+    }
+
+    case KMS_B2K_POPUP_UNMAP: {
+        if (recv_fd >= 0) close(recv_fd);
+        pthread_mutex_lock(&ctx->foreign_lock);
+        struct kms_foreign_surface *fs = find_by_bridge_id_locked(ctx, hdr->bridge_id);
+        if (fs && fs->is_popup) {
+            fs->pending_destroy = true;
+            fs->has_buffer = false;
+            fs->placed = false;
+            release_surface_cpu_resources_locked(fs);
+            if (ctx->hovered_foreign_bridge_id == hdr->bridge_id) {
+                ctx->hovered_foreign_bridge_id = 0;
+            }
+            atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+        break;
+    }
+
+    case KMS_B2K_CURSOR_SHAPE: {
+        if (recv_fd >= 0) close(recv_fd);
+        if (hdr->payload_len < sizeof(kms_b2k_cursor_shape_t)) break;
+        const kms_b2k_cursor_shape_t *cs = (const kms_b2k_cursor_shape_t *)payload;
+        pthread_mutex_lock(&ctx->foreign_lock);
+        bool hovered = (ctx->hovered_foreign_bridge_id != 0u);
+        pthread_mutex_unlock(&ctx->foreign_lock);
+        if (hovered) {
+            atomic_store_explicit(&ctx->pending_cursor_shape, cs->shape, memory_order_release);
+            atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+            kms_wake_render_thread(ctx);
+        }
+        break;
+    }
+
+    case KMS_B2K_CLIPBOARD_DATA: {
+        if (hdr->payload_len < sizeof(kms_bridge_clip_data_t)) {
+            if (recv_fd >= 0) close(recv_fd);
+            break;
+        }
+        const kms_bridge_clip_data_t *cd = (const kms_bridge_clip_data_t *)payload;
+        const uint32_t max_clip = 32u * 1024u * 1024u;
+        if (cd->data_len > max_clip) {
+            if (recv_fd >= 0) close(recv_fd);
+            break;
+        }
+        uint8_t *copy = NULL;
+        bool ok = false;
+        if (cd->data_len == 0u) {
+            ok = true;
+        } else if (recv_fd >= 0) {
+            void *m = mmap(NULL, cd->data_len, PROT_READ, MAP_SHARED, recv_fd, 0);
+            if (m != MAP_FAILED) {
+                copy = (uint8_t *)malloc(cd->data_len);
+                if (copy) {
+                    memcpy(copy, m, cd->data_len);
+                    ok = true;
+                }
+                munmap(m, cd->data_len);
+            }
+        }
+        if (recv_fd >= 0) close(recv_fd);
+        if (ok) {
+            pthread_mutex_lock(&ctx->clip_lock);
+            free(ctx->clip_data);
+            ctx->clip_data = copy;
+            ctx->clip_data_len = cd->data_len;
+            snprintf(ctx->clip_mime, sizeof(ctx->clip_mime), "%.*s",
+                     (int)sizeof(cd->mime_type), cd->mime_type);
+            ctx->clip_text[0] = '\0';
+            ctx->clip_text_len = 0;
+            pthread_mutex_unlock(&ctx->clip_lock);
+        } else {
+            free(copy);
+        }
         break;
     }
 
@@ -673,6 +796,7 @@ void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y)
         for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
             struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
             if (!fs->in_use || fs->pending_destroy || !fs->placed) continue;
+            if (fs->is_popup && (grab & HAL_HIDE_POPUPS)) continue;
             if (abs_x >= fs->place_x && abs_x < fs->place_x + fs->place_w &&
                 abs_y >= fs->place_y && abs_y < fs->place_y + fs->place_h) {
                 if ((int32_t)fs->place_z > best_z) {
@@ -687,6 +811,11 @@ void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y)
     bool changed = (hit_bid != ctx->hovered_foreign_bridge_id);
     ctx->hovered_foreign_bridge_id = hit_bid;
     pthread_mutex_unlock(&ctx->foreign_lock);
+
+    if (changed && hit_bid == 0u) {
+        atomic_store_explicit(&ctx->pending_cursor_shape, HAL_CURSOR_DEFAULT, memory_order_release);
+        atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+    }
 
     if (hit_bid != 0u || changed) {
         kms_k2b_pointer_motion_t pm = { sx, sy };
@@ -740,6 +869,73 @@ void kms_bridge_forward_clipboard_text(hal_ctx_t *ctx, const char *utf8, uint32_
     if (cfd < 0) return;
 
     kms_bridge_send_msg(cfd, KMS_K2B_CLIPBOARD_TEXT, 0, utf8, len, -1);
+}
+
+void kms_bridge_forward_clipboard_data(hal_ctx_t *ctx, const char *mime,
+                                       const uint8_t *data, uint32_t len) {
+    if (!ctx || !mime || mime[0] == '\0' || (!data && len > 0)) return;
+    pthread_mutex_lock(&ctx->foreign_lock);
+    int cfd = ctx->bridge_client_fd;
+    pthread_mutex_unlock(&ctx->foreign_lock);
+    if (cfd < 0) return;
+
+    int fd = -1;
+    if (len > 0u) {
+        fd = memfd_create("gx-clip-k2b", MFD_CLOEXEC);
+        if (fd < 0) return;
+        if (ftruncate(fd, (off_t)len) != 0) {
+            close(fd);
+            return;
+        }
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, data + off, len - off);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                close(fd);
+                return;
+            }
+            off += (size_t)w;
+        }
+    }
+
+    kms_bridge_clip_data_t cd;
+    memset(&cd, 0, sizeof(cd));
+    snprintf(cd.mime_type, sizeof(cd.mime_type), "%s", mime);
+    cd.data_len = len;
+    kms_bridge_send_msg(cfd, KMS_K2B_CLIPBOARD_DATA, 0, &cd, sizeof(cd), fd);
+    if (fd >= 0) close(fd);
+}
+
+void kms_bridge_forward_xkb(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->foreign_lock);
+    int cfd = ctx->bridge_client_fd;
+    pthread_mutex_unlock(&ctx->foreign_lock);
+    if (cfd < 0) return;
+
+    kms_k2b_xkb_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    pthread_mutex_lock(&ctx->input_lock);
+    snprintf(cfg.layout,  sizeof(cfg.layout),  "%s", ctx->xkb_layout);
+    snprintf(cfg.variant, sizeof(cfg.variant), "%s", ctx->xkb_variant);
+    snprintf(cfg.options, sizeof(cfg.options), "%s", ctx->xkb_options);
+    cfg.repeat_rate_hz = ctx->repeat_rate_hz;
+    cfg.repeat_delay_ms = ctx->repeat_delay_ms;
+    pthread_mutex_unlock(&ctx->input_lock);
+
+    kms_bridge_send_msg(cfd, KMS_K2B_XKB_CONFIG, 0, &cfg, sizeof(cfg), -1);
+}
+
+void kms_bridge_forward_xwayland_scale(hal_ctx_t *ctx, int native_p) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->foreign_lock);
+    int cfd = ctx->bridge_client_fd;
+    pthread_mutex_unlock(&ctx->foreign_lock);
+    if (cfd < 0) return;
+
+    kms_k2b_xwayland_scale_t xs = { native_p ? 1 : 0 };
+    kms_bridge_send_msg(cfd, KMS_K2B_XWAYLAND_SCALE, 0, &xs, sizeof(xs), -1);
 }
 
 const char *hal_kms_get_bridge_socket(hal_ctx_t *ctx) {

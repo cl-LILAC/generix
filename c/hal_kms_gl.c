@@ -163,18 +163,26 @@ static GLint shader_uniform_loc(struct kms_shader_slot *ss, const char *name) {
     return loc;
 }
 
-/* Built-in scene compositor shaders (top-left origin pixel coordinates!) */
+/* Built-in scene compositor shaders (top-left origin pixel coordinates + output transform!) */
 static const char *k_rect_vs =
     "precision highp float;\n"
     "attribute vec2 a_pos;\n"
     "uniform vec2 u_res;\n"
     "uniform vec4 u_rect;\n"
+    "uniform float u_xform;\n"
     "varying vec2 v_local_px;\n"
+    "vec2 apply_xform(vec2 p, float xf) {\n"
+    "  if (xf > 2.5) return vec2(p.y, -p.x);\n"
+    "  if (xf > 1.5) return vec2(-p.x, -p.y);\n"
+    "  if (xf > 0.5) return vec2(-p.y, p.x);\n"
+    "  return p;\n"
+    "}\n"
     "void main() {\n"
     "  vec2 px = u_rect.xy + a_pos * u_rect.zw;\n"
     "  v_local_px = a_pos * u_rect.zw;\n"
     "  vec2 ndc = (px / u_res) * 2.0 - 1.0;\n"
-    "  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);\n"
+    "  vec2 p = apply_xform(vec2(ndc.x, -ndc.y), u_xform);\n"
+    "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
 
 static const char *k_rect_fs =
@@ -199,12 +207,20 @@ static const char *k_quad_vs =
     "uniform vec2 u_res;\n"
     "uniform vec4 u_rect;\n"
     "uniform vec4 u_uv;\n"
+    "uniform float u_xform;\n"
     "varying vec2 v_uv;\n"
+    "vec2 apply_xform(vec2 p, float xf) {\n"
+    "  if (xf > 2.5) return vec2(p.y, -p.x);\n"
+    "  if (xf > 1.5) return vec2(-p.x, -p.y);\n"
+    "  if (xf > 0.5) return vec2(-p.y, p.x);\n"
+    "  return p;\n"
+    "}\n"
     "void main() {\n"
     "  vec2 px = u_rect.xy + a_pos * u_rect.zw;\n"
     "  v_uv = mix(u_uv.xy, u_uv.zw, a_pos);\n"
     "  vec2 ndc = (px / u_res) * 2.0 - 1.0;\n"
-    "  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);\n"
+    "  vec2 p = apply_xform(vec2(ndc.x, -ndc.y), u_xform);\n"
+    "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
 
 static const char *k_quad_fs =
@@ -393,17 +409,19 @@ static bool kms_gl_ensure_programs(hal_ctx_t *ctx) {
     ctx->rect_u_fill   = glGetUniformLocation(ctx->prog_rect, "u_fill");
     ctx->rect_u_border = glGetUniformLocation(ctx->prog_rect, "u_border");
     ctx->rect_u_bw     = glGetUniformLocation(ctx->prog_rect, "u_bw");
+    ctx->rect_u_xform  = glGetUniformLocation(ctx->prog_rect, "u_xform");
 
     ctx->prog_quad = link_gl_program(k_quad_vs, k_quad_fs, false, err, sizeof(err));
     if (!ctx->prog_quad) {
         fprintf(stderr, "[hal_kms] quad shader error: %s\n", err);
         return false;
     }
-    ctx->quad_u_res  = glGetUniformLocation(ctx->prog_quad, "u_res");
-    ctx->quad_u_rect = glGetUniformLocation(ctx->prog_quad, "u_rect");
-    ctx->quad_u_uv   = glGetUniformLocation(ctx->prog_quad, "u_uv");
-    ctx->quad_u_tex  = glGetUniformLocation(ctx->prog_quad, "u_tex");
-    ctx->quad_u_bgra = glGetUniformLocation(ctx->prog_quad, "u_bgra");
+    ctx->quad_u_res   = glGetUniformLocation(ctx->prog_quad, "u_res");
+    ctx->quad_u_rect  = glGetUniformLocation(ctx->prog_quad, "u_rect");
+    ctx->quad_u_uv    = glGetUniformLocation(ctx->prog_quad, "u_uv");
+    ctx->quad_u_tex   = glGetUniformLocation(ctx->prog_quad, "u_tex");
+    ctx->quad_u_bgra  = glGetUniformLocation(ctx->prog_quad, "u_bgra");
+    ctx->quad_u_xform = glGetUniformLocation(ctx->prog_quad, "u_xform");
 
     glGenBuffers(1, &ctx->unit_quad_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, ctx->unit_quad_vbo);
@@ -697,6 +715,49 @@ void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx) {
     pthread_mutex_unlock(&ctx->foreign_lock);
 }
 
+static void logical_rect_to_gl_scissor(const struct kms_output *out,
+                                       float log_w, float log_h,
+                                       float lx, float ly, float rw, float rh,
+                                       int *ix, int *iy, int *iw, int *ih) {
+    uint32_t pw = out->width;
+    uint32_t ph = out->height;
+    float u0 = (log_w > 0.0f) ? (lx / log_w) : 0.0f;
+    float v0 = (log_h > 0.0f) ? (ly / log_h) : 0.0f;
+    float u1 = (log_w > 0.0f) ? ((lx + rw) / log_w) : 0.0f;
+    float v1 = (log_h > 0.0f) ? ((ly + rh) / log_h) : 0.0f;
+    float sx0, sy0, sx1, sy1;
+    switch (out->transform & 3u) {
+    case 1u:
+        sx0 = v0;        sx1 = v1;
+        sy0 = u0;        sy1 = u1;
+        break;
+    case 2u:
+        sx0 = 1.0f - u1; sx1 = 1.0f - u0;
+        sy0 = v0;        sy1 = v1;
+        break;
+    case 3u:
+        sx0 = 1.0f - v1; sx1 = 1.0f - v0;
+        sy0 = 1.0f - u1; sy1 = 1.0f - u0;
+        break;
+    default:
+        sx0 = u0;        sx1 = u1;
+        sy0 = 1.0f - v1; sy1 = 1.0f - v0;
+        break;
+    }
+    int x0 = (int)floorf(sx0 * (float)pw);
+    int y0 = (int)floorf(sy0 * (float)ph);
+    int x1 = (int)ceilf(sx1 * (float)pw);
+    int y1 = (int)ceilf(sy1 * (float)ph);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)pw) x1 = (int)pw;
+    if (y1 > (int)ph) y1 = (int)ph;
+    *ix = x0;
+    *iy = y0;
+    *iw = (x1 > x0) ? (x1 - x0) : 0;
+    *ih = (y1 > y0) ? (y1 - y0) : 0;
+}
+
 void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_frame_buffer_t *fb) {
     if (!out || !out->in_use || !out->enabled) return;
     if (!ctx->cfg.headless_p && out->egl_surf != EGL_NO_SURFACE) {
@@ -729,8 +790,11 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     uint32_t ph = out->height;
     float ox = (float)out->x;
     float oy = (float)out->y;
-    float log_w = (out->scale > 0.01f) ? ((float)pw / out->scale) : (float)pw;
-    float log_h = (out->scale > 0.01f) ? ((float)ph / out->scale) : (float)ph;
+    uint32_t lw_u = 0, lh_u = 0;
+    kms_output_logical_size(out, &lw_u, &lh_u);
+    float log_w = (float)lw_u;
+    float log_h = (float)lh_u;
+    float xform_f = (float)(out->transform & 3u);
 
     glViewport(0, 0, (GLsizei)pw, (GLsizei)ph);
     glDisable(GL_DEPTH_TEST);
@@ -764,18 +828,10 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
         }
         case HAL_OP_PUSH_CLIP: {
             if (clip_depth < KMS_MAX_CLIP_STACK) {
-                float sx = (op->x - ox) * out->scale;
-                float sy = (op->y - oy) * out->scale;
-                float sw = op->w * out->scale;
-                float sh = op->h * out->scale;
-                int ix = (int)floorf(sx);
-                int iw = (int)ceilf(sw);
-                int ih = (int)ceilf(sh);
-                int iy = (int)ph - (int)ceilf(sy + sh);
-                if (ix < 0) { iw += ix; ix = 0; }
-                if (iy < 0) { ih += iy; iy = 0; }
-                if (iw < 0) iw = 0;
-                if (ih < 0) ih = 0;
+                int ix = 0, iy = 0, iw = 0, ih = 0;
+                logical_rect_to_gl_scissor(out, log_w, log_h,
+                                           op->x - ox, op->y - oy, op->w, op->h,
+                                           &ix, &iy, &iw, &ih);
                 clip_stack[clip_depth].x = ix;
                 clip_stack[clip_depth].y = iy;
                 clip_stack[clip_depth].w = iw;
@@ -810,6 +866,7 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             glUniform4fv(ctx->rect_u_fill, 1, fill);
             glUniform4fv(ctx->rect_u_border, 1, border);
             glUniform1f(ctx->rect_u_bw, op->u0);
+            if (ctx->rect_u_xform >= 0) glUniform1f(ctx->rect_u_xform, xform_f);
             glDrawArrays(GL_TRIANGLES, 0, 6);
             break;
         }
@@ -838,7 +895,6 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             float u0 = op->u0, v0 = op->v0, u1 = op->u1, v1 = op->v1;
             if (u1 <= u0 && v1 <= v0) { u0 = 0.0f; v0 = 0.0f; u1 = 1.0f; v1 = 1.0f; }
             if (flip_v) {
-                /* FBO textures rendered with top-left NDC y = -1 at y=0 already map v=0 -> top! */
                 float tv0 = v0, tv1 = v1;
                 v0 = tv0; v1 = tv1;
             }
@@ -847,6 +903,7 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             glUniform4f(ctx->quad_u_rect, lx, ly, op->w, op->h);
             glUniform4f(ctx->quad_u_uv, u0, v0, u1, v1);
             glUniform1f(ctx->quad_u_bgra, bgra ? 1.0f : 0.0f);
+            if (ctx->quad_u_xform >= 0) glUniform1f(ctx->quad_u_xform, xform_f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, gl_tex);
             glUniform1i(ctx->quad_u_tex, 0);
@@ -862,23 +919,36 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             float bgra_mode = 0.0f;
             float draw_w = op->w;
             float draw_h = op->h;
+            float out_sc = (out->scale > 0.1f) ? out->scale : 1.0f;
             pthread_mutex_lock(&ctx->foreign_lock);
             if (fidx < KMS_MAX_FOREIGN_SURFACES) {
                 struct kms_foreign_surface *fs = &ctx->foreign_surfaces[fidx];
                 if (fs->in_use && !fs->pending_destroy &&
                     fs->gen == kms_handle_gen(op->handle)) {
+                    float logical_w = op->w;
+                    float logical_h = op->h;
+                    if (fs->buf_w > 0 && fs->buf_h > 0) {
+                        /* Respect HiDPI/fractional-scale buffers without blowing past the logical slot. */
+                        float bw = (float)fs->buf_w;
+                        float bh = (float)fs->buf_h;
+                        if (out_sc > 1.05f && (bw > op->w * 1.1f || bh > op->h * 1.1f)) {
+                            logical_w = bw / out_sc;
+                            logical_h = bh / out_sc;
+                        } else {
+                            logical_w = bw;
+                            logical_h = bh;
+                        }
+                    }
                     fs->placed = true;
                     fs->place_x = op->x;
                     fs->place_y = op->y;
-                    fs->place_w = fs->buf_w ? (float)fs->buf_w : op->w;
-                    fs->place_h = fs->buf_h ? (float)fs->buf_h : op->h;
+                    fs->place_w = logical_w;
+                    fs->place_h = logical_h;
                     fs->place_z = i;
                     if (fs->has_buffer && fs->gl_tex) {
                         gl_tex = fs->gl_tex;
-                        if (fs->buf_w > 0 && fs->buf_h > 0) {
-                            draw_w = (float)fs->buf_w;
-                            draw_h = (float)fs->buf_h;
-                        }
+                        draw_w = logical_w;
+                        draw_h = logical_h;
                         if (!fs->buffer_is_dmabuf) {
                             bgra_mode = fs->buffer_opaque ? 2.0f : 1.0f;
                         }
@@ -894,6 +964,7 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             glUniform4f(ctx->quad_u_rect, lx, ly, draw_w, draw_h);
             glUniform4f(ctx->quad_u_uv, 0.0f, 0.0f, 1.0f, 1.0f);
             glUniform1f(ctx->quad_u_bgra, bgra_mode);
+            if (ctx->quad_u_xform >= 0) glUniform1f(ctx->quad_u_xform, xform_f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, gl_tex);
             glUniform1i(ctx->quad_u_tex, 0);
@@ -906,6 +977,86 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     }
 
     glDisable(GL_SCISSOR_TEST);
+
+    /* Composite Wayland xdg_popup & XWayland override_redirect popups above all windows
+     * (unless Lisp suppressed popups via HAL_HIDE_POPUPS, e.g. for an active shell overlay). */
+    pthread_mutex_lock(&ctx->input_lock);
+    uint32_t grab_flags = ctx->input_grab;
+    pthread_mutex_unlock(&ctx->input_lock);
+    if (ctx->foreign_surfaces && !(grab_flags & HAL_HIDE_POPUPS)) {
+        struct popup_draw {
+            GLuint tex;
+            float lx, ly, w, h;
+            float bgra_mode;
+        } draws[32];
+        uint32_t ndraws = 0;
+        float out_sc = (out->scale > 0.1f) ? out->scale : 1.0f;
+
+        pthread_mutex_lock(&ctx->foreign_lock);
+        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES && ndraws < 32u; i++) {
+            struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
+            if (!fs->in_use || fs->pending_destroy || !fs->is_popup) continue;
+            if (!fs->has_buffer || !fs->gl_tex) continue;
+
+            float abs_x = (float)fs->popup_rel_x;
+            float abs_y = (float)fs->popup_rel_y;
+            bool visible = (fs->parent_bridge_id == 0u);
+            if (fs->parent_bridge_id != 0u) {
+                for (uint32_t j = 0; j < KMS_MAX_FOREIGN_SURFACES; j++) {
+                    struct kms_foreign_surface *p = &ctx->foreign_surfaces[j];
+                    if (p->in_use && !p->pending_destroy &&
+                        p->bridge_id == fs->parent_bridge_id && p->placed) {
+                        abs_x = p->place_x + (float)fs->popup_rel_x;
+                        abs_y = p->place_y + (float)fs->popup_rel_y;
+                        visible = true;
+                        break;
+                    }
+                }
+            }
+            if (!visible) continue;
+
+            float draw_w = (float)(fs->buf_w > 0 ? fs->buf_w : 1u);
+            float draw_h = (float)(fs->buf_h > 0 ? fs->buf_h : 1u);
+            if (out_sc > 1.05f && fs->buf_w > 0 && fs->buf_h > 0 &&
+                (draw_w > log_w * 0.9f || draw_h > log_h * 0.9f)) {
+                draw_w /= out_sc;
+                draw_h /= out_sc;
+            }
+            fs->placed = true;
+            fs->place_x = abs_x;
+            fs->place_y = abs_y;
+            fs->place_w = draw_w;
+            fs->place_h = draw_h;
+            fs->place_z = 1000000u + i;
+
+            float lx = abs_x - ox;
+            float ly = abs_y - oy;
+            if (lx + draw_w <= 0.0f || ly + draw_h <= 0.0f || lx >= log_w || ly >= log_h) continue;
+
+            draws[ndraws].tex = fs->gl_tex;
+            draws[ndraws].lx = lx;
+            draws[ndraws].ly = ly;
+            draws[ndraws].w = draw_w;
+            draws[ndraws].h = draw_h;
+            draws[ndraws].bgra_mode = fs->buffer_is_dmabuf ? 0.0f : (fs->buffer_opaque ? 2.0f : 1.0f);
+            ndraws++;
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+
+        for (uint32_t d = 0; d < ndraws; d++) {
+            glUseProgram(ctx->prog_quad);
+            glUniform2f(ctx->quad_u_res, log_w, log_h);
+            glUniform4f(ctx->quad_u_rect, draws[d].lx, draws[d].ly, draws[d].w, draws[d].h);
+            glUniform4f(ctx->quad_u_uv, 0.0f, 0.0f, 1.0f, 1.0f);
+            glUniform1f(ctx->quad_u_bgra, draws[d].bgra_mode);
+            if (ctx->quad_u_xform >= 0) glUniform1f(ctx->quad_u_xform, xform_f);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, draws[d].tex);
+            glUniform1i(ctx->quad_u_tex, 0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+
     glDisableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glFlush();
@@ -1390,8 +1541,11 @@ void kms_gl_exec_req(hal_ctx_t *ctx, struct kms_gl_req *req) {
     case KMS_GL_OP_UPLOAD_ATLAS:    exec_upload_atlas(ctx, req);         break;
     case KMS_GL_OP_DRAW_UI_BATCH:   exec_draw_ui_batch(ctx, req);        break;
     case KMS_GL_OP_IMPORT_DMABUF:   exec_import_dmabuf(ctx, req);        break;
-    case KMS_GL_OP_CAPTURE_RGBA:    exec_capture_rgba(ctx, req);         break;
-    case KMS_GL_OP_DESTROY_TEX:     kms_gl_sync_textures(ctx); req->out_rc = 0; break;
+    case KMS_GL_OP_CAPTURE_RGBA:        exec_capture_rgba(ctx, req);         break;
+    case KMS_GL_OP_DESTROY_TEX:         kms_gl_sync_textures(ctx); req->out_rc = 0; break;
+    case KMS_GL_OP_APPLY_OUTPUT_CONFIG:
+        req->out_rc = kms_apply_output_config_on_render_thread(ctx, req->output_heads, req->output_head_count);
+        break;
     default: break;
     }
 }

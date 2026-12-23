@@ -556,19 +556,26 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
 }
 
 /* --------------------------------------------------------------------------
- * Hardware DRM 64x64 ARGB8888 cursor bitmap painter
+ * Hardware DRM 64x64 ARGB8888 cursor bitmap painter (HiDPI scale-aware!)
  * -------------------------------------------------------------------------- */
-static void put_px(uint32_t *buf, int x, int y, uint32_t argb) {
-    if (x >= 0 && x < 64 && y >= 0 && y < 64) {
-        buf[y * 64 + x] = argb;
+static void put_px_scaled(uint32_t *buf, int x, int y, int s, uint32_t argb) {
+    for (int dy = 0; dy < s; dy++) {
+        for (int dx = 0; dx < s; dx++) {
+            int px = x * s + dx;
+            int py = y * s + dy;
+            if (px >= 0 && px < 64 && py >= 0 && py < 64) {
+                buf[py * 64 + px] = argb;
+            }
+        }
     }
 }
 
-void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape) {
+void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale) {
     if (!bo) return;
     uint32_t px[64 * 64];
     memset(px, 0, sizeof(px));
 
+    int s = (scale >= 2.5f) ? 3 : ((scale >= 1.4f) ? 2 : 1);
     const uint32_t white = 0xFFFFFFFFu;
     const uint32_t black = 0xFF101216u;
 
@@ -578,42 +585,54 @@ void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape) {
     case HAL_CURSOR_TEXT:
         /* Crisp I-beam centered around x=8, y=1..19 */
         for (int y = 2; y <= 18; y++) {
-            put_px(px, 7, y, black); put_px(px, 8, y, white); put_px(px, 9, y, black);
+            put_px_scaled(px, 7, y, s, black);
+            put_px_scaled(px, 8, y, s, white);
+            put_px_scaled(px, 9, y, s, black);
         }
         for (int x = 5; x <= 11; x++) {
-            put_px(px, x, 1, black); put_px(px, x, 2, white);
-            put_px(px, x, 18, white); put_px(px, x, 19, black);
+            put_px_scaled(px, x, 1, s, black);
+            put_px_scaled(px, x, 2, s, white);
+            put_px_scaled(px, x, 18, s, white);
+            put_px_scaled(px, x, 19, s, black);
         }
         break;
     case HAL_CURSOR_PROBE:
         /* Crosshair centered at (10, 10) */
         for (int i = 2; i <= 18; i++) {
             if (i >= 8 && i <= 12) continue;
-            put_px(px, i, 9, black); put_px(px, i, 10, white); put_px(px, i, 11, black);
-            put_px(px, 9, i, black); put_px(px, 10, i, white); put_px(px, 11, i, black);
+            put_px_scaled(px, i, 9, s, black);
+            put_px_scaled(px, i, 10, s, white);
+            put_px_scaled(px, i, 11, s, black);
+            put_px_scaled(px, 9, i, s, black);
+            put_px_scaled(px, 10, i, s, white);
+            put_px_scaled(px, 11, i, s, black);
         }
-        put_px(px, 10, 10, 0xFFE84830u);
+        put_px_scaled(px, 10, 10, s, 0xFFE84830u);
         break;
     case HAL_CURSOR_RESIZE:
         /* Double-headed diagonal/horizontal arrow */
         for (int x = 2; x <= 18; x++) {
-            put_px(px, x, 9, black); put_px(px, x, 10, white); put_px(px, x, 11, black);
+            put_px_scaled(px, x, 9, s, black);
+            put_px_scaled(px, x, 10, s, white);
+            put_px_scaled(px, x, 11, s, black);
         }
         for (int d = 1; d <= 4; d++) {
-            put_px(px, 2 + d, 10 - d, white); put_px(px, 2 + d, 10 + d, white);
-            put_px(px, 18 - d, 10 - d, white); put_px(px, 18 - d, 10 + d, white);
+            put_px_scaled(px, 2 + d, 10 - d, s, white);
+            put_px_scaled(px, 2 + d, 10 + d, s, white);
+            put_px_scaled(px, 18 - d, 10 - d, s, white);
+            put_px_scaled(px, 18 - d, 10 + d, s, white);
         }
         break;
     case HAL_CURSOR_POINTER:
     case HAL_CURSOR_DEFAULT:
     default:
-        /* Classic crisp pointer arrow with 1px dark outline, hotspot (0, 0) */
+        /* Classic crisp pointer arrow with dark outline, hotspot (0, 0) */
         for (int y = 0; y < 18; y++) {
             int max_x = (y < 12) ? y : (y == 12 ? 7 : (y == 13 ? 5 : (17 - y)));
             if (max_x < 0) max_x = 0;
             for (int x = 0; x <= max_x; x++) {
                 bool edge = (x == 0 || x == max_x || y == 0 || (y == 12 && x >= 5));
-                put_px(px, x, y, edge ? black : white);
+                put_px_scaled(px, x, y, s, edge ? black : white);
             }
         }
         break;
@@ -754,12 +773,20 @@ int hal_get_pointer_left_handed(hal_ctx_t *ctx) {
 }
 
 int hal_set_xwayland_scale(hal_ctx_t *ctx, int native_p) {
-    (void)native_p;
-    return ctx ? 0 : -1;
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->input_lock);
+    ctx->xw_scale_native = native_p ? 1 : 0;
+    pthread_mutex_unlock(&ctx->input_lock);
+    kms_bridge_forward_xwayland_scale(ctx, native_p ? 1 : 0);
+    return 0;
 }
 
 int hal_get_xwayland_scale(hal_ctx_t *ctx) {
-    return ctx ? 0 : -1;
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->input_lock);
+    int v = ctx->xw_scale_native;
+    pthread_mutex_unlock(&ctx->input_lock);
+    return v;
 }
 
 int hal_set_xkb_options(hal_ctx_t *ctx, const char *options) {
@@ -768,6 +795,7 @@ int hal_set_xkb_options(hal_ctx_t *ctx, const char *options) {
     snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", options ? options : "");
     pthread_mutex_unlock(&ctx->input_lock);
     kms_input_apply_xkb(ctx);
+    kms_bridge_forward_xkb(ctx);
     return 0;
 }
 
@@ -780,6 +808,7 @@ int hal_set_xkb_config(hal_ctx_t *ctx, const char *layout,
     snprintf(ctx->xkb_options, sizeof(ctx->xkb_options), "%s", options ? options : "");
     pthread_mutex_unlock(&ctx->input_lock);
     kms_input_apply_xkb(ctx);
+    kms_bridge_forward_xkb(ctx);
     return 0;
 }
 
@@ -793,6 +822,7 @@ int hal_set_keyboard_repeat(hal_ctx_t *ctx, int rate_hz, int delay_ms) {
     ctx->repeat_rate_hz = rate_hz;
     ctx->repeat_delay_ms = delay_ms;
     pthread_mutex_unlock(&ctx->input_lock);
+    kms_bridge_forward_xkb(ctx);
     return 0;
 }
 
@@ -854,6 +884,7 @@ int hal_clipboard_set_data(hal_ctx_t *ctx, const char *mime_type,
     ctx->clip_text[0] = '\0';
     ctx->clip_text_len = 0;
     pthread_mutex_unlock(&ctx->clip_lock);
+    kms_bridge_forward_clipboard_data(ctx, mime_type, data, len);
     return (int)len;
 }
 

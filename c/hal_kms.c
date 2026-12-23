@@ -147,7 +147,9 @@ void kms_push_event(hal_ctx_t *ctx, const hal_event_t *ev) {
     notify_fd(ctx->wake_fd);
 }
 
-static void emit_output_event(hal_ctx_t *ctx, hal_event_kind_t kind, const struct kms_output *out) {
+static void emit_output_event(hal_ctx_t *ctx, hal_event_kind_t kind, struct kms_output *out) {
+    uint32_t lw = 0, lh = 0;
+    kms_output_logical_size(out, &lw, &lh);
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = kind;
@@ -155,11 +157,12 @@ static void emit_output_event(hal_ctx_t *ctx, hal_event_kind_t kind, const struc
     ev.target = out->handle;
     ev.u.output.x = out->x;
     ev.u.output.y = out->y;
-    ev.u.output.width = out->width;
-    ev.u.output.height = out->height;
+    ev.u.output.width = lw;
+    ev.u.output.height = lh;
     ev.u.output.refresh_mhz = out->refresh_mhz;
     float sc = out->scale > 0.1f ? out->scale : 1.0f;
     ev.u.output.scale_fp = (uint32_t)lroundf(sc * 65536.0f);
+    out->announced = (kind != HAL_EV_OUTPUT_REMOVED);
     kms_push_event(ctx, &ev);
 }
 
@@ -171,10 +174,12 @@ void kms_get_desktop_bounds(hal_ctx_t *ctx, float *min_x, float *min_y,
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
         if (!o->in_use || !o->enabled) continue;
+        uint32_t lw = 0, lh = 0;
+        kms_output_logical_size(o, &lw, &lh);
         float ox0 = (float)o->x;
         float oy0 = (float)o->y;
-        float ox1 = ox0 + (float)o->width;
-        float oy1 = oy0 + (float)o->height;
+        float ox1 = ox0 + (float)lw;
+        float oy1 = oy0 + (float)lh;
         if (!found) {
             x0 = ox0; y0 = oy0; x1 = ox1; y1 = oy1;
             found = true;
@@ -294,6 +299,86 @@ static struct kms_fb *kms_fb_from_bo(int drm_fd, struct gbm_bo *bo) {
     return fb;
 }
 
+static void copy_edid_text(char *dst, size_t cap, const uint8_t *src, size_t n) {
+    if (!dst || cap == 0) return;
+    size_t len = 0;
+    for (size_t i = 0; i < n && len + 1u < cap; i++) {
+        uint8_t c = src[i];
+        if (c == 0x0A || c == 0x00) break;
+        if (c >= 0x20 && c <= 0x7E) dst[len++] = (char)c;
+    }
+    while (len > 0 && dst[len - 1u] == ' ') len--;
+    dst[len] = '\0';
+}
+
+static void parse_edid_blob(const uint8_t *edid, size_t len, struct kms_output *out) {
+    if (!edid || len < 128u || !out) return;
+    static const uint8_t k_hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    if (memcmp(edid, k_hdr, 8u) != 0) return;
+
+    /* 3-letter PNP manufacturer ID in bytes 8..9 */
+    uint16_t mfg = ((uint16_t)edid[8] << 8) | (uint16_t)edid[9];
+    char pnp[4];
+    pnp[0] = (char)(((mfg >> 10) & 0x1Fu) + 'A' - 1u);
+    pnp[1] = (char)(((mfg >>  5) & 0x1Fu) + 'A' - 1u);
+    pnp[2] = (char)(((mfg >>  0) & 0x1Fu) + 'A' - 1u);
+    pnp[3] = '\0';
+    if (pnp[0] >= 'A' && pnp[0] <= 'Z' &&
+        pnp[1] >= 'A' && pnp[1] <= 'Z' &&
+        pnp[2] >= 'A' && pnp[2] <= 'Z') {
+        snprintf(out->make, sizeof(out->make), "%s", pnp);
+    }
+
+    char parsed_model[64] = "";
+    char parsed_serial[64] = "";
+    for (size_t off = 54u; off <= 108u; off += 18u) {
+        const uint8_t *d = edid + off;
+        if (d[0] == 0 && d[1] == 0 && d[2] == 0) {
+            if (d[3] == 0xFC && parsed_model[0] == '\0') {
+                copy_edid_text(parsed_model, sizeof(parsed_model), d + 5, 13u);
+            } else if (d[3] == 0xFF && parsed_serial[0] == '\0') {
+                copy_edid_text(parsed_serial, sizeof(parsed_serial), d + 5, 13u);
+            }
+        }
+    }
+    if (parsed_model[0] != '\0') {
+        snprintf(out->model, sizeof(out->model), "%s", parsed_model);
+    }
+    if (parsed_serial[0] != '\0') {
+        snprintf(out->serial, sizeof(out->serial), "%s", parsed_serial);
+    } else {
+        uint32_t num_ser = (uint32_t)edid[12] | ((uint32_t)edid[13] << 8) |
+                           ((uint32_t)edid[14] << 16) | ((uint32_t)edid[15] << 24);
+        if (num_ser != 0u) {
+            snprintf(out->serial, sizeof(out->serial), "%08X", num_ser);
+        }
+    }
+}
+
+static void probe_connector_edid(int drm_fd, uint32_t conn_id, struct kms_output *out) {
+    drmModeObjectPropertiesPtr props =
+        drmModeObjectGetProperties(drm_fd, conn_id, DRM_MODE_OBJECT_CONNECTOR);
+    if (!props) return;
+    for (uint32_t i = 0; i < props->count_props; i++) {
+        drmModePropertyPtr p = drmModeGetProperty(drm_fd, props->props[i]);
+        if (!p) continue;
+        if (strcmp(p->name, "EDID") == 0 && props->prop_values[i] != 0) {
+            drmModePropertyBlobPtr blob =
+                drmModeGetPropertyBlob(drm_fd, (uint32_t)props->prop_values[i]);
+            if (blob) {
+                if (blob->data && blob->length >= 128u) {
+                    parse_edid_blob((const uint8_t *)blob->data, (size_t)blob->length, out);
+                }
+                drmModeFreePropertyBlob(blob);
+            }
+            drmModeFreeProperty(p);
+            break;
+        }
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+}
+
 static void probe_crtc_vrr(int drm_fd, struct kms_output *out) {
     out->vrr_supported = false;
     out->vrr_prop_id = 0;
@@ -369,7 +454,36 @@ static bool create_drm_output_surface(hal_ctx_t *ctx, struct kms_output *out) {
                                    GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
     if (out->cursor_bo) {
         out->cursor_shape = HAL_CURSOR_DEFAULT;
-        kms_cursor_render_bo(out->cursor_bo, out->cursor_shape);
+        out->cursor_scale = out->scale > 0.1f ? out->scale : 1.0f;
+        kms_cursor_render_bo(out->cursor_bo, out->cursor_shape, out->cursor_scale);
+    }
+    out->modeset_done = false;
+    out->flip_pending = false;
+    return true;
+}
+
+static bool recreate_drm_output_surface(hal_ctx_t *ctx, struct kms_output *out) {
+    if (out->egl_surf != EGL_NO_SURFACE) {
+        eglMakeCurrent(ctx->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(ctx->egl_dpy, out->egl_surf);
+        out->egl_surf = EGL_NO_SURFACE;
+    }
+    if (out->gbm_surf) {
+        if (out->cur_bo)  { gbm_surface_release_buffer(out->gbm_surf, out->cur_bo);  out->cur_bo = NULL; }
+        if (out->next_bo) { gbm_surface_release_buffer(out->gbm_surf, out->next_bo); out->next_bo = NULL; }
+        gbm_surface_destroy(out->gbm_surf);
+        out->gbm_surf = NULL;
+    }
+    uint32_t fmt = ctx->gbm_format ? ctx->gbm_format : GBM_FORMAT_XRGB8888;
+    out->gbm_surf = gbm_surface_create(ctx->gbm_dev, out->width, out->height,
+                                       fmt,
+                                       GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+    if (!out->gbm_surf) return false;
+    out->egl_surf = kms_gl_create_window_surface(ctx, out->gbm_surf);
+    if (out->egl_surf == EGL_NO_SURFACE) {
+        gbm_surface_destroy(out->gbm_surf);
+        out->gbm_surf = NULL;
+        return false;
     }
     out->modeset_done = false;
     out->flip_pending = false;
@@ -497,11 +611,13 @@ static void kms_scan_outputs(hal_ctx_t *ctx) {
         snprintf(out->make, sizeof(out->make), "DRM");
         memcpy(out->model, out->name, sizeof(out->model));
         out->serial[0] = '\0';
+        probe_connector_edid(ctx->drm_fd, conn->connector_id, out);
 
         uint32_t mc = (uint32_t)conn->count_modes;
         if (mc > KMS_MAX_MODES_CACHE) mc = KMS_MAX_MODES_CACHE;
         out->mode_count = mc;
         for (uint32_t mi = 0; mi < mc; mi++) {
+            out->drm_modes[mi] = conn->modes[mi];
             out->modes[mi].width = conn->modes[mi].hdisplay;
             out->modes[mi].height = conn->modes[mi].vdisplay;
             out->modes[mi].refresh_mhz = (int32_t)mode_refresh_mhz(&conn->modes[mi]);
@@ -514,12 +630,174 @@ static void kms_scan_outputs(hal_ctx_t *ctx) {
             drmModeFreeConnector(conn);
             continue;
         }
-        next_x += (int32_t)out->width;
+        uint32_t lw = 0, lh = 0;
+        kms_output_logical_size(out, &lw, &lh);
+        next_x += (int32_t)lw;
         emit_output_event(ctx, HAL_EV_OUTPUT_ADDED, out);
         drmModeFreeConnector(conn);
     }
     pthread_mutex_unlock(&ctx->out_lock);
     drmModeFreeResources(res);
+}
+
+static void kms_rescan_outputs(hal_ctx_t *ctx) {
+    if (!ctx || ctx->cfg.headless_p || ctx->drm_fd < 0 || !atomic_load(&ctx->seat_active)) return;
+    drmModeResPtr res = drmModeGetResources(ctx->drm_fd);
+    if (!res) return;
+
+    bool changed = false;
+    pthread_mutex_lock(&ctx->out_lock);
+
+    /* 1. Detect unplugged connectors and tear them down cleanly. */
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        struct kms_output *o = &ctx->outputs[i];
+        if (!o->in_use) continue;
+        bool still_connected = false;
+        for (int ci = 0; ci < res->count_connectors; ci++) {
+            if (res->connectors[ci] == o->conn_id) {
+                drmModeConnectorPtr conn = drmModeGetConnector(ctx->drm_fd, res->connectors[ci]);
+                if (conn) {
+                    still_connected = (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0);
+                    drmModeFreeConnector(conn);
+                }
+                break;
+            }
+        }
+        if (!still_connected) {
+            if (o->announced) emit_output_event(ctx, HAL_EV_OUTPUT_REMOVED, o);
+            destroy_output_resources(ctx, o);
+            o->in_use = false;
+            changed = true;
+        }
+    }
+
+    /* Compute active CRTC bitmask and rightmost logical X edge. */
+    uint32_t used_crtc_mask = 0u;
+    int32_t next_x = 0;
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        struct kms_output *o = &ctx->outputs[i];
+        if (!o->in_use) continue;
+        for (int k = 0; k < res->count_crtcs; k++) {
+            if (res->crtcs[k] == o->crtc_id) used_crtc_mask |= (1u << k);
+        }
+        if (o->enabled) {
+            uint32_t lw = 0, lh = 0;
+            kms_output_logical_size(o, &lw, &lh);
+            int32_t right = o->x + (int32_t)lw;
+            if (right > next_x) next_x = right;
+        }
+    }
+
+    /* 2. Detect newly hotplugged connectors. */
+    for (int ci = 0; ci < res->count_connectors; ci++) {
+        uint32_t cid = res->connectors[ci];
+        bool already = false;
+        for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use && ctx->outputs[i].conn_id == cid) {
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+
+        drmModeConnectorPtr conn = drmModeGetConnector(ctx->drm_fd, cid);
+        if (!conn) continue;
+        if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) {
+            drmModeFreeConnector(conn);
+            continue;
+        }
+
+        uint32_t chosen_crtc = 0u;
+        for (int ei = 0; ei < conn->count_encoders && !chosen_crtc; ei++) {
+            drmModeEncoderPtr enc = drmModeGetEncoder(ctx->drm_fd, conn->encoders[ei]);
+            if (!enc) continue;
+            for (int k = 0; k < res->count_crtcs; k++) {
+                if ((enc->possible_crtcs & (1u << k)) && !(used_crtc_mask & (1u << k))) {
+                    chosen_crtc = res->crtcs[k];
+                    used_crtc_mask |= (1u << k);
+                    break;
+                }
+            }
+            drmModeFreeEncoder(enc);
+        }
+        if (!chosen_crtc) {
+            drmModeFreeConnector(conn);
+            continue;
+        }
+
+        uint32_t slot_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+            if (!ctx->outputs[i].in_use) { slot_idx = i; break; }
+        }
+        if (slot_idx == UINT32_MAX) {
+            drmModeFreeConnector(conn);
+            break;
+        }
+
+        int best_mi = 0;
+        for (int mi = 0; mi < conn->count_modes; mi++) {
+            if (conn->modes[mi].type & DRM_MODE_TYPE_PREFERRED) { best_mi = mi; break; }
+        }
+        drmModeModeInfo chosen_mode = conn->modes[best_mi];
+
+        struct kms_output *out = &ctx->outputs[slot_idx];
+        memset(out, 0, sizeof(*out));
+        out->in_use = true;
+        out->enabled = true;
+        out->gen = ++ctx->output_gen;
+        out->handle = kms_make_handle(out->gen, slot_idx);
+        out->conn_id = conn->connector_id;
+        out->crtc_id = chosen_crtc;
+        out->mode = chosen_mode;
+        out->saved_crtc = drmModeGetCrtc(ctx->drm_fd, chosen_crtc);
+        out->x = next_x;
+        out->y = 0;
+        out->width = chosen_mode.hdisplay;
+        out->height = chosen_mode.vdisplay;
+        out->refresh_mhz = mode_refresh_mhz(&chosen_mode);
+        out->scale = 1.0f;
+        out->transform = 0u;
+        out->egl_surf = EGL_NO_SURFACE;
+        snprintf(out->name, sizeof(out->name), "%s-%u",
+                 connector_type_str(conn->connector_type), conn->connector_type_id);
+        snprintf(out->make, sizeof(out->make), "DRM");
+        memcpy(out->model, out->name, sizeof(out->model));
+        out->serial[0] = '\0';
+        probe_connector_edid(ctx->drm_fd, conn->connector_id, out);
+
+        uint32_t mc = (uint32_t)conn->count_modes;
+        if (mc > KMS_MAX_MODES_CACHE) mc = KMS_MAX_MODES_CACHE;
+        out->mode_count = mc;
+        for (uint32_t mi = 0; mi < mc; mi++) {
+            out->drm_modes[mi] = conn->modes[mi];
+            out->modes[mi].width = conn->modes[mi].hdisplay;
+            out->modes[mi].height = conn->modes[mi].vdisplay;
+            out->modes[mi].refresh_mhz = (int32_t)mode_refresh_mhz(&conn->modes[mi]);
+            out->modes[mi].preferred = (conn->modes[mi].type & DRM_MODE_TYPE_PREFERRED) ? 1 : 0;
+        }
+        probe_crtc_vrr(ctx->drm_fd, out);
+        if (!create_drm_output_surface(ctx, out)) {
+            out->in_use = false;
+            drmModeFreeConnector(conn);
+            continue;
+        }
+        uint32_t lw = 0, lh = 0;
+        kms_output_logical_size(out, &lw, &lh);
+        next_x += (int32_t)lw;
+        emit_output_event(ctx, HAL_EV_OUTPUT_ADDED, out);
+        changed = true;
+        drmModeFreeConnector(conn);
+    }
+
+    pthread_mutex_unlock(&ctx->out_lock);
+    drmModeFreeResources(res);
+
+    if (changed) {
+        kms_gl_activate_first_output(ctx);
+        kms_bridge_send_output_info(ctx);
+        ctx->last_applied_commit = 0;
+        atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+    }
 }
 
 static void on_drm_page_flip(int fd, unsigned int frame, unsigned int sec,
@@ -552,9 +830,11 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
         if (!o->in_use || !o->enabled || !o->modeset_done || !o->cursor_bo) continue;
-        if (o->cursor_shape != want_shape) {
+        float sc = o->scale > 0.1f ? o->scale : 1.0f;
+        if (o->cursor_shape != want_shape || fabsf(o->cursor_scale - sc) > 0.05f) {
             o->cursor_shape = want_shape;
-            kms_cursor_render_bo(o->cursor_bo, want_shape);
+            o->cursor_scale = sc;
+            kms_cursor_render_bo(o->cursor_bo, want_shape, sc);
             if (want_shape == HAL_CURSOR_HIDDEN) {
                 drmModeSetCursor(ctx->drm_fd, o->crtc_id, 0, 0, 0);
                 o->cursor_visible = false;
@@ -564,9 +844,30 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
                 o->cursor_visible = true;
             }
         }
-        int cx = (int)lroundf(px) - o->x;
-        int cy = (int)lroundf(py) - o->y;
-        bool inside = (cx >= -64 && cx < (int)o->width && cy >= -64 && cy < (int)o->height);
+        uint32_t lw = 0, lh = 0;
+        kms_output_logical_size(o, &lw, &lh);
+        float lx = px - (float)o->x;
+        float ly = py - (float)o->y;
+        bool inside = (lx >= -64.0f && lx < (float)lw && ly >= -64.0f && ly < (float)lh);
+        int cx = 0, cy = 0;
+        switch (o->transform & 3u) {
+        case 1u:
+            cx = (int)lroundf(ly * sc);
+            cy = (int)o->height - 1 - (int)lroundf(lx * sc);
+            break;
+        case 2u:
+            cx = (int)o->width  - 1 - (int)lroundf(lx * sc);
+            cy = (int)o->height - 1 - (int)lroundf(ly * sc);
+            break;
+        case 3u:
+            cx = (int)o->width  - 1 - (int)lroundf(ly * sc);
+            cy = (int)lroundf(lx * sc);
+            break;
+        default:
+            cx = (int)lroundf(lx * sc);
+            cy = (int)lroundf(ly * sc);
+            break;
+        }
         if (want_shape != HAL_CURSOR_HIDDEN && inside) {
             if (!o->cursor_visible) {
                 drmModeSetCursor(ctx->drm_fd, o->crtc_id,
@@ -622,6 +923,10 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
             if (drmModeSetCrtc(ctx->drm_fd, o->crtc_id, kfb->fb_id, 0, 0,
                                &o->conn_id, 1, &o->mode) == 0) {
                 o->modeset_done = true;
+                if (o->vrr_supported && o->vrr_prop_id) {
+                    drmModeObjectSetProperty(ctx->drm_fd, o->crtc_id,
+                                             DRM_MODE_OBJECT_CRTC, o->vrr_prop_id, 1);
+                }
                 if (o->cur_bo) gbm_surface_release_buffer(o->gbm_surf, o->cur_bo);
                 o->cur_bo = bo;
                 atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
@@ -851,7 +1156,18 @@ static void *kms_render_thread_main(void *arg) {
         }
         if (idx_udev >= 0 && (pfds[idx_udev].revents & POLLIN) && ctx->udev_mon) {
             struct udev_device *dev = udev_monitor_receive_device(ctx->udev_mon);
-            if (dev) udev_device_unref(dev);
+            bool hotplug = false;
+            if (dev) {
+                const char *hp = udev_device_get_property_value(dev, "HOTPLUG");
+                const char *act = udev_device_get_action(dev);
+                if ((hp && strcmp(hp, "1") == 0) || (act && strcmp(act, "change") == 0)) {
+                    hotplug = true;
+                }
+                udev_device_unref(dev);
+            }
+            if (hotplug) {
+                kms_rescan_outputs(ctx);
+            }
         }
         if (idx_blisten >= 0 && (pfds[idx_blisten].revents & POLLIN)) {
             kms_bridge_accept(ctx);
@@ -1178,7 +1494,9 @@ int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
     return (int)mc;
 }
 
-int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count) {
+int kms_apply_output_config_on_render_thread(hal_ctx_t *ctx,
+                                             const hal_output_config_t *heads,
+                                             uint32_t count) {
     if (!ctx || (!heads && count > 0)) return -1;
     pthread_mutex_lock(&ctx->out_lock);
     for (uint32_t hi = 0; hi < count; hi++) {
@@ -1187,24 +1505,106 @@ int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, ui
         if (idx >= KMS_MAX_OUTPUTS) continue;
         struct kms_output *o = &ctx->outputs[idx];
         if (!o->in_use || o->gen != kms_handle_gen(hc->id)) continue;
+
+        bool was_enabled = o->enabled;
+        bool want_enabled = (hc->enabled != 0u);
         o->x = hc->x;
         o->y = hc->y;
-        if (hc->scale > 0.25f && hc->scale <= 8.0f) o->scale = hc->scale;
-        o->transform = hc->transform;
-        o->enabled = hc->enabled != 0u;
-        if (hc->refresh_mhz > 0) o->refresh_mhz = (uint32_t)hc->refresh_mhz;
-        if (hc->width > 0 && hc->height > 0 &&
-            ((uint32_t)hc->width != o->width || (uint32_t)hc->height != o->height)) {
-            o->width = (uint32_t)hc->width;
-            o->height = (uint32_t)hc->height;
-            if (!ctx->cfg.headless_p) {
+        if (hc->scale >= 0.5f && hc->scale <= 4.0f) o->scale = hc->scale;
+        o->transform = hc->transform & 3u;
+
+        uint32_t want_w = (hc->width > 0) ? (uint32_t)hc->width : o->width;
+        uint32_t want_h = (hc->height > 0) ? (uint32_t)hc->height : o->height;
+        uint32_t want_r = (hc->refresh_mhz > 0) ? (uint32_t)hc->refresh_mhz : o->refresh_mhz;
+
+        bool size_changed = (want_w != o->width || want_h != o->height);
+        bool rate_changed = (hc->refresh_mhz > 0 &&
+                             abs((int)want_r - (int)o->refresh_mhz) > 1000);
+
+        if (ctx->cfg.headless_p) {
+            o->enabled = want_enabled;
+            if (size_changed && want_w <= 16384u && want_h <= 16384u) {
+                kms_gl_destroy_headless_output(ctx, o);
+                o->width = want_w;
+                o->height = want_h;
+                o->refresh_mhz = want_r;
+                if (!kms_gl_create_headless_output(ctx, o, o->width, o->height)) {
+                    o->enabled = false;
+                }
+            } else if (hc->refresh_mhz > 0) {
+                o->refresh_mhz = want_r;
+            }
+        } else {
+            if (was_enabled && !want_enabled) {
+                o->enabled = false;
                 o->modeset_done = false;
+                if (ctx->drm_fd >= 0 && atomic_load(&ctx->seat_active)) {
+                    drmModeSetCursor(ctx->drm_fd, o->crtc_id, 0, 0, 0);
+                    o->cursor_visible = false;
+                    drmModeSetCrtc(ctx->drm_fd, o->crtc_id, 0, 0, 0, NULL, 0, NULL);
+                }
+            } else if (want_enabled) {
+                o->enabled = true;
+                if (size_changed || rate_changed) {
+                    int best = -1;
+                    int best_diff = 0x7FFFFFFF;
+                    for (uint32_t mi = 0; mi < o->mode_count; mi++) {
+                        if (o->drm_modes[mi].hdisplay == want_w &&
+                            o->drm_modes[mi].vdisplay == want_h) {
+                            int r = (int)mode_refresh_mhz(&o->drm_modes[mi]);
+                            int diff = abs(r - (int)want_r);
+                            if (diff < best_diff) { best_diff = diff; best = (int)mi; }
+                        }
+                    }
+                    if (best >= 0) {
+                        o->mode = o->drm_modes[best];
+                        o->width = o->mode.hdisplay;
+                        o->height = o->mode.vdisplay;
+                        o->refresh_mhz = mode_refresh_mhz(&o->mode);
+                        if (size_changed || !o->gbm_surf || o->egl_surf == EGL_NO_SURFACE) {
+                            recreate_drm_output_surface(ctx, o);
+                        } else {
+                            o->modeset_done = false;
+                        }
+                    }
+                } else if (!was_enabled) {
+                    if (!o->gbm_surf || o->egl_surf == EGL_NO_SURFACE) {
+                        recreate_drm_output_surface(ctx, o);
+                    }
+                    o->modeset_done = false;
+                }
             }
         }
-        emit_output_event(ctx, HAL_EV_OUTPUT_CHANGED, o);
+
+        if (!o->enabled && o->announced) {
+            emit_output_event(ctx, HAL_EV_OUTPUT_REMOVED, o);
+        } else if (o->enabled && !o->announced) {
+            emit_output_event(ctx, HAL_EV_OUTPUT_ADDED, o);
+        } else if (o->enabled) {
+            emit_output_event(ctx, HAL_EV_OUTPUT_CHANGED, o);
+        }
     }
     pthread_mutex_unlock(&ctx->out_lock);
+
+    if (!ctx->cfg.headless_p) {
+        kms_gl_activate_first_output(ctx);
+    }
+    kms_bridge_send_output_info(ctx);
+    ctx->last_applied_commit = 0;
+    atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
     return 0;
+}
+
+int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count) {
+    if (!ctx || (!heads && count > 0)) return -1;
+    struct kms_gl_req req = {
+        .op = KMS_GL_OP_APPLY_OUTPUT_CONFIG,
+        .output_heads = heads,
+        .output_head_count = count,
+        .out_rc = -1,
+    };
+    if (!kms_gl_submit_req(ctx, &req)) return -1;
+    return req.out_rc;
 }
 
 /* Foreign surface entrypoints (hal_surface_configure/focus/close/tap_navigation_key)
