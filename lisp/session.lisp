@@ -2625,12 +2625,26 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
 ;;; Session Constructors (M1 Legacy HUD & M2 Unified Workspace Mode)
 ;;; ---------------------------------------------------------------------------
 
-(defun make-desktop-session (&key (library "build/libhal_wlroots.so")
+(defun default-hal-library (&optional backend)
+  "Resolve the C11 HAL shared library path from BACKEND (:wlroots, :kms, :mock) or
+the GENERIX_HAL_BACKEND environment variable, defaulting to \"build/libhal_wlroots.so\"."
+  (let* ((env (or (uiop:getenvp "GENERIX_HAL_BACKEND") ""))
+         (key (cond
+                ((keywordp backend) backend)
+                ((stringp backend) (intern (string-upcase backend) :keyword))
+                ((plusp (length env)) (intern (string-upcase env) :keyword))
+                (t :wlroots))))
+    (ecase key
+      (:wlroots "build/libhal_wlroots.so")
+      (:kms     "build/libhal_kms.so")
+      (:mock    "build/libhal_mock.so"))))
+
+(defun make-desktop-session (&key (library nil) (backend nil)
                                   (nested-p t) (headless-p nil)
                                   (width 1280) (height 720) (refresh-hz 60)
                                   (hud-height 236)
                                   (draw-cursor-p nil))
-  (load-hal-library library)
+  (load-hal-library (or library (default-hal-library backend)))
   (ensure-fonts-loaded)
   (let* ((backend (make-c-hal-backend :nested-p nested-p :headless-p headless-p
                                       :width width :height height :refresh-hz refresh-hz))
@@ -2678,7 +2692,7 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
     (engine-tick engine)
     session))
 
-(defun make-workspace-session (&key (library "build/libhal_wlroots.so")
+(defun make-workspace-session (&key (library nil) (backend nil)
                                     (nested-p t) (headless-p nil)
                                     (width 1280) (height 720) (refresh-hz 60)
                                     (initial-layout :bsp)
@@ -2690,8 +2704,10 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
   "Create a Milestone 2 unified desktop session: slim 28px top Genera status &
 Activity bar + tileable native Lisp windows as first-class peers to Wayland apps.
 When MINIMAL-P is true, runs in thin Wayland WM mode (solid clear backdrop, no front
-panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand apps)."
-  (load-hal-library library)
+panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand apps).
+BACKEND (:wlroots, :kms, :mock) or GENERIX_HAL_BACKEND selects the C11 HAL library
+when LIBRARY is not passed explicitly."
+  (load-hal-library (or library (default-hal-library backend)))
   (ensure-fonts-loaded)
   (let* ((backend (make-c-hal-backend :nested-p nested-p :headless-p headless-p
                                       :width width :height height :refresh-hz refresh-hz))
@@ -3246,18 +3262,26 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
       (destroy-desktop-session session))))
 
 (defun %export-dbus-wayland-env (display-name &optional xdisplay-name)
-  "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), and XDG_CURRENT_DESKTOP to systemd/D-Bus."
+  "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), and XDG_CURRENT_DESKTOP to systemd/D-Bus.
+Skips Wayland-specific variables when running on the bare-metal KMS backend (kms-*)."
   (when (and (stringp display-name) (> (length display-name) 0))
-    (let* ((has-x (and (stringp xdisplay-name) (> (length xdisplay-name) 0)))
-           (has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
-           (env-vars (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
-                                   "XDG_CURRENT_DESKTOP=generix"
-                                   "XDG_SESSION_TYPE=wayland")
-                             (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))
-                             (when has-scale (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*)))))
-           (names (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
-                          (when has-x '("DISPLAY"))
-                          (when has-scale '("GENERIX_NYXT_SCALE")))))
+    (let* ((kms-p (and (>= (length display-name) 4)
+                       (string= "kms-" display-name :end2 4)))
+           (has-x (and (not kms-p) (stringp xdisplay-name) (> (length xdisplay-name) 0)))
+           (has-scale (and (not kms-p) (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
+           (env-vars (if kms-p
+                         (list "XDG_CURRENT_DESKTOP=generix"
+                               "XDG_SESSION_TYPE=unspecified")
+                         (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
+                                       "XDG_CURRENT_DESKTOP=generix"
+                                       "XDG_SESSION_TYPE=wayland")
+                                 (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))
+                                 (when has-scale (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*))))))
+           (names (if kms-p
+                      '("XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+                      (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+                              (when has-x '("DISPLAY"))
+                              (when has-scale '("GENERIX_NYXT_SCALE"))))))
       (ignore-errors
         (sb-ext:run-program
          "/usr/bin/env"
@@ -3266,13 +3290,15 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
                  names)
          :wait nil :output nil :error nil)))))
 
-(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t) (minimal-p nil))
+(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t) (minimal-p nil) (backend nil))
   "Launch generix directly on bare DRM/KMS (clean daily-driver workspace, or thin minimal WM with cadrlet when MINIMAL-P is true).
-Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
+BACKEND may be :wlroots (default) or :kms (direct libhal_kms.so with zero Wayland/wlroots),
+or selected via GENERIX_HAL_BACKEND=kms. Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (generix.world:install-world-tools)
   (let* ((eff-minimal-p (or minimal-p
                             (string-equal "minimal" (or (uiop:getenvp "LILAC_SESSION_PROFILE") ""))))
-         (session (make-workspace-session :nested-p nil :headless-p nil
+         (session (make-workspace-session :backend backend
+                                          :nested-p nil :headless-p nil
                                           :width 0 :height 0
                                           :initial-layout :bsp
                                           :launch-listener-p nil

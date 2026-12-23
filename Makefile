@@ -7,6 +7,9 @@ MOCK_SO     := $(BUILD_DIR)/libhal_mock.so
 WLROOTS_SRC := c/hal_wlroots.c c/hal_scene.c c/hal_outputs.c c/hal_xwayland.c c/hal_input.c c/hal_shader.c
 WLROOTS_OBJ := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(WLROOTS_SRC))
 WLROOTS_SO  := $(BUILD_DIR)/libhal_wlroots.so
+KMS_SRC     := c/hal_kms.c c/hal_kms_gl.c c/hal_kms_input.c
+KMS_OBJ     := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(KMS_SRC))
+KMS_SO      := $(BUILD_DIR)/libhal_kms.so
 SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
@@ -24,6 +27,9 @@ WLR_CFLAGS        := $(shell pkg-config --cflags wlroots-0.20 wayland-server xkb
 WLR_LIBS          := $(shell pkg-config --libs wlroots-0.20 wayland-server xkbcommon pixman-1 2>/dev/null)
 EGL_CFLAGS        := $(shell pkg-config --cflags egl glesv2 2>/dev/null)
 EGL_LIBS          := $(shell pkg-config --libs egl glesv2 2>/dev/null)
+KMS_CFLAGS        := $(or $(strip $(shell pkg-config --cflags libdrm gbm libseat libinput libudev xkbcommon egl glesv2 2>/dev/null)),-I/usr/include/libdrm)
+KMS_LIBS          := $(or $(strip $(shell pkg-config --libs libdrm gbm libseat libinput libudev xkbcommon egl glesv2 2>/dev/null)),-ldrm -lgbm -lseat -linput -ludev -lxkbcommon -lEGL -lGLESv2)
+KMS_AVAILABLE     := $(shell (pkg-config --exists libdrm gbm libseat libinput libudev xkbcommon egl glesv2 2>/dev/null || (test -f /usr/include/libseat.h && test -f /usr/include/gbm.h && test -f /usr/include/libdrm/drm.h && test -f /usr/include/libinput.h)) && echo yes)
 FT_CFLAGS         := $(shell pkg-config --cflags freetype2 2>/dev/null)
 FT_LIBS           := $(shell pkg-config --libs freetype2 2>/dev/null)
 
@@ -52,9 +58,9 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots kms shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
-all: mock wlroots shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
+all: mock wlroots $(if $(KMS_AVAILABLE),kms) shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
 
 .PHONY: relay test-relay
 relay: $(BUILD_DIR)/libgenerix_relay.so
@@ -147,6 +153,14 @@ $(WLROOTS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_poll.h c/hal_wlroots_priv.
 
 $(WLROOTS_SO): $(WLROOTS_OBJ)
 	$(CC) $(LDFLAGS) -o $@.tmp $^ $(WLR_LIBS) $(EGL_LIBS) && mv -f $@.tmp $@
+
+kms: $(KMS_SO)
+
+$(KMS_OBJ): $(BUILD_DIR)/%.o: c/%.c c/hal.h c/hal_poll.h c/hal_kms_priv.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(KMS_CFLAGS) -c -o $@.tmp $< && mv -f $@.tmp $@
+
+$(KMS_SO): $(KMS_OBJ)
+	$(CC) $(LDFLAGS) -o $@.tmp $^ $(KMS_LIBS) -lm -ldl && mv -f $@.tmp $@
 
 shader: $(SHADER_SO)
 
@@ -267,6 +281,9 @@ test-shader-desktop: mock wlroots font pty shader
 
 test-gpu-ui: mock wlroots font pty term shader
 	$(TEST_SBCL) --load tests/test-gpu-ui.lisp
+
+test-hal-kms: kms font pty term
+	$(TEST_SBCL) --load tests/test-hal-kms.lisp
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \

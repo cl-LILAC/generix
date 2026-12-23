@@ -22,8 +22,33 @@ in_kmscon() {
     return 1
 }
 
+# Parse optional --backend <wlroots|kms> flag while preserving args for re-exec / Lisp.
+BACKEND="${GENERIX_HAL_BACKEND:-wlroots}"
+PASS_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --backend)
+            BACKEND="${2:-wlroots}"
+            shift 2
+            ;;
+        --backend=*)
+            BACKEND="${1#--backend=}"
+            shift
+            ;;
+        *)
+            PASS_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+export GENERIX_HAL_BACKEND="$BACKEND"
+
 # Ensure shared libraries are built BEFORE handing off DRM/KMS so any build output is visible.
-if [[ ! -f build/libhal_wlroots.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
+if [[ "$BACKEND" == "kms" ]]; then
+    if [[ ! -f build/libhal_kms.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
+        make kms font pty term
+    fi
+elif [[ ! -f build/libhal_wlroots.so || ! -f build/libgenerix_font.so || ! -f build/libgenerix_pty.so ]]; then
     if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wlroots-0.20 wayland-protocols freetype2 2>/dev/null; then
         make all
     else
@@ -37,7 +62,7 @@ fi
 if [[ -z "${WAYLAND_DISPLAY:-}" && "${GENERIX_KMSCON_WRAPPED:-0}" != "1" ]] && in_kmscon; then
     if command -v kmscon-launch-gui >/dev/null 2>&1; then
         echo "==> Detected kmscon VT: handing off DRM master via kmscon-launch-gui..."
-        GENERIX_KMSCON_WRAPPED=1 exec kmscon-launch-gui "$SELF_PATH" "$@"
+        GENERIX_KMSCON_WRAPPED=1 exec kmscon-launch-gui "$SELF_PATH" --backend "$BACKEND" "${PASS_ARGS[@]}"
     else
         echo "ERROR: Running inside kmscon, but kmscon-launch-gui was not found on PATH." >&2
         echo "  Starting bare DRM/KMS directly inside kmscon causes a DRM master collision and locks up the console." >&2
@@ -75,17 +100,19 @@ PY
     fi
 fi
 
-export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=generix
-export MOZ_ENABLE_WAYLAND=1
-export QT_QPA_PLATFORM=wayland
-export WINIT_UNIX_BACKEND=wayland
+if [[ "$BACKEND" != "kms" ]]; then
+    export XDG_SESSION_TYPE=wayland
+    export MOZ_ENABLE_WAYLAND=1
+    export QT_QPA_PLATFORM=wayland
+    export WINIT_UNIX_BACKEND=wayland
+fi
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/generix"
 mkdir -p "$STATE_DIR"
 STATE_LOG="${STATE_DIR}/session.log"
 
 {
-    echo "=== generix-session.sh starting at $(date -Is) ==="
-    sbcl --noinform --disable-debugger --load scripts/run-standalone.lisp
+    echo "=== generix-session.sh (backend=${BACKEND}) starting at $(date -Is) ==="
+    sbcl --noinform --disable-debugger --load scripts/run-standalone.lisp -- "${PASS_ARGS[@]}"
 } 2>&1 | tee /tmp/generix-session.log "$STATE_LOG"
