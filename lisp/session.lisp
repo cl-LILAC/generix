@@ -2627,6 +2627,39 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
 ;;; Session Constructors (M1 Legacy HUD & M2 Unified Workspace Mode)
 ;;; ---------------------------------------------------------------------------
 
+(sb-alien:define-alien-routine ("setenv" %posix-setenv) sb-alien:int
+  (name sb-alien:c-string) (value sb-alien:c-string) (overwrite sb-alien:int))
+
+(sb-alien:define-alien-routine ("unsetenv" %posix-unsetenv) sb-alien:int
+  (name sb-alien:c-string))
+
+(defun %sync-process-display-env (display-name &optional xdisplay-name)
+  "Update SBCL's own process environment (WAYLAND_DISPLAY / DISPLAY) so in-process
+subprocesses such as Workbench glish tabs inherit the active Wayland/XWayland sockets."
+  (let ((real-wl-p (and (stringp display-name) (plusp (length display-name))
+                        (not (and (>= (length display-name) 4)
+                                  (string= "kms-" display-name :end2 4)))
+                        (not (member display-name '("mock" "framebuffer") :test #'string=)))))
+    (if real-wl-p
+        (progn
+          (ignore-errors (%posix-setenv "WAYLAND_DISPLAY" display-name 1))
+          (ignore-errors (%posix-setenv "XDG_SESSION_TYPE" "wayland" 1))
+          (ignore-errors (%posix-setenv "MOZ_ENABLE_WAYLAND" "1" 1))
+          (ignore-errors (%posix-setenv "QT_QPA_PLATFORM" "wayland" 1))
+          (ignore-errors (%posix-setenv "WINIT_UNIX_BACKEND" "wayland" 1))
+          (when (and (stringp xdisplay-name) (plusp (length xdisplay-name)))
+            (ignore-errors (%posix-setenv "DISPLAY" xdisplay-name 1))))
+        (progn
+          (ignore-errors (%posix-unsetenv "WAYLAND_DISPLAY"))
+          (ignore-errors (%posix-unsetenv "DISPLAY"))))))
+
+(defun %resolve-wl-bridge-binary (binary)
+  (or (and binary (probe-file binary) (namestring (probe-file binary)))
+      (let ((sys-dir (ignore-errors (asdf:system-source-directory :generix))))
+        (when sys-dir
+          (let ((p (probe-file (merge-pathnames "build/generix-wl-bridge" sys-dir))))
+            (when p (namestring p)))))))
+
 (defun wl-bridge-running-p (&optional (session *active-session*))
   "Return T when SESSION has a live out-of-process Phase C generix-wl-bridge process."
   (let ((proc (and session (%session-wl-bridge-process session))))
@@ -2651,38 +2684,51 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
     (let* ((be (session-backend session))
            (disp (if be (backend-display-name be) "")))
       (setf (session-display-name session) disp)
+      (%sync-process-display-env disp "")
       (when (session-front-panel session)
         (setf (fp::front-panel-display-name (session-front-panel session)) disp
               (fp:front-panel-dirty-p (session-front-panel session)) t))))
   t)
 
-(defun start-wl-bridge (&key (session *active-session*) (xwayland-p t) (binary "build/generix-wl-bridge") (wait-ms 1500))
+(defun start-wl-bridge (&key (session *active-session*) (xwayland-p t) (binary "build/generix-wl-bridge") (wait-ms 2500))
   "Launch the optional out-of-process Phase C Wayland/X11 compatibility bridge (generix-wl-bridge)
 connected to SESSION's libhal_kms.so Unix socket. Returns the bridge WAYLAND_DISPLAY string on success,
 or NIL if unavailable or not running on libhal_kms.so."
   (when session
     (stop-wl-bridge session)
     (let* ((be (session-backend session))
-           (sock (and be (backend-bridge-socket be))))
-      (when (and (stringp sock) (plusp (length sock)) (probe-file binary))
-        (let* ((args (append (list "--socket" sock)
-                             (unless xwayland-p (list "--no-xwayland"))))
-               (proc (sb-ext:run-program binary args :wait nil :input nil :output nil :error nil)))
-          (setf (%session-wl-bridge-process session) proc)
-          (let ((deadline (+ (get-internal-real-time)
-                             (round (* (/ wait-ms 1000.0d0) internal-time-units-per-second)))))
-            (loop while (and (sb-ext:process-alive-p proc)
-                             (< (get-internal-real-time) deadline))
-                  do (let ((disp (backend-display-name be)))
-                       (when (and (stringp disp) (plusp (length disp))
-                                  (not (and (>= (length disp) 4)
-                                            (string= "kms-" disp :end2 4))))
-                         (setf (session-display-name session) disp)
-                         (when (session-front-panel session)
-                           (setf (fp::front-panel-display-name (session-front-panel session)) disp
-                                 (fp:front-panel-dirty-p (session-front-panel session)) t))
-                         (return disp)))
-                     (sleep 0.01))))))))
+           (sock (and be (backend-bridge-socket be)))
+           (bin (%resolve-wl-bridge-binary binary)))
+      (cond
+        ((not (and (stringp sock) (plusp (length sock))))
+         (format *error-output* "[generix] start-wl-bridge: backend has no KMS bridge socket~%")
+         nil)
+        ((not bin)
+         (format *error-output* "[generix] start-wl-bridge: binary not found (~A)~%" binary)
+         nil)
+        (t
+         (let* ((args (append (list "--socket" sock)
+                              (unless xwayland-p (list "--no-xwayland"))))
+                (proc (sb-ext:run-program bin args :wait nil :input nil
+                                          :output nil :error *error-output*)))
+           (setf (%session-wl-bridge-process session) proc)
+           (let ((deadline (+ (get-internal-real-time)
+                              (round (* (/ wait-ms 1000.0d0) internal-time-units-per-second)))))
+             (loop while (and (sb-ext:process-alive-p proc)
+                              (< (get-internal-real-time) deadline))
+                   do (let ((disp (backend-display-name be)))
+                        (when (and (stringp disp) (plusp (length disp))
+                                   (not (and (>= (length disp) 4)
+                                             (string= "kms-" disp :end2 4))))
+                          (let ((xdisp (backend-xwayland-display be)))
+                            (setf (session-display-name session) disp)
+                            (%sync-process-display-env disp xdisp)
+                            (%export-dbus-wayland-env disp xdisp)
+                            (when (session-front-panel session)
+                              (setf (fp::front-panel-display-name (session-front-panel session)) disp
+                                    (fp:front-panel-dirty-p (session-front-panel session)) t))
+                            (return disp))))
+                      (sleep 0.01)))))))))
 
 (define-command toggle-wl-bridge ((ignored presentation-object))
     (:keybinding nil)
@@ -3488,6 +3534,8 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (start-wl-bridge :session session))
            (unless eff-minimal-p
              (generix.sound:play-ui-sound :boot))
+           (%sync-process-display-env (session-display-name session)
+                                      (backend-xwayland-display (session-backend session)))
            (%export-dbus-wayland-env (session-display-name session)
                                      (backend-xwayland-display (session-backend session)))
            (start-dbus-notification-bridge)

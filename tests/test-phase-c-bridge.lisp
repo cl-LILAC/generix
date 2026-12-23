@@ -151,6 +151,9 @@
                              (>= (length wl-disp) 8)
                              (string= "wayland-" wl-disp :end2 8))
                         "Out-of-process generix-wl-bridge started cleanly (WAYLAND_DISPLAY=~S)" wl-disp)
+                 (check (string= wl-disp (or (sb-ext:posix-getenv "WAYLAND_DISPLAY") ""))
+                        "start-wl-bridge exports WAYLAND_DISPLAY into SBCL process env (~S)"
+                        (sb-ext:posix-getenv "WAYLAND_DISPLAY"))
 
                  ;; 4. Launch real libwayland-client GUI app against generix-wl-bridge
                  (setf client-proc (spawn-wl-client wl-disp "Phase C Bridged Wayland Client"))

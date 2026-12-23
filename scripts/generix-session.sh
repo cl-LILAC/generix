@@ -71,7 +71,11 @@ fi
 if [[ -z "${WAYLAND_DISPLAY:-}" && "${GENERIX_KMSCON_WRAPPED:-0}" != "1" ]] && in_kmscon; then
     if command -v kmscon-launch-gui >/dev/null 2>&1; then
         echo "==> Detected kmscon VT: handing off DRM master via kmscon-launch-gui..."
-        GENERIX_KMSCON_WRAPPED=1 exec kmscon-launch-gui "$SELF_PATH" --backend "$BACKEND" "${PASS_ARGS[@]}"
+        KMSCON_FLAGS=(--backend "$BACKEND")
+        if [[ "$WITH_WL_BRIDGE" == "1" ]]; then
+            KMSCON_FLAGS+=(--with-wl-bridge)
+        fi
+        GENERIX_KMSCON_WRAPPED=1 exec kmscon-launch-gui "$SELF_PATH" "${KMSCON_FLAGS[@]}" "${PASS_ARGS[@]}"
     else
         echo "ERROR: Running inside kmscon, but kmscon-launch-gui was not found on PATH." >&2
         echo "  Starting bare DRM/KMS directly inside kmscon causes a DRM master collision and locks up the console." >&2
@@ -110,7 +114,7 @@ PY
 fi
 
 export XDG_CURRENT_DESKTOP=generix
-if [[ "$BACKEND" != "kms" ]]; then
+if [[ "$BACKEND" != "kms" || "$WITH_WL_BRIDGE" == "1" ]]; then
     export XDG_SESSION_TYPE=wayland
     export MOZ_ENABLE_WAYLAND=1
     export QT_QPA_PLATFORM=wayland
@@ -122,6 +126,6 @@ mkdir -p "$STATE_DIR"
 STATE_LOG="${STATE_DIR}/session.log"
 
 {
-    echo "=== generix-session.sh (backend=${BACKEND}) starting at $(date -Is) ==="
+    echo "=== generix-session.sh (backend=${BACKEND}, wl-bridge=${WITH_WL_BRIDGE}) starting at $(date -Is) ==="
     sbcl --noinform --disable-debugger --load scripts/run-standalone.lisp -- "${PASS_ARGS[@]}"
 } 2>&1 | tee /tmp/generix-session.log "$STATE_LOG"

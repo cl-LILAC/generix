@@ -58,6 +58,7 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
@@ -445,13 +446,23 @@ static void on_xdg_req_resize(struct wl_listener *l, void *data) {
 static void on_xdg_req_maximize(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, req_maximize);
-    kms_b2k_surface_request_t r = { HAL_REQ_MAXIMIZE, 0 };
-    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+    if (!s->xdg_tl || !s->xdg_tl->base) return;
+    if (s->mapped) {
+        kms_b2k_surface_request_t r = { HAL_REQ_MAXIMIZE, 0 };
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+    } else if (s->xdg_tl->base->initialized) {
+        wlr_xdg_surface_schedule_configure(s->xdg_tl->base);
+    }
 }
 
 static void on_xdg_req_fullscreen(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, req_fullscreen);
+    if (!s->xdg_tl || !s->xdg_tl->base) return;
+    if (s->xdg_tl->base->initialized) {
+        wlr_xdg_toplevel_set_fullscreen(s->xdg_tl, s->xdg_tl->requested.fullscreen);
+        wlr_xdg_surface_schedule_configure(s->xdg_tl->base);
+    }
     kms_b2k_surface_request_t r = { HAL_REQ_FULLSCREEN, 0 };
     kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
 }
@@ -512,19 +523,72 @@ static void on_new_xdg_toplevel(struct wl_listener *l, void *data) {
     wl_signal_add(&tl->events.request_fullscreen, &s->req_fullscreen);
 }
 
-static void on_new_xdg_deco(struct wl_listener *l, void *data) {
-    struct bridge_state *st = wl_container_of(l, st, new_xdg_deco);
-    struct wlr_xdg_toplevel_decoration_v1 *deco = data;
-    wlr_xdg_toplevel_decoration_v1_set_mode(deco, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+struct bridge_xdg_decor {
+    struct bridge_state *st;
+    struct wlr_xdg_toplevel_decoration_v1 *decor;
+    struct wl_listener request_mode;
+    struct wl_listener commit;
+    struct wl_listener destroy;
+};
+
+static void negotiate_bridge_decor(struct bridge_xdg_decor *d) {
+    if (!d || !d->decor || !d->decor->toplevel || !d->decor->toplevel->base) return;
+    if (!d->decor->toplevel->base->initialized) return;
+    enum wlr_xdg_toplevel_decoration_v1_mode mode =
+        d->decor->requested_mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+            ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+            : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+    wlr_xdg_toplevel_decoration_v1_set_mode(d->decor, mode);
+
     struct bridge_surface *s;
-    wl_list_for_each(s, &st->surfaces, link) {
-        if (!s->is_xwayland && !s->is_popup && s->xdg_tl == deco->toplevel) {
+    wl_list_for_each(s, &d->st->surfaces, link) {
+        if (!s->is_xwayland && !s->is_popup && s->xdg_tl == d->decor->toplevel) {
             s->deco_valid = true;
-            s->csd = false;
-            send_surface_meta(s);
+            s->csd = (mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+            if (s->mapped) send_surface_meta(s);
             break;
         }
     }
+}
+
+static void on_decor_request_mode(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_xdg_decor *d = wl_container_of(l, d, request_mode);
+    negotiate_bridge_decor(d);
+}
+
+static void on_decor_commit(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_xdg_decor *d = wl_container_of(l, d, commit);
+    if (d->decor && d->decor->toplevel && d->decor->toplevel->base &&
+        d->decor->toplevel->base->initial_commit) {
+        negotiate_bridge_decor(d);
+    }
+}
+
+static void on_decor_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_xdg_decor *d = wl_container_of(l, d, destroy);
+    wl_list_remove(&d->request_mode.link);
+    wl_list_remove(&d->commit.link);
+    wl_list_remove(&d->destroy.link);
+    free(d);
+}
+
+static void on_new_xdg_deco(struct wl_listener *l, void *data) {
+    struct bridge_state *st = wl_container_of(l, st, new_xdg_deco);
+    struct wlr_xdg_toplevel_decoration_v1 *deco = data;
+    struct bridge_xdg_decor *d = calloc(1, sizeof(*d));
+    if (!d) return;
+    d->st = st;
+    d->decor = deco;
+    d->request_mode.notify = on_decor_request_mode;
+    wl_signal_add(&deco->events.request_mode, &d->request_mode);
+    d->commit.notify = on_decor_commit;
+    wl_signal_add(&deco->toplevel->base->surface->events.commit, &d->commit);
+    d->destroy.notify = on_decor_destroy;
+    wl_signal_add(&deco->events.destroy, &d->destroy);
+    negotiate_bridge_decor(d);
 }
 
 /* --------------------------------------------------------------------------
@@ -1022,7 +1086,7 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
             wlr_xwayland_surface_configure(s->xw_surf, 0, 0, (uint16_t)c->width, (uint16_t)c->height);
             wlr_xwayland_surface_activate(s->xw_surf, activated);
             wlr_xwayland_surface_set_fullscreen(s->xw_surf, fullscreen);
-        } else if (s->xdg_tl) {
+        } else if (s->xdg_tl && s->xdg_tl->base && s->xdg_tl->base->initialized) {
             wlr_xdg_toplevel_set_activated(s->xdg_tl, activated);
             wlr_xdg_toplevel_set_fullscreen(s->xdg_tl, fullscreen);
             wlr_xdg_toplevel_set_size(s->xdg_tl, (int32_t)c->width, (int32_t)c->height);
@@ -1257,6 +1321,7 @@ int main(int argc, char **argv) {
     wlr_primary_selection_v1_device_manager_create(st.wl_display);
     wlr_viewporter_create(st.wl_display);
     wlr_fractional_scale_manager_v1_create(st.wl_display, 1);
+    wlr_xdg_activation_v1_create(st.wl_display);
 
     st.cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(st.wl_display, 1);
     if (st.cursor_shape_mgr) {
@@ -1331,8 +1396,18 @@ int main(int argc, char **argv) {
     wl_display_run(st.wl_display);
 
     if (st.sock_ev) wl_event_source_remove(st.sock_ev);
-    if (st.xwayland) wlr_xwayland_destroy(st.xwayland);
+    if (st.xwayland) {
+        wl_list_remove(&st.new_xw_surface.link);
+        wl_list_remove(&st.xw_ready.link);
+        wlr_xwayland_destroy(st.xwayland);
+    }
     wl_display_destroy_clients(st.wl_display);
+    if (st.cursor_shape_mgr) wl_list_remove(&st.req_cursor_shape.link);
+    wl_list_remove(&st.new_xdg_toplevel.link);
+    wl_list_remove(&st.new_xdg_popup.link);
+    wl_list_remove(&st.new_xdg_deco.link);
+    wl_list_remove(&st.req_set_selection.link);
+    wl_list_remove(&st.req_set_primary_selection.link);
     wlr_keyboard_finish(&st.vkb);
     wl_display_destroy(st.wl_display);
     close(st.sock_fd);

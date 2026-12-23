@@ -206,6 +206,26 @@
          (setf (term-tab-exited-p tab) t (term-tab-exit-code tab) 127))))
     (%refresh-term-info host)))
 
+(defun %live-session-display-env ()
+  "Return live WAYLAND_DISPLAY / DISPLAY env assignments from *active-session* when available."
+  (let* ((sess (and (boundp 'generix.session:*active-session*)
+                    generix.session:*active-session*))
+         (be (and sess (generix.session:session-backend sess)))
+         (disp (and be (ignore-errors (generix.hal:backend-display-name be))))
+         (xdisp (and be (ignore-errors (generix.hal:backend-xwayland-display be))))
+         (real-wl-p (and (stringp disp) (plusp (length disp))
+                         (not (and (>= (length disp) 4)
+                                   (string= "kms-" disp :end2 4)))
+                         (not (member disp '("mock" "framebuffer") :test #'string=)))))
+    (append (when real-wl-p
+              (list (format nil "WAYLAND_DISPLAY=~A" disp)
+                    "XDG_SESSION_TYPE=wayland"
+                    "MOZ_ENABLE_WAYLAND=1"
+                    "QT_QPA_PLATFORM=wayland"
+                    "WINIT_UNIX_BACKEND=wayland"))
+            (when (and real-wl-p (stringp xdisp) (plusp (length xdisp)))
+              (list (format nil "DISPLAY=~A" xdisp))))))
+
 (defun add-terminal-tab (host &key argv label cwd extra-env (spawn-p t))
   "Create and activate a new tab in HOST."
   (let* ((kind (term-host-kind host))
@@ -216,9 +236,10 @@
                                (let ((c (term:terminal-cwd (term-tab-view cur-tab))))
                                  (when (plusp (length c)) c)))
                           (namestring (uiop:getcwd))))
-         (env (or extra-env
-                  (when (eq kind :lisp-shell)
-                    '("GLISH_WORKBENCH=1")))))
+         (env (append (%live-session-display-env)
+                      (or extra-env
+                          (when (eq kind :lisp-shell)
+                            '("GLISH_WORKBENCH=1"))))))
     (multiple-value-bind (def-argv def-base found-preferred-p) (%default-argv-for-kind kind)
       (let* ((use-argv (or argv def-argv))
              (use-label (or label (format nil "~A ~D" def-base seq)))
