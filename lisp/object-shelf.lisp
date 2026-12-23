@@ -4,7 +4,7 @@
   (:export #:session-shelf #:describe-item #:value-item #:live-item #:resolve-item
            #:pin-object #:remember-object #:shelf-items #:remove-item #:clear-recent
            #:item-label #:item-detail #:item-kind #:item-folder #:shelf-generation #:shelf-changed
-           #:make-shelf #:pin-item #:item-pinned-p #:item-color #:available-p
+           #:make-shelf #:pin-item #:item-pinned #:item-pinned-p #:item-color #:available-p
            #:show-actions #:record-use #:item-p
            #:paused-p #:external-p #:set-external-history #:toggle-history #:drain-external-history))
 (in-package #:generix.shelf)
@@ -108,6 +108,11 @@ VALUE on access and returns the current object, or NIL and a reason string."
   (and session (generix.session:session-engine session)
        (not (generix.tier1:engine-locked-p (generix.session:session-engine session)))))
 
+(defgeneric item-pinned (session item)
+  (:documentation "Notify listeners after an explicit pin changed SESSION's Shelf.
+A move to the front counts. Recent updates, removals and no-op pins do not."))
+(defmethod item-pinned (session item) nil)
+
 (defun pin-item (session item)
   "Pin ITEM, promoting it out of Recent. Return NIL when the pin board is full."
   (when (and item (available-p session))
@@ -126,6 +131,7 @@ VALUE on access and returns the current object, or NIL and a reason string."
                 (item-pinned-p row) t
                 (shelf-pins shelf) (cons row (delete existing pins)))
           (changed session)
+          (item-pinned session row)
           row)))))
 
 (defun pin-object (object &optional (session generix.session:*active-session*))

@@ -658,8 +658,8 @@
 
 ;;; Coordinates in the patch are integers. The viewport transform is shared
 ;;; by hit testing and drawing, including when the split pane is resized.
-(defun pixels (b distance) (round (* distance (magnification b)) 100))
-(defun units (b distance) (round (* distance 100) (magnification b)))
+(defun pixels (b distance) (generix.patch:pixels (magnification b) distance))
+(defun units (b distance) (generix.patch:units (magnification b) distance))
 (defun screen-x (b tile) (+ (origin-x b) (pixels b (tile-x tile))))
 (defun screen-y (b tile) (+ (origin-y b) (pixels b (tile-y tile))))
 (defun jack-x (b port)
@@ -687,8 +687,8 @@
 (defun zoom-board (b increase x y)
   (let* ((z (magnification b)) (next (clamp-to (round (* z (if increase 1.2f0 .8333f0))) 10 200)))
     (setf (fit-p b) nil
-          (origin-x b) (- x (round (* next (- x (origin-x b))) z))
-          (origin-y b) (- y (round (* next (- y (origin-y b))) z))
+          (origin-x b) (generix.patch:zoom-origin (origin-x b) x z next)
+          (origin-y b) (generix.patch:zoom-origin (origin-y b) y z next)
           (magnification b) next))
   (ui-invalidate b))
 
@@ -705,12 +705,10 @@
            (tiles b) :from-end t))
 
 (defun socket-at (b x y)
-  (let ((radius (clamp-to (pixels b 13) 6 18)))
-    (dolist (tile (tiles b))
-      (dolist (port (tile-ports tile))
-        (when (and (<= (abs (- x (jack-x b port))) radius)
-                   (<= (abs (- y (jack-y b port))) radius))
-          (return-from socket-at port))))))
+  (dolist (tile (tiles b))
+    (dolist (port (tile-ports tile))
+      (when (generix.patch:socket-hit-p (magnification b) x y (jack-x b port) (jack-y b port))
+        (return-from socket-at port)))))
 
 (defun begin-gesture (b x y)
   (let ((port (if (pending b) (pick-socket b x y) (socket-at b x y))) (tile (tile-at b x y)) (app (owner b)))
@@ -852,55 +850,6 @@
                  (ui-btn "+" (lambda () (zoom-board b t (floor (ui-w b) 2) (floor (ui-h b) 2)))))
             b (inspector b)))))
 
-;;; Cable geometry uses fixed subdivisions and integer coordinates so there
-;;; are no path objects, sampled point lists, or new strings on a repaint.
-(defvar *wire-width* 2)
-
-(defun segment (canvas x y x2 y2 ink)
-  ;; Hit testing replays the very same path with a point instead of a canvas.
-  (unless canvas
-    (let* ((dx (- x2 x)) (dy (- y2 y))
-           (px (- (mouse-x ink) x)) (py (- (mouse-y ink) y))
-           (area (max 1 (+ (* dx dx) (* dy dy))))
-           (n (clamp-to (+ (* px dx) (* py dy)) 0 area))
-           (ex (- px (round (* n dx) area))) (ey (- py (round (* n dy) area))))
-      (when (<= (+ (* ex ex) (* ey ey)) 25) (throw 'on-wire t))
-      (return-from segment nil)))
-  ;; Cull long off-screen runs, including cables from panned or imported layouts.
-  (when (and (>= (max x x2) -3) (>= (max y y2) -3)
-             (<= (min x x2) (+ 3 (canvas-width canvas)))
-             (<= (min y y2) (+ 3 (canvas-height canvas))))
-    (canvas-draw-line canvas x y x2 y2 ink :thickness *wire-width*)))
-
-(defun cubic-coordinate (a b c d i)
-  (let ((j (- 24 i)))
-    (round (+ (* j j j a) (* 3 i j j b) (* 3 i i j c) (* i i i d)) 13824)))
-
-(defun arc-line (canvas x y cx cy dx dy x2 y2 ink)
-  (let ((px x) (py y))
-    (loop for i from 1 to 24
-          for nx = (cubic-coordinate x cx dx x2 i)
-          for ny = (cubic-coordinate y cy dy y2 i)
-          do (segment canvas px py nx ny ink) (setf px nx py ny))))
-
-(defun draw-wire (b c x y x2 y2 ink)
-  (let ((gap (- x2 x)))
-    (if (> gap (pixels b 16))
-        (if (and (> gap (pixels b 300)) (> (abs (- y2 y)) (pixels b 110)))
-            ;; Leave the source row gradually, then approach the shader
-            ;; through its gutter instead of disappearing under a module.
-            (arc-line c x y (+ x (round (* 7 gap) 10)) y (- x2 (pixels b 21)) y2 x2 y2 ink)
-            (let ((bend (round gap 2)))
-              (arc-line c x y (+ x bend) y (- x2 bend) y2 x2 y2 ink)))
-        ;; Return via a horizontal channel in the gap between rows.
-        (let* ((r (pixels b 15)) (right (+ x r)) (left (- x2 r))
-               (mid (if (< (abs (- y2 y)) (pixels b 83))
-                        (+ (max y y2) (pixels b 51))
-                        (+ y (if (> y2 y) (pixels b 51) (pixels b -61))))))
-          (arc-line c x y (+ x r r) y (+ x r r) mid right mid ink)
-          (segment c right mid left mid ink)
-          (arc-line c left mid (- left r) mid (- left r) y2 x2 y2 ink)))))
-
 (defun tile-ink (tile theme)
   (theme-semantic-fg theme (tile-role tile) :surface :well))
 
@@ -910,17 +859,18 @@
       (let ((src (port-source port)))
         (when src
           (let* ((from (tile-for b src)) (out (find-if #'output-p (tile-ports from)))
-                 (*wire-width* (if (eq port (hover-port b)) 4 2)))
-            (draw-wire b c (+ x (jack-x b out)) (+ y (jack-y b out))
-                       (+ x (jack-x b port)) (+ y (jack-y b port)) (tile-ink from theme)))))))
+                 (width (if (eq port (hover-port b)) 4 2)))
+            (generix.patch:draw-wire c (magnification b) (+ x (jack-x b out)) (+ y (jack-y b out))
+                                     (+ x (jack-x b port)) (+ y (jack-y b port))
+                                     (tile-ink from theme) width))))))
   (let ((port (pending b)))
     (when port
       (let ((sx (+ x (jack-x b port))) (sy (+ y (jack-y b port)))
             (mx (+ x (if (magnet b) (jack-x b (magnet b)) (mouse-x b))))
             (my (+ y (if (magnet b) (jack-y b (magnet b)) (mouse-y b)))))
         (if (output-p port)
-            (draw-wire b c sx sy mx my (tile-ink (socket-tile port) theme))
-            (draw-wire b c mx my sx sy (theme-well-fg theme)))))))
+            (generix.patch:draw-wire c (magnification b) sx sy mx my (tile-ink (socket-tile port) theme) 2)
+            (generix.patch:draw-wire c (magnification b) mx my sx sy (theme-well-fg theme) 2))))))
 
 (defun draw-socket (b c theme port x y)
   (let* ((src (port-source port)) (pending (pending b))
@@ -1052,9 +1002,8 @@
               (when (and (not (eq tile (socket-tile start)))
                          (eq (socket-kind start) (socket-kind port))
                          (not (eq (output-p start) (output-p port))))
-                (let* ((dx (- (jack-x b port) x)) (dy (- (jack-y b port) y))
-                       (distance (+ (* dx dx) (* dy dy))))
-                  (when (< distance best) (setf picked port best distance)))))))
+                (let ((distance (generix.patch:snap-distance x y (jack-x b port) (jack-y b port) best)))
+                  (when distance (setf picked port best distance)))))))
         picked)))
 
 (defun probe-wire (b x y)
@@ -1066,10 +1015,8 @@
                          (let ((src (port-source port)))
                            (when src
                              (let ((out (find-if #'output-p (tile-ports (tile-for b src)))))
-                               (when (catch 'on-wire
-                                       (draw-wire b nil (jack-x b out) (jack-y b out)
-                                                  (jack-x b port) (jack-y b port) b)
-                                       nil)
+                               (when (generix.patch:wire-hit-p (magnification b)
+                                       (jack-x b out) (jack-y b out) (jack-x b port) (jack-y b port) x y)
                                  (return-from probe port))))))))))))
     (when (or hit (hover-port b))
       (setf (hover-port b) hit)
