@@ -369,6 +369,9 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
                 ev.u.key.state = state;
             }
             kms_push_event(ctx, &ev);
+            if (ev.kind == HAL_EV_KEY) {
+                kms_bridge_forward_key(ctx, keycode, keysym, mods, state);
+            }
             break;
         }
 
@@ -395,6 +398,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_motion.abs_x = nx;
             ev.u.pointer_motion.abs_y = ny;
             kms_push_event(ctx, &ev);
+            kms_bridge_forward_pointer_motion(ctx, nx, ny);
             break;
         }
 
@@ -424,6 +428,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_motion.abs_x = nx;
             ev.u.pointer_motion.abs_y = ny;
             kms_push_event(ctx, &ev);
+            kms_bridge_forward_pointer_motion(ctx, nx, ny);
             break;
         }
 
@@ -445,6 +450,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_button.state = st;
             ev.u.pointer_button.modifiers = mods;
             kms_push_event(ctx, &ev);
+            kms_bridge_forward_pointer_button(ctx, btn, st, mods);
             break;
         }
 
@@ -488,6 +494,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_axis.dx = dx;
             ev.u.pointer_axis.dy = dy;
             kms_push_event(ctx, &ev);
+            kms_bridge_forward_pointer_axis(ctx, src, discrete, dx, dy);
             break;
         }
 
@@ -812,6 +819,7 @@ int hal_clipboard_set_text(hal_ctx_t *ctx, const char *utf8, uint32_t len) {
     ctx->clip_text[len] = '\0';
     ctx->clip_text_len = len;
     pthread_mutex_unlock(&ctx->clip_lock);
+    kms_bridge_forward_clipboard_text(ctx, utf8, len);
     return (int)len;
 }
 
@@ -906,6 +914,7 @@ void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
     ev.u.pointer_motion.abs_x = abs_x;
     ev.u.pointer_motion.abs_y = abs_y;
     kms_push_event(ctx, &ev);
+    kms_bridge_forward_pointer_motion(ctx, abs_x, abs_y);
 }
 
 void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
@@ -920,6 +929,7 @@ void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
     ev.u.pointer_button.state = state;
     ev.u.pointer_button.modifiers = modifiers;
     kms_push_event(ctx, &ev);
+    kms_bridge_forward_pointer_button(ctx, button, state, modifiers);
 }
 
 void hal_inject_gesture_swipe(hal_ctx_t *ctx, uint32_t phase, uint32_t fingers,
@@ -942,4 +952,5 @@ void hal_inject_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
     ev.u.key.modifiers = modifiers;
     ev.u.key.state = state;
     kms_push_event(ctx, &ev);
+    kms_bridge_forward_key(ctx, keycode, keysym, modifiers, state);
 }

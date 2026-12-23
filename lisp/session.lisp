@@ -155,6 +155,7 @@
    (eval-queue         :initform nil :accessor %session-eval-queue)
    ;; Common session state
    (display-name       :initarg :display-name       :initform "" :accessor session-display-name)
+   (wl-bridge-process  :initform nil :accessor %session-wl-bridge-process)
    (bus-stop           :initform nil :accessor session-bus-stop)
    (running-p          :initarg :running-p          :initform nil :accessor session-running-p)
    (repl-thread        :initarg :repl-thread        :initform nil :accessor session-repl-thread)
@@ -2625,6 +2626,85 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
 ;;; Session Constructors (M1 Legacy HUD & M2 Unified Workspace Mode)
 ;;; ---------------------------------------------------------------------------
 
+(defun wl-bridge-running-p (&optional (session *active-session*))
+  "Return T when SESSION has a live out-of-process Phase C generix-wl-bridge process."
+  (let ((proc (and session (%session-wl-bridge-process session))))
+    (and proc (sb-ext:process-alive-p proc) t)))
+
+(defun stop-wl-bridge (&optional (session *active-session*))
+  "Stop SESSION's out-of-process Phase C Wayland/X11 compatibility bridge cleanly."
+  (when session
+    (let ((proc (%session-wl-bridge-process session)))
+      (setf (%session-wl-bridge-process session) nil)
+      (when proc
+        (ignore-errors
+          (when (sb-ext:process-alive-p proc)
+            (sb-ext:process-kill proc 15)
+            (loop repeat 20
+                  while (sb-ext:process-alive-p proc)
+                  do (sleep 0.02))
+            (when (sb-ext:process-alive-p proc)
+              (sb-ext:process-kill proc 9)))
+          (sb-ext:process-wait proc nil)
+          (sb-ext:process-close proc))))
+    (let* ((be (session-backend session))
+           (disp (if be (backend-display-name be) "")))
+      (setf (session-display-name session) disp)
+      (when (session-front-panel session)
+        (setf (fp::front-panel-display-name (session-front-panel session)) disp
+              (fp:front-panel-dirty-p (session-front-panel session)) t))))
+  t)
+
+(defun start-wl-bridge (&key (session *active-session*) (xwayland-p t) (binary "build/generix-wl-bridge") (wait-ms 1500))
+  "Launch the optional out-of-process Phase C Wayland/X11 compatibility bridge (generix-wl-bridge)
+connected to SESSION's libhal_kms.so Unix socket. Returns the bridge WAYLAND_DISPLAY string on success,
+or NIL if unavailable or not running on libhal_kms.so."
+  (when session
+    (stop-wl-bridge session)
+    (let* ((be (session-backend session))
+           (sock (and be (backend-bridge-socket be))))
+      (when (and (stringp sock) (plusp (length sock)) (probe-file binary))
+        (let* ((args (append (list "--socket" sock)
+                             (unless xwayland-p (list "--no-xwayland"))))
+               (proc (sb-ext:run-program binary args :wait nil :input nil :output nil :error nil)))
+          (setf (%session-wl-bridge-process session) proc)
+          (let ((deadline (+ (get-internal-real-time)
+                             (round (* (/ wait-ms 1000.0d0) internal-time-units-per-second)))))
+            (loop while (and (sb-ext:process-alive-p proc)
+                             (< (get-internal-real-time) deadline))
+                  do (let ((disp (backend-display-name be)))
+                       (when (and (stringp disp) (plusp (length disp))
+                                  (not (and (>= (length disp) 4)
+                                            (string= "kms-" disp :end2 4))))
+                         (setf (session-display-name session) disp)
+                         (when (session-front-panel session)
+                           (setf (fp::front-panel-display-name (session-front-panel session)) disp
+                                 (fp:front-panel-dirty-p (session-front-panel session)) t))
+                         (return disp)))
+                     (sleep 0.01))))))))
+
+(define-command toggle-wl-bridge ((ignored presentation-object))
+    (:keybinding nil)
+  "Start or stop the out-of-process Phase C Wayland/X11 compatibility bridge on libhal_kms.so."
+  (declare (ignore ignored))
+  (when *active-session*
+    (if (wl-bridge-running-p *active-session*)
+        (progn
+          (stop-wl-bridge *active-session*)
+          (push-notification :app-name "generix-bridge"
+                             :summary "Wayland/X11 Bridge Stopped"
+                             :body "Pure native KMS mode active (0 MB bridge overhead)."
+                             :timeout-ms 3000)
+          nil)
+        (let ((disp (start-wl-bridge :session *active-session*)))
+          (push-notification :app-name "generix-bridge"
+                             :summary (if disp "Wayland/X11 Bridge Started" "Wayland/X11 Bridge Unavailable")
+                             :body (if disp
+                                       (format nil "WAYLAND_DISPLAY=~A" disp)
+                                       "Requires libhal_kms.so and build/generix-wl-bridge.")
+                             :timeout-ms 3500)
+          disp))))
+
 (defun default-hal-library (&optional backend)
   "Resolve the C11 HAL shared library path from BACKEND (:wlroots, :kms, :mock) or
 the GENERIX_HAL_BACKEND environment variable, defaulting to \"build/libhal_wlroots.so\"."
@@ -2819,6 +2899,7 @@ when LIBRARY is not passed explicitly."
 
 (defun destroy-desktop-session (session)
   (when session
+    (ignore-errors (stop-wl-bridge session))
     (clear-private-state session)
     (ignore-errors (generix.motion:motion-clear-all))
     (ignore-errors
@@ -3290,13 +3371,19 @@ Skips Wayland-specific variables when running on the bare-metal KMS backend (kms
                  names)
          :wait nil :output nil :error nil)))))
 
-(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t) (minimal-p nil) (backend nil))
+(defun run-standalone-session (&key (repl-port 4005) (spawn-terminal-p t) (minimal-p nil)
+                                    (backend nil) (wl-bridge-p nil))
   "Launch generix directly on bare DRM/KMS (clean daily-driver workspace, or thin minimal WM with cadrlet when MINIMAL-P is true).
 BACKEND may be :wlroots (default) or :kms (direct libhal_kms.so with zero Wayland/wlroots),
-or selected via GENERIX_HAL_BACKEND=kms. Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
+or selected via GENERIX_HAL_BACKEND=kms. When WL-BRIDGE-P is true (or GENERIX_WL_BRIDGE=1) on :kms,
+starts the optional out-of-process Phase C generix-wl-bridge compatibility daemon.
+Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for safety."
   (generix.world:install-world-tools)
   (let* ((eff-minimal-p (or minimal-p
                             (string-equal "minimal" (or (uiop:getenvp "LILAC_SESSION_PROFILE") ""))))
+         (eff-bridge-p (or wl-bridge-p
+                           (member (or (uiop:getenvp "GENERIX_WL_BRIDGE") "")
+                                   '("1" "true" "yes") :test #'string-equal)))
          (session (make-workspace-session :backend backend
                                           :nested-p nil :headless-p nil
                                           :width 0 :height 0
@@ -3313,6 +3400,8 @@ or selected via GENERIX_HAL_BACKEND=kms. Hardware VT switching (Ctrl+Alt+F1..F12
                  (%load-user-plugins-safe)
                  (%load-live-packages-safe)))
            (setf *auto-save-config-p* (not eff-minimal-p))
+           (when eff-bridge-p
+             (start-wl-bridge :session session))
            (unless eff-minimal-p
              (generix.sound:play-ui-sound :boot))
            (%export-dbus-wayland-env (session-display-name session)

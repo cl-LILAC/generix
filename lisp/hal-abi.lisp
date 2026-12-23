@@ -862,6 +862,22 @@ consume the event. This does not compose dead keys or run an input method."
 (defmethod backend-xwayland-display ((backend c-hal-backend))
   (%hal-get-xwayland-display (c-hal-backend-ctx backend)))
 
+(defgeneric backend-bridge-socket (backend)
+  (:documentation "Return the Unix SEQPACKET socket path for the optional Phase C out-of-process Wayland/X11 bridge, or \"\" when unsupported."))
+
+(defmethod backend-bridge-socket (backend)
+  (declare (ignore backend))
+  "")
+
+(sb-alien:define-alien-routine ("hal_kms_get_bridge_socket" %hal-kms-get-bridge-socket)
+    sb-alien:c-string
+  (ctx sb-sys:system-area-pointer))
+
+(defmethod backend-bridge-socket ((backend c-hal-backend))
+  (if (sb-sys:find-foreign-symbol-address "hal_kms_get_bridge_socket")
+      (or (%hal-kms-get-bridge-socket (c-hal-backend-ctx backend)) "")
+      ""))
+
 (defgeneric backend-probe-outputs (backend))
 
 (defun %probe-capture-bytes (backend output-id)

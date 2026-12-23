@@ -1,0 +1,292 @@
+;;;; tests/test-phase-c-bridge.lisp — Phase C Out-of-Process Rootless Wayland/X11 Bridge Verification
+;;;;
+;;;; Verifies the complete WSLg/Sommelier-style architecture on build/libhal_kms.so:
+;;;;   1. build/libhal_kms.so STILL links ZERO libwayland / libwlroots libraries!
+;;;;   2. Exported Phase C symbols carry non-empty docstrings
+;;;;   3. Full headless Generix desktop + Tier 0 GPU-UI (:tier0-shared) + Phase A.2 materials
+;;;;      on build/libhal_kms.so with build/generix-wl-bridge launched out-of-process
+;;;;   4. Real libwayland-client xdg-shell GUI app connects to generix-wl-bridge, tiles in BSP
+;;;;      beside Super-Workbench, receives Generix configure (w, h), renders live pixels into
+;;;;      libhal_kms.so's GLES compositor (visually captured to build/phase-c-tiled-wayland.png)
+;;;;   5. Live end-to-end input forwarding: pointer click inside bridged Wayland window reaches
+;;;;      the Wayland client and triggers a visible emerald-green repaint (captured to
+;;;;      build/phase-c-clicked-wayland.png); keyboard events forward cleanly to focused client
+;;;;   6. Fault-isolation crash test: SIGKILL (-9) on generix-wl-bridge while client is mapped
+;;;;      leaves SBCL + libhal_kms.so 100% alive, unmaps foreign surface cleanly, reflows BSP
+;;;;   7. Clean reconnect: start-wl-bridge launches a fresh bridge on the same live KMS session,
+;;;;      maps a fresh Wayland client, and closes it cleanly via backend-close-surface
+;;;;   8. Strict 0 B idle allocation & 0 redundant commits across 4,096 session-step iterations
+
+(require :asdf)
+
+(let* ((this-dir (make-pathname :name nil :type nil :defaults *load-truename*))
+       (root (truename (merge-pathnames "../" this-dir))))
+  (asdf:load-asd (merge-pathnames "generix.asd" root))
+  (asdf:load-system :generix))
+
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defpackage #:generix.test-phase-c
+  (:use #:cl #:generix.ui #:generix.windows #:generix.protocol #:generix.session
+        #:generix.hal #:generix.tier1 #:generix.canvas #:generix.theme
+        #:generix.settings #:generix.test-helpers)
+  (:local-nicknames (#:wb #:generix.workbench)
+                    (#:gpu #:generix.gpu-ui)))
+(in-package #:generix.test-phase-c)
+
+(defvar *pass* 0)
+(defvar *fail* 0)
+
+(defun check (cond fmt &rest args)
+  (if cond
+      (progn (incf *pass*) (format t "  [PASS] ~?~%" fmt args))
+      (progn (incf *fail*) (format t "  [FAIL] ~?~%" fmt args))))
+
+(defun pump (session &optional (n 6) (ms 10))
+  (dotimes (i n)
+    (session-step session :timeout-ms ms)))
+
+(defun run-shell-stdout (program args)
+  (with-output-to-string (s)
+    (sb-ext:run-program program args :search t :output s :error nil)))
+
+(defun find-foreign-entry (eng)
+  (loop for e across (generix.tier1::engine-surfaces eng)
+        when (and e (surface-entry-active-p e)
+                  (null (surface-entry-peer e)))
+          return e))
+
+(defun drain-stream-lines (stream)
+  (let ((lines nil))
+    (when stream
+      (loop while (listen stream)
+            for line = (read-line stream nil nil)
+            while line
+            do (push line lines)))
+    (nreverse lines)))
+
+(defun spawn-wl-client (wayland-display &optional (title "Phase C Bridged Wayland Client"))
+  (sb-ext:run-program "/usr/bin/env"
+                      (list (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+                            "build/wl-bridge-client" title)
+                      :wait nil :input nil :output :stream :error nil))
+
+(defun stop-proc (proc)
+  (when proc
+    (ignore-errors
+      (when (sb-ext:process-alive-p proc)
+        (sb-ext:process-kill proc 9))
+      (sb-ext:process-wait proc nil)
+      (sb-ext:process-close proc))))
+
+(defun sample-region-rgb (session x y)
+  (let* ((be (session-backend session))
+         (eng (session-engine session)))
+    (multiple-value-bind (buf w h) (backend-capture-rgba be (engine-output-id eng))
+      (when (and buf (>= x 0) (< x w) (>= y 0) (< y h))
+        (let ((off (* 4 (+ x (* y w)))))
+          (values (aref buf off) (aref buf (+ off 1)) (aref buf (+ off 2))))))))
+
+(format t "~&=== Generix Phase C Out-of-Process Wayland/X11 Bridge Tests ===~%")
+
+;; 1. Verify libhal_kms.so STILL has ZERO Wayland / wlroots linkage!
+(let* ((ldd-out (run-shell-stdout "ldd" '("build/libhal_kms.so")))
+       (has-wl (or (search "wayland" ldd-out :test #'char-equal)
+                   (search "wlroots" ldd-out :test #'char-equal))))
+  (check (and (plusp (length ldd-out)) (not has-wl))
+         "build/libhal_kms.so STILL links ZERO libwayland / libwlroots libraries"))
+
+;; 2. Docstrings for new Phase C exported symbols
+(dolist (sym '(generix.hal:backend-bridge-socket
+               generix.session:start-wl-bridge
+               generix.session:stop-wl-bridge
+               generix.session:wl-bridge-running-p
+               generix.session:toggle-wl-bridge))
+  (let ((doc (documentation sym 'function)))
+    (check (and (stringp doc) (plusp (length doc)))
+           "Exported symbol ~A carries a non-empty docstring" sym)))
+
+;; 3. Boot live headless libhal_kms.so session + GPU-UI + out-of-process generix-wl-bridge
+(ensure-directories-exist "build/")
+(with-temp-dir (home "phase-c-test-" :in "build/")
+  (let* ((wb:*notes-dir* (merge-pathnames "notes/" home))
+         (wb:*notes-outbox-dir* (merge-pathnames "outbox/" home))
+         (wb::*notes-cache-dir* (merge-pathnames "cache/" home))
+         (wb:*workbench-pins-path* (merge-pathnames "pins.sexp" home))
+         (wb:*workbench-state-path* (merge-pathnames "state.sexp" home))
+         (wb::*workbench-pins-loaded-path* :unloaded)
+         (wb:*switchyard-notes-provider* nil)
+         (generix.switchyard-app::*next-poll* most-positive-fixnum))
+    (ensure-directories-exist wb:*notes-dir*)
+    (ensure-directories-exist wb:*notes-outbox-dir*)
+    (let ((session (make-workspace-session :backend :kms
+                                           :nested-p nil
+                                           :headless-p t
+                                           :width 1280 :height 800
+                                           :launch-listener-p nil
+                                           :launch-inspector-p nil))
+          (client-proc nil)
+          (client2-proc nil))
+      (unwind-protect
+           (let* ((be (session-backend session))
+                  (eng (session-engine session)))
+             (check (plusp (length (backend-bridge-socket be)))
+                    "libhal_kms.so exposes Unix SEQPACKET bridge socket (~A)"
+                    (backend-bridge-socket be))
+
+             ;; Open Super-Workbench and enable Tier 0 GPU-UI + Phase A.2 materials
+             (let ((wb-win (invoke-command 'open-workbench nil)))
+               (pump session 6 8)
+               (switch-theme :litho-stone)
+               (invoke-command 'generix.session:toggle-gpu-ui)
+               (setf (setting-value :gpu-ui-materials) :rich)
+               (pump session 8 8)
+               (check (eq :tier0-shared (generix.windows::%native-window-gpu-mode wb-win))
+                      "Workbench running in Tier 0 GPU-UI :TIER0-SHARED on libhal_kms.so")
+
+               ;; Start out-of-process generix-wl-bridge
+               (let ((wl-disp (start-wl-bridge :session session :xwayland-p nil)))
+                 (check (and (wl-bridge-running-p session)
+                             (stringp wl-disp)
+                             (>= (length wl-disp) 8)
+                             (string= "wayland-" wl-disp :end2 8))
+                        "Out-of-process generix-wl-bridge started cleanly (WAYLAND_DISPLAY=~S)" wl-disp)
+
+                 ;; 4. Launch real libwayland-client GUI app against generix-wl-bridge
+                 (setf client-proc (spawn-wl-client wl-disp "Phase C Bridged Wayland Client"))
+                 (let ((fe nil))
+                   (loop repeat 40
+                         do (session-step session :timeout-ms 15)
+                            (setf fe (find-foreign-entry eng))
+                         until fe)
+                   (check (not (null fe))
+                          "Real Wayland client mapped cleanly across bridge into Generix BSP")
+                   (when fe
+                     (check (string= "generix.phase-c-client" (surface-entry-app-id fe))
+                            "Bridged surface app_id preserved (~S)" (surface-entry-app-id fe))
+                     (check (string= "Phase C Bridged Wayland Client" (surface-entry-title fe))
+                            "Bridged surface title preserved (~S)" (surface-entry-title fe))
+
+                     ;; Let BSP configure + client repaint + window springs settle
+                     (loop repeat 40 do (session-step session :timeout-ms 12))
+                     (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                       (check (some (lambda (l) (search "EVENT:CONFIGURED" l)) lines)
+                              "Real Wayland client received Generix BSP configure (lines=~S)" lines))
+
+                     ;; Capture visual PNG of Super-Workbench (GPU-UI) tiled beside real Wayland client!
+                     (capture-session-png session "build/phase-c-tiled-wayland.png")
+
+                     ;; Verify foreign surface center badge rendered gold (#xE8B44C) before click!
+                     (let* ((fx (round (+ (surface-entry-x fe) (* 0.5f0 (surface-entry-width fe)))))
+                            (fy (round (+ (surface-entry-y fe) (* 0.5f0 (surface-entry-height fe))))))
+                       (multiple-value-bind (r0 g0 b0) (sample-region-rgb session fx fy)
+                         (check (and r0 (> r0 180) (> g0 140) (< b0 110))
+                                "Bridged Wayland surface center badge rendered warm gold RGB=(~D,~D,~D)"
+                                r0 g0 b0))
+
+                       ;; 5. End-to-end input round-trip: pointer motion + click inside foreign window!
+                       (hal-inject-pointer-motion be (float fx 1.0f0) (float fy 1.0f0))
+                       (pump session 4 10)
+                       (hal-inject-pointer-button be 272 1 0)
+                       (pump session 4 10)
+                       (hal-inject-pointer-button be 272 0 0)
+                       (pump session 12 15)
+
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                         (check (some (lambda (l) (search "EVENT:POINTER_BUTTON 272 1" l)) lines)
+                                "Pointer click forwarded end-to-end across bridge to Wayland client"))
+
+                       ;; Capture post-click PNG & verify badge flipped to bright emerald green (#x4EE896)!
+                       (capture-session-png session "build/phase-c-clicked-wayland.png")
+                       (multiple-value-bind (r1 g1 b1) (sample-region-rgb session fx fy)
+                         (check (and g1 (< r1 110) (> g1 190) (> b1 120))
+                                "Wayland client repainted live emerald badge after click RGB=(~D,~D,~D)"
+                                r1 g1 b1))
+
+                       ;; Keyboard forwarding check
+                       (backend-focus-surface be 1 (surface-entry-id fe))
+                       (pump session 3 10)
+                       (hal-inject-key be 30 #x61 0 1) ; evdev KEY_A pressed
+                       (hal-inject-key be 30 #x61 0 0) ; evdev KEY_A released
+                       (pump session 8 12)
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                         (check (some (lambda (l) (search "EVENT:KEY 30 1" l)) lines)
+                                "Keyboard event forwarded end-to-end across bridge to Wayland client")))))
+
+                 ;; 6. FAULT-ISOLATION CRASH TEST: SIGKILL (-9) generix-wl-bridge mid-session!
+                 (let ((bproc (generix.session::%session-wl-bridge-process session)))
+                   (check (and bproc (sb-ext:process-alive-p bproc))
+                          "Bridge process alive before SIGKILL fault injection")
+                   (sb-ext:process-kill bproc 9)
+                   (sb-ext:process-wait bproc nil)
+                   (loop repeat 25
+                         do (session-step session :timeout-ms 10)
+                         until (null (find-foreign-entry eng)))
+                   (check (null (find-foreign-entry eng))
+                          "SIGKILL on generix-wl-bridge cleanly unmapped foreign surface without killing Generix!")
+                   (check (and (session-running-p session)
+                               (native-window-live-p wb-win)
+                               (zerop (session-fault-count session)))
+                          "Generix desktop + Super-Workbench survived bridge SIGKILL with 0 faults")
+                   (stop-proc client-proc)
+                   (setf client-proc nil))
+
+                 ;; 7. Clean bridge restart & reconnect on the SAME live libhal_kms.so session!
+                 (let ((wl-disp2 (start-wl-bridge :session session :xwayland-p nil)))
+                   (check (and (wl-bridge-running-p session) (stringp wl-disp2))
+                          "Fresh generix-wl-bridge reconnected cleanly to same live KMS session (~S)" wl-disp2)
+                   (setf client2-proc (spawn-wl-client wl-disp2 "Reconnected Client"))
+                   (let ((fe2 nil))
+                     (loop repeat 40
+                           do (session-step session :timeout-ms 15)
+                              (setf fe2 (find-foreign-entry eng))
+                           until fe2)
+                     (check (not (null fe2))
+                            "Second Wayland client mapped cleanly after bridge restart")
+                     (when fe2
+                       ;; Clean close via backend-close-surface -> xdg_toplevel_send_close
+                       (backend-close-surface be (surface-entry-id fe2))
+                       (loop repeat 30
+                             do (session-step session :timeout-ms 15)
+                             until (null (find-foreign-entry eng)))
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client2-proc))))
+                         (check (and (null (find-foreign-entry eng))
+                                     (some (lambda (l) (search "EVENT:CLOSED" l)) lines))
+                                "backend-close-surface cleanly closed bridged Wayland client")))
+                     (stop-proc client2-proc)
+                     (setf client2-proc nil)))
+
+                 ;; 8. Strict 0 B steady-state idle gate WITH live bridge connected!
+                 (generix.motion:motion-clear-all)
+                 (generix.notifications:dismiss-notification :all)
+                 (setf (generix.session::next-widget-poll session) most-positive-fixnum)
+                 (loop repeat 80
+                       while (engine-window-springs-active-p eng)
+                       do (session-step session :timeout-ms 8))
+                 (dotimes (i 16) (session-step session :timeout-ms 0))
+                 (sb-ext:gc :full t)
+                 (let ((fp (session-front-panel session)))
+                   (when fp
+                     (setf (generix.front-panel::lambda-pulse-until fp) 0)
+                     (generix.front-panel::update-lambda-led fp)))
+                 (dotimes (i 2) (session-step session :timeout-ms 0))
+                 (let ((b0 (sb-ext:get-bytes-consed))
+                       (c0 (backend-commit-count be)))
+                   (dotimes (i 4096) (session-step session :timeout-ms 0))
+                   (let ((consed (- (sb-ext:get-bytes-consed) b0))
+                         (commits (- (backend-commit-count be) c0)))
+                     (check (zerop consed)
+                            "Strict 0 B idle gate across 4,096 steps WITH live bridge (consed=~D B)" consed)
+                     (check (zerop commits)
+                            "Zero redundant frame commits while idle WITH live bridge (commits=~D)" commits)))
+
+                 (stop-wl-bridge session)
+                 (check (not (wl-bridge-running-p session))
+                        "stop-wl-bridge shuts down out-of-process bridge cleanly"))))
+        (stop-proc client-proc)
+        (stop-proc client2-proc)
+        (destroy-desktop-session session)
+        (gpu:gpu-ui-shutdown)))))
+
+(format t "~&=== Phase C Bridge Results: ~D passed, ~D failed ===~%" *pass* *fail*)
+(sb-ext:exit :code (if (zerop *fail*) 0 1))
