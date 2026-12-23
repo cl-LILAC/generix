@@ -28,15 +28,16 @@
 (defun subject (v)
   (if (future v) (forecast-tree (future v)) (living v)))
 
-(defun refresh-print (v &optional (invalidate t))
+(defun refresh-print (v &optional (invalidate t) animate-p)
   ;; Frame the very same instant, including wind and opening buds. Resizing
   ;; during a paint needs no second invalidation or new date label.
   (let* ((tree (subject v)) (phase (season-at tree (exposure-time v))))
-    (paint-maple (studio v) tree phase (palette v) (exposure-clock v) (gust-turn v) (exposure-opening v))
+    (paint-maple (studio v) tree phase (palette v) (exposure-clock v) (gust-turn v)
+                 (exposure-opening v) animate-p)
     (paint-wildlife (studio v) tree (exposure-clock v) (gust-turn v))
     (when invalidate (ui-invalidate v))))
 
-(defun repaint (v time seconds &optional opening)
+(defun repaint (v time seconds &optional opening animate-p)
   (let* ((tree (subject v))
          (age (max 0 (- time (tree-planted tree))))
          (phase (season-at tree time))
@@ -46,7 +47,7 @@
     (unless (equal label (ui-label-text (date-label v)))
       (setf (ui-label-text (date-label v)) label))
     (setf (exposure-time v) time (exposure-clock v) seconds (exposure-opening v) opening)
-    (refresh-print v)))
+    (refresh-print v t animate-p)))
 
 (defun elapsed (now start)
   (/ (float (- now start)) internal-time-units-per-second))
@@ -71,7 +72,7 @@
           (gust v) (get-internal-real-time) (next-frame v) 0)
     (when rustle (play v nil))))
 
-(defun forecast-frame (v now)
+(defun forecast-frame (v now &optional animate-p)
   (let* ((f (future v)) (seconds (elapsed now (forecast-start f)))
          (day (min +year+ (round (* seconds 14400))))
          (time (+ (forecast-time f) day)))
@@ -84,7 +85,8 @@
       (let ((age (and (forecast-sprouting f) (- day (forecast-sprouting f)))))
         (repaint v time (if (motion v) (* 10.0 (/ (float day) +year+)) 0.0)
                  (when (and age (< age 4800) (< day +year+))
-                   (max .08 (/ age 4800.0))))))))
+                   (max .08 (/ age 4800.0)))
+                 animate-p)))))
 
 (defun step-hour (v direction)
   ;; Rewind from the same persistent root, never from a future tree.
@@ -211,17 +213,21 @@
                (not (studio-issue (studio v))) (not (panel v)))
       (breeze v))
     (when (or due (and (>= now (next-frame v)) (animating v)))
-      (setf (next-frame v) (+ now (floor internal-time-units-per-second (if move 60 24))))
+      (let* ((r (studio v))
+             (fast-gpu (and (not (studio-issue r)) (< (studio-last-gpu-ms r) 10.0f0)))
+             (fps (if (or move fast-gpu) 60 24)))
+        (setf (next-frame v) (+ now (floor internal-time-units-per-second fps))))
       (when move (advance-camera (studio v) now))
-      (cond ((playing-preview v) (forecast-frame v now))
+      (cond ((playing-preview v) (forecast-frame v now t))
             ((or due (gust v))
-             (let ((seconds (if (gust v) (elapsed now (gust v)) 0.0)))
+             (let ((seconds (if (gust v) (elapsed now (gust v)) 0.0))
+                   (anim (and (gust v) t)))
                (when (>= seconds 10)
-                 (setf (gust v) nil (studio-cut (studio v)) #(0.0 0.0)
+                 (setf (gust v) nil (studio-cut (studio v)) #(0.0 0.0) anim nil
                        (rest-until v) (+ now (* (+ 28 (mod (* 17 (gust-turn v)) 47))
                                                 internal-time-units-per-second))))
-               (repaint v (funcall *clock*) (min 10.0 seconds))))
-            (move (refresh-print v))))))
+               (repaint v (funcall *clock*) (min 10.0 seconds) nil anim)))
+            (move (refresh-print v t (not (null (studio-glide (studio v))))))))))
 
 (defmethod initialize-instance :after ((app garden-app) &key)
   (let* ((path (garden-file app)) (now (funcall *clock*))

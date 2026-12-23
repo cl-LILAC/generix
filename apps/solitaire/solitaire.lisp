@@ -132,9 +132,19 @@
          (let ((left (- x (grab-dx g))) (top (- y (grab-dy g))))
            (when (or (grab-moving g) (> (abs (- left (grab-x g))) 3)
                      (> (abs (- top (grab-y g))) 3))
-             (unless (grab-moving g) (message-line b "Drop on a highlighted pile."))
-             (setf (grab-moving g) t (grab-x g) left (grab-y g) top)
-             (ui-invalidate b))))
+             (let* ((was-moving (grab-moving g))
+                    (old-x (grab-x g)) (old-y (grab-y g))
+                    (n (choice-count (grab-choice g)))
+                    (stack-h (+ (ch b) (* (1- n) (floor (cw b) 4)))))
+               (unless was-moving (message-line b "Drop on a highlighted pile."))
+               (setf (grab-moving g) t (grab-x g) left (grab-y g) top)
+               (if was-moving
+                   (invalidate-drag-rect b
+                                         (- (min old-x left) 2)
+                                         (- (min old-y top) 2)
+                                         (+ (max old-x left) (cw b) 8)
+                                         (+ (max old-y top) stack-h 10))
+                   (ui-invalidate b))))))
        t)
       (:release (when (and g (= button 272)) (release-card b g x y)) t))))
 
@@ -178,6 +188,10 @@
           (t (call-next-method)))))
 
 (defvar *solitaire-window* nil)
+
+(defmethod generix.windows:app-window-closing :before ((app solitaire-app) w)
+  (when (eq w *solitaire-window*) (setf *solitaire-window* nil))
+  (release-table-cache (board app)))
 
 (define-application solitaire (:title "Solitaire" :default-activity :dev)
   "Play Klondike with the illustrated LILAC deck."

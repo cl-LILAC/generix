@@ -162,10 +162,11 @@
     (:motion
      (unless (dialog b)
        (let* ((i (pick b (- x (ui-x b)) (- y (ui-y b))))
-              (free (and i (available-p (current b) i) i)))
-         (unless (eql free (hover b))
+              (free (and i (available-p (current b) i) i))
+              (old (hover b)))
+         (unless (eql free old)
            (setf (hover b) free)
-           (ui-invalidate b))))
+           (invalidate-tiles b old free))))
      t)
     (:press
      (let ((i (pick b (- x (ui-x b)) (- y (ui-y b)))))
@@ -219,6 +220,10 @@
           (t (call-next-method)))))
 
 (defvar *mahjong-window* nil)
+
+(defmethod generix.windows:app-window-closing :before ((app mahjong-app) w)
+  (when (eq w *mahjong-window*) (setf *mahjong-window* nil))
+  (release-board-cache (board app)))
 
 (define-application mahjong (:title "Mahjong Solitaire" :default-activity :dev)
   "Match pairs on the five-layer Turtle board."

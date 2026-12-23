@@ -45,58 +45,15 @@
 ;;; Zero-Alloc HiDPI-Aware BGRA8888 Canvas Blit
 ;;; ---------------------------------------------------------------------------
 
-(defun blit-bgra-canvas-scaled (dst-canvas src-canvas rx ry rw rh)
-  "Nearest-neighbor blit of premultiplied BGRA8888 SRC-CANVAS into DST-CANVAS at logical rect
-(RX, RY, RW, RH), honoring DST-CANVAS's active clip bounds and HiDPI scale with 0 B heap allocation."
+(defun blit-bgra-canvas-scaled (dst-canvas src-canvas rx ry rw rh &key (linear-p nil))
+  "Blit premultiplied BGRA8888 SRC-CANVAS into DST-CANVAS at logical rect
+(RX, RY, RW, RH), honoring DST-CANVAS's active clip bounds and HiDPI scale with 0 B heap allocation.
+Uses an interleaved GPU textured quad when DST-CANVAS has an attached GPU display list,
+row-wise memcpy on exact 1:1 physical copies, or division-free fixed-point DDA scaling otherwise."
   (declare (type fixnum rx ry rw rh)
            (optimize (speed 3) (safety 1)))
   (when (and dst-canvas src-canvas (plusp rw) (plusp rh))
-    (when (generix.canvas::%canvas-gpu-dl dst-canvas)
-      (return-from blit-bgra-canvas-scaled
-        (canvas-blit-bgra-canvas dst-canvas src-canvas rx ry rw rh)))
-    (let ((sw (the fixnum (canvas-pixel-width src-canvas)))
-          (sh (the fixnum (canvas-pixel-height src-canvas)))
-          (sstride (the fixnum (canvas-stride src-canvas)))
-          (src-sap (canvas-sap src-canvas))
-          (dw (the fixnum (canvas-pixel-width dst-canvas)))
-          (dh (the fixnum (canvas-pixel-height dst-canvas)))
-          (dstride (the fixnum (canvas-stride dst-canvas)))
-          (dst-sap (canvas-sap dst-canvas))
-          (sfp (the (unsigned-byte 32) (canvas-scale-fp dst-canvas))))
-      (declare (type fixnum sw sh sstride dw dh dstride)
-               (type sb-sys:system-area-pointer src-sap dst-sap))
-      (when (and (plusp sw) (plusp sh) (plusp dw) (plusp dh))
-        (multiple-value-bind (cx0 cy0 cx1 cy1) (generix.canvas::%clip-bounds dst-canvas)
-          (declare (type fixnum cx0 cy0 cx1 cy1))
-          (let* ((hi-p (> sfp +canvas-scale-fp-one+))
-                 (prx (if hi-p (the fixnum (canvas-scale-px rx sfp)) rx))
-                 (pry (if hi-p (the fixnum (canvas-scale-px ry sfp)) ry))
-                 (prx1 (if hi-p (the fixnum (canvas-scale-px (the fixnum (+ rx rw)) sfp))
-                           (the fixnum (+ rx rw))))
-                 (pry1 (if hi-p (the fixnum (canvas-scale-px (the fixnum (+ ry rh)) sfp))
-                           (the fixnum (+ ry rh))))
-                 (prw (the fixnum (- prx1 prx)))
-                 (prh (the fixnum (- pry1 pry)))
-                 (pcx0 (if hi-p (the fixnum (canvas-scale-px cx0 sfp)) cx0))
-                 (pcy0 (if hi-p (the fixnum (canvas-scale-px cy0 sfp)) cy0))
-                 (pcx1 (if hi-p (the fixnum (canvas-scale-px cx1 sfp)) cx1))
-                 (pcy1 (if hi-p (the fixnum (canvas-scale-px cy1 sfp)) cy1))
-                 (x0 (max 0 pcx0 prx))
-                 (y0 (max 0 pcy0 pry))
-                 (x1 (min dw pcx1 prx1))
-                 (y1 (min dh pcy1 pry1)))
-            (declare (type fixnum prx pry prx1 pry1 prw prh pcx0 pcy0 pcx1 pcy1 x0 y0 x1 y1))
-            (when (and (< x0 x1) (< y0 y1) (plusp prw) (plusp prh))
-              (loop for py fixnum from y0 below y1
-                    for sy fixnum = (min (the fixnum (1- sh))
-                                         (the fixnum (floor (the fixnum (* (the fixnum (- py pry)) sh)) prh)))
-                    for srow fixnum = (the fixnum (* sy sstride))
-                    for drow fixnum = (the fixnum (* py dstride)) do
-                      (loop for px fixnum from x0 below x1
-                            for sx fixnum = (min (the fixnum (1- sw))
-                                                 (the fixnum (floor (the fixnum (* (the fixnum (- px prx)) sw)) prw)))
-                            do (setf (sb-sys:sap-ref-32 dst-sap (the fixnum (+ drow (the fixnum (ash px 2)))))
-                                     (sb-sys:sap-ref-32 src-sap (the fixnum (+ srow (the fixnum (ash sx 2)))))))))))))))
+    (canvas-blit-bgra-canvas dst-canvas src-canvas rx ry rw rh :linear-p linear-p)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Retained UI-SHADER-VIEW Widget Class

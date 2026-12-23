@@ -546,7 +546,8 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
   (pipe-minimal 0 :type (unsigned-byte 64))
   (atlas-tex 0 :type (unsigned-byte 32))
   (atlas-gen -1 :type fixnum)
-  (aux-tex 0 :type (unsigned-byte 32)))
+  (aux-tex 0 :type (unsigned-byte 32))
+  (sheet-tex-cache (make-hash-table :test #'eq :weakness :key)))
 
 (defvar *hal-ui-runtimes* (make-hash-table :test #'eq :weakness :key))
 
@@ -583,6 +584,12 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
           (ignore-errors (gx.shader-hal:hal-shader-upload-atlas backend (hur-atlas-tex rt) 0 0 nil)))
         (when (plusp (hur-aux-tex rt))
           (ignore-errors (gx.shader-hal:hal-shader-upload-atlas backend (hur-aux-tex rt) 0 0 nil)))
+        (maphash (lambda (k tid)
+                   (declare (ignore k))
+                   (when (and (integerp tid) (plusp tid))
+                     (ignore-errors (gx.shader-hal:hal-shader-upload-atlas backend tid 0 0 nil))))
+                 (hur-sheet-tex-cache rt))
+        (clrhash (hur-sheet-tex-cache rt))
         (when (plusp (hur-pipe-full rt))
           (ignore-errors (gx.shader-hal:hal-shader-destroy backend (hur-pipe-full rt))))
         (when (and (plusp (hur-pipe-minimal rt))
@@ -604,6 +611,7 @@ emits an ultra-lean branch-minimal flat+atlas shader for --minimal / Vivante GPU
   (aux-tex 0 :type fixnum)
   (aux-w 0 :type fixnum)
   (aux-h 0 :type fixnum)
+  (sheet-tex-cache (make-hash-table :test #'eq :weakness :key))
   (uniforms (list (list "u_atlas" :sampler2d 0) (list "u_ui_env" :vec4 *gpu-ui-env-vec*)))
   (aux-uniforms (list (list "u_atlas" :sampler2d 0) (list "u_ui_env" :vec4 *gpu-ui-env-vec*))))
 
@@ -665,15 +673,18 @@ Tier 0 shared GLES context or standalone glisp/egl instancing)."
 ;;; ---------------------------------------------------------------------------
 
 (defstruct (gpu-aux-blit (:conc-name gab-))
-  "Interleaved textured-quad draw for dynamic pixel buffers (ui-image, Side2
-terminal canvas, ui-shader-view fallback, pixel canvases) preserving exact z-order."
+  "Interleaved textured-quad batch for dynamic pixel buffers (ui-image, Side2
+terminal canvas, ui-shader-view fallback) or persistent cached sprite sheets
+(generix.games:paint-sprite), preserving exact z-order with 0 B steady-state GC."
   (prim-index 0 :type fixnum)
-  (source nil)        ; (simple-array (unsigned-byte 8) (*)) RGBA or RGBA-CANVAS (BGRA)
+  (source nil)        ; (simple-array (unsigned-byte 8|32) (*)) or RGBA-CANVAS
   (bgra-p nil :type boolean)
+  (static-p nil :type boolean)
   (sw 0 :type fixnum)
   (sh 0 :type fixnum)
   (linear-p nil :type boolean)
-  (quad-data (make-array +gpu-ui-floats-per-prim+ :element-type 'single-float :initial-element 0.0f0)))
+  (quad-start 0 :type fixnum)
+  (quad-count 0 :type fixnum))
 
 (defstruct (gpu-display-list (:conc-name gdl-) (:constructor %make-gpu-dl))
   "Pre-allocated per-window/overlay display list recording UI primitives into a
@@ -686,11 +697,25 @@ flat single-float array for 1-draw-call GPU shader rendering."
   (mesh-id 0 :type fixnum)
   (aux-vbo 0 :type fixnum)
   (aux-mesh-id 0 :type fixnum)
-  ;; Interleaved dynamic image/canvas blits (NIL on 99% of frames -> 1 draw call!)
-  (aux-blits nil :type list)
+  (aux-vbo-cap 0 :type fixnum)
+  ;; Reusable zero-alloc pool of interleaved dynamic/sprite-sheet textured batches
+  (aux-pool (make-array 16 :initial-element nil) :type simple-vector)
+  (aux-count 0 :type fixnum)
+  (aux-quad-data (make-array (* 512 +gpu-ui-floats-per-prim+)
+                             :element-type 'single-float :initial-element 0.0f0)
+                 :type (simple-array single-float (*)))
+  (aux-quad-count 0 :type fixnum)
+  (aux-quad-cap 512 :type fixnum)
   (last-flush-ms 0.0f0 :type single-float)
   (last-prim-count 0 :type fixnum)
   (last-backend :none :type keyword))
+
+(defun gdl-aux-blits (dl)
+  "Return the list of active interleaved auxiliary blits in DL (NIL when empty, 0 B)."
+  (let ((n (gdl-aux-count dl)))
+    (unless (zerop n)
+      (let ((pool (gdl-aux-pool dl)))
+        (loop for i below n collect (svref pool i))))))
 
 (defun gpu-dl-count (dl)
   "Return the number of UI primitives currently recorded in GPU-DISPLAY-LIST DL."
@@ -711,8 +736,14 @@ flat single-float array for 1-draw-call GPU shader rendering."
 (defun gpu-dl-reset (dl)
   "Reset GPU-DISPLAY-LIST DL for a new frame (0 B allocation)."
   (declare (type gpu-display-list dl))
+  (let ((n (gdl-aux-count dl))
+        (pool (gdl-aux-pool dl)))
+    (dotimes (i n)
+      (let ((b (svref pool i)))
+        (when b (setf (gab-source b) nil (gab-quad-count b) 0)))))
   (setf (gdl-count dl) 0
-        (gdl-aux-blits dl) nil)
+        (gdl-aux-count dl) 0
+        (gdl-aux-quad-count dl) 0)
   dl)
 
 (defun %dl-release-egl-mesh (dl)
@@ -727,14 +758,14 @@ flat single-float array for 1-draw-call GPU shader rendering."
     (setf (gdl-aux-mesh-id dl) 0))
   (when (plusp (gdl-aux-vbo dl))
     (ignore-errors (gx.shader-hal:egl-shader-destroy-ssbo (gdl-aux-vbo dl)))
-    (setf (gdl-aux-vbo dl) 0)))
+    (setf (gdl-aux-vbo dl) 0))
+  (setf (gdl-aux-vbo-cap dl) 0))
 
 (defun gpu-dl-destroy (dl)
   "Release any GPU VAO/VBO resources owned by GPU-DISPLAY-LIST DL."
   (when dl
     (%dl-release-egl-mesh dl)
-    (setf (gdl-count dl) 0
-          (gdl-aux-blits dl) nil))
+    (gpu-dl-reset dl))
   (values))
 
 (defun gpu-ui-shutdown ()
@@ -748,6 +779,12 @@ flat single-float array for 1-draw-call GPU shader rendering."
         (ignore-errors (gx.shader-hal:egl-shader-destroy-texture (eur-atlas-tex rt))))
       (when (plusp (eur-aux-tex rt))
         (ignore-errors (gx.shader-hal:egl-shader-destroy-texture (eur-aux-tex rt))))
+      (maphash (lambda (k tid)
+                 (declare (ignore k))
+                 (when (and (integerp tid) (plusp tid))
+                   (ignore-errors (gx.shader-hal:egl-shader-destroy-texture tid))))
+               (eur-sheet-tex-cache rt))
+      (clrhash (eur-sheet-tex-cache rt))
       (when (plusp (eur-pipe-full rt))
         (ignore-errors (gx.shader-hal:egl-shader-destroy-program (eur-pipe-full rt))))
       (when (and (plusp (eur-pipe-minimal rt))
@@ -997,23 +1034,93 @@ flat single-float array for 1-draw-call GPU shader rendering."
                  3.0f0 0.0f0 0.0f0 0.0f0)
       t)))
 
+(defun %gdl-grow-aux-quads (dl)
+  (let* ((old-cap (gdl-aux-quad-cap dl))
+         (new-cap (* old-cap 2))
+         (new-arr (make-array (* new-cap +gpu-ui-floats-per-prim+)
+                              :element-type 'single-float :initial-element 0.0f0)))
+    (replace new-arr (gdl-aux-quad-data dl))
+    (setf (gdl-aux-quad-data dl) new-arr
+          (gdl-aux-quad-cap dl) new-cap)))
+
+(defun %gdl-alloc-aux-slot (dl)
+  (let* ((idx (gdl-aux-count dl))
+         (pool (gdl-aux-pool dl)))
+    (when (>= idx (length pool))
+      (let ((new-pool (make-array (* (length pool) 2) :initial-element nil)))
+        (replace new-pool pool)
+        (setf pool new-pool (gdl-aux-pool dl) new-pool)))
+    (let ((b (or (svref pool idx)
+                 (setf (svref pool idx) (make-gpu-aux-blit)))))
+      (setf (gdl-aux-count dl) (1+ idx))
+      b)))
+
 (defun %hook-blit (dl source bgra-p sw sh dx dy dw dh cx0 cy0 cx1 cy1 alpha linear-p)
-  "Record an interleaved dynamic image/canvas textured quad at the current z-order."
+  "Record an interleaved dynamic image/canvas textured quad at the current z-order (0 B steady-state)."
   (when (and (plusp sw) (plusp sh) (plusp dw) (plusp dh) (< cx0 cx1) (< cy0 cy1))
-    (let ((b (make-gpu-aux-blit :prim-index (gdl-count dl)
-                                :source source
-                                :bgra-p (and bgra-p t)
-                                :sw sw :sh sh
-                                :linear-p (and linear-p t))))
-      (%gdl-write-prim (gab-quad-data b) 0
-                       (float dx 1.0f0) (float dy 1.0f0) (float dw 1.0f0) (float dh 1.0f0)
-                       (float cx0 1.0f0) (float cy0 1.0f0) (float cx1 1.0f0) (float cy1 1.0f0)
-                       0.0f0 0.0f0 1.0f0 1.0f0
-                       1.0f0 1.0f0 1.0f0 (%u8->f alpha)
-                       0.0f0 0.0f0 0.0f0 0.0f0
-                       (if bgra-p 7.0f0 3.0f0) 0.0f0 0.0f0 0.0f0)
-      (setf (gdl-aux-blits dl) (nconc (gdl-aux-blits dl) (list b)))
-      t)))
+    (let ((qidx (gdl-aux-quad-count dl)))
+      (when (>= qidx (gdl-aux-quad-cap dl))
+        (%gdl-grow-aux-quads dl))
+      (let ((b (%gdl-alloc-aux-slot dl)))
+        (setf (gab-prim-index b) (gdl-count dl)
+              (gab-source b) source
+              (gab-bgra-p b) (and bgra-p t)
+              (gab-static-p b) nil
+              (gab-sw b) sw
+              (gab-sh b) sh
+              (gab-linear-p b) (and linear-p t)
+              (gab-quad-start b) qidx
+              (gab-quad-count b) 1)
+        (%gdl-write-prim (gdl-aux-quad-data dl) (the fixnum (* qidx +gpu-ui-floats-per-prim+))
+                         (float dx 1.0f0) (float dy 1.0f0) (float dw 1.0f0) (float dh 1.0f0)
+                         (float cx0 1.0f0) (float cy0 1.0f0) (float cx1 1.0f0) (float cy1 1.0f0)
+                         0.0f0 0.0f0 1.0f0 1.0f0
+                         1.0f0 1.0f0 1.0f0 (%u8->f alpha)
+                         0.0f0 0.0f0 0.0f0 0.0f0
+                         (if bgra-p 7.0f0 3.0f0) 0.0f0 0.0f0 0.0f0)
+        (setf (gdl-aux-quad-count dl) (1+ qidx))
+        t))))
+
+(defun %hook-sprite (dl source sw sh u0 v0 u1 v1 dx dy dw dh cx0 cy0 cx1 cy1 linear-p)
+  "Record a cached static sprite-sheet sub-quad into DL, coalescing consecutive
+sprites from the same SOURCE sheet into a single instanced draw call (0 B steady-state)."
+  (declare (type gpu-display-list dl)
+           (type fixnum sw sh dx dy dw dh cx0 cy0 cx1 cy1)
+           (type single-float u0 v0 u1 v1)
+           (optimize (speed 3) (safety 1)))
+  (when (and (plusp sw) (plusp sh) (plusp dw) (plusp dh) (< cx0 cx1) (< cy0 cy1))
+    (let ((qidx (gdl-aux-quad-count dl)))
+      (when (>= qidx (gdl-aux-quad-cap dl))
+        (%gdl-grow-aux-quads dl))
+      (let* ((ac (gdl-aux-count dl))
+             (pcount (gdl-count dl))
+             (lin-p (and linear-p t))
+             (last (when (plusp ac) (svref (gdl-aux-pool dl) (the fixnum (1- ac))))))
+        (if (and last
+                 (gab-static-p last)
+                 (eq (gab-source last) source)
+                 (eq (gab-linear-p last) lin-p)
+                 (= (gab-prim-index last) pcount))
+            (incf (gab-quad-count last))
+            (let ((b (%gdl-alloc-aux-slot dl)))
+              (setf (gab-prim-index b) pcount
+                    (gab-source b) source
+                    (gab-bgra-p b) t
+                    (gab-static-p b) t
+                    (gab-sw b) sw
+                    (gab-sh b) sh
+                    (gab-linear-p b) lin-p
+                    (gab-quad-start b) qidx
+                    (gab-quad-count b) 1)))
+        (%gdl-write-prim (gdl-aux-quad-data dl) (the fixnum (* qidx +gpu-ui-floats-per-prim+))
+                         (float dx 1.0f0) (float dy 1.0f0) (float dw 1.0f0) (float dh 1.0f0)
+                         (float cx0 1.0f0) (float cy0 1.0f0) (float cx1 1.0f0) (float cy1 1.0f0)
+                         u0 v0 u1 v1
+                         1.0f0 1.0f0 1.0f0 1.0f0
+                         0.0f0 0.0f0 0.0f0 0.0f0
+                         7.0f0 0.0f0 0.0f0 0.0f0)
+        (setf (gdl-aux-quad-count dl) (the fixnum (1+ qidx)))
+        t))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Flush Path 1: Tier 0 Shared-Context (Zero Second Mesa Context!)
@@ -1023,6 +1130,23 @@ flat single-float array for 1-draw-call GPU shader rendering."
   (let ((src (gab-source blit))
         (sw (gab-sw blit))
         (sh (gab-sh blit)))
+    (when (gab-static-p blit)
+      (let* ((cache (hur-sheet-tex-cache rt))
+             (cached (gethash src cache)))
+        (when (and (integerp cached) (plusp cached))
+          (return-from %upload-aux-to-hal cached))
+        (let ((tid (cond
+                     ((typep src '(simple-array (unsigned-byte 32) (*)))
+                      (sb-sys:with-pinned-objects (src)
+                        (gx.shader-hal:hal-shader-upload-atlas backend 0 sw sh (sb-sys:vector-sap src))))
+                     ((typep src '(simple-array (unsigned-byte 8) (*)))
+                      (sb-sys:with-pinned-objects (src)
+                        (gx.shader-hal:hal-shader-upload-atlas backend 0 sw sh (sb-sys:vector-sap src))))
+                     (t 0))))
+          (when (and (integerp tid) (plusp tid))
+            (setf (gethash src cache) tid)
+            (return-from %upload-aux-to-hal tid))
+          (return-from %upload-aux-to-hal 0))))
     (cond
       ((typep src 'generix.canvas:rgba-canvas)
        (setf (hur-aux-tex rt)
@@ -1055,7 +1179,7 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
     (let ((t0 (get-internal-real-time))
           (pipe (if generix.theme:*minimal-session-p* (hur-pipe-minimal rt) (hur-pipe-full rt)))
           (count (gdl-count dl))
-          (blits (gdl-aux-blits dl))
+          (aux-count (gdl-aux-count dl))
           (ok nil))
       (when (or (zerop (hur-atlas-tex rt))
                 (/= (hur-atlas-gen rt) (gua-generation atlas)))
@@ -1068,7 +1192,7 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                     (hur-atlas-gen rt) (gua-generation atlas))))))
       (let ((arr (gdl-data dl))
             (atex (hur-atlas-tex rt)))
-        (if (null blits)
+        (if (zerop aux-count)
             ;; Fast path (99% of frames): literally ONE Tier 0 draw call!
             (sb-sys:with-pinned-objects (arr)
               (setf ok (gx.shader-hal:hal-shader-draw-ui-batch
@@ -1076,12 +1200,15 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                         (sb-sys:vector-sap arr) count
                         :clear-p clear-p :swap-p t :linear-p nil
                         :cr cr :cg cg :cb cb :ca ca)))
-            ;; Z-ordered interleaved auxiliary image/canvas blits
+            ;; Z-ordered interleaved auxiliary image/canvas & cached sprite-sheet batches
             (let ((cursor 0)
-                  (did-clear nil))
+                  (did-clear nil)
+                  (pool (gdl-aux-pool dl))
+                  (qarr (gdl-aux-quad-data dl)))
               (setf ok t)
-              (dolist (b blits)
-                (let ((end (min count (gab-prim-index b))))
+              (dotimes (bi aux-count)
+                (let* ((b (svref pool bi))
+                       (end (min count (gab-prim-index b))))
                   (when (or (> end cursor) (and clear-p (not did-clear)))
                     (sb-sys:with-pinned-objects (arr)
                       (let ((seg-sap (sb-sys:sap+ (sb-sys:vector-sap arr)
@@ -1091,18 +1218,21 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                                  :clear-p (and clear-p (not did-clear)) :swap-p nil :linear-p nil
                                  :cr cr :cg cg :cb cb :ca ca)
                           (setf ok nil))))
-                    (setf did-clear t cursor end)))
-                (let ((aux-tex (%upload-aux-to-hal backend rt b))
-                      (qarr (gab-quad-data b)))
-                  (when (plusp aux-tex)
-                    (sb-sys:with-pinned-objects (qarr)
-                      (unless (gx.shader-hal:hal-shader-draw-ui-batch
-                               backend pipe target-tex-id aux-tex (sb-sys:vector-sap qarr) 1
-                               :clear-p (and clear-p (not did-clear)) :swap-p nil
-                               :linear-p (gab-linear-p b)
-                               :cr cr :cg cg :cb cb :ca ca)
-                        (setf ok nil)))
-                    (setf did-clear t))))
+                    (setf did-clear t cursor end))
+                  (let ((aux-tex (%upload-aux-to-hal backend rt b))
+                        (qstart (gab-quad-start b))
+                        (qcnt (gab-quad-count b)))
+                    (when (and (plusp aux-tex) (plusp qcnt))
+                      (sb-sys:with-pinned-objects (qarr)
+                        (let ((qsap (sb-sys:sap+ (sb-sys:vector-sap qarr)
+                                                 (* qstart +gpu-ui-bytes-per-prim+))))
+                          (unless (gx.shader-hal:hal-shader-draw-ui-batch
+                                   backend pipe target-tex-id aux-tex qsap qcnt
+                                   :clear-p (and clear-p (not did-clear)) :swap-p nil
+                                   :linear-p (gab-linear-p b)
+                                   :cr cr :cg cg :cb cb :ca ca)
+                            (setf ok nil))))
+                      (setf did-clear t)))))
               ;; Final tail segment + ping-pong buffer swap
               (sb-sys:with-pinned-objects (arr)
                 (let ((seg-sap (sb-sys:sap+ (sb-sys:vector-sap arr)
@@ -1116,7 +1246,7 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
             (float (* 1000.0d0 (/ (- (get-internal-real-time) t0)
                                   (float internal-time-units-per-second 1.0d0)))
                    1.0f0)
-            (gdl-last-prim-count dl) count
+            (gdl-last-prim-count dl) (+ count (gdl-aux-quad-count dl))
             (gdl-last-backend dl) :tier0-shared)
       ok)))
 
@@ -1125,6 +1255,13 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
 ;;; ---------------------------------------------------------------------------
 
 (defun %ensure-dl-egl-mesh (dl rt)
+  (when (and (plusp (gdl-aux-vbo dl))
+             (< (gdl-aux-vbo-cap dl) (gdl-aux-quad-cap dl)))
+    (when (plusp (gdl-aux-mesh-id dl))
+      (ignore-errors (gx.shader-hal:egl-shader-destroy-mesh (gdl-aux-mesh-id dl)))
+      (setf (gdl-aux-mesh-id dl) 0))
+    (ignore-errors (gx.shader-hal:egl-shader-destroy-ssbo (gdl-aux-vbo dl)))
+    (setf (gdl-aux-vbo dl) 0 (gdl-aux-vbo-cap dl) 0))
   (when (zerop (gdl-mesh-id dl))
     (let* ((cap (gdl-capacity dl))
            (vbo (gx.shader-hal:egl-shader-create-ssbo (* cap +gpu-ui-bytes-per-prim+)))
@@ -1136,8 +1273,12 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                           (list :location 3 :components 4 :buffer vbo :stride +gpu-ui-bytes-per-prim+ :offset 32 :divisor 1)
                           (list :location 4 :components 4 :buffer vbo :stride +gpu-ui-bytes-per-prim+ :offset 48 :divisor 1)
                           (list :location 5 :components 4 :buffer vbo :stride +gpu-ui-bytes-per-prim+ :offset 64 :divisor 1)
-                          (list :location 6 :components 4 :buffer vbo :stride +gpu-ui-bytes-per-prim+ :offset 80 :divisor 1)))))
-           (avbo (gx.shader-hal:egl-shader-create-ssbo +gpu-ui-bytes-per-prim+))
+                          (list :location 6 :components 4 :buffer vbo :stride +gpu-ui-bytes-per-prim+ :offset 80 :divisor 1))))))
+      (setf (gdl-inst-vbo dl) (or vbo 0)
+            (gdl-mesh-id dl) (or mesh 0))))
+  (when (zerop (gdl-aux-mesh-id dl))
+    (let* ((acap (gdl-aux-quad-cap dl))
+           (avbo (gx.shader-hal:egl-shader-create-ssbo (* acap +gpu-ui-bytes-per-prim+)))
            (amesh (when (and avbo (plusp avbo))
                     (gx.shader-hal:egl-shader-create-mesh
                      (list (list :location 0 :components 2 :buffer (eur-quad-vbo rt) :stride 8 :offset 0 :divisor 0)
@@ -1147,11 +1288,10 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                            (list :location 4 :components 4 :buffer avbo :stride +gpu-ui-bytes-per-prim+ :offset 48 :divisor 1)
                            (list :location 5 :components 4 :buffer avbo :stride +gpu-ui-bytes-per-prim+ :offset 64 :divisor 1)
                            (list :location 6 :components 4 :buffer avbo :stride +gpu-ui-bytes-per-prim+ :offset 80 :divisor 1))))))
-      (setf (gdl-inst-vbo dl) (or vbo 0)
-            (gdl-mesh-id dl) (or mesh 0)
-            (gdl-aux-vbo dl) (or avbo 0)
-            (gdl-aux-mesh-id dl) (or amesh 0))))
-  (plusp (gdl-mesh-id dl)))
+      (setf (gdl-aux-vbo dl) (or avbo 0)
+            (gdl-aux-mesh-id dl) (or amesh 0)
+            (gdl-aux-vbo-cap dl) (if (and amesh (plusp amesh)) acap 0))))
+  (and (plusp (gdl-mesh-id dl)) (plusp (gdl-aux-mesh-id dl))))
 
 (defun %egl-upload-slice (vbo arr start-prim count)
   (when (plusp count)
@@ -1177,6 +1317,27 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
   (let ((sw (gab-sw blit))
         (sh (gab-sh blit))
         (src (gab-source blit)))
+    (when (gab-static-p blit)
+      (let* ((cache (eur-sheet-tex-cache rt))
+             (cached (gethash src cache)))
+        (when (and (integerp cached) (plusp cached))
+          (gx.shader-hal:egl-shader-set-texture-filter cached (if (gab-linear-p blit) :linear :nearest))
+          (setf (third (first (eur-aux-uniforms rt))) cached)
+          (return-from %egl-upload-aux cached))
+        (let ((tid (gx.shader-hal:egl-shader-create-texture sw sh
+                                                            :filter (if (gab-linear-p blit) :linear :nearest))))
+          (when (and (integerp tid) (plusp tid))
+            (cond
+              ((typep src '(simple-array (unsigned-byte 32) (*)))
+               (sb-sys:with-pinned-objects (src)
+                 (glisp.egl:egl-update-rgba-sap tid (sb-sys:vector-sap src) sw sh (* sw 4))))
+              ((typep src '(simple-array (unsigned-byte 8) (*)))
+               (sb-sys:with-pinned-objects (src)
+                 (glisp.egl:egl-update-rgba-sap tid (sb-sys:vector-sap src) sw sh (* sw 4)))))
+            (setf (gethash src cache) tid
+                  (third (first (eur-aux-uniforms rt))) tid)
+            (return-from %egl-upload-aux tid))
+          (return-from %egl-upload-aux nil))))
     (when (or (zerop (eur-aux-tex rt)) (/= (eur-aux-w rt) sw) (/= (eur-aux-h rt) sh))
       (when (plusp (eur-aux-tex rt))
         (ignore-errors (gx.shader-hal:egl-shader-destroy-texture (eur-aux-tex rt))))
@@ -1184,9 +1345,9 @@ Returns T on success or NIL if Tier 0 UI batching is unavailable."
                                                           :filter (if (gab-linear-p blit) :linear :nearest))))
         (setf (eur-aux-tex rt) (or tid 0)
               (eur-aux-w rt) sw
-              (eur-aux-h rt) sh
-              (third (first (eur-aux-uniforms rt))) (or tid 0))))
+              (eur-aux-h rt) sh)))
     (when (plusp (eur-aux-tex rt))
+      (setf (third (first (eur-aux-uniforms rt))) (eur-aux-tex rt))
       (gx.shader-hal:egl-shader-set-texture-filter (eur-aux-tex rt)
                                                    (if (gab-linear-p blit) :linear :nearest))
       (cond
@@ -1217,7 +1378,7 @@ Returns T on success or NIL on failure."
     (let ((t0 (get-internal-real-time))
           (pipe (if generix.theme:*minimal-session-p* (eur-pipe-minimal rt) (eur-pipe-full rt)))
           (count (gdl-count dl))
-          (blits (gdl-aux-blits dl))
+          (aux-count (gdl-aux-count dl))
           (ok nil))
       (gx.shader-hal:with-egl-shader-batch ()
         (let ((asize (gua-size atlas)))
@@ -1239,7 +1400,7 @@ Returns T on success or NIL on failure."
             (setf (eur-atlas-gen rt) (gua-generation atlas))))
         (let ((arr (gdl-data dl)))
           (cond
-            ((null blits)
+            ((zerop aux-count)
              (if (plusp count)
                  (progn
                    (%egl-upload-slice (gdl-inst-vbo dl) arr 0 count)
@@ -1250,10 +1411,13 @@ Returns T on success or NIL on failure."
                  (setf ok t)))
             (t
              (let ((cursor 0)
-                   (did-clear nil))
+                   (did-clear nil)
+                   (pool (gdl-aux-pool dl))
+                   (qarr (gdl-aux-quad-data dl)))
                (setf ok t)
-               (dolist (b blits)
-                 (let ((end (min count (gab-prim-index b))))
+               (dotimes (bi aux-count)
+                 (let* ((b (svref pool bi))
+                        (end (min count (gab-prim-index b))))
                    (when (> end cursor)
                      (%egl-upload-slice (gdl-inst-vbo dl) arr cursor (- end cursor))
                      (unless (gx.shader-hal:egl-shader-draw-instanced
@@ -1261,15 +1425,17 @@ Returns T on success or NIL on failure."
                               :mode :triangles :uniforms (eur-uniforms rt)
                               :clear (unless did-clear clear) :blend :alpha)
                        (setf ok nil))
-                     (setf did-clear t cursor end)))
-                 (when (%egl-upload-aux rt b)
-                   (%egl-upload-slice (gdl-aux-vbo dl) (gab-quad-data b) 0 1)
-                   (unless (gx.shader-hal:egl-shader-draw-instanced
-                            pipe (gdl-aux-mesh-id dl) target-id 6 1
-                            :mode :triangles :uniforms (eur-aux-uniforms rt)
-                            :clear (unless did-clear clear) :blend :alpha)
-                     (setf ok nil))
-                   (setf did-clear t)))
+                     (setf did-clear t cursor end))
+                   (let ((qstart (gab-quad-start b))
+                         (qcnt (gab-quad-count b)))
+                     (when (and (plusp qcnt) (%egl-upload-aux rt b))
+                       (%egl-upload-slice (gdl-aux-vbo dl) qarr qstart qcnt)
+                       (unless (gx.shader-hal:egl-shader-draw-instanced
+                                pipe (gdl-aux-mesh-id dl) target-id 6 qcnt
+                                :mode :triangles :uniforms (eur-aux-uniforms rt)
+                                :clear (unless did-clear clear) :blend :alpha)
+                         (setf ok nil))
+                       (setf did-clear t)))))
                (when (> count cursor)
                  (%egl-upload-slice (gdl-inst-vbo dl) arr cursor (- count cursor))
                  (unless (gx.shader-hal:egl-shader-draw-instanced
@@ -1281,7 +1447,7 @@ Returns T on success or NIL on failure."
             (float (* 1000.0d0 (/ (- (get-internal-real-time) t0)
                                   (float internal-time-units-per-second 1.0d0)))
                    1.0f0)
-            (gdl-last-prim-count dl) count
+            (gdl-last-prim-count dl) (+ count (gdl-aux-quad-count dl))
             (gdl-last-backend dl) :egl)
       ok)))
 
@@ -1422,5 +1588,6 @@ for classic CPU canvases (0 B GC)."
       generix.canvas::*gpu-ui-line-hook*           #'%hook-line
       generix.canvas::*gpu-ui-text-hook*           #'%hook-text
       generix.canvas::*gpu-ui-blit-hook*           #'%hook-blit
+      generix.canvas::*gpu-ui-sprite-hook*         #'%hook-sprite
       generix.canvas::*gpu-ui-destroy-canvas-hook* #'gpu-ui-detach-overlay
       generix.icons::*gpu-ui-icon-hook*            #'%hook-icon)

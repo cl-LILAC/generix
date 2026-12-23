@@ -27,7 +27,13 @@
   canvas (view-width 0) (view-height 0) root year mix (fit (lens 0.0 0.0 1.0)) camera glide (cut #(0.0 0.0))
   (pot (decode *pot*)) (wood (octets (* 4 +plate+ +plate+)))
   (buds (octets (* 4 2048 3))) (grid (octets (* 4 256 1024)))
-  blades programs textures targets proof issue)
+  blades programs textures targets proof output (pbo-primed nil)
+  ;; Cached pass keys to skip redundant pose / foliage passes during pan/zoom & pigment mix
+  (pose-gen 0 :type fixnum)
+  pose-root pose-year pose-phase pose-clock pose-turn (pose-cut-x -1.0f0) (pose-cut-y -1.0f0)
+  (fol-pose-gen -1 :type fixnum) fol-lx fol-ly fol-lw fol-phase fol-turn (fol-cut-x -1.0f0) (fol-cut-y -1.0f0)
+  (last-gpu-ms 0.0f0 :type single-float)
+  issue)
 
 (defun destination (r) (or (studio-camera r) (studio-fit r)))
 
@@ -57,7 +63,9 @@
       (setf (studio-view-width r) w (studio-view-height r) h)
       (unless (and (= width (canvas-width old)) (= height (canvas-height old)))
         (setf (studio-canvas r) (make-rgba-canvas width height))
-        (destroy-rgba-canvas old))
+        (destroy-rgba-canvas old)
+        (egl:egl-target-destroy (shiftf (studio-output r) nil))
+        (setf (studio-pbo-primed r) nil))
       (egl:egl-target-destroy (shiftf (studio-proof r) nil))
       (let ((samples (min 2.0 (/ 2560.0 (max w h)) (sqrt (/ 1440000.0 (* w h))))))
         (when (and (> samples 1.05) (not (studio-issue r)))
@@ -66,6 +74,8 @@
 
 (defun release-studio (r)
   (egl:egl-target-destroy (shiftf (studio-proof r) nil))
+  (egl:egl-target-destroy (shiftf (studio-output r) nil))
+  (setf (studio-pbo-primed r) nil)
   (mapc #'egl:egl-destroy-program (shiftf (studio-programs r) nil))
   (mapc #'egl:egl-target-destroy (shiftf (studio-targets r) nil))
   (mapc #'egl:egl-destroy-texture (shiftf (studio-textures r) nil))
@@ -108,7 +118,8 @@
                      (egl:egl-update-octets buds (studio-buds r) 2048 3)
                      (egl:egl-update-octets grid (studio-grid r) 256 1024))
           (setf (studio-issue r) "Texture update failed"))))
-    (setf (studio-root r) (unless opening root) (studio-year r) year)))
+    (setf (studio-root r) (unless opening root) (studio-year r) year
+          (studio-pose-root r) nil (studio-fol-pose-gen r) -1)))
 
 (defun mapping (name from to)
   ;; Normalized texture coordinates, from screen to sheet or world.
@@ -119,15 +130,20 @@
 (defun leaf-region (r cam fit)
   ;; Crop the square leaf target to visible material as we zoom. Include
   ;; the offscreen leaves that still cast a shadow into the image.
+  ;; During an active 60 Hz camera glide, keep the full canopy sheet when
+  ;; already valid so glide ticks skip the 1152x1152 foliage pass entirely.
   (let* ((c (studio-canvas r))
          (ratio (/ (lens-scale fit) (lens-scale cam)))
          (extent (* ratio (/ (float (max (canvas-width c) (canvas-height c))) (print-side r))))
          (border (* .16 (lens-scale fit)))
-         (width (min 1.0 (+ extent border)))
+         (width (if (and (studio-glide r) (<= ratio 1.05) (eql (studio-fol-lw r) 1.0))
+                    1.0
+                    (min 1.0 (+ extent border))))
          (centre (/ (project fit (unproject cam #c(500 500))) 1000.0)))
     (flet ((start (n) (clamp (- n (* .5 width)) 0.0 (- 1.0 width))))
-      (egl:normalize-uniform :u-leaves :vec3
-        (vector (start (realpart centre)) (start (imagpart centre)) width)))))
+      (let ((lx (start (realpart centre))) (ly (start (imagpart centre))))
+        (values (egl:normalize-uniform :u-leaves :vec3 (vector lx ly width))
+                lx ly width)))))
 
 (defun cut-position (r)
   (let ((c (studio-cut r)))
@@ -143,41 +159,99 @@
     (vector (+ (if (= next 1) f 0.0) (if (= wet 1) (- 1.0 f) 0.0))
             (+ wet (* f (- next wet))) (/ (tree-moss tree) 100.0))))
 
-(defun gpu-print (r tree phase paint clock turn)
+(defun gpu-print (r tree phase paint clock turn &optional animate-p)
   (destructuring-bind (pose foliage garden resolve) (studio-programs r)
     (destructuring-bind (atlas wood buds grid pot) (studio-textures r)
       (destructuring-bind (angles canopy) (studio-targets r)
         (destructuring-bind (ink sun night grain) (or (studio-mix r) (rest (aref *paints* paint)))
           (flet ((num (n x) (egl:normalize-uniform n :float x))
                  (tex (n id) (egl:normalize-uniform n :sampler2d id)))
-            (let* ((cam (camera r)) (fit (studio-fit r)) (hour (* 6 phase))
+            (let* ((t0 (get-internal-real-time))
+                   (cam (camera r)) (fit (studio-fit r)) (hour (* 6 phase))
                    (dusk (clamp (min (* .55 (- hour 9)) (* .5 (- 16 hour))) 0.0 1.0))
                    (world (mapping :u-world cam (lens 0.0 0.0 1.0)))
                    (sheet (mapping :u-map cam fit))
-                   (leaves (leaf-region r cam fit))
                    (w (canvas-width (studio-canvas r))) (h (canvas-height (studio-canvas r)))
                    (weather (egl:normalize-uniform :u-weather :vec3 (weather tree phase)))
-                   (cut (egl:normalize-uniform :u-cut :vec2 (cut-position r)))
-                   (pigment (num :u-season (pigment-season phase))) (air (num :u-wind .66))
+                   (cut-vec (cut-position r))
+                   (cx (float (aref cut-vec 0) 1.0f0)) (cy (float (aref cut-vec 1) 1.0f0))
+                   (cut (egl:normalize-uniform :u-cut :vec2 cut-vec))
+                   (pseason (pigment-season phase))
+                   (pigment (num :u-season pseason)) (air (num :u-wind .66))
                    (seed (num :u-seed (mod (* turn 1.672) 6.28)))
                    (index (num :u-turn (float turn)))
-                   (proof (studio-proof r))
-                   (colours (list sheet leaves world weather (tex :u-pot pot)
-                                  (tex :u-wood wood) (tex :u-leaf (egl:egl-target-texture canopy))
-                                  pigment (num :u-ink ink) (num :u-light sun)
-                                  (num :u-night (+ night (* dusk .53 (- 1.0 night))))
-                                  air (num :u-air .67) seed (num :u-grain grain))))
-              (and (egl:egl-render-to-target pose angles clock 1.0 :uniforms
-                     (list cut (tex :u-buds buds) pigment air index seed
-                           (mapping :u-pot-map (lens 0.0 0.0 1.0) fit)))
-                   (egl:egl-render-to-target foliage canopy clock 1.0 :uniforms
-                     (list cut leaves (tex :u-pose (egl:egl-target-texture angles))
-                           (tex :u-atlas atlas) (tex :u-bins grid) index pigment))
-                   (or (not proof) (egl:egl-render-to-target garden proof clock 1.0 :uniforms colours))
-                   (egl:egl-render-to-sap (if proof resolve garden) (canvas-sap (studio-canvas r))
-                     w h (* w 4) clock 1.0
-                     :uniforms (if proof (list (tex :u-print (egl:egl-target-texture proof)))
-                                   colours))))))))))
+                   (proof (studio-proof r)))
+              (multiple-value-bind (leaves lx ly lw) (leaf-region r cam fit)
+                (let* ((colours (list sheet leaves world weather (tex :u-pot pot)
+                                      (tex :u-wood wood) (tex :u-leaf (egl:egl-target-texture canopy))
+                                      pigment (num :u-ink ink) (num :u-light sun)
+                                      (num :u-night (+ night (* dusk .53 (- 1.0 night))))
+                                      air (num :u-air .67) seed (num :u-grain grain)))
+                       (need-pose (not (and (eq (studio-pose-root r) (tree-root tree))
+                                            (eql (studio-pose-year r) (studio-year r))
+                                            (eql (studio-pose-phase r) pseason)
+                                            (eql (studio-pose-clock r) clock)
+                                            (eql (studio-pose-turn r) turn)
+                                            (= (studio-pose-cut-x r) cx)
+                                            (= (studio-pose-cut-y r) cy))))
+                       (out (or (studio-output r)
+                                (setf (studio-output r) (egl:egl-target-create w h :filter :linear))))
+                       (ok
+                         (egl:with-egl-batch ()
+                           (when need-pose
+                             (unless (egl:egl-render-to-target pose angles clock 1.0 :uniforms
+                                       (list cut (tex :u-buds buds) pigment air index seed
+                                             (mapping :u-pot-map (lens 0.0 0.0 1.0) fit)))
+                               (return-from gpu-print nil))
+                             (incf (studio-pose-gen r))
+                             (setf (studio-pose-root r) (tree-root tree)
+                                   (studio-pose-year r) (studio-year r)
+                                   (studio-pose-phase r) pseason
+                                   (studio-pose-clock r) clock
+                                   (studio-pose-turn r) turn
+                                   (studio-pose-cut-x r) cx
+                                   (studio-pose-cut-y r) cy))
+                           (let ((need-fol (not (and (= (studio-fol-pose-gen r) (studio-pose-gen r))
+                                                     (eql (studio-fol-lx r) lx)
+                                                     (eql (studio-fol-ly r) ly)
+                                                     (eql (studio-fol-lw r) lw)
+                                                     (eql (studio-fol-phase r) pseason)
+                                                     (eql (studio-fol-turn r) turn)
+                                                     (= (studio-fol-cut-x r) cx)
+                                                     (= (studio-fol-cut-y r) cy)))))
+                             (when need-fol
+                               (unless (egl:egl-render-to-target foliage canopy clock 1.0 :uniforms
+                                         (list cut leaves (tex :u-pose (egl:egl-target-texture angles))
+                                               (tex :u-atlas atlas) (tex :u-bins grid) index pigment))
+                                 (return-from gpu-print nil))
+                               (setf (studio-fol-pose-gen r) (studio-pose-gen r)
+                                     (studio-fol-lx r) lx (studio-fol-ly r) ly (studio-fol-lw r) lw
+                                     (studio-fol-phase r) pseason (studio-fol-turn r) turn
+                                     (studio-fol-cut-x r) cx (studio-fol-cut-y r) cy)))
+                           (and (or (not proof) (egl:egl-render-to-target garden proof clock 1.0 :uniforms colours))
+                                (if out
+                                    (and (egl:egl-render-to-target (if proof resolve garden) out clock 1.0
+                                           :uniforms (if proof
+                                                         (list (tex :u-print (egl:egl-target-texture proof)))
+                                                         colours))
+                                         (if animate-p
+                                             (progn
+                                               (setf (studio-pbo-primed r) t)
+                                               (egl:egl-readback-target-async-sap
+                                                out (canvas-sap (studio-canvas r)) (* w 4)))
+                                             (progn
+                                               (setf (studio-pbo-primed r) nil)
+                                               (egl:egl-readback-target-sap
+                                                out (canvas-sap (studio-canvas r)) (* w 4)))))
+                                    (egl:egl-render-to-sap (if proof resolve garden) (canvas-sap (studio-canvas r))
+                                      w h (* w 4) clock 1.0
+                                      :uniforms (if proof (list (tex :u-print (egl:egl-target-texture proof)))
+                                                    colours)))))))
+                  (setf (studio-last-gpu-ms r)
+                        (float (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                              (float internal-time-units-per-second 1.0d0)))
+                               1.0f0))
+                  ok)))))))))
 
 ;; In the absence of GLES, keep the same geometry, hit targets, seasons
 ;; and pruning controls. Paint flat pigments only when the specimen changes.
@@ -217,12 +291,12 @@
                                (round (realpart z)) (round (imagpart z)) col)
               (canvas-fill-disc c (round (realpart v)) (round (imagpart v)) (max 1 (round (* .3 size))) col))))))))
 
-(defun paint-maple (r tree phase paint clock turn &optional opening)
+(defun paint-maple (r tree phase paint clock turn &optional opening animate-p)
   ;; Renew the tips during the bare part of winter, before the leaves open.
   (let ((year (floor (+ (tree-hour tree) 6) 24)))
     (unless (and (eq (studio-root r) (tree-root tree)) (eql year (studio-year r)))
       (redraw r (tree-root tree) year opening)))
   (unless (studio-issue r)
-    (unless (gpu-print r tree phase paint clock turn) (setf (studio-issue r) "Drawing pass failed")))
+    (unless (gpu-print r tree phase paint clock turn animate-p) (setf (studio-issue r) "Drawing pass failed")))
   (when (studio-issue r) (flat-print r (pigment-season phase) paint))
   (studio-canvas r))
