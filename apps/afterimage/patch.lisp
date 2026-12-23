@@ -98,13 +98,24 @@
 
 (defun factory-patch () (compile-patch (corona-graph) *corona* *corona-links*))
 
-(defun read-data (text &optional sequence)
+(defun read-data (text &optional sequence depth-limit)
   ;; Graphs and saved patches are data. In particular neither reader
   ;; evaluation nor constructors for arbitrary structure types are needed.
   (with-standard-io-syntax
     (let ((*read-eval* nil) (*readtable* (copy-readtable nil)))
       (set-macro-character #\# (lambda (in ch) (declare (ignore in ch))
                                  (error "Reader dispatch is disabled in patches")))
+      ;; The byte limit alone can't bound reader recursion. For a document,
+      ;; count nested forms while reading, before checking module depth.
+      ;; Leave strings (including all GLisp source) and comments alone.
+      (when depth-limit
+        (loop for macro across "('`," do
+          (let ((reader (get-macro-character macro)))
+            (set-macro-character macro
+              (lambda (in ch)
+                (when (zerop depth-limit) (error "Patch data nested too deeply"))
+                (decf depth-limit)
+                (unwind-protect (funcall reader in ch) (incf depth-limit)))))))
       (with-input-from-string (in text)
         (if sequence
             (loop for form = (read in nil in) until (eq form in) collect form)
