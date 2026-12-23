@@ -38,7 +38,7 @@
 
 (declaim (ftype function choose-module choose-target save-document choose-inlet
                 choose-module-port enter-module-edit enter-module-trace exit-module-view
-                group-selected))
+                group-selected enter-lisp-edit))
 
 (defun nodes (b) (active-parts (owner b)))
 (defun active-inputs (b)
@@ -338,8 +338,14 @@
          (parent (by-id parts src-id))
          (nx (or x (if parent (+ (part-x parent) 185) (if mv 200 0))))
          (ny (or y (if parent (part-y parent) 0)))
-         (new (part id (spec-op spec) nx ny (unless data source)
-                    (or data (when (eq (spec-op spec) :contains) "") (first (spec-choices spec))))))
+         (new (part id (spec-op spec) nx ny (unless (or (instrument-p data) (subpatch-p data)) source)
+                    (or data
+                        (when (eq (spec-op spec) :lisp)
+                          (default-lisp-code (or (and parent (wire-output-kind (board app) parent (wire-port source)))
+                                                 :level)
+                                             :level "Lisp"))
+                        (when (eq (spec-op spec) :contains) "")
+                        (first (spec-choices spec))))))
     (when (and source (null parent)) (error "Source no longer on this board."))
     (when (and source (instrument-p data))
       (setf (knob-from (find-if #'knob-shown (node-knobs new))) source))
@@ -575,6 +581,8 @@
             (:module (if (or (live-armed app) (reviewing app))
                          (enter-module-trace app node)
                          (enter-module-edit app node)))
+            (:lisp (unless (or (live-armed app) (tracing-module-p app))
+                     (enter-lisp-edit app node)))
             ((:module-in :module-out)
              (when (editing-module-p app)
                (ui-focus (ui-app-root app) (widget app :port-label))))
@@ -710,9 +718,11 @@
                   (setf (grip b) nil)))) t)
         ((and node (= ks #xff0d))
          (case (part-op node)
-           (:module (if (or (armed app) (reviewing app))
+           (:module (if (or (live-armed app) (reviewing app))
                         (enter-module-trace app node)
                         (enter-module-edit app node)))
+           (:lisp (unless (or (live-armed app) (tracing-module-p app))
+                    (enter-lisp-edit app node)))
            ((:module-in :module-out)
             (when (editing-module-p app)
               (ui-focus (ui-app-root app) (widget app :port-label))))
@@ -877,6 +887,14 @@
          (let ((at (+ x (round (* value (1- w))))))
            (canvas-fill-rect c (- at 3) (- y 11) 7 22 base)
            (canvas-fill-rect c (- at 1) (- y 10) 3 20 (theme-well-fg theme)))))
+      (:lisp
+       (let ((mid (+ x (floor w 2))))
+         (canvas-draw-line c (- mid 15) (- y 9) (- mid 19) y ink :thickness 2)
+         (canvas-draw-line c (- mid 19) y (- mid 15) (+ y 9) ink :thickness 2)
+         (canvas-draw-line c (- mid 5) (- y 8) (+ mid 6) (+ y 9) ink :thickness 2)
+         (canvas-draw-line c mid y (- mid 6) (+ y 9) ink :thickness 2)
+         (canvas-draw-line c (+ mid 15) (- y 9) (+ mid 19) y ink :thickness 2)
+         (canvas-draw-line c (+ mid 19) y (+ mid 15) (+ y 9) ink :thickness 2)))
       (:glide
        (canvas-draw-line c x (+ y 9) r (+ y 9) dim)
        (let ((cut (+ x (max 2 (round (* w (part-param node)) 3000)))))

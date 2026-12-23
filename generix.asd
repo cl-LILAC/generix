@@ -342,9 +342,9 @@
   :version "0.1.0"
   :depends-on ("generix/base")
   :components ((:module "apps/conductor" :serial t
-                :components ((:file "graph") (:file "modules") (:file "documents") (:file "runtime")
-                             (:file "instruments") (:file "builds") (:file "events") (:file "history")
-                             (:file "resident") (:file "board") (:file "conductor")))))
+                :components ((:file "graph") (:file "lisp-eval") (:file "modules") (:file "documents")
+                             (:file "runtime") (:file "instruments") (:file "builds") (:file "events")
+                             (:file "history") (:file "resident") (:file "board") (:file "conductor")))))
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"

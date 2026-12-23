@@ -556,6 +556,7 @@
                             (p (and mv (find (part-param node) (module-scope-outputs mv)
                                              :key #'mport-key :test #'string=))))
                        (if p (format nil "OUT / ~A" (kind-label (mport-kind p))) "OUT")))
+        (:lisp "Lisp")
         (:afterimage (or (getf (target app) :label) "No target"))
         ((:notify :announce :offer-log :notice) "Action")
         (t "Level"))))
@@ -582,6 +583,7 @@
                      (:pulse 'drive-level)
                      ((:lightness :saturation) 'hsl)
                      (:instrument 'drive-instrument)
+                     (:lisp 'evaluate-lisp-part)
                      ((:module :module-in :module-out) 'evaluate-module)
                      ((:afterimage :notify) 'act)
                      (t 'evaluate-part))))
@@ -838,9 +840,226 @@
                               (message-line app (format nil "Revoked resident approval for ~A." n)))))))
                     :id :resident-revoke :hint "Stop this rule and remove its approval from resident.json")))))))
 
+;;; Inline Live Lisp transform editor with live sample preview and last-working recovery.
+(defclass conductor-lisp-editor (ed:ui-editor-view)
+  ((app :initarg :app :reader lisp-editor-app))
+  (:default-initargs :mode :insert :read-only-p nil))
+
+(declaim (ftype function try-lisp-draft))
+
+(defmethod ui-handle-key ((node conductor-lisp-editor) kc ks mods state)
+  (cond ((and (= state 1) (logbitp 2 mods) (member ks '(#xff0d #xff8d)))
+         (try-lisp-draft (lisp-editor-app node)) t)
+        (t (call-next-method))))
+
+(defun lisp-editor-text (app)
+  (ed:buffer-text (ed:editor-view-buffer (lisp-editor app))))
+
+(defun set-lisp-editor-text (app text)
+  (ed:buffer-replace-text (ed:editor-view-buffer (lisp-editor app)) text))
+
+(defun current-sample-value (app)
+  (let ((sample (ui-value (widget app :sample))))
+    (case sample (:build-ok *sample-success*) (:build-failed *sample-failure*) (t sample))))
+
+(defun current-lisp-draft (app)
+  (let* ((le (lisp-edit app))
+         (name (string-trim " " (ui-value (widget app :lisp-name)))))
+    (lisp-code (if (plusp (length name)) name (lisp-editor-scope-name le))
+               (lisp-editor-scope-input le)
+               (lisp-editor-scope-output le)
+               (lisp-editor-text app))))
+
+(defun try-lisp-draft (app)
+  (let ((le (lisp-edit app)))
+    (when le
+      (let ((draft (current-lisp-draft app)))
+        (multiple-value-bind (in-text out-text steps err)
+            (preview-lisp-transform (active-parts app) (lisp-editor-scope-node-id le)
+                                    draft (current-sample-value app) (not (null (module-view app))))
+          (setf (lisp-editor-scope-preview-in le) in-text
+                (lisp-editor-scope-preview-out le) out-text
+                (lisp-editor-scope-preview-steps le) steps
+                (lisp-editor-scope-preview-error le) err)
+          (refresh app)
+          (if err
+              (message-line app (format nil "Lisp error (last working version kept): ~A" err))
+              (message-line app (format nil "Valid (~D/~D steps). Click Apply to update the board."
+                                        steps +max-lisp-steps+)))
+          (null err))))))
+
+(defun enter-lisp-edit (app node)
+  (with-feedback (app)
+    (require-stopped app)
+    (when (tracing-module-p app) (error "Return to the board before editing."))
+    (unless (and node (lisp-node-p node) (lisp-code-p (part-param node)))
+      (error "Select a Live Lisp card first."))
+    (let* ((data (part-param node))
+           (good (lisp-code (copy-seq (lisp-code-name data)) (lisp-code-input data)
+                            (lisp-code-output data) (copy-seq (lisp-code-source data))))
+           (scope (make-lisp-editor-scope
+                   :node-id (part-id node) :name (lisp-code-name good)
+                   :input (lisp-code-input good) :output (lisp-code-output good)
+                   :last-good good)))
+      (clear-gesture (board app))
+      (setf (lisp-edit app) scope (showing-runs-p app) nil (showing-resident-p app) nil)
+      (setf (ui-value (widget app :lisp-name)) (lisp-code-name good))
+      (set-lisp-editor-text app (lisp-code-source good))
+      (try-lisp-draft app)
+      (ui-focus (ui-app-root app) (lisp-editor app)))))
+
+(defun revert-lisp-draft (app)
+  (let ((le (lisp-edit app)))
+    (when le
+      (let ((good (lisp-editor-scope-last-good le)))
+        (setf (lisp-editor-scope-name le) (copy-seq (lisp-code-name good))
+              (lisp-editor-scope-input le) (lisp-code-input good)
+              (lisp-editor-scope-output le) (lisp-code-output good)
+              (ui-value (widget app :lisp-name)) (lisp-code-name good))
+        (set-lisp-editor-text app (lisp-code-source good))
+        (try-lisp-draft app)
+        (message-line app "Reverted draft to the last working version.")))))
+
+(defun cancel-lisp-edit (app)
+  (when (lisp-edit app)
+    (setf (lisp-edit app) nil)
+    (refresh app)
+    (ui-focus (ui-app-root app) (board app))
+    (message-line app "Live Lisp edits discarded. Last working version kept.")))
+
+(defun cycle-lisp-kind (app out-p)
+  (let ((le (lisp-edit app)))
+    (when le
+      (if out-p
+          (let ((next (or (second (member (lisp-editor-scope-output le) *lisp-output-kinds*))
+                          (first *lisp-output-kinds*))))
+            (setf (lisp-editor-scope-output le) next))
+          (let ((next (or (second (member (lisp-editor-scope-input le) *port-kinds*))
+                          (first *port-kinds*))))
+            (setf (lisp-editor-scope-input le) next)))
+      (try-lisp-draft app))))
+
+(defun apply-lisp-edit (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (let ((le (lisp-edit app)))
+      (unless le (error "Not editing a Live Lisp card."))
+      (let* ((name (string-trim " " (ui-value (widget app :lisp-name))))
+             (src (lisp-editor-text app))
+             (next-code (lisp-code name (lisp-editor-scope-input le) (lisp-editor-scope-output le) src)))
+        (unless (short-text-p name 32)
+          (error "Lisp card name must be 1 to 32 visible characters."))
+        (unless (valid-lisp-source-text-p src)
+          (error "Lisp source must be 1 to ~D UTF-8 bytes of printable text." +max-lisp-bytes+))
+        ;; Compile & static-check before replacing the working board version.
+        (handler-case (compile-lisp-transform next-code)
+          (error (e)
+            (setf (lisp-editor-scope-preview-error le) (princ-to-string e))
+            (refresh app)
+            (error "Cannot apply (last working version kept): ~A" e)))
+        (let* ((mv (module-view app))
+               (id (lisp-editor-scope-node-id le))
+               (copy (copy-graph (active-parts app)))
+               (target (by-id copy id)))
+          (unless target (error "Lisp card no longer exists."))
+          (setf (part-param target) next-code)
+          (if mv
+              (progn
+                (interior-order (module-scope-inputs mv) (module-scope-outputs mv) copy)
+                (setf (lisp-edit app) nil)
+                (change-interior app (mapcar #'copy-mport (module-scope-inputs mv))
+                                 (mapcar #'copy-mport (module-scope-outputs mv)) copy id))
+              (progn
+                (graph-order copy)
+                (setf (lisp-edit app) nil)
+                (change-graph app copy id)))
+          (ui-focus (ui-app-root app) (board app))
+          (message-line app "Live Lisp transform applied. Undo restores the previous version."))))))
+
+(defun convert-selected-to-lisp (app)
+  (with-feedback (app)
+    (require-stopped app)
+    (when (tracing-module-p app) (error "Return to the board before editing."))
+    (let* ((mv (module-view app))
+           (copy (copy-graph (active-parts app)))
+           (id (selected app))
+           (node (by-id copy id)))
+      (unless (and node (module-interior-op-p (part-op node)) (not (lisp-node-p node)))
+        (error "Select a built-in filter or transform to convert to Live Lisp."))
+      (let* ((converted (convert-part-to-lisp node))
+             (next (substitute converted node copy :test #'eq)))
+        (if mv
+            (change-interior app (mapcar #'copy-mport (module-scope-inputs mv))
+                             (mapcar #'copy-mport (module-scope-outputs mv)) next id)
+            (change-graph app next id))
+        (message-line app "Converted to Live Lisp. Double-click or click Edit Lisp to customize.")))))
+
+(defun refresh-lisp-pane (app)
+  (let ((le (lisp-edit app)))
+    (when le
+      (flet ((label (id text) (setf (ui-label-text (widget app id)) text)))
+        (label :lisp-crumb (format nil "~A  /  ~A  [LISP]"
+                                   (if (module-view app) (module-scope-name (module-view app))
+                                       (ui-value (widget app :name)))
+                                   (lisp-editor-scope-name le)))
+        (label :lisp-in-kind (format nil "In: ~A" (kind-label (lisp-editor-scope-input le))))
+        (label :lisp-out-kind (format nil "Out: ~A" (kind-label (lisp-editor-scope-output le))))
+        (label :lisp-preview-in (format nil "Input:  ~A" (or (lisp-editor-scope-preview-in le) "--")))
+        (label :lisp-preview-out (format nil "Output: ~A"
+                                         (if (lisp-editor-scope-preview-error le)
+                                             "(error - board keeps last working version)"
+                                             (or (lisp-editor-scope-preview-out le) "--"))))
+        (label :lisp-preview-steps
+               (format nil "Fuel:   ~D / ~D steps   |   Max ~D B"
+                       (or (lisp-editor-scope-preview-steps le) 0) +max-lisp-steps+ +max-lisp-bytes+))
+        (let ((err (lisp-editor-scope-preview-error le))
+              (status (widget app :lisp-preview-status)))
+          (setf (ui-label-text status)
+                (if err (format nil "Error: ~A" err) "Valid - click Apply to commit to board")
+                (label-color-role status) (if err :err :ok)))))))
+
+(defun lisp-pane (app)
+  (ui-col :id :lisp-pane :visible-p nil :weight 1 :gap 4 :padding 0
+    (ui-toolbar :id :lisp-bar
+      (ui-lbl "" :id :lisp-crumb :font :ui-bold :color-role :accent :shrink-p t)
+      (make-instance 'ui-text-input :id :lisp-name :weight 1 :min-w 90 :value ""
+                     :tooltip "Card title (1-32 visible characters)")
+      (ui-btn "In: Level" (lambda () (cycle-lisp-kind app nil)) :id :lisp-in-kind
+              :hint "Cycle input socket type")
+      (ui-btn "Out: Level" (lambda () (cycle-lisp-kind app t)) :id :lisp-out-kind
+              :hint "Cycle output socket type")
+      (ui-btn "Try" (lambda () (try-lisp-draft app)) :id :lisp-try
+              :hint "Evaluate against the current sample (Ctrl+Enter)")
+      (ui-btn "Revert" (lambda () (revert-lisp-draft app)) :id :lisp-revert
+              :hint "Restore the last working Lisp expression")
+      (ui-btn "Cancel" (lambda () (cancel-lisp-edit app)) :id :lisp-cancel
+              :hint "Discard edits and keep the last working version")
+      (ui-btn "Apply" (lambda () (apply-lisp-edit app)) :id :lisp-apply :primary t
+              :hint "Validate and commit this transform as one undoable edit"))
+    (ui-row :weight 1 :padding 0 :gap 6
+      (ui-col :weight 3 :padding 0 :gap 2
+        (lisp-editor app))
+      (ui-well :weight 2 :gap 6 :padding 8
+        (ui-lbl "Live sample preview" :font :ui-bold :color-role :accent)
+        (make-instance 'ui-cycle-button :id :lisp-sample :value #x25cabaff :prefix "Sample  "
+                       :options *pin-options*
+                       :on-change (lambda (widget value)
+                                    (declare (ignore widget))
+                                    (setf (ui-value (widget app :sample)) value)
+                                    (try-lisp-draft app))
+                       :hint "Cycle the sample input to test this Lisp expression")
+        (ui-lbl "" :id :lisp-preview-in :font :mono :shrink-p t)
+        (ui-lbl "" :id :lisp-preview-out :font :mono-bold :color-role :ok :shrink-p t)
+        (ui-lbl "" :id :lisp-preview-steps :font :mono-small :color-role :muted :shrink-p t)
+        (ui-lbl "" :id :lisp-preview-status :font :mono-small :color-role :ok :shrink-p t)
+        (make-instance 'ui-wrapped-label
+                       :text "Pure safe subset (no I/O, no loops): x ms hold pi | if cond let let* and or not | + - * / clamp lerp sin cos sqrt | hue lightness saturation red green blue rgb swatch-p | name action leaving-p image-ready-p passed-p contains-p | level stop"
+                       :font :mono-small :color-role :muted :weight 1)))))
+
 (defun refresh (app)
   (let* ((b (board app)) (mv (module-view app))
          (editing-mod (editing-module-p app)) (tracing-mod (tracing-module-p app))
+         (editing-lisp (editing-lisp-p app))
          (outer (parts app)) (list (active-parts app))
          (rule (attached-rule app))
          (active (live-armed app))
@@ -849,8 +1068,9 @@
          (run (displayed-run app))
          (panel (showing-runs-p app))
          (res-panel (showing-resident-p app))
-         (overlay-panel (or panel res-panel))
+         (overlay-panel (or panel res-panel editing-lisp))
          (sample (widget app :sample))
+         (lisp-sample (widget app :lisp-sample))
          (source (source-node outer))
          (choices (cond ((by-op outer :build) *build-options*)
                         ((and source (desktop-source-p (part-op source))) (desktop-options source))
@@ -870,6 +1090,10 @@
                                      (resident-rules-for-session session:*active-session*))))
     (unless (eq choices (cycle-options sample))
       (setf (cycle-options sample) choices (ui-value sample) (caar choices)))
+    (when lisp-sample
+      (unless (eq choices (cycle-options lisp-sample))
+        (setf (cycle-options lisp-sample) choices))
+      (setf (ui-value lisp-sample) (ui-value sample)))
     (setf (captions b) (loop for n in list collect (cons n (idle-caption n app)))
           (output-labels b) (loop for n in list when (module-node-p n)
                                   collect (cons n (cached-module-outputs n (record-for run (part-id n))))))
@@ -878,7 +1102,8 @@
            (show (id flag) (setf (ui-visible-p (widget app id)) (and flag t))))
       (label :arm (if (or active paused-res) "Stop" "Arm"))
       (setf (ui-button-latched-p (widget app :arm)) (and (or active paused-res) t))
-      (label :mode (cond (editing-mod "MODULE")
+      (label :mode (cond (editing-lisp "LISP")
+                         (editing-mod "MODULE")
                          ((or tracing-mod (reviewing app)) "TRACE")
                          (paused-res "PAUSED")
                          (err-res "ERROR")
@@ -887,16 +1112,17 @@
                          (run "TEST")
                          (t "STOPPED")))
       (label :resident-btn (format nil "Rules ~D" res-active-count))
-      (enable :resident-btn (not editing-mod))
+      (enable :resident-btn (and (not editing-mod) (not editing-lisp)))
       (label :runs (format nil "Runs ~D" (length runs)))
-      (enable :runs (and (not editing-mod) runs))
+      (enable :runs (and (not editing-mod) (not editing-lisp) runs))
       (show :runs (not panel))
       (show :latest (and (not mv) (reviewing app)))
       (show :keep-running (and (not mv) (not (reviewing app)) (armed app) (null rule)
                                (not (by-op outer :afterimage))))
       (enable :keep-running (and (armed app) (null rule)))
       (label :event-info
-             (cond (editing-mod "Module draft")
+             (cond (editing-lisp "Live Lisp draft")
+                   (editing-mod "Module draft")
                    (tracing-mod "Read-only interior trace")
                    (paused-res "Paused while locked")
                    ((and run (run-number run)) (run-label run))
@@ -909,6 +1135,7 @@
       (dolist (id '(:test :step :sample)) (show id (not (or active paused-res (reviewing app) mv))))
       (show :runs-pane panel)
       (show :resident-pane res-panel)
+      (show :lisp-pane editing-lisp)
       (show :editing (not overlay-panel))
       (show :module-bar (and (not overlay-panel) mv))
       (when mv
@@ -936,20 +1163,24 @@
           (label :port-kind (format nil "Type: ~A" (kind-label (mport-kind bport))))))
       (when panel (refresh-runs app))
       (when res-panel (refresh-resident-pane app))
+      (when editing-lisp (refresh-lisp-pane app))
       (setf (led-state (widget app :light))
-            (cond (err-res :err) (active :ok) ((or paused-res editing-mod) :warn) (run :accent) (t :off)))
+            (cond (err-res :err) (active :ok) ((or paused-res editing-mod editing-lisp) :warn) (run :accent) (t :off)))
       (dolist (id '(:new :open :test :step :sample :target :folder-path :places))
-        (enable id (and (not active) (not paused-res) (not editing-mod))))
-      (enable :save (not editing-mod))
-      (enable :arm (not editing-mod))
+        (enable id (and (not active) (not paused-res) (not editing-mod) (not editing-lisp))))
+      (enable :save (and (not editing-mod) (not editing-lisp)))
+      (enable :arm (and (not editing-mod) (not editing-lisp)))
       (dolist (id '(:add :arrange :param :match-text))
-        (enable id (and (not active) (not paused-res) (not tracing-mod))))
-      (enable :undo (and (not active) (not paused-res) (not tracing-mod)
+        (enable id (and (not active) (not paused-res) (not tracing-mod) (not editing-lisp))))
+      (enable :undo (and (not active) (not paused-res) (not tracing-mod) (not editing-lisp)
                          (if editing-mod (module-scope-past mv) (past app))))
-      (enable :redo (and (not active) (not paused-res) (not tracing-mod)
+      (enable :redo (and (not active) (not paused-res) (not tracing-mod) (not editing-lisp)
                          (if editing-mod (module-scope-future mv) (future app))))
       (enable :remove (and (selected-ids app) (not active) (not paused-res) (not tracing-mod)))
       (enable :lisp node)
+      (show :edit-lisp (and node (not multi) (lisp-node-p node) (not active) (not paused-res) (not tracing-mod)))
+      (show :to-lisp (and node (not multi) (not (lisp-node-p node)) (module-interior-op-p (part-op node))
+                          (not active) (not paused-res) (not tracing-mod)))
       (show :param param)
       (show :source (and (not mv) node (desktop-source-p (part-op node))
                          (not (or (by-op outer :image-ready)
@@ -993,6 +1224,8 @@
       (enable :reveal (target app))
       (label :target (target-text (target app)))
       (label :selection (cond (multi (format nil "~D modules selected" (length (selected-ids app))))
+                              ((and node (lisp-node-p node))
+                               (format nil "~A   /   ~A -> ~A" (title node) (inlet node) (outlet node)))
                               (node (format nil "~A   /   ~A" (node-title b node) (signature-text spec)))
                               (t "Select a module to inspect it")))
       (label :help (cond (multi "Press G or click Group to collapse filters and transforms into a reusable module.")
@@ -1054,6 +1287,12 @@
       (ui-btn "Source..." (lambda () (choose-source app)) :id :source
               :hint "Choose another desktop event and keep the cables")
       (ui-btn "" (lambda () (change-param app)) :id :param :hint "Cycle the parameter value")
+      (ui-btn "Edit Lisp" (lambda ()
+                            (let ((node (by-id (active-parts app) (selected app))))
+                              (when (and node (lisp-node-p node)) (enter-lisp-edit app node))))
+              :id :edit-lisp :visible-p nil :hint "Edit this Live Lisp expression against samples")
+      (ui-btn "To Lisp" (lambda () (convert-selected-to-lisp app)) :id :to-lisp :visible-p nil
+              :hint "Convert this built-in filter or transform into editable Live Lisp")
       (ui-btn "Lisp" (lambda () (open-node-lisp app)) :id :lisp :hint "Show this module in Workbench")
       (ui-btn "Remove" (lambda () (remove-selected app)) :id :remove :hint "Delete selected module"))
     (ui-lbl "" :id :help :font :ui :shrink-p t)))
@@ -1065,6 +1304,7 @@
     (board app)
     (runs-pane app)
     (resident-pane app)
+    (lisp-pane app)
     (ui-toolbar :id :folder-tools
       (ui-lbl "Folder" :font :ui-bold)
       (make-instance 'ui-text-input :id :folder-path :weight 1 :font :mono
@@ -1090,7 +1330,9 @@
               :font :mono-small :weight 1 :shrink-p t))))
 
 (defmethod initialize-instance :after ((app conductor-app) &key)
-  (setf (board app) (make-instance 'patch-board :app app))
+  (setf (board app) (make-instance 'patch-board :app app)
+        (lisp-editor app) (make-instance 'conductor-lisp-editor :app app
+                                         :buffer (ed:make-editor-buffer :name "conductor-lisp" :syntax :lisp)))
   (ui-attach (ui-app-root app) (workspace app))
   (refresh app)
   (ui-focus (ui-app-root app) (board app)))
