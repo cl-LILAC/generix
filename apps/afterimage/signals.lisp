@@ -7,6 +7,9 @@
                     (#:amp #:generix.lispamp) (#:json #:generix.json))
   (:export #:afterimage #:afterimage-app #:open-afterimage #:afterimage-package-version
            #:afterimage-package-self-check #:compile-graph #:process-block #:signal-value
+           #:instrument-library #:instrument-snapshot #:open-instrument-editor
+           #:instrument-editor-valid-p #:instrument-editor-targets #:instrument-editor-canvas
+           #:reveal-instrument-editor #:detach-instrument-editor
            #:live-targets #:live-target-valid-p #:live-target-level #:drive-live-target #:release-live-target #:reveal-live-target
            #:post-event #:send-image #:define-visual-module #:corona-graph #:running-graph #:signal-nodes #:find-signal))
 (in-package #:generix.afterimage)

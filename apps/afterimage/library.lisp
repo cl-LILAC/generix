@@ -48,12 +48,13 @@
                    "Unsaved changes. Save first or click the same patch again to discard this draft."))
              nil))))
 
+(defun finish-parts (app)
+  (loop while (parents app) do (leave-instrument app))
+  t)
+
 (defun request-save (app)
-  (when (parents app)
-    (unless (with-board-errors ((board app))
-              (loop while (parents app) do (leave-instrument app))
-              t)
-      (return-from request-save nil)))
+  (unless (with-board-errors ((board app)) (finish-parts app))
+    (return-from request-save nil))
   (let ((name (ui-value (patch-name app))))
     (when (or (not (ignore-errors (probe-file (patch-path name))))
               (equal name (loaded-name app))

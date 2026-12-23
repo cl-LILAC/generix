@@ -13,6 +13,8 @@
    (video :accessor video-reader :initform nil)
    (source-panel :accessor source-panel :initform nil)
    (live-ports :accessor live-ports :initform nil)
+   (board-ticket :accessor board-ticket :initform nil)
+   (board-callback :accessor board-callback :initform nil)
    (last-file :accessor last-file :initform nil)
    (port-choice :initform nil :accessor port-choice)
    (parents :initform nil :accessor parents)
@@ -45,7 +47,7 @@
   (:default-initargs :title "Afterimage")
   (:documentation "One native patch workspace with its own reader, signal graph and renderer."))
 
-(declaim (ftype function refresh-live-targets advance-live-targets
+(declaim (ftype function refresh-live-targets advance-live-targets unlink-instrument-editor
                 poll-video stop-video sync-event-panel build-source-panel refresh-inputs video-stop-button
                 assignment-button build-performance-page rebuild-performance activate-score advance-performance
                 resolve-score sync-stage close-stage finish-recording check-recording
@@ -262,7 +264,8 @@
 (defun editor-text (view)
   (ed:buffer-text (ed:editor-view-buffer view)))
 
-(defun install-patch (app patch &key replace-text layout keep-history focus (score nil load-score) remap)
+(defun install-patch (app patch &key replace-text within-document layout keep-history focus
+                                     (score nil load-score) remap)
   ;; A shader-only recompile retains the actual running envelope and phase.
   (let* ((previous (and (slot-boundp app 'patch) (current-patch app)))
          (graph (patch-graph patch))
@@ -272,6 +275,10 @@
                     (equal (graph-forms graph) (graph-forms (patch-graph previous))))))
     (when keep (setf (patch-graph patch) (patch-graph previous)))
     (when (and (video-reader app) (or replace-text (not (uses-media-p patch)))) (stop-video app))
+    ;; Entering or leaving a part replaces both buffers within one document.
+    ;; Every other load ends the association, even a reload of the same name.
+    (when (and replace-text (not within-document) (board-ticket app))
+      (unlink-instrument-editor app))
     (configure-view (preview app) patch)
     (setf (current-patch app) patch)
     (unless keep
@@ -339,7 +346,7 @@
                 (t data)))
         text)))
 
-(defun compile-draft (app)
+(defun compile-draft (app &key before-install)
   (handler-case
       (let* ((before (and (board app) (board-scene (board app))))
              (source (draft-source app))
@@ -347,8 +354,10 @@
              (forms (read-data (editor-text (graph-editor app))))
              (patch (if (and (consp source) (eq (first source) :draft))
                         (error "Open an instrument or add a picture before editing its source.")
-                        (compile-source forms source (link-settings old)))))
-        (install-patch app patch :keep-history t)
+                        (compile-source forms source (link-settings old))))
+             (mix (resolve-score app old patch nil)))
+        (when before-install (funcall before-install patch mix))
+        (install-patch app patch :keep-history t :score mix)
         (when (and before (not (and (equal forms (graph-forms (patch-graph old)))
                                     (equal source (patch-source old)))))
           (remember-edit (board app) before))
@@ -542,6 +551,7 @@
 (defmethod win:app-window-closing :before ((app afterimage-app) w)
   (declare (ignore w))
   (setf (closed-p app) t (live-ports app) nil
+        (board-ticket app) nil (board-callback app) nil
         (live-drivers (preview app)) nil (gliding-p (preview app)) nil)
   (stop-reader (audio-reader app))
   (setf (audio-reader app) nil)
