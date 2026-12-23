@@ -53,6 +53,8 @@
      (observation :display (if (eq kind :display-connected) :connected :disconnected)
                   (format nil "~Dx~D" subject detail) "Display"))))
 
+(declaim (ftype function enqueue-resident-desktop-event))
+
 (defmethod desktop-event :after ((engine wm:tier1-engine) kind subject detail)
   (let ((session session:*active-session*)
         (source (case kind
@@ -61,11 +63,12 @@
                   ((:display-connected :display-disconnected) :display)))
         (event nil))
     (when (and source (sh:available-p session) (eq engine (session:session-engine session)))
-      (do-studios (app session)
-        (let ((listener (event-listener app)))
-          (when (and listener (eq source (listener-source listener)))
-            (unless event (setf event (window-event kind subject detail)))
-            (enqueue-event listener event)))))))
+      (flet ((ensure-event () (or event (setf event (window-event kind subject detail)))))
+        (do-studios (app session)
+          (let ((listener (event-listener app)))
+            (when (and listener (eq source (listener-source listener)))
+              (enqueue-event listener (ensure-event)))))
+        (enqueue-resident-desktop-event session source #'ensure-event)))))
 
 ;;; Nonblocking Linux directory watches. No rescans, worker threads, file
 ;;; probes or port opens. A single read can supply at most 32 named events.
@@ -150,12 +153,13 @@
                   (when event (enqueue-event listener event))))
               (setf i end))))))))
 
-(defun start-listener (app node)
+(defun start-listener (host node &optional folder-override)
   (let ((op (part-op node)))
     (when (desktop-source-p op)
       (let ((listener (make-listener :source op)))
         (case op
-          (:folder (watch-directory listener (watch-path (ui-value (widget app :folder-path)))))
+          (:folder (watch-directory listener
+                                    (watch-path (or folder-override (ui-value (widget host :folder-path))))))
           (:port (watch-directory listener *serial-directory*))
           (:timer (setf (listener-interval listener) (* internal-time-units-per-second (part-param node)))))
         listener))))
@@ -183,10 +187,9 @@
               (observation :timer :tick (interval-label (truncate period internal-time-units-per-second))))))
         (loop repeat +poll-budget+
               while (and (eq listener (event-listener app)) (plusp (listener-count listener)))
-              do (dispatch-event app (dequeue-event listener))))
+              do (dispatch-host-event app (dequeue-event listener))))
     (error (e)
-      (stop-patch app)
-      (message-line app (format nil "Stopped. ~A" e)))))
+      (handle-host-listener-error app e))))
 
 ;; Reuse each example object across Step clicks. A test never needs to
 ;; open a watch, look up a surface or wait for a deadline.
