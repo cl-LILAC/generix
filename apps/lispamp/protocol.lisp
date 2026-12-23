@@ -11,7 +11,7 @@
    #:audio-bookmark #:make-audio-bookmark #:bookmark-label #:bookmark-url #:bookmark-kind
    #:audio-source #:source-name #:audio-deck-protocol #:deck-poll-state #:deck-track
    #:*art-cache-dir* #:dominant-accent #:visualizer-palette #:album-art #:ytm-search-url
-   #:deck-liked-p #:deck-toggle-like #:deck-queue #:deck-jump
+   #:deck-liked-p #:deck-like-available-p #:deck-toggle-like #:deck-queue #:deck-jump
    #:deck-volume #:deck-status #:deck-shuffle-p #:deck-repeat-p
    #:deck-play-pause #:deck-play #:deck-pause #:deck-stop #:deck-next #:deck-prev
    #:deck-seek #:deck-set-volume #:deck-toggle-shuffle #:deck-toggle-repeat
@@ -22,6 +22,7 @@
    #:analyzer-caps #:analyzer-wave #:analyzer-levels #:unpack-f32le #:mock-excitation
    #:ui-spectrum-scope #:lispamp #:lispamp-app #:lispamp-backend #:lispamp-history
    #:lispamp-bookmarks #:visualizer-mode #:open-lispamp #:toggle-lispamp
+   #:*prefs-file* #:lispamp-prefs #:deck-pref #:set-deck-pref
    #:lispamp-handle-media-command #:lispamp-now-playing-snapshot
    #:lispamp-package-version #:lispamp-package-self-check))
 
@@ -71,6 +72,11 @@ POLL-STATE returns the current track or NIL. Seek is absolute in seconds and vol
    (repeat :initform nil :accessor deck-repeat-p)
    (status :initform "" :accessor deck-status))
   (:documentation "Base class for a player and its last polled state."))
+
+(defgeneric deck-like-available-p (backend)
+  (:documentation "Return true when BACKEND can currently query and toggle track Like state."))
+
+(defmethod deck-like-available-p ((b audio-source)) nil)
 
 ;; Document the generated constructors and readers for Workbench lookup.
 (dolist (entry '((make-audio-track . "Construct a playback snapshot from keyword fields.")

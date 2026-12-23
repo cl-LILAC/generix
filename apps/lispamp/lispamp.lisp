@@ -38,21 +38,108 @@
    (pending :initform nil :accessor pending)
    (shade-geometry :initform nil :accessor shade-geometry)
    (full-height :initform nil :accessor full-height)
-   (lift :initform nil :accessor deck-lift))
+   (lift :initform nil :accessor deck-lift)
+   (prefs :initform nil :accessor lispamp-prefs))
   (:default-initargs :title "LispAmp")
   (:documentation "Audio deck window with transport controls and a stereo analyzer."))
 
 (dolist (entry '((lispamp-backend . "Return the audio source selected in the deck.")
                  (lispamp-history . "Return tracks seen by this deck, newest first.")
                  (lispamp-bookmarks . "Return this deck's pinned YouTube Music destinations.")
+                 (lispamp-prefs . "Return this deck's configurable display and behavior preferences plist.")
                  (visualizer-mode . "Return the active visualization mode or :OFF.")
                  (visualizer-palette . "Return the color palette used by the visualizer.")))
   (setf (documentation (car entry) 'function) (cdr entry)))
 
+(defvar *prefs-file* nil
+  "Optional pathname override for LispAmp's persisted preferences file.")
+
+(defparameter *pref-specs*
+  '((:tall-deck "Studio Lower Deck"
+     "Show Recent tracks, Sources and Pinned mixes below the deck in tall panes" t)
+    (:multi-meter "Multi-Meter Rack"
+     "Show 20-Band Spectrum, Oscilloscope and Analog L/R VU together" t)
+    (:signal-strip "Signal & PW Telemetry"
+     "Show live PipeWire routing, L/R peak, bass and treble telemetry" t)
+    (:keybinds "Keybind Reference"
+     "Show compact keyboard and mouse shortcut bar along the bottom" t)
+    (:bar-meter-background "Background Bar EQ"
+     "Keep top-bar EQ meter live when LispAmp is behind another Workbench tab" nil)))
+
+(defun default-prefs ()
+  (loop for (key label desc default) in *pref-specs*
+        append (list key default)))
+
+(defun prefs-file ()
+  (or *prefs-file*
+      (merge-pathnames "generix/lispamp/preferences.sexp"
+                       (uiop:ensure-directory-pathname
+                        (or (uiop:getenvp "XDG_CONFIG_HOME")
+                            (merge-pathnames ".config/" (user-homedir-pathname)))))))
+
+(defun read-prefs ()
+  (let ((prefs (default-prefs))
+        (path (prefs-file)))
+    (when (and path (probe-file path))
+      (ignore-errors
+        (let ((raw (with-standard-io-syntax
+                     (let ((*read-eval* nil)
+                           (*package* (find-package :keyword)))
+                       (with-open-file (in path :direction :input)
+                         (read in nil nil))))))
+          (when (and (listp raw) (evenp (length raw)))
+            (loop for (k v) on raw by #'cddr
+                  when (assoc k *pref-specs*)
+                    do (setf (getf prefs k) (not (null v))))))))
+    prefs))
+
+(defun save-prefs (prefs)
+  (let ((path (prefs-file)))
+    (when path
+      (ignore-errors
+        (ensure-directories-exist path)
+        (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create)
+          (with-standard-io-syntax
+            (let ((*print-readably* nil) (*print-pretty* t))
+              (prin1 prefs out)
+              (terpri out))))))))
+
+(defun deck-pref (app key)
+  "Return the current boolean value of LispAmp preference KEY on APP."
+  (let ((prefs (or (lispamp-prefs app) (setf (lispamp-prefs app) (default-prefs)))))
+    (if (member key prefs)
+        (not (null (getf prefs key)))
+        (fourth (assoc key *pref-specs*)))))
+
+(declaim (ftype function player-closed show-hosted-player attach-patch-feed refresh-patch-image
+                build-main build-mini select-drawer-page sync-face dock-from-deck upgrade-player
+                sync-prefs-ui update-signal-strip))
+
+(defun set-deck-pref (app key value)
+  "Update LispAmp preference KEY on APP, persist it to disk, and refresh the deck."
+  (when (assoc key *pref-specs*)
+    (unless (lispamp-prefs app) (setf (lispamp-prefs app) (default-prefs)))
+    (setf (getf (lispamp-prefs app) key) (not (null value)))
+    (save-prefs (lispamp-prefs app))
+    (when (widget app :main)
+      (sync-prefs-ui app)
+      (update-signal-strip app (lispamp-backend app))
+      (sync-monitor app)
+      (ui-invalidate (widget app :main) :layout t)))
+  (deck-pref app key))
+
+(defun reset-prefs (app)
+  (setf (lispamp-prefs app) (default-prefs))
+  (save-prefs (lispamp-prefs app))
+  (when (widget app :main)
+    (sync-prefs-ui app)
+    (update-signal-strip app (lispamp-backend app))
+    (sync-monitor app)
+    (ui-invalidate (widget app :main) :layout t))
+  (lispamp-prefs app))
+
 (defvar *docking* nil)
 (defvar *embedded-players* (make-hash-table :test #'eq :weakness :key))
-(declaim (ftype function player-closed show-hosted-player attach-patch-feed refresh-patch-image
-                build-main build-mini select-drawer-page sync-face dock-from-deck upgrade-player))
 
 (defun widget (app id) (ui-widget app id))
 (defun player-root (app) (or (ui-root-of (widget app :main)) (ui-app-root app)))
@@ -62,6 +149,7 @@
 (defun register-widget (app id node) (ui-register-widget app id node))
 (defun shaded-p (app) (ui-visible-p (widget app :mini)))
 (defun drawer-p (app) (ui-visible-p (widget app :drawer)))
+(defun prefs-open-p (app) (let ((p (widget app :prefs-panel))) (and p (ui-visible-p p))))
 (defun demo-p (app) (typep (lispamp-backend app) 'mock-audio-deck-backend))
 
 (defun row (&rest children)
@@ -475,9 +563,11 @@
   (unless (same-track-p track (first (lispamp-history app)))
     (let ((copy (copy-audio-track track)))
       (push copy (lispamp-history app))
-      (let ((list (widget app :history)))
-        (ui-rebuild-children list (cons (track-row app copy t) (ui-children list)))
-        (setf (ui-scroll-y (ui-parent list)) 0)))))
+      (dolist (id '(:history :studio-history))
+        (let ((list (widget app id)))
+          (when list
+            (ui-rebuild-children list (cons (track-row app copy t) (ui-children list)))
+            (setf (ui-scroll-y (ui-parent list)) 0)))))))
 
 (defun open-ytm (app &optional mark)
   ;; The player button and mix links always address Nyxt, including while
@@ -486,14 +576,16 @@
     (choose-source app source (if mark :open :focus) mark)))
 
 (defun rebuild-pins (app)
-  (let ((list (widget app :pins)))
-    (ui-rebuild-children list
-      (loop for mark in (lispamp-bookmarks app)
-            collect (make-instance 'track-chip :app app :object mark :ptype 'audio-bookmark
-                                   :tooltip "Open this YouTube Music bookmark in Nyxt"
-                                   :text (bookmark-label mark) :min-h 27
-                                   :action (lambda (n) (open-ytm app (ui-object n))))))
-    (setf (ui-scroll-y (ui-parent list)) 0)))
+  (dolist (id '(:pins :studio-pins))
+    (let ((list (widget app id)))
+      (when list
+        (ui-rebuild-children list
+          (loop for mark in (lispamp-bookmarks app)
+                collect (make-instance 'track-chip :app app :object mark :ptype 'audio-bookmark
+                                       :tooltip "Open this YouTube Music bookmark in Nyxt"
+                                       :text (bookmark-label mark) :min-h 27
+                                       :action (lambda (n) (open-ytm app (ui-object n))))))
+        (setf (ui-scroll-y (ui-parent list)) 0)))))
 
 (defun pin-url (app)
   (let* ((field (widget app :url)) (url (string-trim " " (ui-value field))))
@@ -554,7 +646,9 @@
 
 (defun visualizing-p (app)
   (and (playing-p (current-track app)) (not (closed-p app))
-       (or (and (not (dormant-p app)) (not (eq :off (visualizer-mode app))))
+       (or (and (not (eq :off (visualizer-mode app)))
+                (or (not (dormant-p app))
+                    (deck-pref app :bar-meter-background)))
            (visual-active-p app))))
 
 (defun sync-monitor (app)
@@ -571,9 +665,9 @@
       (detach-tap app))
   (attach-patch-feed app)
   (unless (visualizing-p app) (reset-analyzer (analyzer-of app)))
-  (ui-invalidate (widget app :beat))
-  (ui-invalidate (widget app :mini-scope))
-  (ui-invalidate (widget app :scope)))
+  (dolist (id '(:beat :mini-scope :scope :signal-strip :multi-meter))
+    (let ((w (widget app id)))
+      (when w (ui-invalidate w)))))
 
 (defun cycle-meters (app)
   (setf (visualizer-mode app)
@@ -606,7 +700,11 @@
       (setf (await-player app) nil)
       (when (playing-p track) (setf (stopped-p b) nil))
       (remember-track app track))
-    (dolist (source (sources app)) (setf (ui-value (widget app source)) (eq b source)))
+    (dolist (source (sources app))
+      (let ((node (widget app source)))
+        (when node (setf (ui-value node) (eq b source))))
+      (let ((snode (widget app (cons :studio source))))
+        (when snode (setf (ui-value snode) (eq b source)))))
     (sync-cover app track)
     (sync-queue app (deck-queue b))
     (sync-face app b track)
@@ -711,18 +809,20 @@
           (ui-invalidate ticker)))))
 
 (defun animate-deck (app now)
-  (let* ((track (current-track app)) (b (lispamp-backend app)) (demo (demo-p app)))
+  (let* ((track (current-track app)) (b (lispamp-backend app)) (demo (demo-p app))
+         (hidden (dormant-p app)))
     (setf (next-frame app) (+ now (floor internal-time-units-per-second 30)))
     (when demo
       (let ((new (deck-poll-state b)))
         (unless (eq new track) (publish-state app new))))
-    (refresh-clock app)
-    (if (shaded-p app)
-        (advance-ticker (widget app :mini-track))
-        (dolist (id '(:ticker :artist :album)) (advance-ticker (widget app id))))
-    (unless (or (album-art app) (shaded-p app))
-      (setf (disc-angle app) (logand 2047 (+ 15 (disc-angle app))))
-      (ui-invalidate (widget app :art)))
+    (unless hidden
+      (refresh-clock app)
+      (if (shaded-p app)
+          (advance-ticker (widget app :mini-track))
+          (dolist (id '(:ticker :artist :album)) (advance-ticker (widget app id))))
+      (unless (or (album-art app) (shaded-p app))
+        (setf (disc-angle app) (logand 2047 (+ 15 (disc-angle app))))
+        (ui-invalidate (widget app :art))))
     (when (visualizing-p app)
       (let ((tap (current-tap app)) (stereo (stereo-buffer app)))
         (when (and (typep tap 'pw-tap) (tap-problem tap)) (message-line app (tap-problem tap)))
@@ -731,17 +831,22 @@
                   (and tap (tap-snapshot tap stereo)))
           (analyze-frame (analyzer-of app) stereo)
           (advance-visuals app)
-          (if (shaded-p app)
-              (ui-invalidate (widget app :mini-scope))
-              (progn
-                (ui-invalidate (widget app :beat))
-                (ui-invalidate (widget app :scope)))))))))
+          (unless hidden
+            (if (shaded-p app)
+                (ui-invalidate (widget app :mini-scope))
+                (progn
+                  (ui-invalidate (widget app :beat))
+                  (ui-invalidate (widget app :scope))
+                  (let ((sig (widget app :signal-strip))
+                        (mm (widget app :multi-meter)))
+                    (when (and sig (ui-visible-p sig)) (ui-invalidate sig))
+                    (when (and mm (ui-visible-p mm)) (ui-invalidate mm)))))))))))
 
 (defun poll-decks (session)
   (dolist (w (session:session-native-windows session))
     (let ((app (hosted-deck w)))
       (when (and app (not (closed-p app)))
-        (unless (widget app :face) (upgrade-player app))
+        (unless (widget app :prefs-panel) (upgrade-player app))
         (when (loading-key app) (publish-cover app))
         ;; A user can resume playback in the browser. Refresh once on
         ;; returning to the deck, without polling a paused player on a timer.
@@ -818,9 +923,9 @@
            (setf (shade-geometry app) nil))
           ((wm:surface-entry-floating-p entry)
            (let ((x (wm:surface-entry-x entry)) (y (wm:surface-entry-y entry)))
-             (if (or (drawer-p app) (inline-visual-p app))
+             (if (or (drawer-p app) (prefs-open-p app) (inline-visual-p app))
                  (let ((new-y (place-deck-window engine entry width
-                                (max height (if (drawer-p app) 600 720)) :x x :y y)))
+                                (max height (if (or (drawer-p app) (prefs-open-p app)) 600 720)) :x x :y y)))
                    (unless (full-height app)
                      (setf (full-height app) height)
                      (unless (= new-y y) (setf (deck-lift app) (cons y new-y)))))
@@ -841,13 +946,31 @@
 (defun toggle-drawer (app)
   (when (inline-visual-p app) (hide-inline app))
   (when (shaded-p app) (toggle-shade app))
+  (when (prefs-open-p app)
+    (setf (ui-visible-p (widget app :prefs-panel)) nil
+          (ui-value (widget app :prefs)) nil))
   (when (drawer-p app)
     (message-line app (if (current-track app) "" (deck-status (lispamp-backend app)))))
   (setf (ui-visible-p (widget app :drawer)) (not (drawer-p app))
         (ui-value (widget app :pl)) (drawer-p app))
+  (ui-invalidate (widget app :main) :layout t)
   (resize-deck app nil))
 
+(defun toggle-prefs (app)
+  (when (inline-visual-p app) (hide-inline app))
+  (when (shaded-p app) (toggle-shade app))
+  (when (drawer-p app)
+    (setf (ui-visible-p (widget app :drawer)) nil
+          (ui-value (widget app :pl)) nil))
+  (let ((on (not (prefs-open-p app))))
+    (setf (ui-visible-p (widget app :prefs-panel)) on
+          (ui-value (widget app :prefs)) on)
+    (when on (sync-prefs-ui app))
+    (ui-invalidate (widget app :main) :layout t)
+    (resize-deck app nil)))
+
 (defmethod initialize-instance :after ((app lispamp-app) &key auto-select-p)
+  (setf (lispamp-prefs app) (read-prefs))
   (let ((backend (lispamp-backend app)))
     (setf (sources app)
           (loop for type in '(nyxt-ytm-backend mpris-cockpit-backend mock-audio-deck-backend)
@@ -855,6 +978,7 @@
   (ui-attach (ui-app-root app) (build-main app))
   (ui-attach (ui-app-root app) (build-mini app))
   (rebuild-pins app)
+  (sync-prefs-ui app)
   (sync-face app (lispamp-backend app) nil)
   (message-line app "Connecting to player...")
   (when (and auto-select-p (typep (lispamp-backend app) 'nyxt-ytm-backend))
@@ -871,12 +995,15 @@
       ((or (/= state 1) (logtest mods #x4c)) nil)
       ((eq (ui-focused-node root) (widget app :url))
        (when (= ks #xff1b) (ui-focus root nil) t))
+      ((and (= ks #xff1b) (prefs-open-p app))
+       (toggle-prefs app) t)
       (t (case ks
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
            (#x67 (toggle-visual app)) (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
            (#x63 (cycle-palette app)) (#x6d (toggle-mute app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
+           (#x2c (toggle-prefs app))
            ((#x2b #xffab) (volume-step app 0.05f0)) ((#x2d #xffad) (volume-step app -0.05f0))
            (otherwise (return-from deck-key nil)))
          t))))
@@ -933,7 +1060,10 @@ No transport is queried. Returns NIL without an open deck."
   (when app
     (let ((track (current-track app)))
       (list :title (if track (track-title track) "") :artist (if track (track-artist track) "")
-            :playing-p (playing-p track) :levels (copy-seq (analyzer-levels (analyzer-of app)))
+            :playing-p (playing-p track)
+            :position (if track (float (track-position-sec track) 1f0) 0f0)
+            :duration (if track (float (track-duration-sec track) 1f0) 0f0)
+            :levels (copy-seq (analyzer-levels (analyzer-of app)))
             :track (when track (copy-audio-track track))))))
 
 (defun focus-or-open-lispamp ()
@@ -958,12 +1088,12 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.4.1")
+  "0.5.0")
 
 (defun lispamp-package-self-check ()
   "Check the bitmap controls, sleeves, MPRIS discovery and GLisp library offline."
-  (assert (and (= 28 (length *deck-bitmaps*))
-               (= 28 (length (remove-duplicates *deck-bitmaps* :key #'car)))))
+  (assert (and (= 29 (length *deck-bitmaps*))
+               (= 29 (length (remove-duplicates *deck-bitmaps* :key #'car)))))
   (dolist (item *deck-bitmaps*)
     (assert (and (= 16 (length (cdr item))) (some #'plusp (cdr item))
                  (every (lambda (row) (typep row '(unsigned-byte 16))) (cdr item)))))

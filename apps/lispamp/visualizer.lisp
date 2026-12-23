@@ -443,6 +443,7 @@
   (let* ((state (rack app)) (panel (or (visuals-panel state) (visual-panel app))))
     (when (shaded-p app) (toggle-shade app))
     (when (drawer-p app) (toggle-drawer app))
+    (when (prefs-open-p app) (toggle-prefs app))
     (when (or (shader-view-shader (visuals-view state)) (choose-scene app (visuals-scene state)))
       (ui-attach (widget app :main) panel)
       (setf (ui-value (widget app :visual)) t

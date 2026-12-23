@@ -583,6 +583,38 @@
                                            (equal '("close-tab" "101") (second c))))
                                     *calls*))
 
+                    ;; YouTube Music Like query and toggle helpers.
+                    (let* ((liked nil)
+                           (f:*firefox-transport*
+                             (lambda (ep op payload)
+                               (declare (ignore ep))
+                               (assert (eq op :ytm-like))
+                               (let ((cmd (f::parse-reply payload)))
+                                 (cond
+                                   ((equal cmd '("ytm-like-state"))
+                                    (wire (list "ytm-like" (if liked "liked" "unliked"))))
+                                   ((equal cmd '("ytm-toggle-like"))
+                                    (setf liked (not liked))
+                                    (wire (list "ytm-like" (if liked "liked" "unliked"))))
+                                   (t (wire '("error" "unknown"))))))))
+                      (check "firefox-ytm-like-state reports :unliked before toggle"
+                             (eq :unliked (f:firefox-ytm-like-state)))
+                      (check "firefox-ytm-toggle-like toggles to :liked and persists"
+                             (and (eq :liked (f:firefox-ytm-toggle-like))
+                                  (eq :liked (f:firefox-ytm-like-state)))))
+                    (let ((f:*firefox-transport*
+                            (lambda (ep op payload)
+                              (declare (ignore ep op payload))
+                              (wire '("ytm-like" "unavailable")))))
+                      (check "firefox-ytm-like-state returns NIL when no YTM tab is open"
+                             (null (f:firefox-ytm-like-state))))
+                    (let ((f:*firefox-transport*
+                            (lambda (ep op payload)
+                              (declare (ignore ep op payload))
+                              (wire '("error" "unknown-op:ytm-like-state")))))
+                      (check "firefox-ytm-like-state degrades cleanly on pre-1.3.0 extension"
+                             (null (f:firefox-ytm-like-state))))
+
                     ;; Browser Desk opens cleanly.
                     (let ((desk-win (invoke-command 'f:open-firefox-bridge nil)))
                       (check "Firefox Browser Desk opens cleanly"

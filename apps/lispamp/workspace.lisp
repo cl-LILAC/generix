@@ -348,10 +348,14 @@
 (defun upgrade-player (app &optional earlier)
   (let* ((old (widget app :main)) (mini (widget app :mini))
          (parent (and old (ui-parent old))))
-    (when (and parent (not (closed-p app)) (eq earlier (not (null (widget app :face)))))
+    (when (and parent (not (closed-p app))
+               (if earlier (not (null (widget app :face)))
+                   (null (widget app :prefs-panel))))
       (let* ((shade (shaded-p app)) (tracks (drawer-p app))
+             (prefs-was-open (prefs-open-p app))
              (url (ui-value (widget app :url))) (inline (inline-visual-p app))
              (visuals (visuals-of app)) (panel (and visuals (visuals-panel visuals))))
+        (unless (lispamp-prefs app) (setf (lispamp-prefs app) (read-prefs)))
         (when (and panel (not (visuals-window visuals))) (ui-detach panel))
         (dolist (node (list old mini)) (clear-player-ids app node) (ui-detach node))
         (when (typep parent 'player-frame) (setf (ui-min-w parent) (if earlier 620 288)))
@@ -363,6 +367,9 @@
                 (ui-visible-p main) (not shade) (ui-visible-p strip) shade
                 (ui-visible-p (widget app :drawer)) tracks (ui-value (widget app :pl)) tracks
                 (ui-value (widget app :url)) url (displayed-queue app) :initial)
+          (when (and (not earlier) (widget app :prefs-panel))
+            (setf (ui-visible-p (widget app :prefs-panel)) prefs-was-open
+                  (ui-value (widget app :prefs)) prefs-was-open))
           (when inline (setf (ui-weight (first (ui-children main))) 0))
           (if earlier
               (progn
@@ -374,11 +381,15 @@
                 (setf (ui-visible-p (widget app :dock-amp)) (eq parent (ui-app-root app))
                       (ui-value (widget app :visual)) (or inline (and panel (not (null (visuals-window visuals))))))
                 (when (plusp (length url)) (set-drawer-tab app :pinned))
+                (sync-prefs-ui app)
                 (upgrade-visual-tools app)))
           (rebuild-pins app)
-          (ui-rebuild-children (widget app :history)
-            (loop for track in (lispamp-history app)
-                  collect (if earlier (funcall 'history-row app track) (track-row app track t))))
+          (dolist (hid (if earlier '(:history) '(:history :studio-history)))
+            (let ((hlist (widget app hid)))
+              (when hlist
+                (ui-rebuild-children hlist
+                  (loop for track in (lispamp-history app)
+                        collect (if earlier (funcall 'history-row app track) (track-row app track t)))))))
           (when (current-cover app) (set-cover app (current-cover app)))
           (publish-state app (current-track app))
           (ui-invalidate parent :layout t))))))

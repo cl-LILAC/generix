@@ -30,7 +30,8 @@
     (:power    . #(#x0000 #x0180 #x0180 #x1188 #x318c #x6186 #x6186 #x6186 #x6006 #x6006 #x6006 #x300c #x1818 #x0ff0 #x03c0 #x0000))
     (:open     . #(#x0000 #x0000 #x00fe #x00fe #x000e #x7c1e #x6036 #x6066 #x60c6 #x6180 #x6306 #x6006 #x6006 #x7ffe #x0000 #x0000))
     (:paint    . #(#x0000 #x03e0 #x0ff8 #x1c7c #x38fe #x33ce #x73ce #x7ffe #x4f9e #x4f9e #x7ffe #x3ff0 #x1cf0 #x0e30 #x03c0 #x0000))
-    (:check    . #(#x0000 #x0000 #x0000 #x0000 #x0006 #x000e #x001c #x7038 #x3870 #x1ce0 #x0fc0 #x0780 #x0300 #x0000 #x0000 #x0000))))
+    (:check    . #(#x0000 #x0000 #x0000 #x0000 #x0006 #x000e #x001c #x7038 #x3870 #x1ce0 #x0fc0 #x0780 #x0300 #x0000 #x0000 #x0000))
+    (:prefs    . #(#x0000 #x0180 #x03c0 #x37ec #x3e7c #x1c38 #x381c #x781e #x781e #x381c #x1c38 #x3e7c #x37ec #x03c0 #x0180 #x0000))))
 
 (defun paint-glyph (c name x y ink &optional (scale 1))
   ;; Emit horizontal runs, unsmoothed, in logical pixels. No temporary image.

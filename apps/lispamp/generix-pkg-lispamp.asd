@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-lispamp"
   :description "LispAmp bitmap player with YouTube Music, MPRIS, stereo meters and GLisp visuals"
-  :version "0.4.1"
+  :version "0.5.0"
   :depends-on ("generix/core" "generix/agentic" "generix/nyxt-bridge" "generix/image-studio")
   :serial t
   :components ((:file "protocol")

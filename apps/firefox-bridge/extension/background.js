@@ -1,4 +1,4 @@
-/* Generix Desktop Bridge — Firefox persistent background script (v1.1.0).
+/* Generix Desktop Bridge — Firefox persistent background script (v1.3.0).
  * Keeps a native messaging channel open to generix-firefox-host.py, pushes
  * debounced tab/bookmark/history snapshots to Generix Meta-Run, applies live
  * Generix theme palettes (and caches them for content.js / newtab.html),
@@ -313,6 +313,67 @@ async function reopenLastClosedTab() {
   };
 }
 
+async function findYtmTab() {
+  const tabs = await browser.tabs.query({ url: "*://music.youtube.com/*" });
+  if (!tabs || tabs.length === 0) return null;
+  return (
+    tabs.find((t) => t.audible) ||
+    tabs.find((t) => t.active) ||
+    tabs[0]
+  );
+}
+
+async function queryYtmLike(toggle) {
+  const tab = await findYtmTab();
+  if (!tab || tab.id === undefined) return "unavailable";
+  try {
+    const results = await browser.tabs.executeScript(tab.id, {
+      code: `(function(doToggle) {
+        try {
+          var selectors = [
+            'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button[aria-pressed]',
+            'ytmusic-player-bar ytmusic-like-button-renderer .like button[aria-pressed]',
+            'ytmusic-player-bar #like-button[aria-pressed]'
+          ];
+          var btn = null;
+          for (var i = 0; i < selectors.length; i++) {
+            btn = document.querySelector(selectors[i]);
+            if (btn) break;
+          }
+          if (!btn) {
+            var all = document.querySelectorAll('ytmusic-player-bar ytmusic-like-button-renderer button[aria-pressed]');
+            for (var j = 0; j < all.length; j++) {
+              var lbl = (all[j].getAttribute('aria-label') || '').toLowerCase();
+              if (lbl.indexOf('like') !== -1 && lbl.indexOf('dislike') === -1) {
+                btn = all[j];
+                break;
+              }
+            }
+            if (!btn && all.length >= 2) {
+              var secondLbl = (all[1].getAttribute('aria-label') || '').toLowerCase();
+              if (secondLbl.indexOf('dislike') === -1) btn = all[1];
+            }
+          }
+          if (!btn) return 'unavailable';
+          var pressed = btn.getAttribute('aria-pressed') === 'true';
+          if (doToggle) {
+            btn.click();
+            return pressed ? 'unliked' : 'liked';
+          }
+          return pressed ? 'liked' : 'unliked';
+        } catch (e) {
+          return 'unavailable';
+        }
+      })(${Boolean(toggle)})`,
+    });
+    const state = Array.isArray(results) ? results[0] : null;
+    if (state === "liked" || state === "unliked") return state;
+    return "unavailable";
+  } catch (_) {
+    return "unavailable";
+  }
+}
+
 async function handleRequest(msg) {
   const reqId = msg.reqId;
   const op = msg.op;
@@ -513,6 +574,12 @@ async function handleRequest(msg) {
         return;
       }
       reply({ ok: true, row });
+      return;
+    }
+
+    if (op === "ytm-like-state" || op === "ytm-toggle-like") {
+      const state = await queryYtmLike(op === "ytm-toggle-like");
+      reply({ ok: true, state });
       return;
     }
 

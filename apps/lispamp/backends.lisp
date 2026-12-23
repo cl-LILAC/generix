@@ -188,10 +188,12 @@
                   (or (eq t (field "liked")) (equal "true" (field "liked")))
                   (parse-queue (field "queue"))))))))
 
+(defmethod deck-like-available-p ((b nyxt-ytm-backend)) t)
+
 ;; Static Parenscript is compiled by Nyxt in the selected buffer. Do not
 ;; evaluate strings obtained from a player. No HTTP requests or media URLs.
 (defparameter *like-selector*
-  "ytmusic-player-bar ytmusic-like-button-renderer button[aria-pressed], ytmusic-player-bar #like-button[aria-pressed]")
+  "ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button[aria-pressed], ytmusic-player-bar ytmusic-like-button-renderer .like button[aria-pressed], ytmusic-player-bar #like-button[aria-pressed], ytmusic-player-bar ytmusic-like-button-renderer button[aria-pressed]")
 (defparameter *queue-selector*
   "ytmusic-player-queue ytmusic-player-queue-item, ytmusic-player-queue ytmusic-responsive-list-item-renderer")
 (defparameter *media-read-form*
@@ -401,10 +403,18 @@
        (or (mpris-player-ytm-p player)
            (not (null (browser-instance-token (mpris-player-instance player)))))))
 
+(defun firefox-mpris-player-p (player)
+  (and player
+       (stringp (mpris-player-instance player))
+       (not (null (search "firefox" (mpris-player-instance player) :test #'char-equal)))))
+
 (defclass mpris-cockpit-backend (audio-source)
   ((selected :initform nil :accessor selected-player)
    (runner :initarg :runner :initform *player-runner* :reader player-runner)
    (pw-runner :initarg :pw-runner :initform :default :reader player-pw-runner)
+   (like-bridge :initarg :like-bridge :initform :default :reader player-like-bridge)
+   (like-available-p :initform nil :accessor deck-like-available-p)
+   (like-checked-until :initform 0 :accessor player-like-checked-until)
    (stream-id :initform nil :accessor player-stream-id)
    (stream-pid :initform nil :accessor player-stream-pid)
    (stream-service :initform nil :accessor player-stream-service)
@@ -413,6 +423,40 @@
    (raw-mpris-volume :initform nil :accessor raw-mpris-volume))
   (:default-initargs :name "MPRIS")
   (:documentation "Follow and control a session MPRIS player via playerctl or busctl."))
+
+(defun effective-like-bridge (b)
+  (let ((bridge (player-like-bridge b)))
+    (cond
+      ((functionp bridge) bridge)
+      ((and (eq bridge :default) (eq (player-runner b) *player-runner*))
+       (lambda (op)
+         (let* ((pkg (find-package :generix.firefox-bridge))
+                (sym (and pkg (find-symbol (ecase op
+                                             (:state "FIREFOX-YTM-LIKE-STATE")
+                                             (:toggle "FIREFOX-YTM-TOGGLE-LIKE"))
+                                           pkg))))
+           (when (and sym (fboundp sym))
+             (ignore-errors (funcall sym :timeout 1))))))
+      (t nil))))
+
+(defun query-firefox-like (b op)
+  (let ((bridge (effective-like-bridge b)))
+    (when bridge
+      (ignore-errors (funcall bridge op)))))
+
+(defun sync-firefox-like (b player &key force)
+  (if (and player (firefox-mpris-player-p player) (effective-like-bridge b))
+      (let ((now (get-internal-real-time)))
+        (when (or force (>= now (player-like-checked-until b)))
+          (setf (player-like-checked-until b) (+ now (* 3 internal-time-units-per-second)))
+          (let ((state (query-firefox-like b :state)))
+            (cond ((eq state :liked)
+                   (setf (deck-like-available-p b) t (deck-liked-p b) t))
+                  ((eq state :unliked)
+                   (setf (deck-like-available-p b) t (deck-liked-p b) nil))
+                  (t
+                   (setf (deck-like-available-p b) nil (deck-liked-p b) nil))))))
+      (setf (deck-like-available-p b) nil (deck-liked-p b) nil)))
 
 (defun effective-pw-runner (b)
   (let ((r (player-pw-runner b)))
@@ -432,7 +476,16 @@
 (defun player-instance (b)
   (when (selected-player b) (mpris-player-instance (selected-player b))))
 
-(defmethod deck-toggle-like ((b mpris-cockpit-backend)) nil)
+(defmethod deck-toggle-like ((b mpris-cockpit-backend))
+  (let ((player (selected-player b)))
+    (when (and player (firefox-mpris-player-p player))
+      (let ((state (query-firefox-like b :toggle)))
+        (when (member state '(:liked :unliked))
+          (setf (deck-like-available-p b) t
+                (deck-liked-p b) (eq state :liked)
+                (player-like-checked-until b)
+                (+ (get-internal-real-time) (* 3 internal-time-units-per-second)))
+          t)))))
 
 (defun player-command (b argv)
   (ignore-errors
@@ -693,7 +746,9 @@ Returns (VALUES STREAM-ID PIPEWIRE-OK-P)."
             (last-audible-volume b) 0.75f0
             (player-stream-id b) nil (player-stream-pid b) nil
             (player-stream-service b) nil (player-stream-checked-until b) 0
-            (stream-volume-pending-p b) nil (raw-mpris-volume b) nil))
+            (stream-volume-pending-p b) nil (raw-mpris-volume b) nil
+            (deck-like-available-p b) nil (deck-liked-p b) nil
+            (player-like-checked-until b) 0))
     (setf (selected-player b) player
           (stopped-p b) (and player (equal (reported-player-status player) "Stopped"))
           (deck-status b) (if player
@@ -727,7 +782,10 @@ Returns (VALUES STREAM-ID PIPEWIRE-OK-P)."
                      (or (deck-desired-volume b) (deck-volume b)))))))
         (sync-polled-volume b (mpris-player-volume player) start-gen track-changed-p
                             :reapply-fn (when (player-allows-p player :volume)
-                                          (lambda (v) (send-control b :volume v))))))
+                                          (lambda (v) (send-control b :volume v))))
+        (sync-firefox-like b player :force track-changed-p)))
+    (unless player
+      (setf (deck-like-available-p b) nil (deck-liked-p b) nil (player-like-checked-until b) 0))
     (setf (deck-track b) track)))
 
 (defmethod send-control ((b mpris-cockpit-backend) op arg)
@@ -796,6 +854,28 @@ Returns (VALUES STREAM-ID PIPEWIRE-OK-P)."
   (demo-queue b)
   (push (copy-audio-track (deck-track b)) (demo-history b))
   (deck-track b))
+
+(defmethod deck-like-available-p ((b mock-audio-deck-backend)) t)
+
+(defun backend-route-summary (b)
+  "Return a concise ASCII audio routing telemetry string for BACKEND."
+  (typecase b
+    (nyxt-ytm-backend "NYXT | YTM | 48 kHz STEREO")
+    (mock-audio-deck-backend "DEMO | 48 kHz SYNTH STEREO")
+    (mpris-cockpit-backend
+     (let ((player (selected-player b)))
+       (if (null player)
+           "MPRIS | STANDBY | 48 kHz STEREO"
+           (let* ((inst (or (player-instance b) "MPRIS"))
+                  (label (cond ((search "firefox" inst :test #'char-equal) "FIREFOX")
+                               ((browser-instance-token inst)
+                                (string-upcase (browser-instance-token inst)))
+                               (t (string-upcase (clean-text inst 18)))))
+                  (ytm-p (or (mpris-player-ytm-p player) (deck-like-available-p b)))
+                  (sid (player-stream-id b)))
+             (format nil "~A~:[~; | YTM~]~@[ | PW #~D~] | 48 kHz STEREO"
+                     label ytm-p sid)))))
+    (t "AUDIO | 48 kHz STEREO")))
 
 (defmethod initialize-instance :after ((b mock-audio-deck-backend) &key (playing-p t))
   (setf (deck-status b) "Demo | synthesized stereo"

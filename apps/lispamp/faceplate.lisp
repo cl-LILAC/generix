@@ -52,6 +52,7 @@
   (let* ((mpris (typep b 'mpris-cockpit-backend))
          (player (and mpris (selected-player b)))
          (rich (or (demo-p app) (typep b 'nyxt-ytm-backend)))
+         (like-ok (and (not (null track)) (deck-like-available-p b)))
          (playing (playing-p track)) (stopped (and track (not playing) (stopped-p b)))
          (ready (not (null track))))
     (set-text app :source (source-caption b))
@@ -72,11 +73,15 @@
           (ui-value (widget app :shuffle)) (deck-shuffle-p b)
           (ui-value (widget app :repeat)) (deck-repeat-p b)
           (ui-value (widget app :like)) (deck-liked-p b)
-          (ui-visible-p (widget app :like)) (and rich ready)
-          (ui-enabled-p (widget app :like)) (and rich ready)
+          (ui-visible-p (widget app :like)) like-ok
+          (ui-enabled-p (widget app :like)) like-ok
           (ui-visible-p (widget app :up-next)) rich
           (ui-enabled-p (widget app :log)) ready
           (ui-visible-p (widget app :raise-player)) (and mpris ready))
+    (let ((slog (widget app :studio-log))
+          (sraise (widget app :studio-raise-player)))
+      (when slog (setf (ui-enabled-p slog) ready))
+      (when sraise (setf (ui-visible-p sraise) (and mpris ready))))
     (dolist (id '(:prev :play :pause :stop :next :mute :volume :mini-prev :mini-play :mini-next
                   :seek :shuffle :repeat))
       (let ((op (case id (:mini-prev :prev) (:mini-next :next) (:mini-play :play-pause) (:mute :volume) (t id))))
@@ -91,7 +96,8 @@
               (equal (ui-label-text (widget app :notice)) (ui-label-text (widget app :source-info))))
       (message-line app (if ready "" (deck-status b))))
     (set-text app :source-info (deck-status b))
-    (setf (ui-node-tooltip (widget app :source-info)) (deck-status b))))
+    (setf (ui-node-tooltip (widget app :source-info)) (deck-status b))
+    (update-signal-strip app b)))
 
 (defclass track-list (ui-vstack) ())
 
@@ -117,15 +123,15 @@
       (with-widget-clip (c (+ x 199) y (- w 204) h)
         (canvas-draw-text c description (+ x 199) (- mid 9) (glass-detail theme) :font :mono)))))
 
-(defun source-key (app source)
+(defun source-key (app source &optional (id source))
   (multiple-value-bind (label hint)
       (typecase source
         (nyxt-ytm-backend (values "YouTube Music / Nyxt" "Use the Nyxt bridge for likes and queue control."))
         (mpris-cockpit-backend (values "Firefox / MPRIS" "Follow Firefox or the active desktop media player."))
         (mock-audio-deck-backend (values "Local demo" "Try four silent tracks with simulated stereo."))
         (t (values (source-name source) "Select this source.")))
-    (register-widget app source
-      (make-instance 'source-choice :app app :id source :object source :ptype 'audio-source
+    (register-widget app id
+      (make-instance 'source-choice :app app :id id :object source :ptype 'audio-source
                      :text label :hint hint :tooltip hint
                      :on-click (lambda () (choose-source app source :poll))))))
 
@@ -204,10 +210,11 @@
 (defmethod ui-measure ((n player-face) w h)
   (let ((preferred (cond ((< w 490) 356) ((< w 570) 325)
                          ((or (< w 700) (and (zerop (ui-weight n)) (< h 550))) 264)
+                         ((and (zerop (ui-weight n)) (>= h 700)) 324)
                          (t 303))))
     ;; Reserve a complete source chooser even on a short output. A narrow
     ;; Workbench pane can still scroll when less than the minimum fits.
-    (values 268 (if (or (drawer-p (face-app n)) (zerop (ui-weight n)))
+    (values 268 (if (or (drawer-p (face-app n)) (prefs-open-p (face-app n)) (zerop (ui-weight n)))
                     (min preferred (max (if (< w 570) 256 220) (- h 164)))
                     preferred))))
 
@@ -306,12 +313,15 @@
          (top (+ y head 6)) (keys (cond (two (if short 64 86)) (short 35) ((< w 700) 42) (t 48)))
          (keys-y (- (+ y h) keys)) (rail (cond (short 24) ((< h 280) 30) (t 36)))
          (dock (ui-visible-p (widget app :dock-amp)))
-         (col-w (if (< w 400) 31 107)) (shade-x (+ x w -32))
-         (dock-x (- shade-x (if dock 38 0))) (col-x (- dock-x col-w 6))
+         (col-w (if (< w 430) 31 107)) (shade-x (+ x w -32))
+         (dock-x (- shade-x (if dock 36 0)))
+         (prefs-x (- dock-x 32))
+         (col-x (- prefs-x col-w 4))
          (brand (if (< w 430) 104 135)))
     (ui-layout (widget app :brand) x y brand head)
-    (ui-layout (widget app :notice) (+ x brand 6) y (max 0 (- col-x x brand 14)) head)
+    (ui-layout (widget app :notice) (+ x brand 6) y (max 0 (- col-x x brand 10)) head)
     (ui-layout (widget app :col) col-x (+ y 2) col-w (- head 4))
+    (ui-layout (widget app :prefs) prefs-x (+ y 2) 28 (- head 4))
     (ui-layout (widget app :dock-amp) dock-x (+ y 2) 32 (- head 4))
     (ui-layout (widget app :shade) shade-x (+ y 2) 32 (- head 4))
     (arrange-display app x top w (max 0 (- keys-y top rail)))
@@ -360,6 +370,8 @@
            (make-instance 'header-message :app app :id :notice :text "" :font :mono-small :role nil))
          (cap app :col :paint (palette-name app) (lambda () (cycle-palette app))
               :hint "Cycle display colors (C)" :style :caption :font :mono-small)
+         (cap app :prefs :prefs "Preferences (,)" (lambda () (toggle-prefs app))
+              :hint "Preferences and display options (,)" :width 28)
          (cap app :dock-amp :dock "Dock in Workbench" (lambda () (dock-from-deck app)))
          (cap app :shade :shade "Shade (S)" (lambda () (toggle-shade app)))
          (detail :glass)
@@ -413,10 +425,347 @@
          (cap app :visual :visual "Visuals" (lambda () (toggle-visual app))
               :style :caption :hint "Show GLisp and Afterimage (G)"))))))
 
+;;; Live Signal & PipeWire Routing Telemetry Strip (0 B steady-state paint).
+(defclass signal-telemetry-strip (ui-button)
+  ((app :initarg :app :reader strip-app)
+   (route-text :initform "AUDIO | 48 kHz STEREO" :accessor strip-route-text)
+   (bg-eq-p :initform nil :accessor strip-bg-eq-p))
+  (:default-initargs :min-w 200 :min-h 26 :weight 0))
+
+(defmethod ui-measure ((n signal-telemetry-strip) w h)
+  (declare (ignore w h))
+  (values 200 26))
+
+(defmethod ui-pointer-action ((n signal-telemetry-strip) (button (eql 272)))
+  (values :prefs "Open LispAmp Preferences (,)"))
+
+(defun paint-micro-bar (c x y w h value fill-ink bg-ink)
+  (declare (type fixnum x y w h) (type single-float value))
+  (let* ((segs 10)
+         (lit (max 0 (min segs (round (* segs (max 0f0 (min 1f0 value)))))))
+         (seg-w (max 2 (floor (- w (1- segs)) segs))))
+    (dotimes (i segs)
+      (let ((sx (+ x (* i (1+ seg-w)))))
+        (when (< sx (+ x w))
+          (canvas-fill-rect c sx y (min seg-w (- (+ x w) sx)) h
+                            (if (< i lit)
+                                (if (>= i 8) #xff876eff fill-ink)
+                                bg-ink)))))))
+
+(defmethod ui-render ((n signal-telemetry-strip) c theme root)
+  (let* ((app (strip-app n))
+         (x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n))
+         (r (theme-chrome-ramp theme))
+         (bg (glass theme)) (ink (deck-light app))
+         (fg (glass-text theme)) (dim (glass-detail theme))
+         (grid (mix-rgba bg dim 0.22f0))
+         (levels (analyzer-levels (analyzer-of app)))
+         (playing (playing-p (current-track app)))
+         (mid (+ y (floor h 2)))
+         (ty (- mid 7))
+         (show-badge (>= w 420))
+         (show-meters (>= w 640))
+         (badge-w (if show-badge 86 0))
+         (meters-w (if show-meters 280 0))
+         (route-w (max 40 (- w 26 badge-w meters-w))))
+    (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
+    (canvas-fill-disc c (+ x 10) mid 3 (if playing ink #xffca7aff))
+    (with-widget-clip (c (+ x 18) y route-w h)
+      (canvas-draw-text c (strip-route-text n) (+ x 20) ty fg :font :mono-small))
+    (when show-meters
+      (let ((mx (- (+ x w) badge-w meters-w 4))
+            (by (- mid 4)))
+        (canvas-draw-text c "L" mx ty dim :font :mono-small)
+        (paint-micro-bar c (+ mx 11) by 44 8 (aref levels 0) ink grid)
+        (canvas-draw-text c "R" (+ mx 61) ty dim :font :mono-small)
+        (paint-micro-bar c (+ mx 72) by 44 8 (aref levels 1) ink grid)
+        (canvas-draw-text c "BASS" (+ mx 124) ty dim :font :mono-small)
+        (paint-micro-bar c (+ mx 158) by 42 8 (aref levels 4) #x77d8f2ff grid)
+        (canvas-draw-text c "TREB" (+ mx 206) ty dim :font :mono-small)
+        (paint-micro-bar c (+ mx 240) by 38 8 (aref levels 5) #xffce77ff grid)))
+    (when show-badge
+      (let* ((bx (- (+ x w) badge-w 4))
+             (on (strip-bg-eq-p n)))
+        (canvas-fill-rect c bx (+ y 4) badge-w (- h 8)
+                          (mix-rgba bg (if on ink dim) (if on 0.22f0 0.10f0)))
+        (canvas-draw-text c (if on "BG EQ: ON" "BG EQ: OFF")
+                          (+ bx 6) ty (if on ink dim) :font :mono-small)))))
+
+(defun update-signal-strip (app b)
+  (let ((strip (widget app :signal-strip)))
+    (when strip
+      (setf (strip-route-text strip) (backend-route-summary b)
+            (strip-bg-eq-p strip) (deck-pref app :bar-meter-background))
+      (ui-invalidate strip)))
+  (let ((like-lbl (widget app :prefs-like-status)))
+    (when like-lbl
+      (set-text app :prefs-like-status
+                (cond
+                  ((typep b 'nyxt-ytm-backend) "Like button: Nyxt YouTube Music bridge active")
+                  ((demo-p app) "Like button: Local demo mode active")
+                  ((deck-like-available-p b) "Like button: Firefox YouTube Music bridge connected")
+                  (t "Firefox YTM Like: requires Generix Bridge extension v1.3.0+ with a YTM tab"))))))
+
+;;; Full Hi-Fi Multi-Meter Instrument Rack (Spectrum + Oscilloscope + Analog VU).
+(defclass multi-meter-rack (ui-button)
+  ((app :initarg :app :reader rack-app))
+  (:default-initargs :min-w 520 :min-h 136 :weight 0))
+
+(defmethod ui-measure ((n multi-meter-rack) w h)
+  (declare (ignore w))
+  (values 520 (max 136 (min 220 (floor (* (max 400 h) 18) 100)))))
+
+(defmethod ui-pointer-action ((n multi-meter-rack) (button (eql 272)))
+  (values :cycle "Cycle display palette (C) or enable meters"))
+
+(defmethod ui-pointer-action ((n multi-meter-rack) (button (eql 273)))
+  (values :edit "Edit visuals in Remix or Afterimage"))
+
+(defmethod ui-handle-pointer ((n multi-meter-rack) phase x y button mods)
+  (if (and (eq phase :press) (= button 273))
+      (progn (edit-visual (rack-app n)) t)
+      (call-next-method)))
+
+(defun paint-rack-bay (c theme r x y w h title ink)
+  (let ((bg (glass theme)))
+    (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 2 :sunken-p t)
+    (canvas-draw-text c title (+ x 8) (+ y 3) ink :font :mono-small)
+    (canvas-fill-rect c (+ x 3) (+ y 18) (max 0 (- w 6)) 1 (mix-rgba bg (glass-detail theme) 0.25f0))))
+
+(defmethod ui-render ((n multi-meter-rack) c theme root)
+  (let* ((app (rack-app n)) (a (analyzer-of app))
+         (palette (visualizer-palette app)) (tint (deck-tint app)) (ink (deck-light app))
+         (r (theme-chrome-ramp theme)) (dim (glass-detail theme))
+         (x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n)))
+    (when (and (> w 180) (> h 60))
+      (let* ((gap 6)
+             (avail (- w (* 2 gap)))
+             (w1 (floor (* avail 38) 100))
+             (w2 (floor (* avail 30) 100))
+             (w3 (- avail w1 w2))
+             (x1 x) (x2 (+ x1 w1 gap)) (x3 (+ x2 w2 gap))
+             (by (+ y 22)) (bh (max 20 (- h 27)))
+             (off (eq :off (visualizer-mode app))))
+        (paint-rack-bay c theme r x1 y w1 h "20-BAND SPECTRUM" ink)
+        (paint-rack-bay c theme r x2 y w2 h "OSCILLOSCOPE" ink)
+        (paint-rack-bay c theme r x3 y w3 h "ANALOG VU  L / R" ink)
+        (if off
+            (progn
+              (canvas-draw-text c "METERS OFF   CLICK TO ENABLE" (+ x1 10) (+ by (floor (- bh 14) 2)) dim :font :mono-small)
+              (canvas-draw-text c "OFF" (+ x2 10) (+ by (floor (- bh 14) 2)) dim :font :mono-small)
+              (canvas-draw-text c "OFF" (+ x3 10) (+ by (floor (- bh 14) 2)) dim :font :mono-small))
+            (progn
+              (paint-spectrum a c theme (+ x1 6) by (- w1 12) bh palette tint)
+              (paint-scope a c theme (+ x2 6) by (- w2 12) bh ink)
+              (paint-vu a c (+ x3 6) by (- w3 12) bh ink)))))))
+
+;;; Compact Keybind & Mouse Reference Strip (0 B steady-state paint).
+(defparameter *keybinds-full*
+  "SPACE Play/Pause  P/N Prev/Next  +/- Vol  M Mute  V Meter  C Color  L Tracks  G Visuals  S Shade  , Prefs  |  R-Click Meter: Remix")
+(defparameter *keybinds-medium*
+  "SPACE Play  P/N Skip  +/- Vol  M Mute  V Meter  C Color  L Tracks  G Visuals  , Prefs")
+(defparameter *keybinds-compact*
+  "SPACE Play  P/N Skip  +/- Vol  L Tracks  G Visuals  , Prefs")
+
+(defclass keybind-ref-strip (ui-node)
+  ((app :initarg :app :reader keybind-app))
+  (:default-initargs :min-w 200 :min-h 22 :weight 0))
+
+(defmethod ui-measure ((n keybind-ref-strip) w h)
+  (declare (ignore w h))
+  (values 200 22))
+
+(defmethod ui-render ((n keybind-ref-strip) c theme root)
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root)) (w (ui-w n)) (h (ui-h n))
+         (r (theme-chrome-ramp theme))
+         (bg (glass theme)) (dim (glass-detail theme))
+         (avail (max 0 (- w 16)))
+         (text (cond ((<= (measure-text *keybinds-full* :font :mono-small) avail) *keybinds-full*)
+                     ((<= (measure-text *keybinds-medium* :font :mono-small) avail) *keybinds-medium*)
+                     (t *keybinds-compact*)))
+         (tw (measure-text text :font :mono-small))
+         (tx (+ x (max 8 (floor (- w tw) 2))))
+         (ty (+ y (max 0 (floor (- h 14) 2)))))
+    (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1 :sunken-p t)
+    (with-widget-clip (c (+ x 6) y (max 0 (- w 12)) h)
+      (canvas-draw-text c text tx ty dim :font :mono-small))))
+
+;;; Configurable Preferences Panel.
+(defclass pref-choice (ui-button)
+  ((app :initarg :app :reader pref-choice-app)
+   (pref-key :initarg :pref-key :reader pref-choice-key)))
+
+(defmethod ui-measure ((n pref-choice) w h)
+  (declare (ignore w h))
+  (values 180 32))
+
+(defmethod ui-render ((n pref-choice) c theme root)
+  (let* ((x (ui-draw-x n root)) (y (ui-draw-y n root))
+         (w (ui-w n)) (h (ui-h n)) (mid (+ y (floor h 2)))
+         (ink (deck-light (pref-choice-app n))) (on (ui-value n))
+         (hovered (or (ui-pressed-p n) (eq (ui-hovered-node root) n)))
+         (desc (ui-button-hint n))
+         (bg (glass theme)))
+    (canvas-fill-rect c x y w h (mix-rgba bg ink (cond (hovered 0.22f0) (on 0.11f0) (t 0.03f0))))
+    (if on
+        (paint-glyph c :check (+ x 6) (- mid 8) ink)
+        (canvas-stroke-rect c (+ x 8) (- mid 6) 12 12 1 (glass-detail theme)))
+    (canvas-draw-text c (ui-label-text n) (+ x 28) (- mid 9)
+                      (if on ink (glass-text theme)) :font :mono-bold)
+    (let* ((pill-w 40) (pill-x (- (+ x w) pill-w 8))
+           (desc-x (+ x 216)) (desc-w (- pill-x desc-x 10)))
+      (when (> desc-w 90)
+        (with-widget-clip (c desc-x y desc-w h)
+          (canvas-draw-text c desc desc-x (- mid 7) (glass-detail theme) :font :mono-small)))
+      (canvas-fill-rect c pill-x (+ y 6) pill-w (- h 12)
+                        (mix-rgba bg (if on ink (glass-detail theme)) (if on 0.26f0 0.12f0)))
+      (canvas-draw-text c (if on "ON" "OFF") (+ pill-x (if on 12 9)) (- mid 7)
+                        (if on ink (glass-detail theme)) :font :mono-small))
+    (canvas-fill-rect c x (+ y h -1) w 1 (mix-rgba bg (glass-detail theme) 0.18f0))))
+
+(defun sync-prefs-ui (app)
+  (dolist (spec *pref-specs*)
+    (let* ((key (first spec))
+           (node (widget app (cons :pref key))))
+      (when node (setf (ui-value node) (deck-pref app key))))))
+
+(defun build-prefs (app)
+  (let ((rows (loop for (key label desc default) in *pref-specs*
+                    collect
+                    (let ((k key))
+                      (register-widget app (cons :pref k)
+                        (make-instance 'pref-choice :app app :id (cons :pref k) :pref-key k
+                                       :text label :hint desc :tooltip desc
+                                       :value (deck-pref app k)
+                                       :on-click (lambda ()
+                                                   (set-deck-pref app k (not (deck-pref app k))))))))))
+    (register-widget app :prefs-panel
+      (make-instance 'ui-vstack :id :prefs-panel :visible-p nil :weight 1 :gap 4 :padding 6 :raised-p t
+        :children
+        (append
+         (list (row (lcd app :prefs-title "LISPAMP PREFERENCES" :role nil :font :mono-bold :height 26)
+                    (cap app :reset-prefs :repeat "Defaults" (lambda () (reset-prefs app))
+                         :style :caption :width 88 :hint "Restore default display preferences")
+                    (cap app :close-prefs :close "Done" (lambda () (toggle-prefs app))
+                         :style :caption :width 64 :hint "Close Preferences (Esc)")))
+         rows
+         (list (lcd app :prefs-like-status
+                    "Firefox YTM Like: requires Generix Bridge extension v1.3.0+ with a YTM tab"
+                    :role nil :font :mono-small :height 20 :weight 0)
+               (lcd app :prefs-path-hint
+                    "Saved automatically to ~/.config/generix/lispamp/preferences.sexp"
+                    :role nil :font :mono-small :height 18 :weight 0)))))))
+
+;;; Always-Visible Split Lower Deck for Tall Workbench Panes.
+(defclass studio-lower-deck (ui-container)
+  ((app :initarg :app :reader lower-deck-app))
+  (:default-initargs :id :tall-bay :weight 1 :min-w 400 :min-h 180 :visible-p nil))
+
+(defmethod ui-measure ((n studio-lower-deck) w h)
+  (declare (ignore w h))
+  (values 400 180))
+
+(defmethod ui-layout ((n studio-lower-deck) x y w h)
+  (let* ((children (ui-children n))
+         (left (first children))
+         (right (second children)))
+    (if (and left right (>= w 680))
+        (let* ((gap 7)
+               (lw (floor (* (- w gap) 54) 100))
+               (rw (- w gap lw)))
+          (setf (slot-value right 'generix.ui::visible) t)
+          (ui-layout left x y lw h)
+          (ui-layout right (+ x lw gap) y rw h))
+        (progn
+          (when right (setf (slot-value right 'generix.ui::visible) nil))
+          (when left (ui-layout left x y w h))))))
+
+(defun build-tall-bay (app)
+  (let* ((left-col
+           (make-instance 'ui-vstack :id :studio-left :weight 1 :gap 4 :padding 5 :raised-p t
+             :children
+             (list (row (lcd app :studio-recent-hdr "RECENT TRACKS" :role nil :font :mono-bold :height 24)
+                        (cap app :studio-log :log "Log current"
+                             (lambda () (log-selection app (current-track app)))
+                             :style :caption :width 114 :hint "Log the current track to today's note")
+                        (cap app :studio-drawer-btn :tracks "Full Drawer"
+                             (lambda () (toggle-drawer app))
+                             :style :caption :width 108 :hint "Open full Tracks / Queue / Search drawer (L)"))
+                   (list-pane app :studio-history))))
+         (right-col
+           (make-instance 'ui-vstack :id :studio-right :weight 1 :gap 4 :padding 5 :raised-p t
+             :children
+             (append
+              (list (row (lcd app :studio-sources-hdr "SOURCES & PINNED MIXES" :role nil :font :mono-bold :height 24)
+                         (cap app :studio-open-ytm :open "YTM in Nyxt" (lambda () (open-ytm app))
+                              :style :caption :width 110 :hint "Open YouTube Music in Nyxt")
+                         (cap app :studio-raise-player :float "Show player" (lambda () (request-deck app :focus))
+                              :style :caption :width 104 :hint "Raise active MPRIS player")))
+              (mapcar (lambda (s) (source-key app s (cons :studio s))) (sources app))
+              (list (list-pane app :studio-pins))))))
+    (register-widget app :tall-bay
+      (make-instance 'studio-lower-deck :app app :children (list left-col right-col)))))
+
+;;; Responsive Studio Deck Root Stack.
+(defclass deck-main-stack (ui-vstack)
+  ((app :initarg :app :reader main-stack-app)))
+
+(defmethod ui-layout ((n deck-main-stack) x y w h)
+  (let* ((app (main-stack-app n))
+         (pad (generix.ui::stack-padding n))
+         (iw (max 0 (- w (* 2 pad))))
+         (ih (max 0 (- h (* 2 pad))))
+         (inline-p (inline-visual-p app))
+         (drawer-p (drawer-p app))
+         (prefs-p (prefs-open-p app))
+         (studio-p (and (not inline-p) (not drawer-p) (not prefs-p)))
+         (show-signal (and (deck-pref app :signal-strip) (not inline-p)
+                           (or (and studio-p (>= ih 460))
+                               (and (or drawer-p prefs-p) (>= ih 640)))))
+         (show-multi (and studio-p (deck-pref app :multi-meter) (>= ih 560) (>= iw 520)))
+         (show-tall (and studio-p (deck-pref app :tall-deck) (>= ih 700) (>= iw 420)))
+         (show-keys (and (deck-pref app :keybinds) (not inline-p)
+                         (or (and studio-p (>= ih 460))
+                             (and (or drawer-p prefs-p) (>= ih 560)))))
+         (face (widget app :face))
+         (sig (widget app :signal-strip))
+         (multi (widget app :multi-meter))
+         (tall (widget app :tall-bay))
+         (keys (widget app :keybinds)))
+    (when sig (setf (slot-value sig 'generix.ui::visible) show-signal))
+    (when multi
+      (setf (slot-value multi 'generix.ui::visible) show-multi
+            (slot-value multi 'generix.ui::weight) (if (and show-multi (not show-tall)) 1 0)))
+    (when tall (setf (slot-value tall 'generix.ui::visible) show-tall))
+    (when keys (setf (slot-value keys 'generix.ui::visible) show-keys))
+    (when face
+      (setf (slot-value face 'generix.ui::weight)
+            (if (or inline-p drawer-p prefs-p show-tall show-multi) 0 1)))
+    (call-next-method)))
+
 (defun build-main (app)
-  (register-widget app :main
-    (make-instance 'ui-vstack :id :main :padding 9 :gap 7 :raised-p t
-      :children (list (build-face app) (build-drawer app)))))
+  (let ((signal (register-widget app :signal-strip
+                  (make-instance 'signal-telemetry-strip :app app :id :signal-strip :visible-p nil
+                                 :tooltip "Live signal and PipeWire telemetry — click for Preferences (,)"
+                                 :on-click (lambda () (toggle-prefs app)))))
+        (multi (register-widget app :multi-meter
+                 (make-instance 'multi-meter-rack :app app :id :multi-meter :visible-p nil
+                                :tooltip "Multi-meter rack — click to cycle colors, right-click to edit in Remix"
+                                :on-click (lambda ()
+                                            (if (eq :off (visualizer-mode app))
+                                                (toggle-mini-meter app)
+                                                (cycle-palette app))))))
+        (keybinds (register-widget app :keybinds
+                    (make-instance 'keybind-ref-strip :app app :id :keybinds :visible-p nil))))
+    (register-widget app :main
+      (make-instance 'deck-main-stack :app app :id :main :padding 9 :gap 7 :raised-p t
+        :children (list (build-face app)
+                        signal
+                        multi
+                        (build-tall-bay app)
+                        (build-drawer app)
+                        (build-prefs app)
+                        keybinds)))))
 
 (defclass shade-strip (ui-hstack) ())
 (defmethod ui-render :before ((n shade-strip) c theme root)
@@ -445,7 +794,8 @@
   (let ((x (ui-draw-x n root)) (y (ui-draw-y n root)))
     (canvas-fill-rect c x y (ui-w n) (ui-h n) (glass theme))
     (unless (ui-children n)
-      (canvas-draw-text c (if (eq :history (ui-id n)) "No recent tracks" "No visible tracks in the queue")
+      (canvas-draw-text c (if (member (ui-id n) '(:history :studio-history))
+                              "No recent tracks" "No visible tracks in the queue")
                         (+ x 10) (+ y 8) (glass-detail theme) :font :mono))))
 
 (defmethod ui-render ((n track-chip) c theme root)

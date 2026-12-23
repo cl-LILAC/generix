@@ -308,6 +308,8 @@ def command_sexp_to_request(parsed: Any) -> dict[str, Any]:
     if op == "splice-tab":
         tab_id = sanitize_str(parsed[1], 64) if len(parsed) >= 2 and parsed[1] is not None else None
         return {"op": "splice-tab", "tabId": tab_id}
+    if op in ("ytm-like-state", "ytm-toggle-like"):
+        return {"op": op}
     if op == "sync-theme":
         if len(parsed) < 2 or not isinstance(parsed[1], list):
             raise SexpParseError("sync-theme requires key-value list")
@@ -352,6 +354,11 @@ def response_json_to_sexp(op: str, resp: dict[str, Any]) -> str:
         if not isinstance(row, dict):
             return to_sexp(["error", "missing-row"])
         return to_sexp(["splice", format_tab_row_sexp(row)])
+    if op in ("ytm-like-state", "ytm-toggle-like"):
+        state = sanitize_str(resp.get("state", "unavailable"), 32)
+        if state not in ("liked", "unliked", "unavailable"):
+            state = "unavailable"
+        return to_sexp(["ytm-like", state])
     return to_sexp(["ok"])
 
 

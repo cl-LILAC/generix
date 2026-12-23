@@ -384,7 +384,42 @@
     (amp:deck-set-volume native 0.50f0)
     (run-check "Non-browser MPRIS players keep native MPRIS volume without PipeWire probing"
       (and (not pw-called)
-           (equal mpris-set '("playerctl" "--player" "mpv" "volume" "0.500"))))))
+           (equal mpris-set '("playerctl" "--player" "mpv" "volume" "0.500")))))
+  ;; Firefox MPRIS YTM Like bridge integration and route telemetry summary.
+  (let* ((liked nil) (bridge-live t)
+         (props (firefox-properties "Playing"))
+         (b (make-instance 'amp:mpris-cockpit-backend
+              :runner (lambda (argv &rest args)
+                        (declare (ignore args))
+                        (cond ((equal "playerctl" (first argv)) (values "" "" 127 nil))
+                              ((member "ListNames" argv :test #'equal)
+                               (values "{\"type\":\"as\",\"data\":[[\"org.mpris.MediaPlayer2.firefox.instance_42\"]]}" "" 0 nil))
+                              ((member "GetConnectionUnixProcessID" argv :test #'equal)
+                               (values "{\"type\":\"u\",\"data\":[4242]}" "" 0 nil))
+                              (t (values props "" 0 nil))))
+              :pw-runner (lambda (argv &rest args)
+                           (declare (ignore args))
+                           (cond ((equal "pw-dump" (first argv))
+                                  (values "[{\"id\":54,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.process.id\":4242,\"application.name\":\"Firefox\"}}}]" "" 0 nil))
+                                 ((equal "get-volume" (second argv))
+                                  (values "Volume: 0.70" "" 0 nil))
+                                 (t (values "" "" 0 nil))))
+              :like-bridge (lambda (op)
+                             (when bridge-live
+                               (ecase op
+                                 (:state (if liked :liked :unliked))
+                                 (:toggle (setf liked (not liked)) (if liked :liked :unliked))))))))
+    (amp:deck-poll-state b)
+    (run-check "Firefox MPRIS enables Like when bridge reports YTM state and shows PW telemetry"
+      (and (amp:deck-like-available-p b) (not (amp:deck-liked-p b))
+           (equal "FIREFOX | YTM | PW #54 | 48 kHz STEREO" (amp::backend-route-summary b))))
+    (amp:deck-toggle-like b)
+    (run-check "Firefox MPRIS Like toggles through bridge and latches liked state"
+      (and (amp:deck-like-available-p b) (amp:deck-liked-p b)))
+    (setf bridge-live nil (amp::player-like-checked-until b) 0)
+    (amp:deck-poll-state b)
+    (run-check "Firefox MPRIS hides Like cleanly when bridge or YTM tab disappears"
+      (and (not (amp:deck-like-available-p b)) (not (amp:deck-liked-p b))))))
 
 (defun monitor-test (directory)
   ;; Exercise a real blocking binary pipe and process teardown. This fixture
@@ -802,6 +837,111 @@
              (run-check "Shade keeps the meter and all mini keys clickable"
                (every #'reachable '(:mini-open :mini-scope :mini-prev :mini-play :mini-next :unshade)))
              (paints "shade"))
+        (generix.theme:set-active-theme original)
+        (app-window-closing app nil)
+        (generix.canvas:destroy-rgba-canvas canvas)))))
+
+(defun studio-deck-tests (dir)
+  (let* ((amp:*prefs-file* (merge-pathnames "test-lispamp-prefs.sexp" dir))
+         (original (generix.theme:active-theme))
+         (backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0) :playing-p t))
+         (app (make-instance 'amp:lispamp-app :backend backend))
+         (root (ui-app-root app))
+         (canvas (generix.canvas:make-rgba-canvas 1360 1200)))
+    (labels ((node (id) (amp::widget app id))
+             (save-canvas (path)
+               (let* ((w (generix.canvas:canvas-width canvas))
+                      (h (generix.canvas:canvas-height canvas))
+                      (sap (generix.canvas:canvas-sap canvas))
+                      (rgba (make-array (* w h 4) :element-type '(unsigned-byte 8))))
+                 (dotimes (i (* w h))
+                   (let ((o (* i 4)))
+                     (setf (aref rgba o) (sb-sys:sap-ref-8 sap (+ o 2))
+                           (aref rgba (+ o 1)) (sb-sys:sap-ref-8 sap (+ o 1))
+                           (aref rgba (+ o 2)) (sb-sys:sap-ref-8 sap o)
+                           (aref rgba (+ o 3)) (sb-sys:sap-ref-8 sap (+ o 3)))))
+                 (generix.image:write-rgba-png path rgba w h)))
+             (render-at (w h)
+               (generix.ui::ensure-layout root w h)
+               (ui-render root canvas (generix.theme:active-theme) root)))
+      (unwind-protect
+           (progn
+             (loop repeat 200 while (amp::loading-key app)
+                   do (amp::publish-cover app) (sleep 0.002))
+             (dotimes (i 18) (amp::animate-deck app (get-internal-real-time)))
+             (let ((snap (amp:lispamp-now-playing-snapshot app)))
+               (run-check "Now-playing snapshot includes live track position and duration"
+                 (and (> (getf snap :position) 0f0) (> (getf snap :duration) 0f0))))
+             (run-check "Default preferences enable studio bays and keep background EQ off"
+               (and (amp:deck-pref app :tall-deck) (amp:deck-pref app :multi-meter)
+                    (amp:deck-pref app :signal-strip) (amp:deck-pref app :keybinds)
+                    (not (amp:deck-pref app :bar-meter-background))))
+             ;; Background bar EQ preference controls dormant monitoring.
+             (setf (amp::dormant-p app) t)
+             (run-check "Dormant deck stops visualizing when Background Bar EQ is off"
+               (not (amp::visualizing-p app)))
+             (amp:set-deck-pref app :bar-meter-background t)
+             (run-check "Enabling Background Bar EQ keeps dormant audio analysis active and persists"
+               (and (amp::visualizing-p app) (probe-file amp:*prefs-file*)))
+             ;; Verify persistence across a fresh app instance.
+             (let ((reloaded (make-instance 'amp:lispamp-app
+                               :backend (make-instance 'amp:mock-audio-deck-backend :clock (constantly 0) :playing-p nil))))
+               (unwind-protect
+                    (run-check "Fresh LispAmp instance reloads saved preferences from disk"
+                      (and (amp:deck-pref reloaded :bar-meter-background)
+                           (amp:deck-pref reloaded :tall-deck)))
+                 (app-window-closing reloaded nil)))
+             (amp:set-deck-pref app :bar-meter-background nil)
+             (setf (amp::dormant-p app) nil)
+             ;; Tall studio layout on dark & light themes + 0 B steady-state paint gate.
+             (generix.theme:set-active-theme :litho-charcoal)
+             (render-at 1360 1200)
+             (save-canvas "build/lispamp-studio-dark.png")
+             (run-check "Tall studio pane caps faceplate and displays signal, multi-meter, lower deck and keybinds"
+               (and (<= (ui-h (node :face)) 380)
+                    (ui-visible-p (node :signal-strip)) (> (ui-h (node :signal-strip)) 20)
+                    (ui-visible-p (node :multi-meter)) (>= (ui-h (node :multi-meter)) 136)
+                    (ui-visible-p (node :tall-bay)) (>= (ui-h (node :tall-bay)) 200)
+                    (ui-visible-p (node :keybinds)) (>= (ui-h (node :keybinds)) 20)))
+             (let ((theme (generix.theme:active-theme)))
+               (dotimes (i 6) (ui-render root canvas theme root))
+               (let ((before (settled-heap-bytes)))
+                 (dotimes (i 100) (ui-render root canvas theme root))
+                 (let ((bytes (- (settled-heap-bytes) before)))
+                   (run-check (format nil "100 tall studio paints allocated ~D B" bytes) (zerop bytes)))))
+             (generix.theme:set-active-theme :litho-stone)
+             (render-at 1360 1200)
+             (save-canvas "build/lispamp-studio-light.png")
+             ;; Toggling prefs hides individual bays cleanly.
+             (amp:set-deck-pref app :multi-meter nil)
+             (amp:set-deck-pref app :keybinds nil)
+             (render-at 1360 1200)
+             (run-check "Disabling Multi-Meter and Keybinds hides those bays"
+               (and (not (ui-visible-p (node :multi-meter)))
+                    (not (ui-visible-p (node :keybinds)))
+                    (ui-visible-p (node :tall-bay))))
+             (amp::reset-prefs app)
+             ;; Preferences panel opens via comma and closes via Escape, with 0 B paint.
+             (generix.theme:set-active-theme :litho-charcoal)
+             (amp::deck-key app #x2c 0 1)
+             (render-at 1360 1200)
+             (save-canvas "build/lispamp-prefs.png")
+             (run-check "Comma opens Preferences panel and hides studio bays"
+               (and (amp::prefs-open-p app)
+                    (not (ui-visible-p (node :tall-bay)))
+                    (not (ui-visible-p (node :multi-meter)))))
+             (let ((theme (generix.theme:active-theme)))
+               (dotimes (i 6) (ui-render root canvas theme root))
+               (let ((before (settled-heap-bytes)))
+                 (dotimes (i 100) (ui-render root canvas theme root))
+                 (let ((bytes (- (settled-heap-bytes) before)))
+                   (run-check (format nil "100 Preferences paints allocated ~D B" bytes) (zerop bytes)))))
+             (amp::deck-key app #xff1b 0 1)
+             (render-at 1360 1200)
+             (run-check "Escape closes Preferences panel and restores tall studio bays"
+               (and (not (amp::prefs-open-p app))
+                    (ui-visible-p (node :tall-bay))
+                    (ui-visible-p (node :multi-meter)))))
         (generix.theme:set-active-theme original)
         (app-window-closing app nil)
         (generix.canvas:destroy-rgba-canvas canvas)))))
@@ -1301,5 +1441,5 @@
   (with-temp-dir (dir "lispamp-ui-" :in "build/")
     (let ((s (make-workspace-session :library "build/libhal_wlroots.so" :nested-p nil :headless-p t
                                      :width 1120 :height 760 :launch-listener-p nil :launch-inspector-p nil)))
-      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (player-layout-tests) (visualizer-tests s dir) (workspace-tests s) (direct-dock-test s))
+      (unwind-protect (progn (menu-tests s) (late-player-tests s) (desktop-tests s dir) (lifecycle-tests) (player-layout-tests) (studio-deck-tests dir) (visualizer-tests s dir) (workspace-tests s) (direct-dock-test s))
         (destroy-desktop-session s)))))

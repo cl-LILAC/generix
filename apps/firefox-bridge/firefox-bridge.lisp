@@ -31,6 +31,7 @@
            #:firefox-history-back #:firefox-history-forward #:firefox-reload-tab
            #:firefox-toggle-pin #:firefox-toggle-mute #:firefox-duplicate-tab #:firefox-detach-tab
            #:firefox-sync-theme #:firefox-splice-tab-to-workbench
+           #:firefox-ytm-like-state #:firefox-ytm-toggle-like
            #:firefox-tab-bar-mode #:firefox-cycle-tab-bar-mode
            #:firefox-modeline-height #:firefox-modeline-sync
            #:firefox-modeline-render #:firefox-modeline-cleanup))
@@ -217,6 +218,11 @@
        data)
       ((:close :theme :history-step :reload :toggle-pin :toggle-mute :duplicate)
        (unless (equal '("ok") data) (error "Firefox command failed"))
+       data)
+      (:ytm-like
+       (unless (and (= (length data) 2) (equal "ytm-like" (first data))
+                    (member (second data) '("liked" "unliked" "unavailable") :test #'equal))
+         (error "Invalid Firefox YTM like reply"))
        data))))
 
 (defun decode-event (text)
@@ -1120,6 +1126,32 @@ When NEW-TAB-P is :AUTO, honors *FIREFOX-META-RUN-TARGET* and resets it to :NEW-
     (declare (ignore win-id title))
     (when (or id (null item))
       (submit :splice (wire-sexp (list "splice-tab" id))))))
+
+(defun %ytm-like-exchange (op-string &key (timeout 1))
+  (let ((ep (endpoint)))
+    (when (and (eq *firefox-transport* 'socket-transport)
+               (not (bridge-socket-p ep)))
+      (return-from %ytm-like-exchange nil))
+    (let ((*firefox-timeout* timeout))
+      (handler-case
+          (sb-ext:with-timeout timeout
+            (let ((reply (decode-reply :ytm-like
+                           (funcall *firefox-transport* ep :ytm-like
+                                    (wire-sexp (list op-string))))))
+              (cond ((equal (second reply) "liked") :liked)
+                    ((equal (second reply) "unliked") :unliked)
+                    (t nil))))
+        (error () nil)))))
+
+(defun firefox-ytm-like-state (&key (timeout 1))
+  "Query the active Firefox YouTube Music tab's Like button state.
+Returns :LIKED, :UNLIKED, or NIL when the bridge or YTM tab is unavailable."
+  (%ytm-like-exchange "ytm-like-state" :timeout timeout))
+
+(defun firefox-ytm-toggle-like (&key (timeout 1))
+  "Toggle the Like button on the active Firefox YouTube Music tab.
+Returns the resulting :LIKED or :UNLIKED state, or NIL when unavailable."
+  (%ytm-like-exchange "ytm-toggle-like" :timeout timeout))
 
 (defun firefox-palette-candidates ()
   "Return Meta-Run fuzzy candidates for live Firefox tabs, bookmarks, and history with zero wait.

@@ -71,7 +71,7 @@
          (cx (+ x (floor w 2)))
          (cy (+ y h (if compact-p -4 -11)))
          (rx (if compact-p (max 12 (- (floor w 2) 7)) (max 14 (- (floor w 2) 19))))
-         (ry (if compact-p (max 12 (- h 12)) (max 16 (- h 39))))
+         (ry (if compact-p (max 12 (- h 12)) (max 16 (min (- h 39) (floor (* (- h 24) 76) 100)))))
          (paper (mix-rgba #xffebb0ff accent 0.08f0))
          (dark #x42291fff) (red #xbd2426ff))
     (paint-bevel c x y w h paper #xffefc3ff #x614330ff :bevel (if compact-p 1 2) :sunken-p t)
