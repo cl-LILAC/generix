@@ -3248,21 +3248,104 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
     (error (c)
       (format *error-output* "~&[generix] Warning loading external plugins: ~A~%" c))))
 
-(defun %load-live-packages-safe ()
-  "Load active Tier 2 live packages inside a fail-safe guard (never aborts login)."
+(defun %load-live-packages-safe (&optional session)
+  "Load active Tier 2 live packages without ever blocking desktop Frame 1 or trial readiness.
+Packages that already carry a valid generation-keyed precompile stamp load immediately (<0.3 s).
+Cold packages (e.g. first login into a new desktop generation) precompile in an isolated
+background thread and hot-activate on the UI thread via %SESSION-ENQUEUE-EVAL."
   (handler-case
-      (let ((results (generix.packages:load-active-live-packages)))
-        (when results
-          (let ((ok (remove-if-not (lambda (r) (getf r :ok)) results))
-                (bad (remove-if (lambda (r) (getf r :ok)) results)))
-            (when ok
-              (format t "  Loaded ~D live package~:P: ~{~A~^, ~}~%"
-                      (length ok)
-                      (mapcar (lambda (r) (format nil "~A@~A" (getf r :id) (getf r :version))) ok)))
-            (when bad
-              (format *error-output* "~&[generix] Skipped ~D failing live package~:P: ~{~A~^, ~}~%"
-                      (length bad)
-                      (mapcar (lambda (r) (getf r :id)) bad))))))
+      (multiple-value-bind (warm cold)
+          (generix.packages:plan-active-live-packages)
+        (let ((ok-warm nil)
+              (bad-warm nil))
+          (dolist (item warm)
+            (let ((id (getf item :id))
+                  (ver (getf item :version))
+                  (path (getf item :path)))
+              (handler-case
+                  (multiple-value-bind (ok detail)
+                      (generix.packages:hot-load-live-package path
+                                                              :precompile-p nil
+                                                              :notify-p nil)
+                    (if ok
+                        (push (format nil "~A@~A" id ver) ok-warm)
+                        (progn
+                          (push id bad-warm)
+                          (format *error-output* "~&[generix] Warm live package ~A@~A failed: ~A~%" id ver detail))))
+                (error (c)
+                  (push id bad-warm)
+                  (format *error-output* "~&[generix] Warm live package ~A@~A error: ~A~%" id ver c)))))
+          (when ok-warm
+            (format t "  Loaded ~D cached live package~:P: ~{~A~^, ~}~%"
+                    (length ok-warm) (nreverse ok-warm)))
+          (when bad-warm
+            (format *error-output* "~&[generix] Skipped ~D failing live package~:P: ~{~A~^, ~}~%"
+                    (length bad-warm) (nreverse bad-warm))))
+        (when cold
+          (if (null session)
+              ;; No live session mailbox (e.g. direct call): load synchronously.
+              (let ((results (generix.packages:load-active-live-packages :reuse-stamp-p t)))
+                (when results
+                  (format t "  Loaded ~D live package~:P.~%"
+                          (count-if (lambda (r) (getf r :ok)) results))))
+              ;; Live session: precompile cold packages asynchronously so Frame 1 &
+              ;; world-ready never wait on worker subprocesses!
+              (progn
+                (format t "  Background-precompiling ~D live package~:P for this generation...~%"
+                        (length cold))
+                (sb-thread:make-thread
+                 (lambda ()
+                   (let ((activated nil)
+                         (failed nil))
+                     (dolist (item cold)
+                       (unless (session-running-p session) (return))
+                       (let ((id (getf item :id))
+                             (ver (getf item :version))
+                             (path (getf item :path)))
+                         (handler-case
+                             (progn
+                               (unless (and (stringp path) (uiop:directory-exists-p path))
+                                 (error "Active package directory missing: ~A" path))
+                               (multiple-value-bind (ok detail)
+                                   (generix.packages:precompile-live-package path)
+                                 (unless ok
+                                   (error "~A" detail)))
+                               (when (session-running-p session)
+                                 (multiple-value-bind (vals err)
+                                     (%session-enqueue-eval
+                                      session
+                                      `(generix.packages:hot-load-live-package
+                                        ,path :precompile-p nil :notify-p nil))
+                                   (if (and (null err) (first vals))
+                                       (push (format nil "~A@~A" id ver) activated)
+                                       (error "~A" (or err (second vals) "UI-thread load failed"))))))
+                           (error (c)
+                             (push id failed)
+                             (format *error-output*
+                                     "~&[generix] Background live package ~A@~A failed (using base): ~A~%"
+                                     id ver c)))))
+                     (when (session-running-p session)
+                       (when activated
+                         (let ((ok-list (nreverse activated)))
+                           (format t "~&[generix] Activated ~D live package~:P: ~{~A~^, ~}~%"
+                                   (length ok-list) ok-list)
+                           (finish-output)
+                           (%session-enqueue-eval
+                            session
+                            `(push-notification
+                              :app-name "generix-packages"
+                              :summary ,(format nil "Activated ~D live package~:P" (length ok-list))
+                              :body ,(format nil "~{~A~^, ~}" ok-list)
+                              :timeout-ms 4000))))
+                       (when failed
+                         (%session-enqueue-eval
+                          session
+                          `(push-notification
+                            :app-name "generix-packages"
+                            :summary ,(format nil "Skipped ~D live package~:P" (length failed))
+                            :body ,(format nil "Fell back to base: ~{~A~^, ~}" (nreverse failed))
+                            :timeout-ms 8000))))))
+                 :name "generix-pkg-startup")))))
     (error (c)
       (format *error-output* "~&[generix] Warning loading live packages: ~A~%" c))))
 
@@ -3325,7 +3408,7 @@ error inside rendering/input NEVER kills the compositor, Wayland clients, or :40
                (%enforce-minimal-session-invariants session)
                (progn
                  (%load-user-plugins-safe)
-                 (%load-live-packages-safe)))
+                 (%load-live-packages-safe session)))
            (setf *auto-save-config-p* (not eff-minimal-p))
            (unless eff-minimal-p
              (generix.sound:play-ui-sound :boot))
@@ -3399,7 +3482,7 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
                (%enforce-minimal-session-invariants session)
                (progn
                  (%load-user-plugins-safe)
-                 (%load-live-packages-safe)))
+                 (%load-live-packages-safe session)))
            (setf *auto-save-config-p* (not eff-minimal-p))
            (when eff-bridge-p
              (start-wl-bridge :session session))

@@ -151,9 +151,38 @@
                                   (and sym (fboundp sym) (eq (funcall sym) :iso-week-vtest)))))
                     (check "FASLs written to generation-keyed cache, zero FASLs in read-only sealed dir"
                            (and (plusp (length (uiop:directory-files (live-package-fasl-dir st) "*.fasl")))
-                                (null (uiop:directory-files v011-dir "*.fasl")))))
+                                (null (uiop:directory-files v011-dir "*.fasl"))))
+                    (check "live-package-precompiled-p hits generation-keyed stamp after worker precompile"
+                           (multiple-value-bind (cached-p detail)
+                               (live-package-precompiled-p v011-dir)
+                             (and cached-p (stringp detail))))
+                    (check "live-package-precompiled-p misses for a different generation FASL dir"
+                           (null (live-package-precompiled-p
+                                  v011-dir
+                                  :fasl-dir (package-fasl-directory "calendar" vtest-ver :gen-key "gen-other"))))
+                    ;; Fast warm reload via :reuse-stamp-p t must skip worker spawn completely
+                    (let ((t0 (get-internal-real-time)))
+                      (multiple-value-bind (ok2 st2)
+                          (hot-load-live-package v011-dir :precompile-p t :reuse-stamp-p t :notify-p nil)
+                        (let ((ms (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                                 (float internal-time-units-per-second 1.0d0)))))
+                          (check (format nil "hot-load-live-package :reuse-stamp-p t reuses stamp without spawning worker (~,1F ms)" ms)
+                                 (and ok2 (eq (live-package-status st2) :loaded) (< ms 1500.0d0)))))))
                (setf stop-poller t)
                (ignore-errors (sb-thread:join-thread poller))))
+
+           ;; 5b. plan-active-live-packages splits warm (stamped) vs cold (unstamped) packages
+           (ensure-directories-exist ledger-dir)
+           (%write-text ledger-path
+                        (format nil "(:format 1 :packages ((:id \"calendar\" :active ~S :installed ((:version ~S :path ~S))) (:id \"broken\" :active \"0.0.1\" :installed ((:version \"0.0.1\" :path ~S)))))"
+                                vtest-ver vtest-ver v011-dir bad-dir))
+           (multiple-value-bind (warm cold)
+               (plan-active-live-packages :ledger-path ledger-path)
+             (check "plan-active-live-packages partitions stamped calendar into warm and unstamped broken into cold"
+                    (and (= 1 (length warm))
+                         (string= "calendar" (getf (first warm) :id))
+                         (= 1 (length cold))
+                         (string= "broken" (getf (first cold) :id)))))
 
            ;; 6. Zero steady-state allocation after live hot-load (185 frames)
            (let* ((app (make-instance 'generix.calendar:calendar-app))

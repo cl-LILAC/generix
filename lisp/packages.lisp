@@ -31,6 +31,8 @@
    #:read-package-ledger
    #:find-live-package
    #:list-live-packages
+   #:live-package-precompiled-p
+   #:plan-active-live-packages
    #:precompile-live-package
    #:hot-load-live-package
    #:rollback-live-package
@@ -363,12 +365,105 @@ Changes automatically across desktop generations or SBCL upgrades so FASLs never
             (*print-pretty* nil))
         (prin1-to-string form)))))
 
+(defun %precompile-stamp-path (fasl-dir)
+  (merge-pathnames ".precompiled.sexp" (uiop:ensure-directory-pathname fasl-dir)))
+
+(defun %newest-source-mtime (pkg-dir)
+  "Return the newest FILE-WRITE-DATE among .lisp and .asd files in PKG-DIR, or 0."
+  (let ((newest 0)
+        (root (uiop:ensure-directory-pathname pkg-dir)))
+    (labels ((walk (dir)
+               (dolist (f (uiop:directory-files dir))
+                 (let ((ty (pathname-type f)))
+                   (when (and (stringp ty)
+                              (or (string-equal ty "lisp")
+                                  (string-equal ty "asd")
+                                  (string-equal (file-namestring f) "package.sexp")))
+                     (let ((mt (or (ignore-errors (file-write-date f)) 0)))
+                       (when (> mt newest) (setf newest mt))))))
+               (dolist (sub (uiop:subdirectories dir))
+                 (walk sub))))
+      (ignore-errors (walk root)))
+    newest))
+
+(defun %fasl-files-present-p (fasl-dir)
+  "Return T when FASL-DIR contains at least one compiled .fasl file."
+  (let ((found nil)
+        (root (uiop:ensure-directory-pathname fasl-dir)))
+    (labels ((walk (dir)
+               (unless found
+                 (dolist (f (uiop:directory-files dir "*.fasl"))
+                   (declare (ignore f))
+                   (setf found t)
+                   (return))
+                 (unless found
+                   (dolist (sub (uiop:subdirectories dir))
+                     (walk sub))))))
+      (when (uiop:directory-exists-p root)
+        (ignore-errors (walk root))))
+    found))
+
+(defun %write-precompile-stamp (fasl-dir manifest check-detail)
+  "Atomically record a generation-keyed precompile verification stamp in FASL-DIR."
+  (let* ((dir (uiop:ensure-directory-pathname fasl-dir))
+         (stamp (%precompile-stamp-path dir))
+         (tmp (merge-pathnames (format nil ".precompiled-~D.tmp" (sb-posix:getpid)) dir))
+         (payload (list :format 1
+                        :gen-key (package-generation-key)
+                        :sbcl (lisp-implementation-version)
+                        :id (getf manifest :id)
+                        :version (getf manifest :version)
+                        :entry-asd (getf manifest :entry-asd)
+                        :systems (getf manifest :systems)
+                        :tree-sha256 (or (getf manifest :tree-sha256) "")
+                        :check-detail (or check-detail ""))))
+    (ensure-directories-exist dir)
+    (ignore-errors
+      (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :utf-8)
+        (with-standard-io-syntax
+          (let ((*package* (find-package :cl-user))
+                (*print-readably* nil)
+                (*print-pretty* nil))
+            (prin1 payload out)
+            (terpri out))))
+      (rename-file tmp stamp)
+      stamp)))
+
+(defun live-package-precompiled-p (pkg-dir &key fasl-dir)
+  "Return (values T check-detail fasl-dir manifest) when PKG-DIR already has a valid
+generation- and SBCL-keyed precompile stamp and fresh FASLs in FASL-DIR; otherwise
+return (values NIL NIL fasl-dir manifest)."
+  (let* ((tru (uiop:ensure-directory-pathname (truename pkg-dir)))
+         (manifest (read-package-manifest tru))
+         (id (getf manifest :id))
+         (version (getf manifest :version))
+         (fdir (namestring (or fasl-dir (package-fasl-directory id version))))
+         (stamp-path (%precompile-stamp-path fdir)))
+    (if (not (probe-file stamp-path))
+        (values nil nil fdir manifest)
+        (let ((data (ignore-errors (%read-pure-sexp-file stamp-path)))
+              (stamp-mtime (or (ignore-errors (file-write-date stamp-path)) 0)))
+          (if (and (listp data)
+                   (eql (getf data :format) 1)
+                   (equal (getf data :gen-key) (package-generation-key))
+                   (equal (getf data :sbcl) (lisp-implementation-version))
+                   (equal (getf data :id) id)
+                   (equal (getf data :version) version)
+                   (equal (getf data :entry-asd) (getf manifest :entry-asd))
+                   (equal (getf data :systems) (getf manifest :systems))
+                   (equal (or (getf data :tree-sha256) "")
+                          (or (getf manifest :tree-sha256) ""))
+                   (%fasl-files-present-p fdir)
+                   (>= stamp-mtime (%newest-source-mtime tru)))
+              (values t (or (getf data :check-detail) ":cached") fdir manifest)
+              (values nil nil fdir manifest))))))
+
 (defun precompile-live-package (pkg-dir &key (timeout-sec *package-worker-timeout-sec*)
                                              (preload-system *package-worker-preload-system*)
                                              (memory-mb 512))
   "Precompile and self-check the sealed package at PKG-DIR inside an isolated Layer-2 worker.
-Writes FASLs into the generation-keyed cache and never mutates the running compositor image.
-Returns (values ok-p detail fasl-dir manifest)."
+Writes FASLs and a generation-keyed verification stamp into the cache and never mutates the
+running compositor image. Returns (values ok-p detail fasl-dir manifest)."
   (let* ((tru (uiop:ensure-directory-pathname (truename pkg-dir)))
          (manifest (read-package-manifest tru))
          (id (getf manifest :id))
@@ -397,9 +492,9 @@ Returns (values ok-p detail fasl-dir manifest)."
                                       (round timeout-sec) id version)
                               fasl-dir manifest))
                      ((generix.worker:worker-eval-result-ok-p res)
-                      (values t
-                              (generix.worker:worker-eval-result-value-str res)
-                              fasl-dir manifest))
+                      (let ((detail (generix.worker:worker-eval-result-value-str res)))
+                        (%write-precompile-stamp fasl-dir manifest detail)
+                        (values t detail fasl-dir manifest)))
                      (t
                       (values nil
                               (generix.worker:worker-eval-result-value-str res)
@@ -439,11 +534,14 @@ Returns (values ok-p detail fasl-dir manifest)."
                          :timeout-ms timeout-ms)))))
 
 (defun hot-load-live-package (pkg-dir &key (precompile-p t)
+                                           (reuse-stamp-p nil)
                                            (timeout-sec *package-worker-timeout-sec*)
                                            (preload-system *package-worker-preload-system*)
                                            (notify-p t))
   "Precompile (in an isolated worker) and live hot-load the sealed package at PKG-DIR
 into the running Generix compositor without restarting or logging out.
+When REUSE-STAMP-P is true and a valid generation-keyed precompile stamp already exists,
+skips spawning the isolated worker and loads the cached FASLs directly.
 Returns (values ok-p state-or-error)."
   (let* ((tru (uiop:ensure-directory-pathname (truename pkg-dir)))
          (manifest (read-package-manifest tru))
@@ -456,16 +554,22 @@ Returns (values ok-p state-or-error)."
          (check-detail nil))
     ;; Step 1: Isolated worker precompile + check-fn gate (live image untouched on failure!)
     (when precompile-p
-      (multiple-value-bind (ok detail fdir)
-          (precompile-live-package tru :timeout-sec timeout-sec :preload-system preload-system)
-        (setf fasl-dir fdir check-detail detail)
-        (unless ok
-          (when notify-p
-            (%notify-package-event
-             (format nil "Package ~A ~A precompile failed" id version)
-             (or detail "Worker check failed")
-             :timeout-ms 8000))
-          (return-from hot-load-live-package (values nil detail)))))
+      (multiple-value-bind (cached-p cached-detail cached-fdir)
+          (if reuse-stamp-p
+              (live-package-precompiled-p tru :fasl-dir fasl-dir)
+              (values nil nil fasl-dir))
+        (if cached-p
+            (setf fasl-dir cached-fdir check-detail cached-detail)
+            (multiple-value-bind (ok detail fdir)
+                (precompile-live-package tru :timeout-sec timeout-sec :preload-system preload-system)
+              (setf fasl-dir fdir check-detail detail)
+              (unless ok
+                (when notify-p
+                  (%notify-package-event
+                   (format nil "Package ~A ~A precompile failed" id version)
+                   (or detail "Worker check failed")
+                   :timeout-ms 8000))
+                (return-from hot-load-live-package (values nil detail)))))))
     ;; Step 2: Respect :next-login reload mode
     (when (eq reload-mode :next-login)
       (let ((st (%ensure-live-package id)))
@@ -658,14 +762,45 @@ Returns (:format 1 :packages (...)) or NIL if no ledger exists yet."
         (when (and (listp data) (eql (getf data :format) 1) (listp (getf data :packages)))
           data)))))
 
+(defun plan-active-live-packages (&key generations-root ledger-path)
+  "Inspect the per-account Tier 2 package ledger and partition active packages into
+(values warm-list cold-list), where each element is (:id ... :version ... :path ...).
+WARM-LIST entries already have a valid generation-keyed precompile stamp and can load
+immediately without spawning a worker; COLD-LIST entries require isolated precompile."
+  (let ((ledger (handler-case
+                    (read-package-ledger :generations-root generations-root
+                                         :ledger-path ledger-path)
+                  (error (c)
+                    (format *error-output* "~&[generix] Warning reading live package ledger: ~A~%" c)
+                    nil)))
+        (warm nil)
+        (cold nil))
+    (when ledger
+      (dolist (rec (getf ledger :packages))
+        (let* ((id (getf rec :id))
+               (active (getf rec :active)))
+          (when (and (stringp id) (stringp active))
+            (let* ((entry (find active (getf rec :installed)
+                                :key (lambda (v) (getf v :version)) :test #'string=))
+                   (path (and entry (getf entry :path)))
+                   (item (list :id id :version active :path path)))
+              (if (and (stringp path) (uiop:directory-exists-p path)
+                       (ignore-errors (live-package-precompiled-p path)))
+                  (push item warm)
+                  (push item cold)))))))
+    (values (nreverse warm) (nreverse cold))))
+
 (defun load-active-live-packages (&key generations-root ledger-path
                                        (precompile-p t)
+                                       (reuse-stamp-p t)
                                        (timeout-sec *package-worker-timeout-sec*)
                                        (preload-system *package-worker-preload-system*)
                                        on-failure)
   "Fail-safe startup loader for active per-account Tier 2 live packages.
 Loads every active overlay package inside a guarded HANDLER-CASE so a broken
-package can NEVER abort login. Returns a list of (:id ... :version ... :ok ... :error ...) plists."
+package can NEVER abort login. When REUSE-STAMP-P is true (default), packages that
+already carry a valid generation-keyed precompile stamp skip spawning workers.
+Returns a list of (:id ... :version ... :ok ... :error ...) plists."
   (let ((ledger (handler-case
                     (read-package-ledger :generations-root generations-root
                                          :ledger-path ledger-path)
@@ -688,6 +823,7 @@ package can NEVER abort login. Returns a list of (:id ... :version ... :ok ... :
                     (multiple-value-bind (ok detail)
                         (hot-load-live-package path
                                                :precompile-p precompile-p
+                                               :reuse-stamp-p reuse-stamp-p
                                                :timeout-sec timeout-sec
                                                :preload-system preload-system
                                                :notify-p nil)
