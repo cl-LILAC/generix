@@ -348,17 +348,19 @@ static void destroy_output_resources(hal_ctx_t *ctx, struct kms_output *out) {
 }
 
 static bool create_drm_output_surface(hal_ctx_t *ctx, struct kms_output *out) {
+    uint32_t fmt = ctx->gbm_format ? ctx->gbm_format : GBM_FORMAT_XRGB8888;
     out->gbm_surf = gbm_surface_create(ctx->gbm_dev, out->width, out->height,
-                                       GBM_FORMAT_XRGB8888,
+                                       fmt,
                                        GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
     if (!out->gbm_surf) {
-        fprintf(stderr, "[hal_kms] gbm_surface_create(%ux%u) failed\n", out->width, out->height);
+        fprintf(stderr, "[hal_kms] gbm_surface_create(%ux%u, fmt=0x%x) failed\n",
+                out->width, out->height, fmt);
         return false;
     }
-    out->egl_surf = eglCreateWindowSurface(ctx->egl_dpy, ctx->egl_cfg,
-                                           (EGLNativeWindowType)out->gbm_surf, NULL);
+    out->egl_surf = kms_gl_create_window_surface(ctx, out->gbm_surf);
     if (out->egl_surf == EGL_NO_SURFACE) {
-        fprintf(stderr, "[hal_kms] eglCreateWindowSurface failed: 0x%x\n", eglGetError());
+        fprintf(stderr, "[hal_kms] eglCreateWindowSurface failed: 0x%x (fmt=0x%x)\n",
+                eglGetError(), fmt);
         gbm_surface_destroy(out->gbm_surf);
         out->gbm_surf = NULL;
         return false;
@@ -771,6 +773,7 @@ static void *kms_render_thread_main(void *arg) {
         }
     } else {
         kms_scan_outputs(ctx);
+        kms_gl_activate_first_output(ctx);
         ctx->udev = udev_new();
         if (ctx->udev) {
             ctx->udev_mon = udev_monitor_new_from_netlink(ctx->udev, "udev");
