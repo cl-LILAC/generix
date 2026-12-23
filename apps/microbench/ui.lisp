@@ -311,18 +311,37 @@
 (defun job-log (tab text &optional (role :fg))
   (log-text (widget tab :output) text role))
 
+(defun report-build (project job output header)
+  ;; This runs in the UI channel drain, never on the toolchain thread.
+  ;; Build is a distinct action. Flash, Erase and cancelled jobs stay local.
+  (when (and (generix.shelf:available-p session:*active-session*)
+             (member (job-status job) '(:success :failed :error)))
+    (let* ((exit (job-exit-code job))
+           (ok (and (eq (job-status job) :success) (zerop (or exit 0)))))
+      (build-finished session:*active-session* :microbench (if ok :success :failed)
+                      :project (or (job-project-dir job) project) :exit-code exit
+                      :elapsed-ms (max 0 (- (job-finished-ms job) (job-started-ms job)))
+                      ;; Stream-only tools leave no output on the job. Take
+                      ;; just this invocation's rows from the bounded log.
+                      ;; If the header rolled off, so did all earlier jobs.
+                      :output-lines (or (job-output-lines job)
+                                        (loop for i from (1+ (or (position header output :from-end t) -1))
+                                              below (length output) collect (row-text (aref output i))))))))
+
 (defun finish-work (tab reply)
   (let ((finish (tab-finish tab)) (kind (tab-busy tab)))
     (setf (tab-busy tab) nil (tab-finish tab) nil)
     (observe-lock tab (board-lock-status (id-of tab)))
     (update-controls tab)
-    (if (eq (car reply) :error)
-        (let ((text (princ-to-string (second reply))))
-          (report-status tab text :err)
-          (if (eq kind :eval)
-              (log-text (widget tab :repl) text :err)
-              (job-log tab text :err)))
-        (apply finish (cdr reply)))))
+    (cond ((not (eq (car reply) :error)) (apply finish (cdr reply)))
+          ((eq kind :build)
+           (funcall finish (make-bench-job :status :error :summary (princ-to-string (second reply))) t))
+          (t
+           (let ((text (princ-to-string (second reply))))
+             (report-status tab text :err)
+             (if (eq kind :eval)
+                 (log-text (widget tab :repl) text :err)
+                 (job-log tab text :err)))))))
 
 (defun run-work (tab kind work finish &key (port t))
   (when (tab-busy tab) (error "~A already running" (tab-busy tab)))
@@ -531,9 +550,10 @@
                  (ui-scroll-y view) 0)))))
 
 (defun firmware (tab kind)
+  (when (tab-busy tab) (error "~A already running" (tab-busy tab)))
   (let* ((backend (tab-backend tab)) (env (tab-env tab))
          (dir (tab-project tab)) (board (tab-info tab)) (port (port-path tab))
-         (streamed nil)
+         (output (lines (widget tab :output))) (header nil) (streamed nil)
          (emit (lambda (line)
                  (setf streamed t)
                  (async:channel-post (tab-events tab) (cons :output (copy-seq line))))))
@@ -542,6 +562,7 @@
     (unless (or dir (eq kind :erase)) (error "Apply a project directory first"))
     (job-log tab (format nil "~A   /   ~A   /   ~A" kind (backend-name backend) (or env "default"))
              :accent)
+    (setf header (aref output (1- (length output))))
     (run-work
      tab kind
      (lambda ()
@@ -556,7 +577,8 @@
        (let ((role (if (or (member (job-status job) '(:failed :error :cancelled))
                            (not (zerop (or (job-exit-code job) 0)))) :err :ok)))
          (job-log tab (report-status tab (format nil "~A   ~A" (job-status job) (job-summary job))
-                                     role) role)))
+                                     role) role))
+       (when (eq kind :build) (report-build dir job output header)))
      :port (not (eq kind :build)))))
 
 (defun selected-file (tab)

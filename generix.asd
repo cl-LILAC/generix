@@ -342,7 +342,7 @@
   :depends-on ("generix/base")
   :components ((:module "apps/conductor" :serial t
                 :components ((:file "graph") (:file "documents") (:file "runtime") (:file "instruments")
-                             (:file "board") (:file "conductor")))))
+                             (:file "builds") (:file "history") (:file "board") (:file "conductor")))))
 
 (asdf:defsystem "generix/afterimage"
   :description "Afterimage audio patches and live GLisp visuals"

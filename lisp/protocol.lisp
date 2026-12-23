@@ -4,6 +4,17 @@
   (require :sb-introspect)
   (require :sb-posix))
 
+(defgeneric build-finished (session source status &key project exit-code elapsed-ms output-lines)
+  (:documentation "Report one completed build on SESSION's UI thread.
+SOURCE is the producing application's keyword. STATUS is :SUCCESS or :FAILED.
+PROJECT is a directory string. OUTPUT-LINES is a chronological list of
+strings borrowed for this call only. EXIT-CODE and ELAPSED-MS may be NIL.
+Listeners can specialize an :AFTER method. This event does not start a job."))
+
+(defmethod build-finished (session source status &key project exit-code elapsed-ms output-lines)
+  (declare (ignore session source status project exit-code elapsed-ms output-lines))
+  nil)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Central Live Registry (Documentation & Discovery as a First-Class Pillar)
 ;;; ---------------------------------------------------------------------------

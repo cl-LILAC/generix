@@ -547,7 +547,7 @@ test-lispcalc: wlroots font
 
 .PHONY: test-conductor
 test-all: test-conductor
-test-conductor: mock wlroots shader font pty term side2
+test-conductor: mock wlroots shader font pty term side2 microbench
 	$(TEST_SBCL) --load tests/test-conductor.lisp
 
 test-afterimage: wlroots font

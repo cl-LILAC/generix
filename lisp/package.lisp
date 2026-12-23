@@ -10,6 +10,7 @@
 (defpackage #:generix.protocol
   (:use #:cl)
   (:export
+   #:build-finished
    ;; Registry descriptors
    #:protocol-descriptor
    #:protocol-name

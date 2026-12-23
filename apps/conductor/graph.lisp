@@ -34,7 +34,29 @@
         (spec :instrument "Instrument" :level nil
               "Embed a copy of an Afterimage patch. Wire its inputs or double-click to edit inside.")
         (spec :notify "Notify" :color nil
-              "Show a desktop notification with the swatch's hex value when armed.")))
+              "Show a desktop notification with the swatch's hex value when armed.")
+        (spec :build "Build finished" nil :build
+              "Listen for completed MicroBench builds. Flash and Erase stay separate.")
+        (spec :succeeded "Succeeded?" :build :build
+              "Pass successful builds with their project, duration and output.")
+        (spec :failed "Failed?" :build :build
+              "Pass failed builds, including toolchain errors.")
+        (spec :pulse "Pulse" :build :level
+              "Raise the level to 100% for this long, then release the control." '(1500 3000 5000 250 500 1000))
+        (spec :announce "Build notice" :build nil
+              "Show the project and build result in a desktop notification.")
+        (spec :offer-log "Offer log" :build nil
+              "Click the notification to see the output from this exact build.")))
+
+(defstruct build-result status project exit-code elapsed-ms lines truncated-p)
+
+(defun passed-p (result) (eq :success (build-result-status result)))
+
+(defun result-label (result)
+  (if (passed-p result) "Success" "Failed"))
+
+(defun build-operator-p (op)
+  (member op '(:build :succeeded :failed :pulse :announce :offer-log)))
 
 (defconstant +max-parts+ 32)
 (defconstant +max-instruments+ 4)
@@ -114,6 +136,8 @@
   ;; Incomplete drafts are editable and saveable. Only complete graphs
   ;; may consume desktop events. Validate before replacing a working draft.
   (when (> (length parts) +max-parts+) (error "Use at most ~D modules." +max-parts+))
+  (when (and (by-op parts :pin) (by-op parts :build))
+    (error "Use one event per board. Put the other event on another board."))
   (when (> (count-if #'instrument-node-p parts) +max-instruments+)
     (error "Use at most ~D instruments per board." +max-instruments+))
   (let ((order nil) (seen nil))
@@ -148,7 +172,8 @@
                  (push node order))))
       (dolist (node parts) (visit node nil)))
     (when complete
-      (unless (by-op parts :pin) (error "Add a Shelf pin event first."))
+      (unless (or (by-op parts :pin) (by-op parts :build))
+        (error "Start with Shelf pin or Build finished."))
       (dolist (node parts)
         (when (and (outlet node) (not (some (lambda (dest) (member (part-id node) (source-ids dest))) parts)))
           (error "Connect the output of ~A." (title node)))))
@@ -170,13 +195,13 @@
 
 (defun param-label (node)
   (case (part-op node)
-    (:glide (if (zerop (part-param node)) "Instant" (format nil "~D ms" (part-param node))))
+    ((:glide :pulse) (if (zerop (part-param node)) "Instant" (format nil "~D ms" (part-param node))))
     (:above (format nil ">= ~D%" (part-param node)))))
 
-;; Only packed color or :OTHER crosses the Shelf boundary. A trace never
-;; holds a Shelf entry, text, a filename, a resolver or a live Lisp object.
-(defstruct (reading (:constructor reading (node value label &optional (ms 0) inputs)))
-  node value label ms inputs)
+;; The Shelf boundary admits only packed color or :OTHER. A build reading
+;; points at the same bounded snapshot throughout both branches.
+(defstruct (reading (:constructor reading (node value label &optional (ms 0) inputs hold-ms)))
+  node value label ms inputs hold-ms)
 
 (defun color-text (rgba) (format nil "#~6,'0X" (ash rgba -8)))
 (defun level-text (v) (format nil "~,1F%" (* v 100)))
@@ -185,10 +210,17 @@
 (defun evaluate-part (node sample upstream)
   "Compute one trace entry without invoking any desktop action."
   (let ((v (and upstream (reading-value upstream)))
-        (ms (if upstream (reading-ms upstream) 0)))
-    (flet ((level (n) (reading node n (level-text n) ms))
+        (ms (if upstream (reading-ms upstream) 0))
+        (hold (and upstream (reading-hold-ms upstream))))
+    (flet ((level (n) (reading node n (level-text n) ms nil hold))
            (stop (reason) (reading node nil reason)))
       (case (part-op node)
+        (:build (reading node sample (result-label sample)))
+        (:succeeded (if (passed-p v) (reading node v "Matched") (stop "No match")))
+        (:failed (if (passed-p v) (stop "No match") (reading node v "Matched")))
+        (:pulse (reading node 1f0 (param-label node) 0 nil (part-param node)))
+        (:announce (reading node v "Notify"))
+        (:offer-log (reading node v "View log"))
         (:pin (reading node sample (if (eq sample :other) "Other pin" "Swatch")))
         (:swatch (if (eq v :other) (stop "No swatch") (reading node v (color-text v))))
         (:hue (let ((h (swatch-hue v)))
@@ -198,12 +230,12 @@
         (:saturation (level (nth-value 1 (hsl v))))
         (:invert (level (- 1f0 v)))
         (:above (if (>= (* 100 v) (part-param node)) (level v) (stop "Below gate")))
-        (:glide (reading node v (param-label node) (part-param node)))
+        (:glide (reading node v (param-label node) (part-param node) nil hold))
         (:afterimage (level v))
         (:notify (reading node v (color-text v)))))))
 
 (defstruct (run (:constructor start-run (remaining sample)))
-  remaining sample records)
+  remaining sample records number time notifications)
 
 (defun record-for (run id)
   (when run (find id (run-records run) :key (lambda (r) (part-id (reading-node r))))))

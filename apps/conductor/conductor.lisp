@@ -84,6 +84,7 @@
        (if kind (format nil "Conductor / Connect ~A to..." kind) "Conductor / Add module")
        (loop for spec in *operators*
              when (and (or (null kind) (eq kind (spec-input spec)))
+                       (or (spec-input spec) (not (or (by-op parts :pin) (by-op parts :build))))
                        (if (eq :instrument (spec-op spec))
                            (< (count-if #'instrument-node-p parts) +max-instruments+)
                            (or (and (spec-input spec) (spec-output spec))
@@ -134,7 +135,8 @@
   ;; An open or reset is itself undoable. Live bindings never enter history.
   (stop-patch app :forget t)
   (change-graph app parts (when parts (part-id (or (by-op parts :instrument) (first parts)))) :fit t :name name)
-  (message-line app (cond ((null parts) "Choose + Module and start with Shelf pin. Drag from its output to add a filter.")
+  (message-line app (cond ((null parts) "Choose + Module and start with Shelf pin or Build finished.")
+                          ((by-op parts :build) "Test a Success or Failure sample. Arm to listen for builds in MicroBench.")
                           ((by-op parts :afterimage) "Stopped. Choose a live target or test a sample.")
                           ((by-op parts :instrument) "Test without opening a window. Arm opens your instrument copies in Afterimage.")
                           (t "Stopped. Step through a sample or arm the patch."))))
@@ -148,13 +150,27 @@
               (lambda () (open-document app "Play a Color" (play-a-color))))
             (picker-row app "Color Duet" "[EXAMPLE]" "Play Hue and Glow on a copy of Corona."
               (lambda () (open-document app "Color Duet" (color-duet))))
+            (picker-row app "Build Bell" "[EXAMPLE]" "Watch MicroBench builds. Click a failure notification to open its log."
+              (lambda ()
+                (multiple-value-bind (parts reason) (build-bell)
+                  (open-document app "Build Bell" parts)
+                  (when reason
+                    (message-line app "Beacon unavailable. Loaded notifications and logs only. Check Afterimage.")))))
             (loop for name in (document-names)
                   collect (let ((saved name))
                             (picker-row app name "[SAVED]" "Open stopped, with no target attached."
                               (lambda () (open-document app saved (read-patch saved))))))))))
 
+(defparameter *pin-options* '((#x25cabaff "Turquoise") (#xfa4d72ff "Rose") (#xe1ad32ff "Gold")
+                              (#x828282ff "Gray") (:other "File")))
+(defparameter *build-options* '((:build-ok "Success") (:build-failed "Failure")))
+
 (defun test-sample (app single)
-  (with-feedback (app) (preview-patch app (ui-value (widget app :sample)) :single single)))
+  (let ((sample (ui-value (widget app :sample))))
+    (with-feedback (app)
+      (preview-patch app (case sample (:build-ok *sample-success*) (:build-failed *sample-failure*)
+                               (t sample))
+                     :single single))))
 
 (defun toggle-live (app)
   (with-feedback (app)
@@ -165,11 +181,11 @@
 (defun idle-caption (node app)
   (or (param-label node)
       (case (part-op node)
-        (:pin (if (armed app) "Listening" "Event"))
-        (:swatch "Filter")
+        ((:pin :build) (if (armed app) "Listening" "Event"))
+        ((:swatch :succeeded :failed) "Filter")
         (:instrument (format nil "~A  /  ~D" (title node) (part-id node)))
         (:afterimage (or (getf (target app) :label) "No target"))
-        (:notify "Action")
+        ((:notify :announce :offer-log) "Action")
         (t "Level"))))
 
 (defun open-node-lisp (app)
@@ -179,6 +195,8 @@
     (let* ((node (by-id (parts app) (selected app)))
            (symbol (case (part-op node)
                      (:pin 'dispatch-pin) (:hue 'swatch-hue)
+                     (:build 'snapshot-build) ((:announce :offer-log) 'notify-build)
+                     (:pulse 'drive-level)
                      ((:lightness :saturation) 'hsl)
                      (:instrument 'drive-instrument)
                      ((:afterimage :notify) 'act)
@@ -197,6 +215,8 @@
     (cond ((null record) "No value yet")
           ((reading-inputs record) (reading-label record))
           ((null value) (reading-label record))
+          ((build-result-p value) (format nil "~A / ~A" (build-result-project value) (result-label value)))
+          ((reading-hold-ms record) (format nil "~A / Hold ~D ms" (level-text value) (reading-hold-ms record)))
           ((eq value :other) "Other pin")
           ((integerp value) (format nil "RGBA  #x~8,'0X" value))
           ((zerop (reading-ms record)) (format nil "Level  ~,5F" value))
@@ -224,17 +244,36 @@
               :hint "Open this copy in Afterimage. Apply changes back to the board."))))
 
 (defun refresh (app)
-  (let* ((b (board app)) (list (parts app)) (active (armed app)) (run (current-run app))
+  (let* ((b (board app)) (list (parts app)) (active (armed app)) (run (displayed-run app))
+         (panel (showing-runs-p app)) (sample (widget app :sample))
+         (choices (if (by-op list :build) *build-options* *pin-options*))
          (node (by-id list (selected app))) (record (record-for run (selected app)))
          (spec (when node (description node))) (param (and node (param-label node)))
          (studio (by-op list :afterimage)) (voice (selected-instrument app)))
+    (unless (eq choices (cycle-options sample))
+      (setf (cycle-options sample) choices (ui-value sample) (caar choices)))
     (setf (captions b) (loop for n in list collect (cons n (idle-caption n app))))
     (flet ((label (id text) (setf (ui-label-text (widget app id)) text))
            (enable (id flag) (setf (ui-enabled-p (widget app id)) (and flag t)))
            (show (id flag) (setf (ui-visible-p (widget app id)) (and flag t))))
       (label :arm (if active "Stop" "Arm"))
       (setf (ui-button-latched-p (widget app :arm)) (and active t))
-      (label :mode (cond (active "LIVE") (run "TEST") (t "STOPPED")))
+      (label :mode (cond ((reviewing app) "TRACE") (active "LIVE") (run "TEST") (t "STOPPED")))
+      (label :runs (format nil "Runs ~D" (length (recent-runs app))))
+      (enable :runs (recent-runs app))
+      (show :runs (not panel))
+      (show :latest (reviewing app))
+      (label :event-info
+             (cond ((and run (run-number run)) (run-label run))
+                   ((and active (by-op list :build)) "Waiting for MicroBench")
+                   (active "Waiting for a Shelf pin")
+                   (t "")))
+      (dolist (id '(:test :step :sample)) (show id (not (or active (reviewing app)))))
+      (show :runs-pane panel)
+      (show :editing (not panel))
+      (show :board (not panel))
+      (show :inspector (not panel))
+      (when panel (refresh-runs app))
       (setf (led-state (widget app :light)) (cond (active :ok) (run :accent) (t :off)))
       (dolist (id '(:new :open :add :arrange :test :step :sample :target :param)) (enable id (not active)))
       (enable :undo (and (not active) (past app)))
@@ -243,8 +282,8 @@
       (enable :lisp node)
       (show :param param)
       (when param (label :param param))
-      (show :destination (and studio (not voice)))
-      (show :instrument-tools (or voice (and (not studio) (by-op list :instrument))))
+      (show :destination (and (not panel) studio (not voice)))
+      (show :instrument-tools (and (not panel) (or voice (and (not studio) (by-op list :instrument)))))
       (enable :inputs (and voice (not active)))
       (enable :inside voice)
       (enable :duplicate (and voice (not active) (< (count-if #'instrument-node-p list) +max-instruments+)
@@ -270,14 +309,16 @@
     (ui-btn "New" (lambda () (with-feedback (app) (open-document app "Untitled" nil))) :id :new)
     (ui-btn "Open" (lambda () (choose-document app)) :id :open)
     (ui-btn "Save" (lambda () (save-document app)) :id :save :hint "Ctrl+S on the board")
+    (ui-btn "Runs 0" (lambda () (review-run app (or (reviewing app) (first (recent-runs app))))) :id :runs
+            :hint "Inspect the last 12 live events and their logs")
     (make-instance 'ui-status-led :id :light :state :off)
     (ui-lbl "STOPPED" :id :mode :font :mono-bold :min-w 70)
     (ui-btn "Arm" (lambda () (toggle-live app)) :id :arm :primary t :min-w 70 :align :center
-            :hint "Run on new Shelf pins. Stop releases live controls.")))
+            :hint "Listen for new events. Stop releases live controls.")))
 
 (defun edit-row (app)
   (let ((b (board app)))
-    (ui-toolbar
+    (ui-toolbar :id :editing
      (ui-btn "+ Module" (lambda () (choose-module app)) :id :add :hint "A on the board")
      (ui-btn "Undo" (lambda () (history-step app nil)) :id :undo :hint "Ctrl+Z")
      (ui-btn "Redo" (lambda () (history-step app t)) :id :redo :hint "Ctrl+Y")
@@ -285,23 +326,23 @@
      (ui-btn "Fit" (lambda () (fit-board b)) :id :fit :hint "F on the board")
      (ui-btn "-" (lambda () (zoom-board b nil)) :hint "Zoom out")
      (ui-btn "+" (lambda () (zoom-board b t)) :hint "Zoom in")
-     (ui-lbl "" :weight 1)
+     (ui-lbl "" :id :event-info :weight 1 :shrink-p t :align :right :font :mono-small :color-role :accent)
+     (ui-btn "Latest" (lambda () (resume-latest app)) :id :latest :hint "Follow new events")
      (make-instance 'ui-cycle-button :id :sample :value #x25cabaff :prefix "Sample  "
-                    :options '((#x25cabaff "Turquoise") (#xfa4d72ff "Rose") (#xe1ad32ff "Gold")
-                               (#x828282ff "Gray") (:other "File"))
+                    :options *pin-options*
                     :on-change (lambda (widget value)
                                  (declare (ignore widget value))
                                  (unless (armed app)
-                                   (setf (current-run app) nil)
+                                   (setf (current-run app) nil (reviewing app) nil)
                                    (refresh app)
                                    (message-line app "Test plays the sample without sending actions.")))
-                    :hint "Click to change the test pin. Right-click for the previous sample.")
+                    :hint "Click to change the sample. Right-click for the previous one.")
      (ui-btn "Step" (lambda () (test-sample app t)) :id :step :hint "Follow one module at a time")
      (ui-btn "Test" (lambda () (test-sample app nil)) :id :test :primary t
              :hint "Preview every step without sending any actions"))))
 
 (defun inspector (app)
-  (ui-well :gap 4 :padding 6
+  (ui-well :id :inspector :gap 4 :padding 6
     (ui-row :gap 8 :padding 0
       (ui-lbl "" :id :selection :font :mono-bold :color-role :accent :weight 1 :shrink-p t)
       (ui-lbl "" :id :reading :font :mono-small :color-role :ok)
@@ -314,6 +355,7 @@
   (ui-col :gap 3 :padding 6 :weight 1 :raised-p t
     (title-row app) (edit-row app)
     (board app)
+    (runs-pane app)
     (ui-toolbar :id :destination
      (ui-lbl "Afterimage" :font :ui-bold)
      (ui-btn "" (lambda () (choose-target app)) :id :target :weight 1
