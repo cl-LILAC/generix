@@ -174,7 +174,8 @@ typedef enum hal_shader_op {
     SHADER_OP_CREATE,
     SHADER_OP_DESTROY,
     SHADER_OP_TARGET_CREATE,
-    SHADER_OP_RENDER
+    SHADER_OP_RENDER,
+    SHADER_OP_IMPORT_DMABUF
 } hal_shader_op_t;
 
 struct hal_shader_req {
@@ -190,6 +191,11 @@ struct hal_shader_req {
     float                       scale;
     const hal_shader_uniform_t *uniforms;
     uint32_t                    uniform_count;
+    int                         dmabuf_fd;
+    uint32_t                    drm_format;
+    uint32_t                    stride;
+    uint32_t                    offset;
+    uint64_t                    modifier;
     hal_handle_t                out_handle;
     int                         out_rc;
 };

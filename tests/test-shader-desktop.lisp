@@ -780,11 +780,174 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
       (destroy-shader-view view))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 4. Docstring Audit for Exported Shader, Sub-Quad & UI-SHADER-VIEW Symbols
+;;; 4. glisp Perf/GPU-Offload Wiring Tests (Binary Cache, Batch/PBO, Graph, Compute, DMA-BUF)
+;;; ---------------------------------------------------------------------------
+
+(defun test-glisp-perf-wiring (home)
+  ;; Uniform marshaling for :uint and :uvec2..4
+  (check "shader-uniform-value supports :uint and :uvec2..4 uniform kinds"
+    (and (equalp '("u_seed" :uint 42) (shal:shader-uniform-value :u-seed :uint 42))
+         (equalp '("u_pair" :uvec2 #(1 2)) (shal:shader-uniform-value :u-pair :uvec2 #(1 2)))
+         (equalp '("u_quad" :uvec4 #(1 2 3 4)) (shal:shader-uniform-value :u-quad :uvec4 #(1 2 3 4)))))
+
+  ;; Persistent disk GLSL program binary cache (isolated under test home)
+  (when (and (shal:egl-shader-available-p) (shal:egl-shader-program-binary-p))
+    (let* ((cache-dir (merge-pathnames "shader-bin-cache/" home))
+           (shal:*egl-shader-binary-cache-dir* cache-dir)
+           (shal:*egl-shader-binary-cache-p* t)
+           (prog (sh:find-shader :plasma-prism))
+           (glsl (sh:shader-glsl-for prog :version (or (shal:egl-shader-glsl-version) :es300)
+                                     :precision :highp :premultiply t)))
+      (ensure-directories-exist cache-dir)
+      (shal:egl-shader-clear-binary-cache)
+      ;; 1. Cold compile -> writes .gxsb binary file
+      (multiple-value-bind (pid1 err1) (shal:egl-shader-compile glsl)
+        (let ((files (directory (merge-pathnames "*.gxsb" cache-dir))))
+          (check "Cold egl-shader-compile populates persistent .gxsb program binary cache"
+            (and pid1 (plusp pid1) (null err1) (= 1 (length files)))))
+        (when (and pid1 (plusp pid1))
+          (shal:egl-shader-destroy-program pid1)))
+      ;; 2. Warm compile -> must hit disk binary cache without invoking glisp.egl:egl-compile
+      (let* ((orig-compile (symbol-function 'glisp.egl:egl-compile))
+             (source-compile-calls 0))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'glisp.egl:egl-compile)
+                     (lambda (src)
+                       (incf source-compile-calls)
+                       (funcall orig-compile src)))
+               (multiple-value-bind (pid2 err2) (shal:egl-shader-compile glsl)
+                 (let ((c (make-rgba-canvas 32 32))
+                       (unis (mapcar (lambda (s)
+                                       (list (sh:shader-uniform-glsl-name s)
+                                             (sh:shader-uniform-type s)
+                                             (sh:shader-uniform-default s)))
+                                     (sh:shader-uniform-specs prog))))
+                   (unwind-protect
+                        (let ((ok (and pid2 (plusp pid2)
+                                       (shal:egl-shader-render-to-canvas pid2 c 1.0f0 1.0f0 unis))))
+                          (check "Warm egl-shader-compile loads cached binary from disk with 0 source compiles"
+                            (and ok (null err2) (zerop source-compile-calls)
+                                 (> (nth-value 0 (canvas-sample-signature c)) 8))))
+                     (destroy-rgba-canvas c)))
+                 (when (and pid2 (plusp pid2))
+                   (shal:egl-shader-destroy-program pid2))))
+          (setf (symbol-function 'glisp.egl:egl-compile) orig-compile)))
+      ;; 3. Corrupt cache file -> automatic eviction + clean source recompile + rewrite
+      (let ((f (first (directory (merge-pathnames "*.gxsb" cache-dir)))))
+        (when f
+          (with-open-file (out f :direction :output :element-type '(unsigned-byte 8)
+                                 :if-exists :supersede)
+            (write-sequence #(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) out))
+          (multiple-value-bind (pid3 err3) (shal:egl-shader-compile glsl)
+            (check "Corrupt .gxsb binary cache entry is evicted and recompiled cleanly from source"
+              (and pid3 (plusp pid3) (null err3) (probe-file f)))
+            (when (and pid3 (plusp pid3))
+              (shal:egl-shader-destroy-program pid3)))))
+      ;; 4. Clear binary cache removes all cached files
+      (check "egl-shader-clear-binary-cache removes cached .gxsb files"
+        (and (>= (shal:egl-shader-clear-binary-cache) 1)
+             (null (directory (merge-pathnames "*.gxsb" cache-dir)))))))
+
+  ;; Batched EGL + Render Graph + Float FBO through generix.shader-hal
+  (when (shal:egl-shader-available-p)
+    (let ((g (shal:make-render-graph
+              32 32
+              `((:name :base :shader :aurora-wave :format ,(if (shal:egl-shader-float-targets-p) :rgba16f :rgba8))
+                (:name :final :shader :plasma-prism)))))
+      (unwind-protect
+           (let ((c (make-rgba-canvas 32 32)))
+             (unwind-protect
+                  (progn
+                    (shal:with-egl-shader-batch ()
+                      (shal:run-render-graph g 1.25f0)
+                      (shal:egl-shader-readback-to-canvas (shal:render-graph-target g :final) c))
+                    (check "generix.shader-hal render-graph executes batched multi-pass pipeline into RGBA-CANVAS"
+                      (> (nth-value 0 (canvas-sample-signature c)) 12)))
+               (destroy-rgba-canvas c)))
+        (shal:destroy-render-graph g))))
+
+  ;; Animated ui-shader-view uses persistent EGL target + async PBO readback & releases cleanly
+  (when (shal:egl-shader-available-p)
+    (let ((view (make-instance 'ui-shader-view :id :async-sv :shader :plasma-prism
+                               :prefer-tier0-p nil :playing-p t :render-scale 1.0f0)))
+      (unwind-protect
+           (progn
+             (generix.ui::%sv-render-canvas-now view (sh:find-shader :plasma-prism)
+                                               64 48 +canvas-scale-fp-one+ (active-theme))
+             (let ((tid1 (generix.ui::%sv-egl-target-id view))
+                   (sig1 (nth-value 0 (canvas-sample-signature (shader-view-canvas view)))))
+               (incf (shader-view-time view) 0.5f0)
+               (generix.ui::%sv-render-canvas-now view (sh:find-shader :plasma-prism)
+                                                 64 48 +canvas-scale-fp-one+ (active-theme))
+               (let ((tid2 (generix.ui::%sv-egl-target-id view))
+                     (sig2 (nth-value 0 (canvas-sample-signature (shader-view-canvas view)))))
+                 (check "Animated ui-shader-view reuses persistent EGL target with async PBO readback"
+                   (and (plusp tid1) (= tid1 tid2) (> sig1 12) (> sig2 12))))))
+        (destroy-shader-view view))
+      (check "destroy-shader-view releases persistent EGL target cleanly"
+        (zerop (generix.ui::%sv-egl-target-id view)))))
+
+  ;; Compute shader & SSBO dispatch via generix.shader-hal (when GLES 3.1+ compute is available)
+  (when (and (shal:egl-shader-available-p) (shal:egl-shader-compute-p))
+    (let* ((glsl (sh:compile-compute-glsl
+                  '((let* ((idx (int (swizzle global-invocation-id x)))
+                           (v (buf-ref buf idx)))
+                      (setf (buf-ref buf idx) (+ (* v 2.0) 1.0))))
+                  :local-size '(4 1 1)
+                  :buffers '((buf :float :binding 0 :access :read-write))))
+           (pid (shal:egl-shader-compile-compute glsl))
+           (ssbo (shal:egl-shader-create-ssbo
+                  16 :initial-data (make-array 4 :element-type 'single-float
+                                                 :initial-contents '(1.0f0 2.0f0 3.0f0 4.0f0)))))
+      (unwind-protect
+           (progn
+             (shal:egl-shader-dispatch-compute pid 1 :buffers (list (cons 0 ssbo)))
+             (let ((out (shal:egl-shader-read-ssbo-f32 ssbo 4)))
+               (check "generix.shader-hal compute shader & SSBO dispatch produces exact GPU output"
+                 (and (= (length out) 4)
+                      (< (abs (- (aref out 0) 3.0f0)) 0.01f0)
+                      (< (abs (- (aref out 3) 9.0f0)) 0.01f0)))))
+        (when (and ssbo (plusp ssbo)) (shal:egl-shader-destroy-ssbo ssbo))
+        (when (and pid (plusp pid)) (shal:egl-shader-destroy-program pid)))))
+
+  ;; Tier 0 zero-copy DMA-BUF import from glisp/egl target (when live wlroots GLES + DMA-BUF active)
+  (let ((be (session-backend *session*)))
+    (when (and (shal:hal-shader-dmabuf-import-p be)
+               (shal:egl-shader-available-p)
+               (shal:egl-shader-dmabuf-export-p))
+      (let* ((prog (sh:find-shader :plasma-prism))
+             (glsl (sh:shader-glsl-for prog :version (or (shal:egl-shader-glsl-version) :es300)
+                                       :precision :highp :premultiply t))
+             (pid (shal:egl-shader-compile glsl))
+             (tid (shal:egl-shader-target-create 64 64 :filter :linear))
+             (hal-tex nil))
+        (unwind-protect
+             (progn
+               (shal:egl-shader-render-to-target pid tid 1.0f0 1.0f0 nil)
+               (setf hal-tex (shal:egl-shader-present-to-hal be tid))
+               (let ((touched (and hal-tex (shal:hal-shader-touch-dmabuf be hal-tex))))
+                 (check "Zero-copy glisp/egl DMA-BUF target imports and touches cleanly in Tier 0 wlroots"
+                   (and (integerp hal-tex) (plusp hal-tex) touched))))
+          (when (and hal-tex (plusp hal-tex))
+            (ignore-errors (backend-destroy-texture be hal-tex)))
+          (when (and tid (plusp tid)) (shal:egl-shader-target-destroy tid))
+          (when (and pid (plusp pid)) (shal:egl-shader-destroy-program pid)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Docstring Audit for Exported Shader, Sub-Quad & UI-SHADER-VIEW Symbols
 ;;; ---------------------------------------------------------------------------
 
 (defun test-exported-docstrings ()
   (let ((missing nil))
+    (dolist (pkg-name '(:generix.shader :generix.shader-hal))
+      (do-external-symbols (sym (find-package pkg-name))
+        (let ((has-doc (or (and (fboundp sym) (documentation sym 'function))
+                           (and (boundp sym) (documentation sym 'variable))
+                           (and (find-class sym nil) (documentation sym 'type))
+                           (documentation sym 'structure))))
+          (unless (and (stringp has-doc) (plusp (length has-doc)))
+            (push (list pkg-name sym) missing)))))
     (dolist (spec '((generix.session:*shader-backdrop-backend* variable)
                     (generix.session:*shader-backdrop-animate-p* variable)
                     (generix.session:set-backdrop-shader function)
@@ -852,6 +1015,7 @@ from SESSION's backdrop canvas (or captured frame if GPU FBO)."
                (test-workbench-shader-playground)
                (test-tier0-gpu-sub-quads)
                (test-ui-shader-view-widget)
+               (test-glisp-perf-wiring home)
                (test-exported-docstrings))
           (ignore-errors (invoke-command 'set-backdrop-shader nil))
           (ignore-errors (destroy-desktop-session *session*)))))))

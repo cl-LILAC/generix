@@ -315,7 +315,8 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
             struct hal_tex_update *u = &updates[n_updates++];
             memset(u, 0, sizeof(*u));
             u->tex_handle = slot->handle;
-            u->prev_buf = slot->gpu_bufs[1 - slot->gpu_active];
+            struct wlr_buffer *other_buf = slot->gpu_bufs[1 - slot->gpu_active];
+            u->prev_buf = other_buf ? other_buf : slot->gpu_current_buf;
             u->new_buf = slot->gpu_current_buf;
             u->dx0 = 0;
             u->dy0 = 0;
@@ -443,7 +444,8 @@ static bool refresh_dirty_textures_on_wlr_thread(hal_ctx_t *ctx) {
                     q->tex_handle = HAL_HANDLE_NULL;
                     scene_touched = true;
                 } else if (u->new_buf && q->attached_buf != NULL &&
-                           q->attached_buf != u->new_buf) {
+                           (q->attached_buf != u->new_buf ||
+                            (u->prev_buf == u->new_buf && u->dirty_box_valid))) {
                     if (u->prev_buf && q->attached_buf == u->prev_buf &&
                         u->dirty_box_valid && u->dx1 > u->dx0 && u->dy1 > u->dy0) {
                         pixman_region32_t dmg;

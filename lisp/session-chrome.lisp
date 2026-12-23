@@ -906,6 +906,12 @@ but keep the clock, uniforms, targets and software sample budget independent."
     (when (and want-hal (gx.shader-hal:hal-shader-supported-p backend))
       (let ((hal-prog (%session-get-hal-shader session backend sh)))
         (when hal-prog
+          (when (plusp (ob-egl-target-id ob))
+            (ignore-errors (gx.shader-hal:egl-shader-target-destroy (ob-egl-target-id ob)))
+            (setf (ob-egl-target-id ob) 0
+                  (ob-egl-target-w ob) 0
+                  (ob-egl-target-h ob) 0
+                  (ob-egl-pbo-prog ob) 0))
           (when (ob-canvas ob)
             (ignore-errors (destroy-rgba-canvas (ob-canvas ob)))
             (setf (ob-canvas ob) nil)
@@ -941,19 +947,52 @@ but keep the clock, uniforms, targets and software sample budget independent."
       (when recreated-p
         (setf (ob-canvas ob) cur-c
               (ob-texture ob) btex))
-      (let ((rendered-p nil))
+      (let ((rendered-p nil)
+            (use-async-p (and *shader-backdrop-animate-p*
+                              (gx.shader:shader-animated-p sh)
+                              (not dim-changed-p))))
         (when (and want-egl (gx.shader-hal:egl-shader-available-p))
           (let ((egl-prog (%session-get-egl-shader session sh)))
             (when egl-prog
-              (setf rendered-p
-                    (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-vec)))))
+              (if use-async-p
+                  (gx.shader-hal:with-egl-shader-batch ()
+                    (when (or (zerop (ob-egl-target-id ob))
+                              (/= (ob-egl-target-w ob) rw)
+                              (/= (ob-egl-target-h ob) rh))
+                      (when (plusp (ob-egl-target-id ob))
+                        (ignore-errors (gx.shader-hal:egl-shader-target-destroy (ob-egl-target-id ob))))
+                      (let ((tid (gx.shader-hal:egl-shader-target-create rw rh :filter :linear)))
+                        (setf (ob-egl-target-id ob) (if (and (integerp tid) (plusp tid)) tid 0)
+                              (ob-egl-target-w ob) rw
+                              (ob-egl-target-h ob) rh
+                              (ob-egl-pbo-prog ob) 0)))
+                    (let ((tid (ob-egl-target-id ob)))
+                      (when (and (plusp tid)
+                                 (gx.shader-hal:egl-shader-render-to-target
+                                  egl-prog tid time-sec scale gpu-vec))
+                        (let ((st (gx.shader-hal:egl-shader-readback-async-to-canvas tid cur-c)))
+                          (cond
+                            ((and (eq st :ready) (= (ob-egl-pbo-prog ob) egl-prog))
+                             (setf rendered-p t))
+                            ((or (eq st :primed) (eq st :ready))
+                             (setf (ob-egl-pbo-prog ob) egl-prog
+                                   rendered-p (gx.shader-hal:egl-shader-readback-to-canvas tid cur-c)))
+                            (t
+                             (setf (ob-egl-pbo-prog ob) 0
+                                   rendered-p (gx.shader-hal:egl-shader-readback-to-canvas tid cur-c))))))))
+                  (progn
+                    (setf (ob-egl-pbo-prog ob) 0)
+                    (setf rendered-p
+                          (gx.shader-hal:egl-shader-render-to-canvas egl-prog cur-c time-sec scale gpu-vec)))))))
         (unless rendered-p
           (gx.shader:shader-render-to-canvas sh cur-c
                                              :time time-sec
                                              :uniforms cpu-alist
                                              :downsample (if cpu-limit
                                                              (ceiling (max rw rh) cpu-limit)
-                                                             (if (> rw 640) 2 1))))
+                                                             (if (gx.shader:shader-simd-p sh)
+                                                                 (if (> rw 1280) 2 1)
+                                                                 (if (> rw 640) 2 1)))))
         (when (and etch-theme (>= rw 320) (>= rh 200))
           (%etch-empty-desktop-crest cur-c etch-theme))
         (upload-overlay-surface backend btex cur-c)

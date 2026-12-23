@@ -35,7 +35,11 @@
   (shader-name nil)
   (shader-rev -1 :type fixnum)
   (shader-scale 1.0f0 :type single-float)
-  (gpu-target-p nil :type boolean))
+  (gpu-target-p nil :type boolean)
+  (egl-target-id 0 :type fixnum)
+  (egl-target-w 0 :type fixnum)
+  (egl-target-h 0 :type fixnum)
+  (egl-pbo-prog 0 :type fixnum))
 
 (defclass desktop-session ()
   ((shelf :initform (generix.shelf:make-shelf) :reader generix.shelf:session-shelf)
@@ -238,8 +242,14 @@
   (apply #'make-instance 'desktop-session initargs))
 
 (defun %free-output-backing (backend ob)
-  "Destroy the GPU texture and off-heap BGRA canvas owned by OB."
+  "Destroy the GPU texture, standalone EGL target, and off-heap BGRA canvas owned by OB."
   (when ob
+    (when (plusp (ob-egl-target-id ob))
+      (ignore-errors (gx.shader-hal:egl-shader-target-destroy (ob-egl-target-id ob))))
+    (setf (ob-egl-target-id ob) 0
+          (ob-egl-target-w ob) 0
+          (ob-egl-target-h ob) 0
+          (ob-egl-pbo-prog ob) 0)
     (when (and backend (/= (ob-texture ob) +hal-handle-null+))
       (ignore-errors (backend-destroy-texture backend (ob-texture ob))))
     (setf (ob-texture ob) +hal-handle-null+
@@ -2845,6 +2855,8 @@ panel or Litho overlays, conditional 1-line foreign top strip, flat on-demand ap
             (destroy-rgba-canvas (%session-backdrop-canvas session)))))
     (when (fboundp '%release-session-shader-caches)
       (ignore-errors (%release-session-shader-caches session)))
+    (when (or (null *active-session*) (eq *active-session* session))
+      (ignore-errors (gx.shader:shutdown-cpu-workers)))
     (when (/= (%session-front-panel-tex session) +hal-handle-null+)
       (ignore-errors (backend-destroy-texture (session-backend session)
                                               (%session-front-panel-tex session))))

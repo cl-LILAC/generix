@@ -66,6 +66,63 @@
    #:shader-eval-cpu
    #:render-to-sap
    #:render-to-octets
+   ;; CPU SIMD & parallel worker pool controls
+   #:*cpu-render-threads*
+   #:*cpu-parallel-pixel-threshold*
+   #:*cpu-use-simd*
+   #:shader-simd-p
+   #:shutdown-cpu-workers
+   ;; Vertex & compute stage specs, classes, registries & compilers
+   #:shader-attribute-spec
+   #:make-shader-attribute-spec
+   #:shader-attribute-spec-p
+   #:shader-attribute-name
+   #:shader-attribute-glsl-name
+   #:shader-attribute-type
+   #:shader-attribute-location
+   #:shader-attribute-divisor
+   #:shader-varying-spec
+   #:make-shader-varying-spec
+   #:shader-varying-spec-p
+   #:shader-varying-name
+   #:shader-varying-glsl-name
+   #:shader-varying-type
+   #:shader-buffer-spec
+   #:make-shader-buffer-spec
+   #:shader-buffer-spec-p
+   #:shader-buffer-name
+   #:shader-buffer-glsl-name
+   #:shader-buffer-element-type
+   #:shader-buffer-binding
+   #:shader-buffer-access
+   #:vertex-shader-program
+   #:vertex-shader-name
+   #:vertex-shader-title
+   #:vertex-shader-doc
+   #:vertex-shader-attributes
+   #:vertex-shader-varyings
+   #:vertex-shader-uniform-specs
+   #:vertex-shader-glsl
+   #:*vertex-shaders*
+   #:define-vertex-shader
+   #:compile-vertex-glsl
+   #:find-vertex-shader
+   #:list-vertex-shaders
+   #:remove-vertex-shader
+   #:compute-shader-program
+   #:compute-shader-name
+   #:compute-shader-title
+   #:compute-shader-doc
+   #:compute-shader-local-size
+   #:compute-shader-buffers
+   #:compute-shader-uniform-specs
+   #:compute-shader-glsl
+   #:*compute-shaders*
+   #:define-compute-shader
+   #:compile-compute-glsl
+   #:find-compute-shader
+   #:list-compute-shaders
+   #:remove-compute-shader
    ;; Generix-specific desktop theme & RGBA-CANVAS integration
    #:shader-theme-uniforms
    #:shader-render-to-canvas))
