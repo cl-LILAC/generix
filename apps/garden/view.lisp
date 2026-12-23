@@ -108,7 +108,7 @@
                                     (canvas-scale-px (ui-h v) scale))
         (refresh-print v nil)))
     (with-widget-clip (c x y (ui-w v) (ui-h v))
-      (blit-bgra-canvas-scaled c (studio-canvas (studio v)) x y (ui-w v) (ui-h v))
+      (blit-bgra-canvas-scaled c (studio-canvas (studio v)) x y (ui-w v) (ui-h v) :linear-p t)
       (when (and id (not (future v)))
         (let ((m (find id (marks v) :key #'mark-id)))
           (when m (draw-mark v m c dx dy))))
@@ -127,7 +127,33 @@
 (defun message-line (v text)
   (setf (ui-label-text (note v)) (or (problem v) text)))
 
-(defun update-action (v)
+(defun invalidate-marks (v &rest ids)
+  "Schedule a partial repaint covering only the bounding box of branch marks IDS."
+  (let* ((root (ui-root-of v))
+         (win (and root (generix.ui::root-window root))))
+    (when (and win (not (generix.ui::root-layout-dirty-p root))
+               (not (future v)) (not (panel v)) (not (gust v)))
+      (let* ((r (studio v)) (cam (camera r)) (scale (* (side v) (lens-scale cam) .001))
+             (ox (+ (ui-x v) (inset-x v))) (oy (+ (ui-y v) (inset-y v)))
+             (x0 most-positive-fixnum) (y0 most-positive-fixnum)
+             (x1 0) (y1 0) (any nil))
+        (dolist (id ids)
+          (let ((m (and id (find id (marks v) :key #'mark-id))))
+            (when m
+              (dotimes (i 12)
+                (let ((px (+ ox (round (* scale (- (aref (mark-xs m) i) (lens-x cam))))))
+                      (py (+ oy (round (* scale (- (aref (mark-ys m) i) (lens-y cam)))))))
+                  (setf x0 (min x0 (- px 12)) y0 (min y0 (- py 12))
+                        x1 (max x1 (+ px 12)) y1 (max y1 (+ py 12))
+                        any t))))))
+        (when any
+          (generix.windows::invalidate-content-rect
+           win (max (ui-x v) x0) (max (ui-y v) y0)
+           (min (+ (ui-x v) (ui-w v)) x1) (min (+ (ui-y v) (ui-h v)) y1))
+          (return-from invalidate-marks t)))))
+  (ui-invalidate v))
+
+(defun update-action (v &optional (invalidate t))
   (setf (ui-enabled-p (cut-button v)) (and (selected v) (not (future v)) (not (panel v))))
   (message-line v
     (cond ((and (future v) (forecast-paused (future v)))
@@ -145,7 +171,7 @@
           ((hover v) "Hold Space to preview this cut. Click to select.")
           ((studio-issue (studio v)) "Still print. Hold Space to preview a year.")
           (t "Space for a year. Arrows for an hour. Scroll to zoom.")))
-  (ui-invalidate v))
+  (when invalidate (ui-invalidate v)))
 
 (defun dismiss (v)
   (when (panel v) (ui-detach (panel v)))
@@ -262,8 +288,11 @@
       (:motion
        (cond ((grip v) (drag-print v p))
              ((not (or (future v) (selected v) (panel v)))
-              (let ((id (pick v x y)))
-                (unless (eql id (hover v)) (setf (hover v) id) (update-action v))))))
+              (let ((id (pick v x y)) (old (hover v)))
+                (unless (eql id old)
+                  (setf (hover v) id)
+                  (update-action v nil)
+                  (invalidate-marks v old id))))))
       (:press
        (catch-camera (studio v))
        (let ((id (unless (future v) (pick v x y))) (now (get-internal-real-time)))

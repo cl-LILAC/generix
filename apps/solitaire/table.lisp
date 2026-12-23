@@ -7,6 +7,15 @@
   ((history :initarg :history :accessor journal)
    (file :initarg :file :reader save-path)
    (pixels :initform (deck-pixels) :reader artwork)
+   (card-cache :initform (make-sprite-cache (deck-pixels)) :reader card-cache)
+   (table-cache :initform nil :accessor table-cache)
+   (cache-deal :initform nil :accessor cache-deal)
+   (cache-active-from :initform nil :accessor cache-active-from)
+   (cache-active-count :initform 0 :accessor cache-active-count)
+   (cache-moving :initform nil :accessor cache-moving)
+   (cache-w :initform 0 :accessor cache-w)
+   (cache-h :initform 0 :accessor cache-h)
+   (cache-scale-fp :initform 0 :accessor cache-scale-fp)
    (status :initarg :status :reader status)
    (tally :initarg :tally :reader tally)
    (selection :initform nil :accessor selection)
@@ -18,6 +27,25 @@
    (step-x :initform 0 :accessor step-x)
    (left :initform 0 :accessor inset) (top :initform 0 :accessor margin))
   (:default-initargs :weight 1 :id :table :min-h 130))
+
+(defun release-table-cache (b)
+  (when (table-cache b)
+    (destroy-rgba-canvas (shiftf (table-cache b) nil)))
+  (setf (cache-deal b) nil (cache-w b) 0 (cache-h b) 0 (cache-scale-fp b) 0)
+  (clear-sprite-cache (card-cache b)))
+
+(defun invalidate-drag-rect (b x0 y0 x1 y1)
+  "Schedule a partial repaint of the dirty drag region relative to card-table B."
+  (let* ((root (ui-root-of b))
+         (win (and root (generix.ui::root-window root))))
+    (when (and win (not (generix.ui::root-layout-dirty-p root)))
+      (let ((ox (ui-x b)) (oy (ui-y b)))
+        (generix.windows::invalidate-content-rect
+         win (max ox (+ ox x0)) (max oy (+ oy y0))
+         (min (+ ox (ui-w b)) (+ ox x1))
+         (min (+ oy (ui-h b)) (+ oy y1)))
+        (return-from invalidate-drag-rect t))))
+  (ui-invalidate b))
 
 (defun current (b) (history-current (journal b)))
 (defun message-line (b text)
@@ -83,21 +111,27 @@
 (defun face-at (d choice)
   (nth (1- (choice-count choice)) (pile d (choice-from choice))))
 
-(defun draw-stack (b c stack n x y gap)
-  (loop for j downfrom (1- n) to 0 for off from 0 by gap do
-    (paint-sprite c (artwork b) (nth j stack) x (+ y off) (cw b) (ch b))))
+(defun draw-stack (b c stack n x y gap use-cache-p)
+  (let ((cc (card-cache b)) (art (artwork b)) (w (cw b)) (h (ch b)))
+    (loop for j downfrom (1- n) to 0 for off from 0 by gap do
+      (if use-cache-p
+          (paint-cached-sprite c cc (nth j stack) x (+ y off) w h)
+          (paint-sprite c art (nth j stack) x (+ y off) w h)))))
 
-(defun paint-pile (b c i ox oy active moving)
+(defun paint-pile (b c i ox oy active moving use-cache-p)
   (let* ((d (current b)) (cards (pile d i))
          (x (+ ox (pile-x b i))) (y (+ oy (pile-y b i)))
          (w (cw b)) (h (ch b))
+         (cc (card-cache b)) (art (artwork b))
          (source (and active (= i (choice-from active))))
          (count (if source (choice-count active) 0))
          (target (and active (move-rule d (choice-from active) (choice-count active) i))))
     (flet ((outline (top height colour)
              (canvas-stroke-rect c (- x 3) (- top 3) (+ w 6) (+ height 6) 3 colour))
            (paint (index top)
-             (paint-sprite c (artwork b) index x top w h)))
+             (if use-cache-p
+                 (paint-cached-sprite c cc index x top w h)
+                 (paint-sprite c art index x top w h))))
       (unless cards (canvas-stroke-rect c x y w h 1 #x74ac8fff))
       (cond ((null cards)
              (cond ((zerop i)
@@ -137,19 +171,51 @@
     (loop for item in (popup-items p) for j from 1 do
       (canvas-draw-text c (car item) (+ x 10) (+ y 6 (* j +row+)) fg :font :ui))))
 
+(defun ensure-table-cache (b scale-fp active moving)
+  (let* ((w (ui-w b)) (h (ui-h b)) (d (current b))
+         (af (and active (choice-from active)))
+         (ac (if active (choice-count active) 0))
+         (mv (and moving t))
+         (cache (table-cache b)))
+    (unless (and cache
+                 (= w (cache-w b)) (= h (cache-h b))
+                 (= scale-fp (cache-scale-fp b)))
+      (when cache (destroy-rgba-canvas cache))
+      (setf cache (make-rgba-canvas (max 1 w) (max 1 h) :scale-fp scale-fp)
+            (table-cache b) cache
+            (cache-w b) w (cache-h b) h (cache-scale-fp b) scale-fp
+            (cache-deal b) nil))
+    (unless (and (eq d (cache-deal b))
+                 (eql af (cache-active-from b))
+                 (= ac (cache-active-count b))
+                 (eq mv (cache-moving b)))
+      (canvas-fill-stipple-rect cache 0 0 w h #x155e47ff #x175f48ff :step 3 :stripe-w 1)
+      (paint-cached-sprite cache (card-cache b) 53 (+ (inset b) (* 2 (step-x b))) (margin b) (cw b) (ch b))
+      (dotimes (i +piles+) (paint-pile b cache i 0 0 active mv t))
+      (setf (cache-deal b) d (cache-active-from b) af
+            (cache-active-count b) ac (cache-moving b) mv))
+    cache))
+
 (defmethod ui-render ((b card-table) c theme root)
   (let* ((x (ui-draw-x b root)) (y (ui-draw-y b root))
          (g (drag b)) (moving (and g (grab-moving g)))
-         (active (if moving (grab-choice g) (selection b))))
-    (canvas-fill-stipple-rect c x y (ui-w b) (ui-h b) #x155e47ff #x175f48ff :step 3 :stripe-w 1)
-    (paint-sprite c (artwork b) 53 (+ x (inset b) (* 2 (step-x b))) (+ y (margin b)) (cw b) (ch b))
-    (dotimes (i +piles+) (paint-pile b c i x y active moving))
+         (active (if moving (grab-choice g) (selection b)))
+         (gpu-p (not (null (generix.canvas::%canvas-gpu-dl c)))))
+    (if gpu-p
+        ;; GPU-UI path: emit directly to batched GPU display list
+        (progn
+          (canvas-fill-stipple-rect c x y (ui-w b) (ui-h b) #x155e47ff #x175f48ff :step 3 :stripe-w 1)
+          (paint-sprite c (artwork b) 53 (+ x (inset b) (* 2 (step-x b))) (+ y (margin b)) (cw b) (ch b))
+          (dotimes (i +piles+) (paint-pile b c i x y active moving nil)))
+        ;; CPU path: blit retained stationary table cache (1:1 memcpy clipped to damage rect)
+        (let ((cache (ensure-table-cache b (canvas-scale-fp c) active moving)))
+          (canvas-blit-bgra-canvas c cache x y (ui-w b) (ui-h b))))
     (when moving
       (let* ((n (choice-count active)) (gap (floor (cw b) 4))
              (dx (+ x (grab-x g))) (dy (+ y (grab-y g))))
         (canvas-fill-hard-shadow c dx dy (cw b) (+ (ch b) (* (1- n) gap))
                                  :offset-x 5 :offset-y 8 :rgba #x0a382dff)
-        (draw-stack b c (pile (current b) (choice-from active)) n dx dy gap)))
+        (draw-stack b c (pile (current b) (choice-from active)) n dx dy gap (not gpu-p))))
     (when (menu b) (paint-menu b c theme x y))))
 
 (defmethod ui-mouse-doc ((b card-table))

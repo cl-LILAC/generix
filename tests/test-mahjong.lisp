@@ -157,6 +157,28 @@
            (run-check "Browse all the tiles from the bird" (= 10 (m::gallery b)))
            (click root "Close") (pump s)
            (idle s root)
+           ;; Verify :gpu-ui sprite-sheet coalescing (silk + 288 tile/shadow quads) & 0 B steady-state
+           (let* ((c (generix.canvas:make-rgba-canvas (ui-w root) (ui-h root)))
+                  (dl (generix.gpu-ui:make-gpu-display-list)))
+             (unwind-protect
+                  (progn
+                    (generix.canvas::attach-canvas-gpu-dl c dl)
+                    (dotimes (i 4)
+                      (generix.gpu-ui:gpu-dl-reset dl)
+                      (ui-render root c (active-theme) root))
+                    (let ((batches (generix.gpu-ui::gdl-aux-count dl))
+                          (quads (generix.gpu-ui::gdl-aux-quad-count dl))
+                          (before (settled-heap-bytes)))
+                      (dotimes (i 48)
+                        (generix.gpu-ui:gpu-dl-reset dl)
+                        (ui-render root c (active-theme) root))
+                      (let ((bytes (- (settled-heap-bytes) before)))
+                        (run-check (format nil "GPU-UI coalesces ~D quads into ~D batches, 48 renders ~D B"
+                                           quads batches bytes)
+                          (and (= quads 289) (<= batches 12) (zerop bytes))))))
+               (generix.canvas::attach-canvas-gpu-dl c nil)
+               (generix.gpu-ui:gpu-dl-destroy dl)
+               (generix.canvas:destroy-rgba-canvas c)))
            (run-check "All 144 actual pointer picks reach the finish" (through b))
            (pump s)
            (capture-session-png s "build/mahjong-win.png")

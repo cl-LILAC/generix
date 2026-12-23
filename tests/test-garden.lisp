@@ -12,6 +12,10 @@
 (defun pump (s &optional (n 6)) (dotimes (i n) (session-step s :timeout-ms 0)))
 (defun idle (s root)
   (generix.notifications:dismiss-notification :all)
+  (let ((eng (session-engine s)))
+    (when (generix.tier1::engine-window-springs-active-p eng)
+      (generix.tier1::engine-step-window-springs
+       eng (+ (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second) 1000))))
   (pump s 64)
   (sb-ext:gc :full t)
   (pump s 4096)
@@ -347,11 +351,15 @@
            (click root "Light") (pump s) (click root "Moon gate") (pump s)
            (capture-session-png s "build/garden-night.png")
            (click root "Light") (pump s) (click root "Mix") (pump s)
-           (let ((slider (ui-widget app :moon)))
+           (let ((slider (ui-widget app :moon))
+                 (pgen (g::studio-pose-gen (g::studio v))))
              (ui-handle-key slider 0 #xff51 0 1)
              (pump s)
              (run-check "Moonlight can be mixed independently of the paint preset"
                (= .99 (third (g::studio-mix (g::studio v)))))
+             (when (not (g::studio-issue (g::studio v)))
+               (run-check "Pigment mixing skips redundant pose pass"
+                 (= pgen (g::studio-pose-gen (g::studio v)))))
              (capture-session-png s "build/garden-mix.png"))
            (click root "GLisp source") (pump s)
            (run-check "GLisp opens at the live shader source"

@@ -172,7 +172,30 @@
              (run-check "Click to move uses the same rule" (equalp (k::current b) (k::advance d 11 3 9)))
              (pump s)
              (capture-session-png s "build/solitaire.png")
-             (idle s (ui-app-root app))))
+             (idle s (ui-app-root app))
+             ;; Verify :gpu-ui sprite-sheet batching & 0 B steady-state recording
+             (let* ((root (ui-app-root app))
+                    (c (generix.canvas:make-rgba-canvas (ui-w root) (ui-h root)))
+                    (dl (generix.gpu-ui:make-gpu-display-list)))
+               (unwind-protect
+                    (progn
+                      (generix.canvas::attach-canvas-gpu-dl c dl)
+                      (dotimes (i 4)
+                        (generix.gpu-ui:gpu-dl-reset dl)
+                        (ui-render root c (active-theme) root))
+                      (let ((batches (generix.gpu-ui::gdl-aux-count dl))
+                            (quads (generix.gpu-ui::gdl-aux-quad-count dl))
+                            (before (settled-heap-bytes)))
+                        (dotimes (i 48)
+                          (generix.gpu-ui:gpu-dl-reset dl)
+                          (ui-render root c (active-theme) root))
+                        (let ((bytes (- (settled-heap-bytes) before)))
+                          (run-check (format nil "GPU-UI records ~D card quads in ~D batches, 48 renders ~D B"
+                                             quads batches bytes)
+                            (and (> quads 10) (plusp batches) (zerop bytes))))))
+                 (generix.canvas::attach-canvas-gpu-dl c nil)
+                 (generix.gpu-ui:gpu-dl-destroy dl)
+                 (generix.canvas:destroy-rgba-canvas c)))))
       (destroy-desktop-session s))))
 
 (with-checks ("Solitaire")

@@ -40,36 +40,90 @@
      (* #c(0 1) (signum (- b a)) 4 u (- 1 u)
         (+ bend (* .049 (abs (- b a)) (sin (* 6.28 u)))))))
 
+;; Unboxed single-float curve evaluator matching CURVE exactly, with 0 B heap allocation.
+(declaim (inline curve-xy))
+(defun curve-xy (ax ay bx by bend u)
+  (declare (type single-float ax ay bx by bend u)
+           (optimize (speed 3) (safety 1)))
+  (let* ((dx (- bx ax))
+         (dy (- by ay))
+         (len (sqrt (+ (* dx dx) (* dy dy))))
+         (u1 (* u (- 1.0f0 u)))
+         (s (* 4.0f0 u1 (+ bend (* 0.049f0 len (sin (* 6.28f0 u))))))
+         (inv-len (if (> len 0.0f0) (/ 1.0f0 len) 0.0f0)))
+    (declare (type single-float dx dy len u1 s inv-len))
+    (values (+ ax (* dx u) (* (- dy) inv-len s))
+            (+ ay (* dy u) (* 0.23f0 (abs dx) u1) (* dx inv-len s)))))
+
 ;; A nib with a dark outline, longitudinal grain and a pale upper ridge.
 ;; Lay down disks in material channels R=value G=kind B=exposure A=coverage.
 (defun nib (data x y r seed bud)
   (declare (type (simple-array (unsigned-byte 8) (*)) data)
            (type single-float x y r) (type fixnum seed)
-           (optimize (speed 3)))
-  (let ((rr (* r r)))
-    (loop for j fixnum from (max 0 (ceiling (- y r))) to (min 1439 (floor (+ y r)))
-          for dy = (- (float j) y) do
-      (loop for i fixnum from (max 0 (ceiling (- x r))) to (min 1439 (floor (+ x r)))
-            for dx = (- (float i) x)
-            for d = (+ (* dx dx) (* dy dy))
-            when (<= d rr) do
-              (let* ((offset (* 4 (+ i (* j +plate+))))
-                     (edge (/ (+ dx (* .37 dy)) r))
-                     (shine (max 0.0 (- 1.0 (abs (+ edge .42)))))
-                     (grain (logand 63 (+ seed (* 741 i) (* 7 (ash j -2)) (* 13 (ash (+ (* i 7) j) -4)))))
+           (optimize (speed 3) (safety 1)))
+  (let* ((rr (* r r))
+         (inv-r (/ 1.0f0 r))
+         (j0 (max 0 (the fixnum (ceiling (- y r)))))
+         (j1 (min 1439 (the fixnum (floor (+ y r)))))
+         (i0 (max 0 (the fixnum (ceiling (- x r)))))
+         (i1 (min 1439 (the fixnum (floor (+ x r)))))
+         (kind (if bud 66 20)))
+    (declare (type single-float rr inv-r)
+             (type fixnum j0 j1 i0 i1 kind))
+    (loop for j fixnum from j0 to j1
+          for dy single-float = (- (float j 1.0f0) y)
+          for dy2 single-float = (* dy dy)
+          for dy37 single-float = (* 0.37f0 dy)
+          for row-base fixnum = (the fixnum (* j +plate+))
+          for j-term fixnum = (the fixnum (+ seed (the fixnum (* 7 (the fixnum (ash j -2)))))) do
+      (loop for i fixnum from i0 to i1
+            for dx single-float = (- (float i 1.0f0) x)
+            when (<= (+ (* dx dx) dy2) rr) do
+              (let* ((offset (the fixnum (ash (the fixnum (+ i row-base)) 2)))
+                     (edge (* (+ dx dy37) inv-r))
+                     (shine (max 0.0f0 (- 1.0f0 (abs (+ edge 0.42f0)))))
+                     (grain (logand 63 (the fixnum (+ j-term
+                                                      (the fixnum (* 741 i))
+                                                      (the fixnum (* 13 (the fixnum (ash (the fixnum (+ (the fixnum (* i 7)) j)) -4))))))))
                      (v (if bud 159
-                            (if (or (> (abs edge) .92) (< grain 9)) 33
-                                (round (+ 16.0 (* 109 shine) grain))))))
-                (setf (aref data offset) v (aref data (+ 1 offset)) (if bud 66 20)
-                      (aref data (+ 2 offset)) (round (* 229 shine))
-                      (aref data (+ 3 offset)) 255))))))
+                            (if (or (> (abs edge) 0.92f0) (< grain 9)) 33
+                                (the fixnum (+ (the fixnum (truncate (+ 16.5f0 (* 109.0f0 shine)))) grain))))))
+                (declare (type single-float edge shine)
+                         (type fixnum offset grain v))
+                (setf (aref data offset) (logand #xFF v)
+                      (aref data (the fixnum (+ 1 offset))) kind
+                      (aref data (the fixnum (+ 2 offset))) (the fixnum (truncate (+ 0.5f0 (* 229.0f0 shine))))
+                      (aref data (the fixnum (+ 3 offset))) 255))))))
 
 (defun stroke (data a b bend start end seed &optional bud)
-  (let ((n (max 1 (ceiling (* 1.9 (abs (- b a)))))))
-    (loop for i from 0 to n for u = (/ (float i) n)
-          for p = (* 1.44 (project *sheet* (curve a b bend u)))
-          do (nib data (realpart p) (imagpart p)
-                  (max .96 (* 1.44 (lens-scale *sheet*) (+ start (* u (- end start))))) seed bud))))
+  (declare (type (simple-array (unsigned-byte 8) (*)) data)
+           (type fixnum seed)
+           (optimize (speed 3) (safety 1)))
+  (let* ((ax (float (realpart a) 1.0f0)) (ay (float (imagpart a) 1.0f0))
+         (bx (float (realpart b) 1.0f0)) (by (float (imagpart b) 1.0f0))
+         (bf (float bend 1.0f0))
+         (sf (float start 1.0f0)) (ef (float end 1.0f0))
+         (dx (- bx ax)) (dy (- by ay))
+         (dist (sqrt (+ (* dx dx) (* dy dy))))
+         (n (max 1 (the fixnum (ceiling (* 1.9f0 dist)))))
+         (inv-n (/ 1.0f0 (float n 1.0f0)))
+         (sh *sheet*)
+         (lx (float (lens-x sh) 1.0f0))
+         (ly (float (lens-y sh) 1.0f0))
+         (lscale (float (lens-scale sh) 1.0f0))
+         (pscale (* 1.44f0 lscale))
+         (dr (- ef sf)))
+    (declare (type single-float ax ay bx by bf sf ef dx dy dist inv-n lx ly lscale pscale dr)
+             (type fixnum n))
+    (loop for i fixnum from 0 to n
+          for u single-float = (* (float i 1.0f0) inv-n) do
+            (multiple-value-bind (cx cy) (curve-xy ax ay bx by bf u)
+              (declare (type single-float cx cy))
+              (nib data
+                   (* pscale (- cx lx))
+                   (* pscale (- cy ly))
+                   (max 0.96f0 (* pscale (+ sf (* u dr))))
+                   seed bud)))))
 
 (defstruct blade anchor angle size tone order)
 (defun draw-tree (data root year opening)
