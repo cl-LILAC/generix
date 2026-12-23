@@ -341,8 +341,8 @@
   :version "0.1.0"
   :depends-on ("generix/base")
   :components ((:module "apps/conductor" :serial t
-                :components ((:file "graph") (:file "documents") (:file "runtime") (:file "instruments")
-                             (:file "builds") (:file "events") (:file "history")
+                :components ((:file "graph") (:file "modules") (:file "documents") (:file "runtime")
+                             (:file "instruments") (:file "builds") (:file "events") (:file "history")
                              (:file "board") (:file "conductor")))))
 
 (asdf:defsystem "generix/afterimage"

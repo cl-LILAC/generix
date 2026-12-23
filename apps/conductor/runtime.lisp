@@ -2,10 +2,16 @@
 ;;;; it, and a live run retains only the event snapshot, never a Shelf item.
 (in-package #:generix.conductor)
 
+(defstruct module-scope
+  mode module-id name inputs outputs parts past future run
+  parent-selected parent-selection)
+
 (defclass conductor-app (ui-window-app)
   ((parts :initform (play-a-color) :accessor parts)
    (board :accessor board)
    (selected :initform 3 :accessor selected)
+   (selection :initform nil :accessor selection)
+   (module-view :initform nil :accessor module-view)
    (undo :initform nil :accessor past) (redo :initform nil :accessor future)
    (confirm :initform nil :accessor confirm)
    (target :initform nil :accessor target)
@@ -29,7 +35,31 @@
                 editor-for-control clear-runs remember-run notify-build notify-event
                 start-listener activate-listener close-listener poll-listener event-summary))
 
+(defun editing-module-p (app)
+  (and (module-view app) (eq :edit (module-scope-mode (module-view app)))))
+
+(defun tracing-module-p (app)
+  (and (module-view app) (eq :trace (module-scope-mode (module-view app)))))
+
+(defun active-parts (app)
+  (if (module-view app) (module-scope-parts (module-view app)) (parts app)))
+
+(defun selected-ids (app)
+  (or (selection app) (when (selected app) (list (selected app)))))
+
+(defun node-selected-p (app node)
+  (when node
+    (let ((sel (selection app)))
+      (if sel
+          (member (part-id node) sel)
+          (eql (part-id node) (selected app))))))
+
 (defun displayed-run (app)
+  (cond ((editing-module-p app) nil)
+        ((tracing-module-p app) (module-scope-run (module-view app)))
+        (t (or (reviewing app) (current-run app)))))
+
+(defun parent-displayed-run (app)
   (or (reviewing app) (current-run app)))
 
 (defun widget (app id) (ui-find-node (ui-app-root app) id))
@@ -95,6 +125,10 @@
 (defun require-stopped (app)
   (when (armed app) (error "Click Stop before changing or testing this patch.")))
 
+(defun require-not-editing-module (app)
+  (when (editing-module-p app)
+    (error "Apply or cancel your module edits before continuing.")))
+
 (defun drive-level (app descriptor input)
   (let ((handle (getf descriptor :handle)) (hold (reading-hold-ms input)))
     (multiple-value-bind (ok why)
@@ -127,15 +161,19 @@
 (defun stop-patch (app &key forget)
   (disarm app)
   (when forget
-    (setf (target app) nil (ui-value (widget app :folder-path)) "")
+    (setf (target app) nil (ui-value (widget app :folder-path)) ""
+          (module-view app) nil (selection app) nil)
     (detach-editors app)
     (clear-runs app))
+  (when (tracing-module-p app)
+    (setf (module-view app) nil))
   (setf (current-run app) nil (confirm app) nil)
   (clear-gesture (board app))
   (refresh app))
 
 (defun bind-target (app descriptor)
   (require-stopped app)
+  (require-not-editing-module app)
   (unless (and (not (closed-p app)) (sh:available-p session:*active-session*)
                (valid-target-p descriptor))
     (error "That patch is no longer open. Choose a live control."))
@@ -152,6 +190,7 @@
 
 (defun arm-patch (app)
   (require-stopped app)
+  (require-not-editing-module app)
   (unless (and (not (closed-p app)) (sh:available-p session:*active-session*))
     (error "The desktop is unavailable."))
   (let ((plan (graph-order (parts app) :complete t)))
@@ -170,6 +209,7 @@
                (unwind-protect (prepare-instruments app plan) (reveal-board app)))
              (stop-patch app)
              (setf (armed app) plan (reviewing app) nil (showing-runs-p app) nil
+                   (module-view app) nil
                    (event-listener app) (activate-listener listener)
                    listener nil))
         (when listener (close-listener listener)))
@@ -215,13 +255,17 @@
 
 (defun preview-patch (app sample &key single)
   (require-stopped app)
+  (require-not-editing-module app)
+  (when (tracing-module-p app)
+    (setf (module-view app) nil))
   (setf (reviewing app) nil (showing-runs-p app) nil)
   (unless (and single (current-run app) (run-remaining (current-run app))
                (eql sample (run-sample (current-run app))))
     (setf (current-run app) (start-run (graph-order (parts app) :complete t) sample)))
   (let ((run (current-run app)))
     (if single
-        (let ((r (step-run run))) (when r (setf (selected app) (part-id (reading-node r)))))
+        (let ((r (step-run run)))
+          (when r (setf (selected app) (part-id (reading-node r)) (selection app) nil)))
         (loop while (step-run run)))
     (refresh app)
     (message-line app (trace-status run nil))))
@@ -240,7 +284,8 @@
                (remember-run app run)
                (loop for record = (step-run run) while record do (act app record))
                (refresh app)
-               (unless (reviewing app) (message-line app (trace-status run t))))
+               (unless (or (reviewing app) (tracing-module-p app))
+                 (message-line app (trace-status run t))))
            (error (e)
              ;; A stale or occupied target stops only this board. Never route
              ;; to a replacement window or let a receiver break the producer.
@@ -291,7 +336,8 @@
   (disarm app)
   (clear-runs app)
   (detach-editors app)
-  (setf (current-run app) nil (target app) nil (ui-value (widget app :folder-path)) ""))
+  (setf (current-run app) nil (target app) nil (module-view app) nil
+        (selection app) nil (ui-value (widget app :folder-path)) ""))
 
 (pushnew 'clear-private-state session::*privacy-hooks*)
 (session:register-session-poller :conductor 'check-targets)
