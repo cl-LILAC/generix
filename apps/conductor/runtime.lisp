@@ -7,12 +7,17 @@
   mode module-id name inputs outputs parts past future run
   parent-selected parent-selection)
 
+(defstruct lisp-editor-scope
+  node-id name input output last-good preview-in preview-out preview-steps preview-error)
+
 (defclass conductor-app (ui-window-app)
   ((parts :initform (play-a-color) :accessor parts)
    (board :accessor board)
    (selected :initform 3 :accessor selected)
    (selection :initform nil :accessor selection)
    (module-view :initform nil :accessor module-view)
+   (lisp-edit :initform nil :accessor lisp-edit)
+   (lisp-editor :initform nil :accessor lisp-editor)
    (attached-rule :initform nil :accessor attached-rule)
    (show-resident :initform nil :accessor showing-resident-p)
    (selected-rule :initform nil :accessor selected-rule)
@@ -58,6 +63,9 @@
 
 (defun editing-module-p (app)
   (and (module-view app) (eq :edit (module-scope-mode (module-view app)))))
+
+(defun editing-lisp-p (app)
+  (not (null (lisp-edit app))))
 
 (defun tracing-module-p (app)
   (and (module-view app) (eq :trace (module-scope-mode (module-view app)))))
@@ -150,6 +158,8 @@
   (when (live-armed app) (error "Click Stop before changing or testing this patch.")))
 
 (defun require-not-editing-module (app)
+  (when (editing-lisp-p app)
+    (error "Apply or cancel your Live Lisp edit before continuing."))
   (when (editing-module-p app)
     (error "Apply or cancel your module edits before continuing.")))
 
@@ -190,7 +200,7 @@
   (disarm app)
   (when forget
     (setf (target app) nil (ui-value (widget app :folder-path)) ""
-          (module-view app) nil (selection app) nil (showing-resident-p app) nil)
+          (module-view app) nil (lisp-edit app) nil (selection app) nil (showing-resident-p app) nil)
     (detach-editors app)
     (clear-runs app))
   (when (tracing-module-p app)
@@ -392,13 +402,13 @@
   (if (attached-rule app)
       ;; Closing a window attached to a resident rule leaves the rule running.
       (setf (attached-rule app) nil (reviewing app) nil (module-view app) nil
-            (selection app) nil)
+            (lisp-edit app) nil (selection app) nil)
       (progn
         (disarm app)
         (clear-runs app)
         (detach-editors app)
         (setf (current-run app) nil (target app) nil (module-view app) nil
-              (selection app) nil (ui-value (widget app :folder-path)) ""))))
+              (lisp-edit app) nil (selection app) nil (ui-value (widget app :folder-path)) ""))))
 
 (pushnew 'clear-private-state session::*privacy-hooks*)
 (session:register-session-poller :conductor 'check-targets)

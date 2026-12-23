@@ -5,7 +5,7 @@
   (:local-nicknames (#:patch #:generix.patch) (#:sh #:generix.shelf)
                     (#:win #:generix.windows) (#:wm #:generix.tier1)
                     (#:session #:generix.session) (#:json #:generix.json)
-                    (#:fp #:generix.front-panel))
+                    (#:fp #:generix.front-panel) (#:ed #:generix.editor))
   (:export #:conductor #:conductor-app #:open-conductor #:open-for-target
            #:open-conductor-resident #:stop-all-conductor-rules
            #:swatch-hue))
@@ -31,6 +31,8 @@
               "Pass only levels at or above the selected percentage." '(50 75 90 10 25))
         (spec :glide "Glide" :level :level
               "Set transition time. Afterimage animates on its own clock." '(3000 0 250 500 1000 1500 2000))
+        (spec :lisp "Lisp" :level :level
+              "Pure, fuel-bounded Lisp transform. Double-click to edit live against samples.")
         (spec :afterimage "Afterimage" :level nil
               "Drive a chosen control until Stop. Double-click to edit it in Afterimage.")
         (spec :instrument "Instrument" :level nil
@@ -80,6 +82,7 @@
               "Show the event and name. Click the notification to inspect this exact run.")))
 
 (defparameter *port-kinds* '(:pin :color :level :build :event :trigger))
+(defparameter *lisp-output-kinds* '(:color :level :build :event))
 
 (defun desktop-source-p (op)
   (member op '(:window :activity :display :port :folder :timer)))
@@ -130,12 +133,15 @@
 (defconstant +max-modules+ 8)
 (defconstant +max-inputs+ 6)
 (defconstant +max-instrument-bytes+ 524288)
+(defconstant +max-lisp-bytes+ 4096)
 
 ;; Snapshot text is immutable. Neither undo history nor a saved patch owns
 ;; a running editor. A cable names a stable control or port ID, never its row number.
 (defstruct (knob (:constructor knob (key label shown &optional from)))
   key label shown from)
 (defstruct (instrument (:constructor instrument (name text knobs))) name text knobs)
+(defstruct (lisp-code (:constructor lisp-code (name input output source)))
+  name input output source)
 (defstruct (mport (:constructor mport (key label kind &optional from)))
   key label kind from)
 (defstruct (subpatch (:constructor subpatch (name inputs outputs parts)))
@@ -165,8 +171,15 @@
            (short-text-p (cdr ref) 64))))
 
 (defun description (node) (find (part-op node) *operators* :key #'spec-op))
-(defun inlet (node) (spec-input (description node)))
-(defun outlet (node) (spec-output (description node)))
+(defun lisp-node-p (node) (eq :lisp (part-op node)))
+(defun inlet (node)
+  (if (and (lisp-node-p node) (lisp-code-p (part-param node)))
+      (lisp-code-input (part-param node))
+      (spec-input (description node))))
+(defun outlet (node)
+  (if (and (lisp-node-p node) (lisp-code-p (part-param node)))
+      (lisp-code-output (part-param node))
+      (spec-output (description node))))
 (defun instrument-node-p (node) (eq :instrument (part-op node)))
 (defun module-node-p (node) (eq :module (part-op node)))
 (defun boundary-node-p (node) (member (part-op node) '(:module-in :module-out)))
@@ -186,6 +199,7 @@
 (defun title (node)
   (cond ((instrument-node-p node) (instrument-name (part-param node)))
         ((module-node-p node) (subpatch-name (part-param node)))
+        ((and (lisp-node-p node) (lisp-code-p (part-param node))) (lisp-code-name (part-param node)))
         (t (spec-name (description node)))))
 (defun by-id (parts id) (find id parts :key #'part-id))
 (defun by-op (parts op) (find op parts :key #'part-op))
@@ -221,6 +235,11 @@
                                    (instrument-knobs data))))))
       ((module-node-p node)
        (setf (part-param new) (clone-subpatch (part-param node))))
+      ((and (lisp-node-p node) (lisp-code-p (part-param node)))
+       (let ((c (part-param node)))
+         (setf (part-param new)
+               (lisp-code (copy-seq (lisp-code-name c)) (lisp-code-input c)
+                          (lisp-code-output c) (copy-seq (lisp-code-source c))))))
       ((stringp (part-param new))
        (setf (part-param new) (copy-seq (part-param new)))))
     new))
@@ -242,8 +261,15 @@
        (every #'same-mport-p (subpatch-outputs a) (subpatch-outputs b))
        (same-graph-p (subpatch-parts a) (subpatch-parts b))))
 
+(defun same-lisp-code-p (a b)
+  (and (lisp-code-p a) (lisp-code-p b)
+       (string= (lisp-code-name a) (lisp-code-name b))
+       (eq (lisp-code-input a) (lisp-code-input b))
+       (eq (lisp-code-output a) (lisp-code-output b))
+       (string= (lisp-code-source a) (lisp-code-source b))))
+
 (defun same-graph-p (a b)
-  ;; EQUALP alone would miss case-only edits to shader strings, port keys and labels.
+  ;; EQUALP alone would miss case-only edits to shader strings, port keys, Lisp source and labels.
   (and (= (length a) (length b))
        (equalp a b)
        (loop for n in a for m in b
@@ -257,6 +283,8 @@
                                                        (equal (knob-from x) (knob-from y))))))
                                ((module-node-p n)
                                 (same-subpatch-p (part-param n) (part-param m)))
+                               ((lisp-node-p n)
+                                (same-lisp-code-p (part-param n) (part-param m)))
                                (t (equal (part-param n) (part-param m))))))))
 
 (defun source-wires (node)
@@ -292,7 +320,22 @@
                            (valid-wire-ref-p (knob-from k))
                            (or (knob-shown k) (not (knob-from k))))))))
 
-(declaim (ftype function valid-subpatch-p subpatch-has-op-p expanded-part-count evaluate-module))
+(defun valid-lisp-source-text-p (text)
+  (and (stringp text) (<= 1 (length text) +max-lisp-bytes+)
+       (<= (length (sb-ext:string-to-octets text :external-format :utf-8)) +max-lisp-bytes+)
+       (every (lambda (c) (or (graphic-char-p c) (member c '(#\Newline #\Tab #\Return)))) text)))
+
+(defun valid-lisp-code-p (node)
+  ;; Structural check only — opening or saving a board never parses or runs Lisp source.
+  (let ((data (part-param node)))
+    (and (lisp-code-p data)
+         (short-text-p (lisp-code-name data) 32)
+         (member (lisp-code-input data) *port-kinds*)
+         (member (lisp-code-output data) *lisp-output-kinds*)
+         (valid-lisp-source-text-p (lisp-code-source data)))))
+
+(declaim (ftype function valid-subpatch-p subpatch-has-op-p expanded-part-count evaluate-module
+                compile-lisp-transform evaluate-lisp-part))
 
 (defun output-kind (node &optional port-key)
   (cond ((module-node-p node)
@@ -334,11 +377,14 @@
                    (let ((options (spec-choices (description node))))
                      (cond ((instrument-node-p node) (valid-instrument-p node))
                            ((module-node-p node) (valid-subpatch-p node :complete complete))
+                           ((lisp-node-p node) (valid-lisp-code-p node))
                            ((eq (part-op node) :contains)
                             (or (equal "" (part-param node)) (short-text-p (part-param node) 48)))
                            (options (member (part-param node) options))
                            (t (null (part-param node))))))
         (error "Invalid module or parameter."))
+      (when (and complete (lisp-node-p node))
+        (compile-lisp-transform (part-param node)))
       (when (member (part-id node) seen) (error "Duplicate module ID."))
       (push (part-id node) seen)
       (when (event-source-node-p node)
@@ -445,6 +491,7 @@
         (:invert (level (- 1f0 v)))
         (:above (if (>= (* 100 v) (part-param node)) (level v) (stop "Below gate")))
         (:glide (reading node v (param-label node) (part-param node) nil hold))
+        (:lisp (evaluate-lisp-part node upstream))
         (:afterimage (level v))
         (:notify (reading node v (color-text v)))
         (:module-out (if upstream
