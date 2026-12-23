@@ -2,33 +2,69 @@
 ;;;; permissions or an armed state. Unknown operations cannot intern symbols.
 (in-package #:generix.conductor)
 
+(defconstant +max-document-bytes+ (* 6 1024 1024))
+
+(defun check-instrument-size (text)
+  (unless (and (stringp text) (<= 1 (length text) +max-instrument-bytes+)
+               (<= (length (sb-ext:string-to-octets text :external-format :utf-8)) +max-instrument-bytes+))
+    (error "An instrument needs a nonempty Afterimage patch of at most 512 KiB."))
+  text)
+
+(defun saved-instrument (data)
+  (json:json-object
+   :name (instrument-name data) :text (check-instrument-size (instrument-text data))
+   :inputs (map 'vector
+                (lambda (k)
+                  (json:json-object :key (knob-key k) :label (knob-label k)
+                                    :shown (if (knob-shown k) t :false) :from (knob-from k)))
+                (instrument-knobs data))))
+
+(defun parse-instrument (data)
+  ;; Never pass text to a Lisp reader or a shader compiler when opening a
+  ;; board. Afterimage validates the body before creating its own window.
+  (let ((rows (json:json-records data "inputs")))
+    (unless (and (= 3 (hash-table-count data)) (<= 1 (length rows) 56))
+      (error "Invalid instrument."))
+    (instrument (json:json-field data "name") (check-instrument-size (json:json-field data "text"))
+                (loop for row across rows for flag = (json:json-field row "shown")
+                      unless (and (= 4 (hash-table-count row)) (member flag '(t :false))
+                                  (nth-value 1 (gethash "from" row)))
+                        do (error "Invalid input.")
+                      collect (knob (json:json-field row "key") (json:json-field row "label")
+                                    (eq flag t) (json:json-field row "from"))))))
+
 (defun patch-text (parts)
   (json:encode-json
    (json:json-object
-    :version 1 :nodes
+    :version (if (some #'instrument-node-p parts) 2 1) :nodes
     (map 'vector
          (lambda (node)
            (json:json-object :id (part-id node) :op (string-downcase (part-op node))
                              :x (part-x node) :y (part-y node) :from (part-from node)
-                             :param (part-param node)))
+                             :param (if (instrument-node-p node) (saved-instrument (part-param node))
+                                        (part-param node))))
          parts))))
 
 (defun parse-patch (text)
   (let* ((data (json:parse-json text :reject-duplicates t))
+         (version (json:json-field data "version"))
          (rows (json:json-records data "nodes")))
-    (unless (and (eql 1 (json:json-field data "version")) (= 2 (hash-table-count data))
+    (unless (and (member version '(1 2)) (= 2 (hash-table-count data))
                  (<= (length rows) +max-parts+))
       (error "Unsupported Conductor document."))
     (let ((parts
             (loop for row across rows
                   for name = (json:json-field row "op")
                   for op = (and (stringp name) (find name *operators* :key #'spec-op :test #'string-equal))
-                  unless (and op (= 6 (hash-table-count row))
+                  for param = (json:json-field row "param")
+                  unless (and op (or (= version 2) (not (eq :instrument (spec-op op))))
+                              (= 6 (hash-table-count row))
                               (nth-value 1 (gethash "from" row)) (nth-value 1 (gethash "param" row)))
                     do (error "Unknown module or field.")
                   collect (part (json:json-field row "id") (spec-op op)
                                 (json:json-field row "x") (json:json-field row "y")
-                                (json:json-field row "from") (json:json-field row "param")))))
+                                (json:json-field row "from")
+                                (if (eq :instrument (spec-op op)) (parse-instrument param) param)))))
       (graph-order parts)
       parts)))
 
@@ -59,14 +95,15 @@
   (let ((path (document-path name)))
     (ensure-directories-exist path)
     (uiop:with-temporary-file (:stream out :pathname temp :directory (patch-directory)
-                               :prefix "save-" :type "tmp" :direction :output)
+                               :prefix "save-" :type "tmp" :direction :output :external-format :utf-8)
       (write-line (patch-text parts) out)
       (finish-output out)
+      (when (> (file-length out) +max-document-bytes+) (error "Board exceeds 6 MiB."))
       (uiop:rename-file-overwriting-target temp path))))
 
 (defun read-patch (name)
   (with-open-file (in (document-path name) :external-format :utf-8)
     (let ((size (file-length in)))
-      (unless (<= 1 size 16384) (error "Not a small Conductor document."))
+      (unless (<= 1 size +max-document-bytes+) (error "Choose a board of at most 6 MiB."))
       (let ((text (make-string size)))
         (parse-patch (subseq text 0 (read-sequence text in)))))))

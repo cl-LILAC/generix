@@ -171,6 +171,7 @@
       (and (not (parts app)) (equal (ui-value (widget app :name)) "Untitled")))
     (click s win :open)
     (press s #xff54)
+    (press s #xff54)
     (press s #xff0d)
     (check "The file picker loads a stopped patch"
       (and (equalp (parts app) original) (not (or (armed app) (target app) (current-run app)))))

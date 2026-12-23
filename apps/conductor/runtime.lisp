@@ -10,6 +10,7 @@
    (confirm :initform nil :accessor confirm)
    (target :initform nil :accessor target)
    (meter :initform nil :accessor meter)
+   (editors :initform nil :accessor editors)
    (armed :initform nil :accessor armed)
    (run :initform nil :accessor current-run)
    (busy :initform nil :accessor dispatching-p)
@@ -17,7 +18,9 @@
   (:default-initargs :title "Conductor")
   (:documentation "A visual desktop patch with its own trace and explicit Arm switch."))
 
-(declaim (ftype function refresh clear-gesture fit-board))
+(declaim (ftype function refresh clear-gesture fit-board prepare-instruments
+                release-instruments detach-editors check-editors drive-instrument
+                editor-for-control))
 
 (defun widget (app id) (ui-find-node (ui-app-root app) id))
 
@@ -46,16 +49,23 @@
      (let ((,app (win:native-window-app ,window)))
        (when (and (typep ,app 'conductor-app) (not (closed-p ,app))) ,@body))))
 
-(defun bound-window (descriptor)
+(defun same-control-p (a b)
+  (and a b (eql (getf a :window-id) (getf b :window-id)) (eql (getf a :id) (getf b :id))))
+
+(defun bound-window (descriptor &key active-only)
   ;; Match a newly enumerated descriptor only to a still-valid handle.
   ;; If two boards have selected the same knob, prefer the one in control.
   (let (candidate)
     (do-studios (app session:*active-session* window)
       (let ((other (target app)))
-        (when (and (valid-target-p other)
-                   (eql (getf descriptor :window-id) (getf other :window-id))
-                   (eql (getf descriptor :id) (getf other :id)))
-          (if (armed app) (return-from bound-window window) (setf candidate window)))))
+        (when (and (armed app)
+                   (or (and (same-control-p descriptor other) (valid-target-p other))
+                       (editor-for-control app descriptor t)))
+          (return-from bound-window window))
+        (unless active-only
+          (when (or (and (same-control-p descriptor other) (valid-target-p other))
+                    (editor-for-control app descriptor nil))
+            (setf candidate window)))))
     candidate))
 
 (defun target-text (descriptor)
@@ -71,12 +81,13 @@
 (defun disarm (app)
   (when (armed app)
     (setf (armed app) nil (meter app) nil)
+    (release-instruments app)
     (when (target app)
       (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (getf (target app) :handle))))))
 
 (defun stop-patch (app &key forget)
   (disarm app)
-  (when forget (setf (target app) nil))
+  (when forget (setf (target app) nil) (detach-editors app))
   (setf (current-run app) nil (confirm app) nil)
   (clear-gesture (board app))
   (refresh app))
@@ -105,9 +116,9 @@
     (when (by-op plan :afterimage)
       (unless (valid-target-p (target app))
         (error "Choose a live control before arming Afterimage."))
-      (let ((other (bound-window (target app))))
-        (when (and other (armed (win:native-window-app other)))
-          (error "Another board is listening for this knob. Stop that board first."))))
+      (when (bound-window (target app) :active-only t)
+        (error "Another board is listening for this knob. Stop that board first.")))
+    (prepare-instruments app plan)
     (stop-patch app)
     (setf (armed app) plan)
     (refresh app)
@@ -115,6 +126,7 @@
 
 (defun act (app record)
   (case (part-op (reading-node record))
+    (:instrument (drive-instrument app record))
     (:notify
      (generix.notifications:push-notification :app-name "Conductor"
        :summary (format nil "Pinned swatch ~A" (reading-label record))))
@@ -180,6 +192,7 @@
   ;; Only validate already bound handles. Never poll the Shelf or enumerate
   ;; new controls on idle ticks.
   (do-studios (app session)
+    (when (editors app) (check-editors app))
     (when (target app)
       (cond ((not (valid-target-p (target app)))
              (stop-patch app :forget t)
@@ -198,6 +211,7 @@
   (declare (ignore window))
   (setf (closed-p app) t)
   (disarm app)
+  (detach-editors app)
   (setf (current-run app) nil (target app) nil))
 
 (pushnew 'clear-private-state session::*privacy-hooks*)
