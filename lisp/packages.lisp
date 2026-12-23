@@ -78,6 +78,39 @@ Inside a built generix-desktop binary, \"generix\" triggers the fast --worker im
 (defvar *active-output-mappings* (make-hash-table :test #'equal)
   "Map from sealed package directory namestring to its generation-keyed FASL cache directory.")
 
+(defun %collect-system-source-files (component)
+  "Recursively collect all ASDF:CL-SOURCE-FILE descendants of COMPONENT."
+  (cond
+    ((typep component 'asdf:cl-source-file) (list component))
+    ((typep component 'asdf:parent-component)
+     (loop for child in (asdf:component-children component)
+           nconc (%collect-system-source-files child)))
+    (t nil)))
+
+(defun %component-load-op-time (component)
+  "Return ASDF's recorded LOAD-OP completion timestamp for COMPONENT, or NIL."
+  (let ((fn (and (find-package :asdf/action)
+                 (find-symbol "COMPONENT-OPERATION-TIME" :asdf/action))))
+    (when (and fn (fboundp fn))
+      (funcall fn (asdf:make-operation 'asdf:load-op) component))))
+
+(defun %system-rollback-source-dirs (sys source-files)
+  "Return the narrow source directories belonging to SYS (e.g. apps/<app>/)
+so base-rollback FASL output translations never disturb generix/base."
+  (let ((dirs nil))
+    (dolist (child (asdf:component-children sys))
+      (let* ((p (ignore-errors (asdf:component-pathname child)))
+             (dir (and p (uiop:pathname-directory-pathname p))))
+        (when (and dir (uiop:directory-exists-p dir))
+          (pushnew (namestring (truename dir)) dirs :test #'equal))))
+    (unless dirs
+      (dolist (f source-files)
+        (let* ((p (ignore-errors (asdf:component-pathname f)))
+               (dir (and p (uiop:pathname-directory-pathname p))))
+          (when (and dir (uiop:directory-exists-p dir))
+            (pushnew (namestring (truename dir)) dirs :test #'equal)))))
+    (nreverse dirs)))
+
 (defgeneric live-package-id (package-state)
   (:documentation "Return the lowercase package identifier string for PACKAGE-STATE."))
 (defgeneric live-package-version (package-state)
@@ -512,24 +545,69 @@ or unload an add-on plugin."
        (handler-case
            (cond
              (builtin-sys
-              (let ((base-asd (or (ignore-errors
-                                    (merge-pathnames "generix.asd"
-                                                     (asdf:system-source-directory "generix/base")))
-                                  (ignore-errors
-                                    (merge-pathnames "generix.asd"
-                                                     (asdf:system-source-directory :generix))))))
+              (let* ((base-root (or (ignore-errors
+                                      (asdf:system-source-directory "generix/base"))
+                                    (ignore-errors
+                                      (asdf:system-source-directory :generix))))
+                     (base-asd (and base-root (merge-pathnames "generix.asd" base-root)))
+                     (imm-sym (and (find-package :asdf/find-system)
+                                   (find-symbol "*IMMUTABLE-SYSTEMS*" :asdf/find-system)))
+                     (imm-tbl (and imm-sym (boundp imm-sym)
+                                   (hash-table-p (symbol-value imm-sym))
+                                   (symbol-value imm-sym)))
+                     (pre-sym (and (find-package :asdf/find-system)
+                                   (find-symbol "*PRELOADED-SYSTEMS*" :asdf/find-system)))
+                     (pre-tbl (and pre-sym (boundp pre-sym)
+                                   (hash-table-p (symbol-value pre-sym))
+                                   (symbol-value pre-sym)))
+                     (primary-sys (asdf:primary-system-name builtin-sys))
+                     (saved-primary-imm (and imm-tbl (gethash primary-sys imm-tbl)))
+                     (reloaded-count 0))
+                (unless (and base-asd (probe-file base-asd))
+                  (error "Base generation system definition not found for ~A (~A)" id base-asd))
                 (handler-bind ((#+sbcl sb-int:package-at-variance #-sbcl warning #'muffle-warning)
                                (#+sbcl sb-kernel:redefinition-warning #-sbcl style-warning #'muffle-warning))
-                  ;; Dumped generix-desktop images mark built-in systems immutable; clear
-                  ;; this built-in app's immutability entry so :base rollback reloads cleanly.
-                  (let ((tbl (and (find-package :asdf/find-system)
-                                  (find-symbol "*IMMUTABLE-SYSTEMS*" :asdf/find-system))))
-                    (when (and tbl (boundp tbl) (hash-table-p (symbol-value tbl)))
-                      (remhash builtin-sys (symbol-value tbl))))
-                  (asdf:clear-system builtin-sys)
-                  (when (and base-asd (probe-file base-asd))
-                    (asdf:load-asd base-asd))
-                  (asdf:load-system builtin-sys :force (list builtin-sys))))
+                  ;; Dumped generix-desktop images mark all built-in LILAC systems immutable
+                  ;; (including primary system "generix"). In ASDF 3.3+, keeping the primary
+                  ;; system immutable causes LOAD-ASD + FIND-SYSTEM on secondary systems such
+                  ;; as "generix/lispamp" to resolve a 0-child preloaded stub, so forced
+                  ;; LOAD-SYSTEM loads 0 files silently. Temporarily unmark the primary system
+                  ;; around reload and restore its immutability in UNWIND-PROTECT.
+                  (when imm-tbl
+                    (remhash builtin-sys imm-tbl)
+                    (remhash primary-sys imm-tbl))
+                  (when pre-tbl
+                    (remhash builtin-sys pre-tbl))
+                  (unwind-protect
+                       (progn
+                         (asdf:clear-system builtin-sys)
+                         (asdf:load-asd base-asd)
+                         (let* ((sys (asdf:find-system builtin-sys nil))
+                                (source-files (and sys (%collect-system-source-files sys))))
+                           (unless sys
+                             (error "Built-in system ~A not found in ~A" builtin-sys base-asd))
+                           (when (null source-files)
+                             (error "Built-in system ~A resolved with 0 source files from ~A"
+                                    builtin-sys base-asd))
+                           ;; Route only this built-in app's source dir(s) into the
+                           ;; generation-keyed FASL cache so rollback never writes into
+                           ;; a read-only generation tree or triggers generix/base rebuilds.
+                           (let ((base-fasl (package-fasl-directory id "base")))
+                             (dolist (dir (%system-rollback-source-dirs sys source-files))
+                               (%register-output-mapping dir base-fasl)))
+                           (let ((before-times
+                                   (mapcar (lambda (c) (cons c (%component-load-op-time c)))
+                                           source-files)))
+                             (asdf:load-system builtin-sys :force (list builtin-sys))
+                             (setf reloaded-count
+                                   (loop for (c . prev) in before-times
+                                         for now = (%component-load-op-time c)
+                                         count (and now (not (eql now prev))))))))
+                    (when (and imm-tbl saved-primary-imm)
+                      (setf (gethash primary-sys imm-tbl) saved-primary-imm))))
+                (when (zerop reloaded-count)
+                  (error "Rollback of ~A (~A) reloaded 0 source files from ~A"
+                         id builtin-sys base-asd)))
               (setf (live-package-version st) :base
                     (live-package-path st) nil
                     (live-package-status st) :base
@@ -554,6 +632,10 @@ or unload an add-on plugin."
            (let ((msg (princ-to-string c)))
              (setf (live-package-status st) :failed
                    (live-package-error st) msg)
+             (when notify-p
+               (%notify-package-event
+                (format nil "Failed to roll back ~A" id)
+                msg :timeout-ms 8000))
              (values nil msg))))))))
 
 ;;; ---------------------------------------------------------------------------

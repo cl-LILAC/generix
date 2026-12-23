@@ -231,7 +231,122 @@
                                     (null (uiop:directory-files (merge-pathnames "sub/" nested-dir) "*.fasl"))
                                     (equal (funcall (find-symbol "CHECK" :generix.nestedpkg.test))
                                            '(:ok t :nested :sub-leaf)))))))
-               (setf uiop:*user-cache* saved-cache))))
+               (setf uiop:*user-cache* saved-cache)))
+
+           ;; 10. Fail loudly when :base rollback loads 0 source files (never report false success)
+           (let ((*builtin-package-systems*
+                   (acons "empty-builtin" "generix/core" *builtin-package-systems*)))
+             (multiple-value-bind (ok err)
+                 (rollback-live-package "empty-builtin" :target-dir :base :notify-p nil)
+               (let ((st (find-live-package "empty-builtin")))
+                 (check "rollback-live-package :base fails loudly when 0 source files reload"
+                        (and (null ok)
+                             (stringp err)
+                             (search "0 " err)
+                             st
+                             (eq (live-package-status st) :failed))))))
+
+           ;; 11. Dumped-image regression test: replicate build-generix-core immutable system
+           ;;     registration (including primary system "generix"), save an SBCL core,
+           ;;     hot-load a live package inside the dumped core, then roll back to :base.
+           (let* ((core-path (format nil "~A/dumped-rollback.core" tmp))
+                  (dump-script (format nil "~A/dump-core.lisp" tmp))
+                  (run-script (format nil "~A/run-dumped.lisp" tmp))
+                  (dumped-home (format nil "~A/dumped-home/" tmp))
+                  (repo-root (namestring (truename *default-pathname-defaults*)))
+                  (cl-side2-dir (or (uiop:getenv "CL_SIDE2_DIR")
+                                    (namestring (merge-pathnames "../cl-side2/" repo-root))))
+                  (glisp-dir (or (uiop:getenv "GLISP_DIR")
+                                 (namestring (merge-pathnames "../glisp/" repo-root)))))
+             (ensure-directories-exist (merge-pathnames "cache/" dumped-home))
+             (%write-text dump-script
+                          (format nil "(require :asdf)
+(dolist (p (list ~S ~S ~S))
+  (let ((asd (merge-pathnames (cond ((search \"cl-side2\" p) \"cl-side2.asd\")
+                                    ((search \"glisp\" p) \"glisp.asd\")
+                                    (t \"generix.asd\"))
+                              (uiop:ensure-directory-pathname p))))
+    (when (probe-file asd) (asdf:load-asd asd))))
+(asdf:load-system \"generix/calendar\")
+(asdf:load-asd (merge-pathnames \"generix.asd\" (uiop:ensure-directory-pathname ~S)))
+(dolist (name (asdf:registered-systems))
+  (when (or (string= name \"generix\")
+            (and (>= (length name) 8) (string= name \"generix/\" :end1 8)))
+    (asdf:register-immutable-system name)))
+(sb-ext:save-lisp-and-die ~S :compression nil)~%"
+                                  cl-side2-dir glisp-dir repo-root repo-root core-path))
+             (%write-text run-script
+                          (format nil "(in-package :cl-user)
+(uiop:call-image-restore-hook)
+(let ((base-ver (generix.calendar:calendar-package-version))
+      (imm (symbol-value (find-symbol \"*IMMUTABLE-SYSTEMS*\" :asdf/find-system)))
+      (loaded 0))
+  (defmethod asdf:perform :before ((o asdf:load-op) (c asdf:cl-source-file))
+    (incf loaded))
+  (assert (gethash \"generix\" imm) () \"expected primary system generix to be immutable in dumped core\")
+  (assert (gethash \"generix/calendar\" imm) () \"expected generix/calendar to be immutable in dumped core\")
+  ;; Poison *user-cache* to prove :base rollback routes FASLs through generation-keyed cache too.
+  (setf uiop:*user-cache* #P\"/nonexistent-build-root/cache/\")
+  ;; Pass 1: hot-load -> rollback :base
+  (multiple-value-bind (ok1 st1)
+      (generix.packages:hot-load-live-package ~S :precompile-p nil :notify-p nil)
+    (assert (and ok1 (eq (generix.packages:live-package-status st1) :loaded)) () \"hot-load 1 failed: ~~S\" st1))
+  (assert (string= (generix.calendar:calendar-package-version) ~S) () \"live version not active after hot-load 1\")
+  (setf loaded 0)
+  (multiple-value-bind (ok2 st2)
+      (generix.packages:rollback-live-package \"calendar\" :target-dir :base :notify-p nil)
+    (assert (and ok2 (eq (generix.packages:live-package-status st2) :base)) () \"rollback 1 failed: ~~S\" st2))
+  (assert (plusp loaded) () \"rollback 1 loaded 0 files\")
+  (assert (string= (generix.calendar:calendar-package-version) base-ver) ()
+          \"rollback 1 left live version ~~A instead of ~~A\" (generix.calendar:calendar-package-version) base-ver)
+  (assert (gethash \"generix\" imm) () \"primary system generix immutability was not restored\")
+  ;; Pass 2: repeat hot-load -> rollback :base in the same dumped image
+  (multiple-value-bind (ok3 st3)
+      (generix.packages:hot-load-live-package ~S :precompile-p nil :notify-p nil)
+    (assert (and ok3 (eq (generix.packages:live-package-status st3) :loaded)) () \"hot-load 2 failed: ~~S\" st3))
+  (assert (string= (generix.calendar:calendar-package-version) ~S) () \"live version not active after hot-load 2\")
+  (setf loaded 0)
+  (multiple-value-bind (ok4 st4)
+      (generix.packages:rollback-live-package \"calendar\" :target-dir :base :notify-p nil)
+    (assert (and ok4 (eq (generix.packages:live-package-status st4) :base)) () \"rollback 2 failed: ~~S\" st4))
+  (assert (plusp loaded) () \"rollback 2 loaded 0 files\")
+  (assert (string= (generix.calendar:calendar-package-version) base-ver) ()
+          \"rollback 2 left live version ~~A instead of ~~A\" (generix.calendar:calendar-package-version) base-ver)
+  (format t \"DUMPED_ROLLBACK_OK loaded=~~D base=~~A~~%\" loaded base-ver)
+  (sb-ext:exit :code 0))~%"
+                                  v011-dir vtest-ver v011-dir vtest-ver))
+             (let* ((dump-out (make-string-output-stream))
+                    (dump-proc (sb-ext:run-program
+                                "/usr/bin/env"
+                                (list (format nil "HOME=~A" dumped-home)
+                                      (format nil "XDG_CACHE_HOME=~Acache" dumped-home)
+                                      (format nil "CL_SIDE2_DIR=~A" cl-side2-dir)
+                                      (format nil "GLISP_DIR=~A" glisp-dir)
+                                      "sbcl" "--noinform" "--non-interactive" "--disable-debugger"
+                                      "--load" dump-script)
+                                :output dump-out :error dump-out :wait t))
+                    (dump-ok (and (zerop (sb-ext:process-exit-code dump-proc))
+                                  (probe-file core-path))))
+               (unless dump-ok
+                 (format t "~&[DEBUG dump-core] ~A~%" (get-output-stream-string dump-out)))
+               (check "dumped SBCL core with immutable generix systems created cleanly" dump-ok)
+               (when dump-ok
+                 (let* ((run-out (make-string-output-stream))
+                        (run-proc (sb-ext:run-program
+                                   "/usr/bin/env"
+                                   (list (format nil "HOME=~A" dumped-home)
+                                         (format nil "XDG_CACHE_HOME=~Acache" dumped-home)
+                                         "sbcl" "--core" core-path
+                                         "--noinform" "--non-interactive" "--disable-debugger"
+                                         "--load" run-script)
+                                   :output run-out :error run-out :wait t))
+                        (run-text (get-output-stream-string run-out))
+                        (run-ok (and (zerop (sb-ext:process-exit-code run-proc))
+                                     (search "DUMPED_ROLLBACK_OK" run-text))))
+                   (unless run-ok
+                     (format t "~&[DEBUG run-dumped] ~A~%" run-text))
+                   (check "dumped image rollback :base reloads built-in Calendar, restores primary immutability, and works repeatedly"
+                          run-ok))))))
       (%rm-rf tmp)))
 
   (format t "~&Generix live packages tests complete: ~D passed, ~D failed.~%" *pass* *fail*)
