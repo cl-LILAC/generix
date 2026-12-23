@@ -263,7 +263,7 @@
   (check "Command palette reuses the shared Generix UI chooser toolkit (ui-chooser-panel + ui-readline-input)"
     (and (typep (find-id :quick-jump-bar) 'ui-chooser-panel)
          (typep (find-id :quick-jump-input) 'ui-readline-input)
-         (= 4 (length (chooser-panel-chips (find-id :quick-jump-bar))))))
+         (= 6 (length (chooser-panel-chips (find-id :quick-jump-bar))))))
   ;; Readline chords (Ctrl+U kills to start of line) and Tab mode cycling
   (setf (ui-value (find-id :quick-jump-input)) "> open-workbench")
   (generix.ui::text-move (find-id :quick-jump-input) 16 nil)
@@ -281,8 +281,70 @@
   (pump 2)
   (check "Tab cycles palette mode chips to > Cmds"
     (string= "COMMANDS >" (ui-label-text (find-id :quick-jump-badge))))
+  (key #xFF09 0) ; Tab cycles > Cmds -> ? Files
+  (pump 2)
+  (check "Tab cycles palette mode chips to ? Files"
+    (string= "FILES ?" (ui-label-text (find-id :quick-jump-badge))))
+  (key #xFF09 0) ; Tab cycles ? Files -> # Agts
+  (pump 2)
+  (check "Tab cycles palette mode chips to # Agts"
+    (string= "AGENTS #" (ui-label-text (find-id :quick-jump-badge))))
   (key #xFF1B 0)
-  (pump 2))
+  (pump 2)
+  ;; Verify unified File Finder create-on-miss + Save As dialog + smooth zero-layout scroll
+  (wb:open-file-finder *app*)
+  (pump 2)
+  (setf (ui-value (find-id :quick-jump-input)) "? src/newly-created-test.lisp")
+  (pump 2)
+  (key #xFF0D 0)
+  (pump 3)
+  (let* ((code (wb:workbench-code *app*))
+         (buf (wb:code-buffer code))
+         (created-path (ed:buffer-pathname buf)))
+    (check "Unmatched valid path in unified File Finder opens empty buffer targeting that path"
+      (and (not (wb:quick-jump-open-p *app*))
+           created-path
+           (search "newly-created-test.lisp" (namestring created-path))
+           (ed:buffer-modified-p buf)))
+    ;; Save writes straight to the new path!
+    (ed:editor-host-action code :save-buffer *win* (session-engine *session*))
+    (pump 2)
+    (check "Ctrl+S on new-path buffer writes directly to disk"
+      (and (probe-file created-path) (not (ed:buffer-modified-p buf))))
+    (ignore-errors (delete-file created-path)))
+  ;; Invalid path opens untitled buffer and Ctrl+S surfaces inline Save As bar!
+  (wb:open-file-finder *app*)
+  (pump 2)
+  (setf (ui-value (find-id :quick-jump-input)) "? not a valid???path")
+  (pump 2)
+  (key #xFF0D 0)
+  (pump 3)
+  (let* ((code (wb:workbench-code *app*))
+         (buf (wb:code-buffer code)))
+    (check "Unmatched invalid path opens untitled buffer"
+      (null (ed:buffer-pathname buf)))
+    (ed:editor-host-action code :save-buffer *win* (session-engine *session*))
+    (pump 2)
+    (check "Ctrl+S on untitled buffer surfaces inline Save As path dialog"
+      (wb:save-as-dialog-open-p *app*))
+    (wb:close-save-as-dialog *app* :focus t)
+    (pump 2))
+  ;; Verify smooth ui-code-view scroll does NOT trigger full-root layout!
+  (let* ((code (wb:workbench-code *app*))
+         (root (ui-app-root *app*))
+         (long-buf (ed:make-editor-buffer
+                    :name "scroll-test.lisp"
+                    :text (with-output-to-string (s)
+                            (dotimes (i 120) (format s "(defun line-~D () ~D)~%" i i))))))
+    (wb::select-buffer *app* long-buf)
+    (pump 3)
+    (let ((layouts-before (ui-layout-count root)))
+      (dotimes (i 4)
+        (ui-handle-scroll code 0.0f0 15.0f0 1)
+        (pump 1))
+      (check "Workbench ui-code-view wheel scroll advances viewport with ZERO full-root re-layouts"
+        (and (>= (ed:buffer-scroll-line long-buf) 12)
+             (= layouts-before (ui-layout-count root)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. @ Buffer Symbols & : Line Jump

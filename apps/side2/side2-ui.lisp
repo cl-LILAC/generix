@@ -220,6 +220,7 @@ opened a prompt gets the prompt toast only."
    ;; Tree sort/filter & cached age badge state (see side2-cleanup.lisp)
    (tree-sort-mode :initform :default :accessor tree-sort-mode)
    (tree-filter-mode :initform :all :accessor tree-filter-mode)
+   (tree-search-query :initform "" :accessor tree-search-query)
    (age-badge-minute-bucket :initform -1 :accessor age-badge-minute-bucket)
    (tree-rows-cache-key :initform nil :accessor tree-rows-cache-key)
    (tree-rows-cache :initform nil :accessor tree-rows-cache))
@@ -263,9 +264,16 @@ opened a prompt gets the prompt toast only."
   (call-next-method))
 
 (defclass side2-nav-tree (ui-tree)
-  ((spinner-visible :initform nil :accessor tree-spinner-visible-p)
+  ((owner-app :initarg :owner-app :initform nil :accessor tree-owner-app)
+   (spinner-visible :initform nil :accessor tree-spinner-visible-p)
    (spinner-tick :initform -1 :type fixnum :accessor tree-spinner-tick))
   (:documentation "Side2 navigation tree with crisp colored status dots."))
+
+(defmethod ui-handle-key ((node side2-nav-tree) kc ks mods state)
+  (if (and (= state 1) (= ks #x2f) (zerop (logand mods #x4c))
+           (tree-owner-app node) (fboundp 'open-side2-tree-search))
+      (progn (funcall 'open-side2-tree-search (tree-owner-app node)) t)
+      (call-next-method)))
 
 (defmethod ui-render :after ((node side2-nav-tree) canvas theme root)
   (when (and (litho-theme-p theme) (table-headers node))
@@ -4241,12 +4249,17 @@ gets back any size claimed for it."
              (when (and (auto-claim-p app) (fboundp 'maybe-auto-claim-terminal))
                (funcall 'maybe-auto-claim-terminal app)))
             (t (release-observed-terminal app))))
-    (set-text (widget app :term-session)
-              (if terminal
-                  (format nil "~A  (~D/~D)" (terminal-name terminal)
-                          (1+ (or (position terminal terminals) 0)) (length terminals))
-                  (if (and terminals (reconnect-choice app)) "SELECT A SHELL" "NO TERMINAL")))
-    (set-enabled (widget app :term-session) (if terminal (cdr terminals) terminals))
+    (let ((btn (widget app :term-session)))
+      (set-text btn
+                (if terminal
+                    (if (> (length terminals) 1)
+                        (format nil "~A  (~D/~D)" (terminal-name terminal)
+                                (1+ (or (position terminal terminals) 0)) (length terminals))
+                        (terminal-name terminal))
+                    (if (and terminals (reconnect-choice app)) "SELECT A SHELL" "NO TERMINAL")))
+      (set-enabled btn (not (null (or terminal terminals))))
+      (when (typep btn 'term-session-button)
+        (%sync-term-session-tooltip btn terminal)))
     (when (widget app :term-zoom-reset)
       (set-text (widget app :term-zoom-reset) (%zoom-reset-label)))
     (let ((strip (widget app :term-chips))
@@ -4272,13 +4285,17 @@ gets back any size claimed for it."
   (let* ((terminals (if (and (detach-scope app) (fboundp 'scoped-terminals))
                         (funcall 'scoped-terminals (detach-scope app))
                         (all-terminals)))
-         (rest (cdr (member (term-terminal (widget app :terminal-view)) terminals))))
-    (when terminals
-      (setf (term-choice app) (or (first rest) (first terminals)))
-      (refresh-terminal app)
-      (if (eq (term-view-mode app) :chat)
-          (focus-chat-input app)
-          (focus-terminal app)))))
+         (cur (term-terminal (widget app :terminal-view)))
+         (rest (cdr (member cur terminals))))
+    (cond
+      ((and cur (<= (length terminals) 1))
+       (focus-terminal app))
+      (terminals
+       (setf (term-choice app) (or (first rest) (first terminals)))
+       (refresh-terminal app)
+       (if (eq (term-view-mode app) :chat)
+           (focus-chat-input app)
+           (focus-terminal app))))))
 
 (defun terminal-step (app node)
   "Once per compositor step while the Terminal tab is shown. With no new frame
@@ -4635,19 +4652,68 @@ Visible only in compact chrome / Workbench mode."
   (set-side2-terminal-focus target (not (side2-terminal-focused-p target))))
 
 (defclass term-session-button (ui-button)
-  ((max-w :initarg :max-w :initform 130 :accessor button-max-w)
+  ((max-w :initarg :max-w :initform 280 :accessor button-max-w)
    (elide-source :initform nil :accessor button-elide-source)
    (elide-width :initform -1 :accessor button-elide-width)
    (elide-font-size :initform -1 :accessor button-elide-font-size)
-   (elide-text :initform "" :accessor button-elide-text))
-  (:documentation "Width-clamped terminal session switcher button that elides long labels with 0 B steady-state GC."))
+   (elide-text :initform "" :accessor button-elide-text)
+   (tooltip-key :initform nil :accessor button-tooltip-key)
+   (tooltip-spec :initform nil :accessor button-tooltip-spec))
+  (:default-initargs :font :ui-bold :align :left)
+  (:documentation "Prominent width-clamped terminal session identity & switcher button with cached hover tooltip (0 B steady-state GC)."))
+
+(defmethod ui-tooltip ((n term-session-button))
+  (button-tooltip-spec n))
+
+(defun %sync-term-session-tooltip (btn terminal)
+  "Refresh BTN's cached hover tooltip plist when TERMINAL identity or metadata changes (0 B steady)."
+  (if (null terminal)
+      (when (button-tooltip-key btn)
+        (setf (button-tooltip-key btn) nil
+              (button-tooltip-spec btn) nil))
+      (let* ((name (terminal-name terminal))
+             (daemon (side2-object-daemon terminal))
+             (ep (and daemon (side2-daemon-endpoint daemon)))
+             (host (and ep (endpoint-label ep)))
+             (pane (side2-terminal-pane terminal))
+             (tab (and pane (side2-pane-tab pane)))
+             (space (and tab (side2-tab-space tab)))
+             (sp-name (and space (side2-space-name space)))
+             (tb-name (and tab (side2-tab-title tab)))
+             (cwd (or (and pane (side2-pane-cwd pane))
+                      (and space (side2-space-cwd space))))
+             (agent (side2-terminal-agent terminal))
+             (status (cond ((and agent (side2-agent-question-pending-p agent)) "prompt waiting")
+                           (agent (string-downcase (symbol-name (side2-agent-state agent))))
+                           ((side2-terminal-alive-p terminal) "shell")
+                           (t "exited")))
+             (key (list terminal name host sp-name tb-name cwd status)))
+        (unless (equal key (button-tooltip-key btn))
+          (let* ((loc (remove nil (list host sp-name
+                                        (when (and tb-name (not (equal tb-name name))) tb-name))))
+                 (loc-str (when loc (format nil "~{~A~^ / ~}" loc)))
+                 (parts (remove nil (list loc-str status
+                                          (when (and cwd (plusp (length cwd))) cwd))))
+                 (body (if parts (format nil "~{~A~^ · ~}" parts) "")))
+            (setf (button-tooltip-key btn) key
+                  (button-tooltip-spec btn)
+                  (list :title name
+                        :body body
+                        :shortcut "Click: cycle · F2: rename")))))))
 
 (defmethod ui-measure ((n term-session-button) w h)
   (declare (ignore w h))
   (values (min (button-max-w n)
-               (+ 16 (if (ui-button-icon n) 20 0)
+               (+ 22 (if (ui-button-icon n) 20 0)
                   (measure-text (ui-label-text n) :font (ui-button-font n))))
           (ui-control-height)))
+
+(defmethod ui-render :after ((n term-session-button) c theme root)
+  (when (and (button-tooltip-spec n) (plusp (ui-w n)) (plusp (ui-h n)))
+    (let ((x (ui-draw-x n root))
+          (y (ui-draw-y n root))
+          (h (ui-h n)))
+      (canvas-fill-rect c (+ x 1) (+ y 2) 3 (max 1 (- h 4)) (theme-signal-accent theme)))))
 
 (defun %elide-button-text (text max-px font)
   (let ((len (length text)))
@@ -4732,7 +4798,8 @@ Visible only in compact chrome / Workbench mode."
       (list (control app 'side2-terminal-bar :term-bar :rule-role :muted :gap 3 :padding 3
                      :children
                      (list (control app 'term-session-button :term-session :label "NO TERMINAL"
-                                    :max-w 130 :hint "Cycle terminal session"
+                                    :max-w 280 :font :ui-bold :align :left
+                                    :hint "Active shell (click to cycle, hover for full name & path)"
                                     :action (lambda (node) (declare (ignore node)) (cycle-terminal app)))
                            (control app 'ui-button :term-rename-btn :label "REN" :min-w 34
                                     :action (lambda (node) (declare (ignore node))
@@ -6232,7 +6299,8 @@ In compact Master-Detail mode:
 (defmethod initialize-instance :after ((app mission-control-app)
                                        &key embedded on-pop-out (auto-claim-p nil auto-claim-supplied-p))
   (declare (ignore auto-claim-p))
-  (let* ((tree (control app 'side2-nav-tree :tree :headers '("Daemons / Spaces / Tabs / Shells")
+  (let* ((tree (control app 'side2-nav-tree :tree :owner-app app
+                        :headers '("Daemons / Spaces / Tabs / Shells")
                         :action (lambda (n) (pick-tree-row app (ui-value n)))))
          (agents (control app 'ui-table :agents :headers '("Agent" "State" "Detail")
                           :action (lambda (n)

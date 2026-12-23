@@ -221,7 +221,8 @@
             (buf (and (slot-boundp view 'buffer) (code-buffer view)))
             (path (and buf (ed:buffer-pathname buf))))
        (when path
-         (values :file (namestring (truename path)) (ed:buffer-name buf)))))
+         (values :file (namestring (or (ignore-errors (truename path)) path))
+                 (ed:buffer-name buf)))))
     (:notes
      (let* ((nv (widget app :note-view))
             (buf (and nv (ui-visible-p nv) (slot-boundp nv 'buffer) (code-buffer nv)))
