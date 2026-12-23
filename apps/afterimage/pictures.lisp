@@ -211,7 +211,7 @@
       (and (rack-p patch) (loop for (id . part) in (rack-parts patch) thereis (external-inputs-p part)))))
 
 (defun check-layout (layout)
-  (unless (and (<= (length layout) 105)
+  (unless (and (listp layout) (<= (length layout) 105)
                (every (lambda (entry)
                         (destructuring-bind (id x y) entry
                           (and (or (null id) (valid-id-p id))
@@ -249,7 +249,8 @@
 
 (defun decode-patch (document)
   (destructuring-bind (tag version graph text links &optional layout score)
-      (read-data (checked-patch-text document))
+      ;; Six levels of instruments with their scores fit comfortably.
+      (read-data (checked-patch-text document) nil 128)
     (unless (and (eq tag :afterimage)
                  (case version
                    ((1 2) (stringp text))

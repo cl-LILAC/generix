@@ -636,10 +636,17 @@
         (generix.test-helpers:run-check "A whole automation gesture undoes in one step"
           (equal old (written-score (performance app))))
         (history-step b t))
-      (tap-tempo app 1)
-      (tap-tempo app (1+ (floor internal-time-units-per-second 2)))
-      (generix.test-helpers:run-check "Tap tempo measures the interval and resets phase"
-        (and (= 120 (score-bpm (performance app))) (zerop (score-beat (performance app)))))
+      ;; A live audio block can legitimately advance the score between a
+      ;; tap and the monitor refresh. Freeze that clock for the synthetic taps.
+      (toggle-pause app)
+      (unwind-protect
+           (progn
+             (tap-tempo app 1)
+             (setf (score-beat (performance app)) 2d0)
+             (tap-tempo app (1+ (floor internal-time-units-per-second 2)))
+             (generix.test-helpers:run-check "Tap tempo measures the interval and resets phase"
+               (and (= 120 (score-bpm (performance app))) (zerop (score-beat (performance app))))))
+        (toggle-pause app))
       (let ((original (written-score (performance app))))
         (set-patch-name app "Performance")
         (request-save app)
@@ -941,6 +948,318 @@
     (generix.test-helpers:run-check "Closing a driven editor invalidates the handle immediately"
       (and (not (live-target-valid-p held)) (not (drive-live-target held .3))
            (not (release-live-target held)) (not (reveal-live-target held)) (null (live-target-level held))))))
+
+(defun instrument-test-target (ticket id)
+  (let ((port (find id (instrument-editor-targets ticket) :key (lambda (d) (getf d :id)))))
+    (getf port :handle)))
+
+(defun test-board-documents (s)
+  (let ((windows (copy-list (session:session-native-windows s))))
+    (save-patch (preset-patch "Loom") "Corona")
+    (let ((keys (instrument-library)))
+      (generix.test-helpers:run-check "Conductor can choose either a saved namesake or the factory original"
+        (and (member "Corona" keys :test #'equal) (member "@Corona" keys :test #'equal)
+             (member "@Nightshift" keys :test #'equal) (member "@Reflections" keys :test #'equal)
+             (not (equal (instrument-snapshot "Corona") (instrument-snapshot "@Corona")))))
+      (generix.test-helpers:run-check "Every preset round-trips as portable text and public knob metadata"
+        (loop for key in keys for copy = (instrument-snapshot key)
+              always (multiple-value-bind (patch layout mix) (decode-patch (getf copy :text))
+                       (and (equal copy (board-snapshot (getf copy :name) patch layout mix))
+                            (loop for port in (getf copy :ports)
+                                  always (and (keywordp (getf port :id)) (stringp (getf port :label))
+                                              (< (getf port :min) (getf port :max))
+                                              (not (getf port :handle)))))))))
+    (let* ((copy (instrument-snapshot "@Corona")) (text (getf copy :text))
+           (valid (read-data text)) (bad-layout (copy-tree valid))
+           (bad-score (copy-tree valid)))
+      (setf (sixth bad-layout) '((:kick 70000 0)) (second bad-score) 5)
+      (generix.test-helpers:run-check "Instrument size is bounded in UTF-8 bytes before reading"
+        (and (decode-patch (concatenate 'string text
+                                        (make-string (- +max-patch-bytes+ (length text))
+                                                     :initial-element #\Space)))
+             (fails-p (lambda () (decode-patch
+                                   (concatenate 'string text ";"
+                                                (make-string 180000 :initial-element (code-char #x20ac))))))))
+      (generix.test-helpers:run-check "The document reader limits nesting without counting GLisp strings or comments"
+        (let ((parens (make-string 256 :initial-element #\()))
+          (and (handler-case (progn (decode-patch parens) nil)
+                 (error (e) (search "nested too deeply" (princ-to-string e))))
+               (decode-patch (format nil ";~A~%~A" parens text))
+               (equal parens (read-data (prin1-to-string parens) nil 128)))))
+      (generix.test-helpers:run-check "Bad names, callbacks, reader input, scores and layouts open no window"
+        (and (fails-p (lambda () (instrument-snapshot "../Corona")))
+             (fails-p (lambda () (open-instrument-editor "x/y" text #'list)))
+             (fails-p (lambda () (open-instrument-editor "Copy" text 12)))
+             (loop for bad in (list "#.(+ 1 2)" "(:afterimage 33 nil nil nil)"
+                                    "(:afterimage 2 nil \"(broken\" nil)" (concatenate 'string text " ()")
+                                    (code-string bad-layout)
+                                    (code-string (append (subseq valid 0 5) (list "")))
+                                    (code-string (append bad-score '((:perform)))))
+                   always (fails-p (lambda () (open-instrument-editor "Copy" bad #'list))))
+             (equal windows (session:session-native-windows s))))
+      ;; Older live overlays leave new API functions installed but remove
+      ;; the corresponding class accessors.
+      (let* ((reader #'board-ticket)
+             (method (find-method reader nil (list (find-class 'afterimage-app)))))
+        (unwind-protect
+             (progn
+               (remove-method reader method)
+               (generix.test-helpers:run-check "An older overlay explains the bundled option before any launch"
+                 (multiple-value-bind (items why) (instrument-library)
+                   (and (null items) (search "bundled Afterimage" why)
+                        (fails-p (lambda () (instrument-snapshot "@Corona")))
+                        (fails-p (lambda () (open-instrument-editor "Copy" text #'list)))
+                        (equal windows (session:session-native-windows s))))))
+          (add-method reader method))))))
+
+(defun test-borrowed-preview (s ticket)
+  (let* ((app (resolve-instrument-editor ticket)) (view (preview app))
+         (root (ui-app-root app)) (handle (instrument-test-target ticket :hue)))
+    (flet ((pump () (dotimes (i 12) (session:session-step s :timeout-ms 3))))
+      (pump)
+      (multiple-value-bind (image first) (instrument-editor-canvas ticket)
+        (generix.test-helpers:run-check "The board borrows the editor's own readable preview and frame stamp"
+          (and image (eq image (shader-view-canvas view)) (plusp first) (not (shader-view-prefer-tier0-p view))))
+        (drive-live-target handle .4 :glide-ms 0)
+        (pump)
+        (generix.test-helpers:run-check "A paused knob change advances the preview stamp"
+          (> (nth-value 1 (instrument-editor-canvas ticket)) first)))
+      (generix.notifications:dismiss-notification :all)
+      (sb-ext:gc :full t)
+      (when (fboundp 'sb-impl::run-pending-finalizers) (sb-impl::run-pending-finalizers))
+      (dotimes (i 80) (session:session-step s :timeout-ms 0))
+      (multiple-value-bind (image stamp) (instrument-editor-canvas ticket)
+        (let* ((paints (ui-paint-count root)) (start (sb-ext:get-bytes-consed))
+               (stable
+                 (loop repeat 4096 do (session:session-step s :timeout-ms 0)
+                       always (and (instrument-editor-valid-p ticket)
+                                   (multiple-value-bind (c id) (instrument-editor-canvas ticket)
+                                     (and (eq image c) (eql id stamp))))))
+               (bytes (- (sb-ext:get-bytes-consed) start)))
+          (generix.test-helpers:run-check
+              (format nil "4096 paused editor and thumbnail polls allocate ~D B and never repaint" bytes)
+            (and stable (zerop bytes) (= paints (ui-paint-count root))))))
+      (let* ((window (nth-value 1 (resolve-instrument-editor ticket)))
+             (canvas (win:native-window-canvas window)) (theme (active-theme)))
+        (dotimes (i 6) (ui-render root canvas theme root))
+        (let ((bytes (sb-ext:get-bytes-consed)))
+          (dotimes (i 100) (ui-render root canvas theme root))
+          (generix.test-helpers:run-check "100 instrument editor paints with board actions allocate 0 B"
+            (= bytes (sb-ext:get-bytes-consed)))))
+      (start-stage app)
+      (retire-stage app)
+      (pump)
+      (generix.test-helpers:run-check "Stopping projection leaves the instrument preview shareable"
+        (and (not (shader-view-prefer-tier0-p view)) (instrument-editor-canvas ticket)))
+      (release-live-target handle))))
+
+(defun test-board-editor (s)
+  (let* ((name "Studio") (path (patch-path name)) (mode :accept) (calls nil)
+         (score (make-score :bpm 145)) (other nil))
+    (save-patch (factory-patch) name '((:input -17 27) (:wave 125 91)) score)
+    (let* ((initial (uiop:read-file-string path)) (source (instrument-snapshot name))
+           (ticket (open-instrument-editor
+                    name (getf source :text)
+                    (lambda (key data)
+                      (push (list key data) calls)
+                      (ecase mode
+                        (:accept t)
+                        (:reject (reveal-instrument-editor other) (values nil "Stop the board first"))
+                        (:error (error "Board disappeared"))))))
+           (app (resolve-instrument-editor ticket)) (view (preview app))
+           (window (nth-value 1 (resolve-instrument-editor ticket))) (root (ui-app-root app))
+           (glisp (ed:editor-view-buffer (glisp-editor app)))
+           (graph (ed:editor-view-buffer (graph-editor app))))
+      (unwind-protect
+           (labels ((click (id) (generix.ui::activate (ui-find-node root id)))
+                    (focused () (= (wm:engine-focused-surface-id (session:session-engine s))
+                                   (wm:surface-entry-id (win:window-entry window)))))
+             (toggle-pause app)
+             (generix.test-helpers:run-check "A copied editor restores the saved layout and performance without a file binding"
+               (and (equal initial (getf source :text)) (null (loaded-name app))
+                    (equal '(:input -17 27) (assoc :input (board-layout (board app))))
+                    (= 145 (score-bpm (performance app)))
+                    (eq :loop (input-source app)) (null (video-reader app))
+                    (not (live-drivers view)) (null calls)))
+             (test-borrowed-preview s ticket)
+             (let ((old (current-patch app)) (original (ed:buffer-text graph)))
+               (ed:buffer-replace-text glisp "(bad draft")
+               (click :apply-to-board)
+               (generix.test-helpers:run-check "Broken GLisp leaves the old renderer, draft and board intact"
+                 (and (null calls) (eq old (current-patch app)) (equal "(bad draft" (ed:buffer-text glisp))
+                      (instrument-editor-canvas ticket)))
+               (click :back-to-board)
+               (generix.test-helpers:run-check "Back sends only the original ticket and NIL, even with broken GLisp"
+                 (and (equal calls (list (list ticket nil))) (eq old (current-patch app))
+                      (equal "(bad draft" (ed:buffer-text glisp))))
+               (ed:buffer-replace-text glisp *corona*)
+               (ed:buffer-replace-text graph "((:scale :x :missing 1 0))")
+               (click :apply-to-board)
+               (generix.test-helpers:run-check "An invalid signal graph never reaches the callback"
+                 (and (= 1 (length calls)) (eq old (current-patch app))))
+               (ed:buffer-replace-text graph original))
+             (let ((edited (copy-seq *corona*)))
+               (setf (char edited (+ 8 (search "(petals 5.0)" edited))) #\9)
+               (ed:buffer-replace-text glisp edited)
+               (click :save)
+               (generix.test-helpers:run-check "Ordinary Save asks before overwriting the source and never calls Apply"
+                 (and (= 1 (length calls)) (pending-confirmation app) (equal initial (uiop:read-file-string path))))
+               (let ((drive (instrument-test-target ticket :hue)))
+                 (drive-live-target drive .5 :glide-ms 0)
+                 (click :apply-to-board)
+                 (let* ((copy (second (car calls))) (p (decode-patch (getf copy :text))))
+                   (generix.test-helpers:run-check "One Apply sends the edited picture, never the external drive or an overwrite"
+                     (and (= 2 (length calls)) (eq (caar calls) ticket) (equal (patch-text p) edited)
+                          (equal (getf source :ports) (getf copy :ports))
+                          (zerop (second (assoc :hue (link-settings p))))
+                          (eql .5 (live-target-level drive)) (not (pending-confirmation app))
+                          (equal initial (uiop:read-file-string path)))))
+                 (release-live-target drive))
+               (set-patch-name app "StudioCopy")
+               (click :save)
+               (generix.test-helpers:run-check "Save under a new name writes only the separate file and retains the ticket"
+                 (and (instrument-editor-valid-p ticket) (= 2 (length calls))
+                      (equal edited (patch-text (load-patch "StudioCopy")))
+                      (equal initial (uiop:read-file-string path))))
+               (delete-file path)
+               (setf other (open-instrument-editor name (getf source :text) #'list))
+               (toggle-pause (resolve-instrument-editor other))
+               (generix.test-helpers:run-check "The embedded document still opens independently after the source disappears"
+                 (and (not (eq app (resolve-instrument-editor other)))
+                      (equal *corona* (patch-text (current-patch (resolve-instrument-editor other))))
+                      (equal edited (editor-text (glisp-editor app)))
+                      (not (probe-file path)))))
+             (generix.test-helpers:run-check "A ticket reveals just its own editor and survives another editor opening"
+               (and (reveal-instrument-editor ticket) (focused) (instrument-editor-valid-p other)
+                    (let ((session:*active-session* nil))
+                      (not (or (instrument-editor-valid-p ticket) (instrument-editor-canvas ticket)
+                               (instrument-editor-targets ticket) (detach-instrument-editor ticket))))))
+             (setf mode :reject)
+             (click :apply-to-board)
+             (generix.test-helpers:run-check "A declined board action returns focus and explains the refusal in the editor"
+               (and (focused) (search "Stop the board first" (ui-label-text (notice app)))
+                    (instrument-editor-valid-p ticket)))
+             (setf mode :error)
+             (click :back-to-board)
+             (generix.test-helpers:run-check "A callback error leaves the editor usable"
+               (and (focused) (search "Board disappeared" (ui-label-text (notice app)))))
+             (setf mode :accept)
+             (let ((removed (instrument-test-target ticket :hue))
+                   (kept (instrument-test-target ticket :glow))
+                   (count (length calls)))
+               (drive-live-target removed .75 :glide-ms 0)
+               (drive-live-target kept .25 :glide-ms 0)
+               (ed:buffer-replace-text glisp
+                "(define-shader :pair
+                   (:uniforms ((tint :float :min -1.0 :max 1.0) (glow :float :min 0.0 :max 3.0)))
+                   (vec4 glow tint 0.0 1.0))")
+               (click :apply-to-board)
+               (let ((ports (getf (second (car calls)) :ports)))
+                 (generix.test-helpers:run-check "Apply updates the interface and keeps only compatible live drives"
+                   (and (= (1+ count) (length calls))
+                        (equal '(:tint :glow) (mapcar (lambda (p) (getf p :id)) ports))
+                        (= -1 (getf (first ports) :min)) (= 1 (getf (first ports) :max))
+                        (not (live-target-valid-p removed)) (not (live-target-level removed))
+                        (eql .25 (live-target-level kept))
+                        (not (instrument-test-target ticket :hue)) (instrument-test-target ticket :tint)
+                        (instrument-test-target other :hue) (not (instrument-test-target other :tint)))))
+               (release-live-target kept))
+             (let ((handle (instrument-test-target ticket :tint))
+                   (independent (getf (editor-target window :glow) :handle))
+                   (saved-button (ui-find-node root :apply-to-board)) (count (length calls)))
+               (drive-live-target handle .25 :glide-ms 0)
+               (drive-live-target independent .6 :glide-ms 0)
+               (ed:buffer-replace-text glisp "(pending")
+               (detach-instrument-editor ticket)
+               (generix.ui::activate saved-button)
+               (generix.test-helpers:run-check "Detach drops its controls and stale actions, preserving the draft and unrelated drives"
+                 (and (not (instrument-editor-valid-p ticket)) (not (live-target-valid-p handle))
+                      (not (instrument-editor-targets ticket)) (not (instrument-editor-canvas ticket))
+                      (not (reveal-instrument-editor ticket)) (not (detach-instrument-editor ticket))
+                      (null (ui-find-node root :apply-to-board)) (null (ui-find-node root :back-to-board))
+                      (null (board-callback app)) (equal "(pending" (ed:buffer-text glisp))
+                      (win:native-window-live-p window) (= count (length calls))
+                      (eql .6 (live-target-level independent)) (release-live-target independent)
+                      (null (live-drivers view)))))
+             (let* ((second (resolve-instrument-editor other))
+                    (other-window (nth-value 1 (resolve-instrument-editor other)))
+                    (handle (instrument-test-target other :hue)))
+               (unwind-protect
+                    (progn
+                      (drive-live-target handle .6)
+                      (setf (ui-value (saved-names second)) "StudioCopy")
+                      (load-named second)
+                      (generix.test-helpers:run-check "Loading a file invalidates old tickets and targets immediately"
+                        (and (not (instrument-editor-valid-p other)) (not (live-target-valid-p handle))
+                             (null (board-callback second)) (not (gliding-p (preview second)))
+                             (null (ui-find-node (ui-app-root second) :back-to-board)))))
+                 (invoke-command 'close-window (win:window-entry other-window)))))
+        (when (instrument-editor-valid-p other)
+          (invoke-command 'close-window (win:window-entry (nth-value 1 (resolve-instrument-editor other)))))
+        (invoke-command 'close-window (win:window-entry window))))))
+
+(defun test-board-parts ()
+  (let* ((source (instrument-snapshot "@Reflections")) (copies nil)
+         (ticket (open-instrument-editor
+                  "Reflections" (getf source :text)
+                  (lambda (id copy) (when copy (push (list id copy) copies)) t)))
+         (app (resolve-instrument-editor ticket))
+         (window (nth-value 1 (resolve-instrument-editor ticket)))
+         (root (ui-app-root app)) (glisp (ed:editor-view-buffer (glisp-editor app)))
+         (radius (local-control :part1 :k1)) (hidden (local-control :part2 :k5))
+         (before (instrument-test-target ticket radius)))
+    (unwind-protect
+         (flet ((click (id) (generix.ui::activate (ui-find-node root id)))
+                (port (id doc) (find id (getf doc :ports) :key (lambda (p) (getf p :id)))))
+           (toggle-pause app)
+           (generix.test-helpers:run-check "The board sees only exposed controls, with unique per-part IDs"
+             (and (equal "Part1 / Radius" (getf (port radius source) :label))
+                  (not (port hidden source)) (not (instrument-test-target ticket hidden))
+                  (live-target-valid-p before)
+                  (not (eq before (instrument-test-target ticket radius)))
+                  (= (length (getf source :ports)) (length (instrument-editor-targets ticket)))))
+           (drive-live-target before .6)
+           (enter-instrument app :part1)
+           (generix.test-helpers:run-check "Inside a part, the ticket stays valid without leaking child targets or pixels"
+             (and (instrument-editor-valid-p ticket) (not (instrument-editor-targets ticket))
+                  (not (instrument-editor-canvas ticket)) (not (live-target-valid-p before))
+                  (not (live-drivers (preview app))) (ui-find-node root :apply-to-board)))
+           (click :up)
+           (generix.test-helpers:run-check "Up restores public targets on the original ticket"
+             (and (instrument-editor-valid-p ticket) (not (live-target-valid-p before))
+                  (instrument-test-target ticket radius)))
+           (enter-instrument app :part1)
+           (ed:buffer-replace-text glisp "(broken")
+           (click :apply-to-board)
+           (generix.test-helpers:run-check "A failed inner Apply leaves the draft in the same part and the board untouched"
+             (and (instrument-editor-valid-p ticket) (parents app)
+                  (equal "(broken" (ed:buffer-text glisp)) (null copies)))
+           (let ((edit (copy-seq *corona*)))
+             (setf (char edit (+ 8 (search "(petals 5.0)" edit))) #\7)
+             (ed:buffer-replace-text glisp edit)
+             (click :apply-to-board)
+             (generix.test-helpers:run-check "A nested Apply sends the complete edited parent to the board exactly once"
+               (and (null (parents app)) (= 1 (length copies)) (eq ticket (caar copies))
+                    (instrument-editor-valid-p ticket)
+                    (equal edit (patch-text (part-of (decode-patch (getf (second (car copies)) :text)) :part1)))
+                    (equal *corona* (patch-text (part-of (decode-patch (getf source :text)) :part1)))
+                    (not (probe-file (patch-path "Reflections"))))))
+           (click :expose)
+           (click :apply-to-board)
+           (generix.test-helpers:run-check "Hiding a part control reaches the board and does not mutate the previous copy"
+             (and (= 2 (length copies)) (not (port radius (second (car copies))))
+                  (port radius (second (cadr copies))) (not (instrument-test-target ticket radius)))))
+      (invoke-command 'close-window (win:window-entry window)))
+    (generix.test-helpers:run-check "Closing a linked window retires all instrument operations"
+      (and (null (board-callback app)) (not (instrument-editor-valid-p ticket))
+           (not (instrument-editor-canvas ticket)) (not (instrument-editor-targets ticket))
+           (not (reveal-instrument-editor ticket)) (not (detach-instrument-editor ticket))))))
+
+(defun test-embedded-instruments (s)
+  (let ((*patch-directory* (merge-pathnames "on-board/" *patch-directory*)))
+    (test-board-documents s)
+    (test-board-editor s)
+    (test-board-parts)))
 
 (defun test-event-inputs (app)
   (let ((dump "[{\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.name\":\"ThorTracker\",\"object.serial\":30}}},
@@ -1481,6 +1800,7 @@
              (test-deck s)
              (test-local-png)
              (test-live-targets s)
+             (test-embedded-instruments s)
              (let* ((win (open-afterimage nil)) (app (win:native-window-app win)))
                (toggle-pause app)
                (test-event-inputs app)
