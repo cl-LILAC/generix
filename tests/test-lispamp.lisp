@@ -255,6 +255,137 @@
     (and (getf (amp:lispamp-package-self-check) :ok)
          (null (generix.workbench:audit-exported-docstrings :generix.lispamp)))))
 
+(defun browser-stream-volume-tests ()
+  (let* ((pw-dump-json
+           "[{\"id\":12,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",
+               \"media.role\":\"Notification\",\"application.process.id\":3308,\"node.name\":\"Firefox\"}}},
+             {\"id\":40,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",
+               \"application.process.id\":9999,\"application.name\":\"mpv\",\"node.name\":\"mpv\"}}},
+             {\"id\":54,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",
+               \"application.process.id\":3308,\"application.process.binary\":\"firefox\",
+               \"application.name\":\"Firefox\",\"node.name\":\"Firefox\",\"media.name\":\"YouTube Music\"}}}]")
+         (active-id 54)
+         (pw-vol 0.70f0)
+         (pw-muted nil)
+         (mpris-vol 0.10d0)
+         (pw-present t)
+         (pw-available t)
+         (bus-calls nil)
+         (pw-calls nil)
+         (b (make-instance 'amp:mpris-cockpit-backend
+              :runner (lambda (argv &key timeout output-limit)
+                        (declare (ignore timeout output-limit))
+                        (push argv bus-calls)
+                        (cond
+                          ((equal "playerctl" (first argv)) (values "" "missing" 127 nil))
+                          ((member "ListNames" argv :test #'equal)
+                           (values "{\"type\":\"as\",\"data\":[[\"org.mpris.MediaPlayer2.firefox.instance_1_54\"]]}" "" 0 nil))
+                          ((member "GetConnectionUnixProcessID" argv :test #'equal)
+                           (values "{\"type\":\"u\",\"data\":[3308]}" "" 0 nil))
+                          ((member "set-property" argv :test #'equal)
+                           (when (member "Volume" argv :test #'equal)
+                             (setf mpris-vol (amp::player-number (car (last argv)))))
+                           (values "" "" 0 nil))
+                          ((member "GetAll" argv :test #'equal)
+                           (values (format nil
+                                     "{\"type\":\"a{sv}\",\"data\":[{\"PlaybackStatus\":{\"type\":\"s\",\"data\":\"Playing\"},
+                                       \"Volume\":{\"type\":\"d\",\"data\":~,3F},\"Position\":{\"type\":\"x\",\"data\":5000000},
+                                       \"Metadata\":{\"type\":\"a{sv}\",\"data\":{\"xesam:url\":{\"type\":\"s\",\"data\":\"https://music.youtube.com/watch?v=x\"},
+                                         \"xesam:title\":{\"type\":\"s\",\"data\":\"Haze\"},\"xesam:artist\":{\"type\":\"as\",\"data\":[\"Vibe\"]},
+                                         \"mpris:trackid\":{\"type\":\"o\",\"data\":\"/org/mpris/MediaPlayer2/firefox\"},
+                                         \"mpris:length\":{\"type\":\"x\",\"data\":180000000}}}}]}"
+                                     mpris-vol)
+                                   "" 0 nil))
+                          (t (values "" "" 0 nil))))
+              :pw-runner (lambda (argv &key timeout output-limit)
+                           (declare (ignore timeout output-limit))
+                           (push argv pw-calls)
+                           (cond
+                             ((not pw-available) (values "" "unavailable" 1 nil))
+                             ((equal "pw-dump" (first argv))
+                              (values (if pw-present
+                                          (if (= active-id 54)
+                                              pw-dump-json
+                                              (format nil "[{\"id\":~D,\"info\":{\"state\":\"running\",\"props\":{\"media.class\":\"Stream/Output/Audio\",\"application.process.id\":3308,\"application.process.binary\":\"firefox\",\"media.name\":\"YouTube Music\"}}}]" active-id))
+                                          "[]")
+                                      "" 0 nil))
+                             ((and (equal "wpctl" (first argv)) (equal "get-volume" (second argv)))
+                              (if (equal (third argv) (princ-to-string active-id))
+                                  (values (format nil "Volume: ~,2F~:[~; [MUTED]~]~%" pw-vol pw-muted) "" 0 nil)
+                                  (values "" "not found" 1 nil)))
+                             ((and (equal "wpctl" (first argv)) (equal "set-volume" (second argv)))
+                              (if (equal (nth 4 argv) (princ-to-string active-id))
+                                  (progn (setf pw-vol (amp::fraction (amp::player-number (nth 5 argv))))
+                                         (values "" "" 0 nil))
+                                  (values "" "not found" 1 nil)))
+                             ((and (equal "wpctl" (first argv)) (equal "set-mute" (second argv)))
+                              (if (equal (third argv) (princ-to-string active-id))
+                                  (progn (setf pw-muted (equal "1" (fourth argv)))
+                                         (values "" "" 0 nil))
+                                  (values "" "not found" 1 nil)))
+                             (t (values "" "unknown" 1 nil)))))))
+    (amp:deck-poll-state b)
+    (run-check "Browser MPRIS reads real PipeWire stream volume over stale MPRIS volume"
+      (and (eql 54 (amp::player-stream-id b))
+           (< (abs (- 0.70f0 (amp:deck-volume b))) 0.001f0)
+           (< (abs (- 0.10d0 mpris-vol)) 0.001d0)))
+    (amp:deck-set-volume b 0.35f0)
+    (run-check "Browser volume writes to PipeWire stream and normalizes stale MPRIS volume to 1.0"
+      (and (< (abs (- 0.35f0 pw-vol)) 0.001f0) (not pw-muted)
+           (< (abs (- 1.0d0 mpris-vol)) 0.001d0)))
+    (amp:deck-set-volume b 0.0f0)
+    (amp:deck-poll-state b)
+    (run-check "Zero volume mutes the PipeWire stream and reports 0"
+      (and pw-muted (zerop (amp:deck-volume b))))
+    ;; Stream recreated on a new node ID: stale 54 fails wpctl, re-discovery picks 61.
+    (setf active-id 61)
+    (amp:deck-set-volume b 0.45f0)
+    (run-check "Recreated browser PipeWire stream is rediscovered and updated on retry"
+      (and (eql 61 (amp::player-stream-id b)) (not pw-muted)
+           (< (abs (- 0.45f0 pw-vol)) 0.001f0)))
+    ;; Stream temporarily absent (paused): queue pending stream volume and apply on reappear.
+    (setf pw-present nil (amp::player-stream-id b) nil (amp::player-stream-checked-until b) 0
+          bus-calls nil)
+    (amp:deck-set-volume b 0.25f0)
+    (run-check "Volume change while browser stream is absent queues without writing MPRIS volume"
+      (and (amp::stream-volume-pending-p b)
+           (not (some (lambda (c) (member "set-property" c :test #'equal)) bus-calls))))
+    (setf pw-present t active-id 77 pw-vol 1.0f0 (amp::player-stream-checked-until b) 0)
+    (amp:deck-poll-state b)
+    (run-check "Queued browser volume applies as soon as the PipeWire stream reappears"
+      (and (eql 77 (amp::player-stream-id b)) (not (amp::stream-volume-pending-p b))
+           (< (abs (- 0.25f0 pw-vol)) 0.001f0)
+           (< (abs (- 0.25f0 (amp:deck-volume b))) 0.001f0)))
+    ;; Fallback to MPRIS Volume when PipeWire is unavailable.
+    (setf pw-available nil (amp::player-stream-id b) nil (amp::player-stream-checked-until b) 0)
+    (amp:deck-set-volume b 0.60f0)
+    (run-check "When PipeWire is unavailable, browser volume falls back to MPRIS"
+      (< (abs (- 0.60d0 mpris-vol)) 0.001d0)))
+  ;; Native non-browser players keep using MPRIS Volume without probing PipeWire.
+  (let* ((pw-called nil) (mpris-set nil)
+         (native (make-instance 'amp:mpris-cockpit-backend
+                   :runner (lambda (argv &key timeout output-limit)
+                             (declare (ignore timeout output-limit))
+                             (cond
+                               ((equal "playerctl" (first argv))
+                                (if (equal "metadata" (third argv))
+                                    (values (format nil "~{~A~}"
+                                              (loop for s in '("mpv" "Playing" "Artist" "Song" "" "0" "60000000" "0.8" "" "Off" "None")
+                                                    for i from 0 unless (zerop i) collect (code-char 31)
+                                                    collect s))
+                                            "" 0 nil)
+                                    (progn (setf mpris-set argv) (values "" "" 0 nil))))
+                               (t (values "" "" 1 nil))))
+                   :pw-runner (lambda (argv &rest keys)
+                                (declare (ignore argv keys))
+                                (setf pw-called t)
+                                (values "" "" 1 nil)))))
+    (amp:deck-poll-state native)
+    (amp:deck-set-volume native 0.50f0)
+    (run-check "Non-browser MPRIS players keep native MPRIS volume without PipeWire probing"
+      (and (not pw-called)
+           (equal mpris-set '("playerctl" "--player" "mpv" "volume" "0.500"))))))
+
 (defun monitor-test (directory)
   ;; Exercise a real blocking binary pipe and process teardown. This fixture
   ;; never connects to PipeWire. It sleeps after delivering one stereo frame.
@@ -402,6 +533,7 @@
   (analyzer-tests)
   (transport-tests)
   (bus-tests)
+  (browser-stream-volume-tests)
   (cockpit-tests)
   (with-temp-dir (directory "lispamp-art-" :in "build/") (artwork-tests directory))
   (with-temp-dir (dir "lispamp-monitor-" :in "build/") (monitor-test dir))

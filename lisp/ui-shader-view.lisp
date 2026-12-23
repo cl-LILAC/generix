@@ -125,6 +125,10 @@
    (egl-name        :initform nil   :accessor %sv-egl-name)
    (egl-rev         :initform -1    :accessor %sv-egl-rev)
    (egl-prec        :initform nil   :accessor %sv-egl-prec)
+   (egl-target-id   :initform 0     :accessor %sv-egl-target-id)
+   (egl-target-w    :initform 0     :accessor %sv-egl-target-w)
+   (egl-target-h    :initform 0     :accessor %sv-egl-target-h)
+   (egl-pbo-prog    :initform 0     :accessor %sv-egl-pbo-prog)
    (tier0-engine    :initform nil   :accessor %sv-tier0-engine)
    (tier0-entry     :initform nil   :accessor %sv-tier0-entry)
    (tier0-prog-id   :initform 0     :accessor %sv-tier0-prog-id)
@@ -264,11 +268,21 @@ standalone glisp/egl, or pure-CL CPU fallback with 0 B steady-state idle cost.")
           (%sv-tier0-prec node) nil
           (%sv-tier0-engine node) nil)))
 
+(defun %sv-release-egl-target (node)
+  (let ((tid (%sv-egl-target-id node)))
+    (when (and (integerp tid) (plusp tid))
+      (ignore-errors (gx.shader-hal:egl-shader-target-destroy tid))))
+  (setf (%sv-egl-target-id node) 0
+        (%sv-egl-target-w node) 0
+        (%sv-egl-target-h node) 0
+        (%sv-egl-pbo-prog node) 0))
+
 (defun destroy-shader-view (node)
-  "Release all Tier 0 GPU targets/programs, standalone EGL programs, embedded
+  "Release all Tier 0 GPU targets/programs, standalone EGL targets/programs, embedded
 GPU sub-quads, and off-heap RGBA-CANVAS owned by UI-SHADER-VIEW NODE."
   (when node
     (%sv-release-tier0 node)
+    (%sv-release-egl-target node)
     (let ((c (shader-view-canvas node)))
       (when c
         (ignore-errors (destroy-rgba-canvas c))
@@ -417,7 +431,8 @@ GPU sub-quads, and off-heap RGBA-CANVAS owned by UI-SHADER-VIEW NODE."
                         (shader-view-dirty-p node) nil
                         (%sv-last-theme-gen node) (theme-generation)
                         (%sv-last-scale-fp node) scale-fp)
-                  ;; Release stale CPU preview canvas when promoted to Tier 0 zero-copy
+                  ;; Release stale CPU preview canvas & EGL target when promoted to Tier 0 zero-copy
+                  (%sv-release-egl-target node)
                   (when (shader-view-canvas node)
                     (ignore-errors (destroy-rgba-canvas (shader-view-canvas node)))
                     (setf (shader-view-canvas node) nil))
@@ -450,15 +465,53 @@ GPU sub-quads, and off-heap RGBA-CANVAS owned by UI-SHADER-VIEW NODE."
             (multiple-value-bind (pid err) (%sv-ensure-egl-program node prog)
               (cond
                 (err (setf gl-err err))
+                ((shader-view-playing-p node)
+                 ;; Animated playback: persistent offscreen FBO + batched async PBO readback
+                 (let ((ok nil))
+                   (gx.shader-hal:with-egl-shader-batch ()
+                     (when (or (zerop (%sv-egl-target-id node))
+                               (/= (%sv-egl-target-w node) tw)
+                               (/= (%sv-egl-target-h node) th))
+                       (%sv-release-egl-target node)
+                       (let ((tid (gx.shader-hal:egl-shader-target-create tw th :filter :linear)))
+                         (when (and (integerp tid) (plusp tid))
+                           (setf (%sv-egl-target-id node) tid
+                                 (%sv-egl-target-w node) tw
+                                 (%sv-egl-target-h node) th
+                                 (%sv-egl-pbo-prog node) 0))))
+                     (let ((tid (%sv-egl-target-id node)))
+                       (when (and (integerp tid) (plusp tid)
+                                  (gx.shader-hal:egl-shader-render-to-target
+                                   pid tid time eff-scale gpu-list))
+                         (let ((pbo-st (gx.shader-hal:egl-shader-readback-async-to-canvas tid cur)))
+                           (cond
+                             ((and (eq pbo-st :ready) (= (%sv-egl-pbo-prog node) pid))
+                              (setf ok t))
+                             ((or (eq pbo-st :primed) (eq pbo-st :ready))
+                              ;; Program switched or first frame: sync-fill frame 0 so it's immediately exact
+                              (setf (%sv-egl-pbo-prog node) pid
+                                    ok (gx.shader-hal:egl-shader-readback-to-canvas tid cur)))
+                             (t
+                              ;; Driver lacks PBO async readback: fall back to sync readback cleanly
+                              (setf (%sv-egl-pbo-prog node) 0
+                                    ok (gx.shader-hal:egl-shader-readback-to-canvas tid cur))))))))
+                   (if ok
+                       (setf new-backend (if (gx.shader-hal:egl-shader-gles3-p) :gles3 :gles2)
+                             gl-err nil)
+                       (setf gl-err "GLES3 preview rendering failed"))))
                 ((gx.shader-hal:egl-shader-render-to-canvas pid cur time eff-scale gpu-list)
-                 (setf new-backend (if (gx.shader-hal:egl-shader-gles3-p) :gles3 :gles2)
+                 (setf (%sv-egl-pbo-prog node) 0
+                       new-backend (if (gx.shader-hal:egl-shader-gles3-p) :gles3 :gles2)
                        gl-err nil))
                 (t (setf gl-err "GLES3 preview rendering failed")))))
           (when (eq new-backend :cpu)
-            (gx.shader:shader-render-to-canvas prog cur
-                                               :time time
-                                               :uniforms cpu-alist
-                                               :downsample (if (> tw 320) 2 1))))
+            (let ((ds (if (gx.shader:shader-simd-p prog)
+                          (if (> tw 1280) 2 1)
+                          (if (> tw 320) 2 1))))
+              (gx.shader:shader-render-to-canvas prog cur
+                                                 :time time
+                                                 :uniforms cpu-alist
+                                                 :downsample ds))))
         (let ((ms (float (* 1000.0d0 (/ (- (get-internal-real-time) t0)
                                         (float internal-time-units-per-second 1.0d0)))
                          1.0f0)))

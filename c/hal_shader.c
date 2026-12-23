@@ -3,18 +3,55 @@
 
 #include <drm_fourcc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/dmabuf.h>
 #include <wlr/render/drm_format_set.h>
 #include <wlr/render/egl.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
+
+typedef void (*pfn_glUniform1ui_t)(GLint, GLuint);
+typedef void (*pfn_glUniform2ui_t)(GLint, GLuint, GLuint);
+typedef void (*pfn_glUniform3ui_t)(GLint, GLuint, GLuint, GLuint);
+typedef void (*pfn_glUniform4ui_t)(GLint, GLuint, GLuint, GLuint, GLuint);
+
+static pfn_glUniform1ui_t fn_glUniform1ui = NULL;
+static pfn_glUniform2ui_t fn_glUniform2ui = NULL;
+static pfn_glUniform3ui_t fn_glUniform3ui = NULL;
+static pfn_glUniform4ui_t fn_glUniform4ui = NULL;
+
+struct hal_dmabuf_wlr_buffer {
+    struct wlr_buffer            base;
+    struct wlr_dmabuf_attributes attribs;
+};
+
+static void hal_dmabuf_buf_destroy(struct wlr_buffer *wlr_buf) {
+    struct hal_dmabuf_wlr_buffer *buf = wl_container_of(wlr_buf, buf, base);
+    wlr_dmabuf_attributes_finish(&buf->attribs);
+    free(buf);
+}
+
+static bool hal_dmabuf_buf_get_dmabuf(struct wlr_buffer *wlr_buf,
+                                      struct wlr_dmabuf_attributes *attribs) {
+    struct hal_dmabuf_wlr_buffer *buf = wl_container_of(wlr_buf, buf, base);
+    *attribs = buf->attribs;
+    return true;
+}
+
+static const struct wlr_buffer_impl hal_dmabuf_wlr_buffer_impl = {
+    .destroy    = hal_dmabuf_buf_destroy,
+    .get_dmabuf = hal_dmabuf_buf_get_dmabuf,
+};
 
 #define MAX_SHADER_TEX_UNITS 8u
 #define MAX_SHADER_TARGET_DIM 16384u
@@ -598,6 +635,18 @@ static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
             case HAL_UNIFORM_IVEC4:
                 glUniform4i(loc, u->v.i[0], u->v.i[1], u->v.i[2], u->v.i[3]);
                 break;
+            case HAL_UNIFORM_UINT:
+                if (fn_glUniform1ui) fn_glUniform1ui(loc, u->v.u[0]);
+                break;
+            case HAL_UNIFORM_UVEC2:
+                if (fn_glUniform2ui) fn_glUniform2ui(loc, u->v.u[0], u->v.u[1]);
+                break;
+            case HAL_UNIFORM_UVEC3:
+                if (fn_glUniform3ui) fn_glUniform3ui(loc, u->v.u[0], u->v.u[1], u->v.u[2]);
+                break;
+            case HAL_UNIFORM_UVEC4:
+                if (fn_glUniform4ui) fn_glUniform4ui(loc, u->v.u[0], u->v.u[1], u->v.u[2], u->v.u[3]);
+                break;
             default:
                 break;
             }
@@ -647,6 +696,138 @@ static void exec_shader_render(hal_ctx_t *ctx, struct hal_shader_req *req) {
     }
 }
 
+static void exec_shader_import_dmabuf(hal_ctx_t *ctx, struct hal_shader_req *req) {
+    req->out_handle = HAL_HANDLE_NULL;
+    if (!ctx || !ctx->renderer) return;
+
+    /* Fast path: touch an already-imported DMA-BUF texture handle in place. */
+    if (req->dmabuf_fd < 0 && req->target_tex_id != HAL_HANDLE_NULL) {
+        bool ok = false;
+        pthread_mutex_lock(&ctx->tex_lock);
+        uint32_t tidx = handle_index(req->target_tex_id);
+        if (tidx < MAX_TEXTURES) {
+            struct hal_texture_slot *ts = &ctx->textures[tidx];
+            if (ts->in_use && !ts->pending_destroy &&
+                ts->gen == handle_gen(req->target_tex_id) &&
+                ts->is_gpu_target && ts->gpu_current_buf != NULL) {
+                ts->gpu_dirty = true;
+                ok = true;
+            }
+        }
+        pthread_mutex_unlock(&ctx->tex_lock);
+        if (ok) {
+            atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+            req->out_handle = req->target_tex_id;
+        }
+        return;
+    }
+
+    if (req->dmabuf_fd < 0 || req->width == 0 || req->height == 0 ||
+        req->width > MAX_SHADER_TARGET_DIM || req->height > MAX_SHADER_TARGET_DIM ||
+        req->stride == 0) {
+        return;
+    }
+
+    int dup_fd = fcntl(req->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return;
+
+    struct hal_dmabuf_wlr_buffer *dbuf = calloc(1, sizeof(*dbuf));
+    if (!dbuf) {
+        close(dup_fd);
+        return;
+    }
+    dbuf->attribs.width     = (int32_t)req->width;
+    dbuf->attribs.height    = (int32_t)req->height;
+    dbuf->attribs.format    = req->drm_format ? req->drm_format : DRM_FORMAT_ABGR8888;
+    dbuf->attribs.modifier  = req->modifier;
+    dbuf->attribs.n_planes  = 1;
+    dbuf->attribs.offset[0] = req->offset;
+    dbuf->attribs.stride[0] = req->stride;
+    dbuf->attribs.fd[0]     = dup_fd;
+    wlr_buffer_init(&dbuf->base, &hal_dmabuf_wlr_buffer_impl,
+                    (int)req->width, (int)req->height);
+
+    /* Validate that wlroots' renderer can import this DMA-BUF before exposing it. */
+    struct wlr_texture *probe = wlr_texture_from_buffer(ctx->renderer, &dbuf->base);
+    if (!probe) {
+        wlr_buffer_drop(&dbuf->base);
+        return;
+    }
+    wlr_texture_destroy(probe);
+
+    if (req->target_tex_id != HAL_HANDLE_NULL) {
+        struct wlr_buffer *drop_old = NULL;
+        bool updated = false;
+        pthread_mutex_lock(&ctx->tex_lock);
+        uint32_t tidx = handle_index(req->target_tex_id);
+        if (tidx < MAX_TEXTURES) {
+            struct hal_texture_slot *ts = &ctx->textures[tidx];
+            if (ts->in_use && !ts->pending_destroy &&
+                ts->gen == handle_gen(req->target_tex_id) &&
+                ts->is_gpu_target) {
+                int next_idx = 1 - ts->gpu_active;
+                drop_old = ts->gpu_bufs[next_idx];
+                ts->gpu_bufs[next_idx] = &dbuf->base;
+                ts->gpu_active = next_idx;
+                ts->gpu_current_buf = &dbuf->base;
+                ts->width = req->width;
+                ts->height = req->height;
+                ts->gpu_dirty = true;
+                updated = true;
+            }
+        }
+        pthread_mutex_unlock(&ctx->tex_lock);
+        if (drop_old) wlr_buffer_drop(drop_old);
+        if (!updated) {
+            wlr_buffer_drop(&dbuf->base);
+            return;
+        }
+        atomic_store_explicit(&ctx->tex_refresh_pending, true, memory_order_release);
+        req->out_handle = req->target_tex_id;
+        return;
+    }
+
+    hal_handle_t h = HAL_HANDLE_NULL;
+    pthread_mutex_lock(&ctx->tex_lock);
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        if (!ctx->textures[i].in_use && !ctx->textures[i].pending_destroy) {
+            struct hal_texture_slot *s = &ctx->textures[i];
+            s->in_use = true;
+            s->pending_destroy = false;
+            s->gen++;
+            if (s->gen == 0) s->gen = 1;
+            s->handle = make_handle(s->gen, i);
+            s->width = req->width;
+            s->height = req->height;
+            s->format = HAL_TEX_FMT_BGRA8888_PREMUL;
+            s->argb_pixels = NULL;
+            s->wlr_buf = NULL;
+            s->wlr_bufs[0] = NULL;
+            s->wlr_bufs[1] = NULL;
+            s->active_buf = 0;
+            s->buf_dirty[0] = false;
+            s->buf_dirty[1] = false;
+            s->dirty = false;
+            s->dirty_box_valid = false;
+            s->is_gpu_target = true;
+            s->gpu_bufs[0] = &dbuf->base;
+            s->gpu_bufs[1] = NULL;
+            s->gpu_active = 0;
+            s->gpu_current_buf = &dbuf->base;
+            s->gpu_dirty = false;
+            h = s->handle;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->tex_lock);
+
+    if (h == HAL_HANDLE_NULL) {
+        wlr_buffer_drop(&dbuf->base);
+        return;
+    }
+    req->out_handle = h;
+}
+
 static void exec_req_on_wlr_thread(hal_ctx_t *ctx, struct hal_shader_req *req) {
     switch (req->op) {
     case SHADER_OP_CREATE:
@@ -660,6 +841,9 @@ static void exec_req_on_wlr_thread(hal_ctx_t *ctx, struct hal_shader_req *req) {
         break;
     case SHADER_OP_RENDER:
         exec_shader_render(ctx, req);
+        break;
+    case SHADER_OP_IMPORT_DMABUF:
+        exec_shader_import_dmabuf(ctx, req);
         break;
     default:
         break;
@@ -689,6 +873,15 @@ void hal_priv_shader_init(hal_ctx_t *ctx) {
     const char *ver = (const char *)glGetString(GL_VERSION);
     if (ver && strstr(ver, "OpenGL ES 3.") != NULL) {
         atomic_store_explicit(&ctx->shader_gles3, true, memory_order_release);
+        fn_glUniform1ui = (pfn_glUniform1ui_t)eglGetProcAddress("glUniform1ui");
+        fn_glUniform2ui = (pfn_glUniform2ui_t)eglGetProcAddress("glUniform2ui");
+        fn_glUniform3ui = (pfn_glUniform3ui_t)eglGetProcAddress("glUniform3ui");
+        fn_glUniform4ui = (pfn_glUniform4ui_t)eglGetProcAddress("glUniform4ui");
+    } else {
+        fn_glUniform1ui = NULL;
+        fn_glUniform2ui = NULL;
+        fn_glUniform3ui = NULL;
+        fn_glUniform4ui = NULL;
     }
 
     GLint prev_vbo = 0;
@@ -870,4 +1063,30 @@ int hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
     req.out_rc = -1;
     if (!shader_submit_req(ctx, &req)) return -1;
     return req.out_rc;
+}
+
+hal_handle_t hal_shader_import_dmabuf(hal_ctx_t *ctx, hal_handle_t existing_tex_id,
+                                      int dmabuf_fd, uint32_t width, uint32_t height,
+                                      uint32_t drm_format, uint32_t stride,
+                                      uint32_t offset, uint64_t modifier) {
+    if (!ctx || !hal_shader_supported(ctx)) {
+        return HAL_HANDLE_NULL;
+    }
+    if (dmabuf_fd < 0 && existing_tex_id == HAL_HANDLE_NULL) {
+        return HAL_HANDLE_NULL;
+    }
+    struct hal_shader_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = SHADER_OP_IMPORT_DMABUF;
+    req.target_tex_id = existing_tex_id;
+    req.dmabuf_fd = dmabuf_fd;
+    req.width = width;
+    req.height = height;
+    req.drm_format = drm_format;
+    req.stride = stride;
+    req.offset = offset;
+    req.modifier = modifier;
+    req.out_handle = HAL_HANDLE_NULL;
+    if (!shader_submit_req(ctx, &req)) return HAL_HANDLE_NULL;
+    return req.out_handle;
 }

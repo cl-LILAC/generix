@@ -782,3 +782,19 @@ int hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
     (void)uniform_count;
     return -1;
 }
+
+hal_handle_t hal_shader_import_dmabuf(hal_ctx_t *ctx, hal_handle_t existing_tex_id,
+                                      int dmabuf_fd, uint32_t width, uint32_t height,
+                                      uint32_t drm_format, uint32_t stride,
+                                      uint32_t offset, uint64_t modifier) {
+    (void)ctx;
+    (void)existing_tex_id;
+    (void)dmabuf_fd;
+    (void)width;
+    (void)height;
+    (void)drm_format;
+    (void)stride;
+    (void)offset;
+    (void)modifier;
+    return HAL_HANDLE_NULL;
+}

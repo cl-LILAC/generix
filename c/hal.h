@@ -428,7 +428,11 @@ typedef enum hal_shader_uniform_kind {
     HAL_UNIFORM_BOOL  = 7,
     HAL_UNIFORM_IVEC2 = 8,
     HAL_UNIFORM_IVEC3 = 9,
-    HAL_UNIFORM_IVEC4 = 10
+    HAL_UNIFORM_IVEC4 = 10,
+    HAL_UNIFORM_UINT  = 11,
+    HAL_UNIFORM_UVEC2 = 12,
+    HAL_UNIFORM_UVEC3 = 13,
+    HAL_UNIFORM_UVEC4 = 14
 } hal_shader_uniform_kind_t;
 
 typedef struct hal_shader_uniform {
@@ -438,6 +442,7 @@ typedef struct hal_shader_uniform {
     union {
         float        f[4];
         int32_t      i[4];
+        uint32_t     u[4];
         hal_handle_t tex_handle;
     } v;
 } hal_shader_uniform_t;
@@ -454,6 +459,16 @@ int          hal_shader_render(hal_ctx_t *ctx, hal_handle_t shader_id,
                                hal_handle_t target_tex_id,
                                float time_sec, float scale,
                                const hal_shader_uniform_t *uniforms, uint32_t uniform_count);
+/* Import a Linux DMA-BUF (e.g. exported from glisp/egl) as a zero-copy Tier 0
+ * GPU texture handle, or update/touch an existing imported handle:
+ *   - existing_tex_id == HAL_HANDLE_NULL && dmabuf_fd >= 0: allocate a new handle.
+ *   - existing_tex_id != HAL_HANDLE_NULL && dmabuf_fd >= 0: swap in a new DMA-BUF.
+ *   - existing_tex_id != HAL_HANDLE_NULL && dmabuf_fd < 0: mark existing handle dirty.
+ * Clones dmabuf_fd internally (F_DUPFD_CLOEXEC); caller keeps ownership of dmabuf_fd. */
+hal_handle_t hal_shader_import_dmabuf(hal_ctx_t *ctx, hal_handle_t existing_tex_id,
+                                      int dmabuf_fd, uint32_t width, uint32_t height,
+                                      uint32_t drm_format, uint32_t stride,
+                                      uint32_t offset, uint64_t modifier);
 
 #ifdef __cplusplus
 }
