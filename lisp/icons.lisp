@@ -584,6 +584,7 @@
     (:irc                   . "assets/icons/apps/llm-chat.png")
     (:llm-chat              . "assets/icons/apps/llm-chat.png")
     (:llm-studio            . "assets/icons/apps/llm-chat.png")
+    (:model-lab             . "assets/icons/apps/llm-chat.png")
     (:layout                . "assets/icons/apps/layout.png")
     (:workspaces            . "assets/icons/apps/workspaces.png")
     (:theme                 . "assets/icons/apps/theme.png")

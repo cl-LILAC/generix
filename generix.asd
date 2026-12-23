@@ -581,6 +581,19 @@
                  (:file "backends")
                  (:file "diffusion-studio")))))
 
+(asdf:defsystem "generix/model-lab"
+  :description "Unified Generix Model Lab workbench combining Text Lab (Token X-Ray, A/B), Image Lab (Prompt Chips, X/Y Sweep, Wipe), Multimodal Director, Voice Lab, and Fleet model-ctl"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/agentic" "generix/image-studio")
+  :components
+  ((:module "apps/model-lab"
+    :serial t
+    :components ((:file "package")
+                 (:file "params")
+                 (:file "fleet")
+                 (:file "views")
+                 (:file "model-lab")))))
+
 (asdf:defsystem "generix/service-protocol"
   :description "Shared service and generation providers for Service Manager and Epoch"
   :depends-on ("generix/base" "generix/agentic")
@@ -755,6 +768,7 @@
                "generix/irc"
                "generix/llm-chat"
                "generix/diffusion-studio"
+               "generix/model-lab"
                "generix/epoch"
                "generix/service-manager"
                "generix/passwords"

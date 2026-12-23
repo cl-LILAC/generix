@@ -203,7 +203,7 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
     :ai-quota :nyxt-bridge :firefox-bridge :browser-desk :gbc-studio :image-viewer
     :screenshot-studio :chroma-visual :chroma-visual-studio :calendar :solitaire :mahjong :garden
     :hardware-rack :lispcalc :lispamp :irc :agent-bus
-    :llm-chat :llm-studio :diffusion-studio :darkroom
+    :llm-chat :llm-studio :diffusion-studio :darkroom :model-lab
     :epoch :service-manager :services :passwords
     :layout :workspaces :theme :reload :quit
     :terminal :lisp-shell :file-browser :display-arranger :switchyard-desk)
@@ -381,6 +381,7 @@ names, or a list of those of which the first registered one is used.")
     (:llm-studio        . :llm-chat)
     (:diffusion-studio  . :diffusion-studio)
     (:darkroom          . :diffusion-studio)
+    (:model-lab         . :model-lab)
     (:epoch             . :epoch)
     (:service-manager   . :service-manager)
     (:services          . :service-manager)
@@ -568,6 +569,7 @@ Returns true when there was something to run."
                            (item :handbook "Handbook" :command "OPEN-HANDBOOK")
                            (item :folio "Folio" :command "OPEN-SMALLWEB")
                            (item :irc "IRC" :command "OPEN-IRC")
+                           (item :model-lab "Model Lab" :command "OPEN-MODEL-LAB")
                            (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
                            (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
