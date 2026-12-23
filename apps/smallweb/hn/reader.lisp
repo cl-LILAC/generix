@@ -80,7 +80,7 @@
                     (f::quiet (if (view-list-token v) "Loading..."
                                   (format nil "Load ~D more" (if (mastodon-view-p v) 20 25)))
                               (lambda () (f::safely app (load-more app)))
-                              :id :load-more :note "m" :row-p :fill :role :accent))))))
+                              :id :load-more :note "m" :indent 6 :row-p :fill :role :accent))))))
       (setf (ui-label-text (node app :list-info))
             (if (zerop count) ""
                 (format nil "~D ~A~@[ from ~A~]" count

@@ -277,10 +277,14 @@
                    (unwind-protect (inbox-groups app) (setf (scope app) scope))))
          (total (reduce #'+ groups :key (lambda (g) (length (rest g)))))
          (unread (reduce #'+ groups :key (lambda (g) (count-if (lambda (d) (unread-p app d)) (rest g))))))
-    (flet ((note (n) (when (plusp n) (princ-to-string n)))
-           (library (id label tab note)
-             (list id label note 0 (lambda () (open-library app tab))
-                   (lambda () (and (null (source app)) (null (scope app)) (eq tab (ui-value tabs)))))))
+    (labels ((note (n) (when (plusp n) (princ-to-string n)))
+             (place-p (d) (and (null (source app)) (null (scope app)) (shown app)
+                               (equal (doc-id d) (doc-id (shown app)))))
+             (library (id label tab note)
+               (list id label note 0 (lambda () (open-library app tab))
+                     ;; An open bookmark is where you are, even with the library beside it.
+                     (lambda () (and (null (source app)) (null (scope app)) (eq tab (ui-value tabs))
+                                     (notany #'place-p (all-bookmarks app)))))))
       (append
         (list "LIBRARY" (library :inbox "Inbox" :all (note total))
               (library :unread "Unread" :unread (note unread)) (library :saved "Saved" :saved nil)
@@ -304,8 +308,7 @@
           (let ((d d))
             (list (list :place (doc-id d)) (document-title d) (place-kind d) 0
                   (lambda () (open-row app d))
-                  (lambda () (and (null (source app)) (null (scope app)) (shown app)
-                                  (equal (doc-id d) (doc-id (shown app))))))))
+                  (lambda () (place-p d)))))
         (list (list :add-address "+ Add address" nil 0 (lambda () (ask-address app)) nil))))))
 
 (defun refresh-rail (app)

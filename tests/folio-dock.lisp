@@ -192,6 +192,13 @@
               (generix.ui::activate (node :inbox)) (pump s)
               (visit "zero")
               (and (null (v)) (equal "zero" (ui-value (node :filter))) (= 1 (length (f::rows app)))))
+            (run-check "Sources marks one current place"
+              (flet ((current ()
+                       (loop for row in (f::rail-spec app)
+                             when (and (consp row) (sixth row) (funcall (sixth row))) collect (second row))))
+                (and (equal '("Inbox") (current))
+                     (progn (f::open-row app (find "sample:chate" (f::examples app) :key #'f:document-url :test #'equal))
+                            (settle s app) (equal '("chate.io") (current))))))
             ;; Every width, with a post open, at the index and in the library.
             (flet ((sweep () (loop for width from 340 to 1600 by 45
                                    do (at width) (at width)

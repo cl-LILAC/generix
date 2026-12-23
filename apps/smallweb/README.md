@@ -139,7 +139,7 @@ window, its launcher switch and its Lisp window controls have been retired.
 
 Choose **Sources → Lobsters**. Use **Hottest**, **Newest** or **Active**, or
 press `/`, enter one tag such as `#lisp` or `c++` and press Enter. **Load
-more** at the end of the list adds the next page of the same feed or tag.
+25 more** at the end of the list, or `m`, adds the next page of the same feed or tag.
 Folio limits browsing to 100 pages per list. Press `r` to retry a failed request after any rate limit clears.
 This list stays public. Use [Accounts](#reading-accounts) for personal RSS. Highlighting a row does no network I/O.
 
@@ -179,7 +179,7 @@ different public community. Use [Accounts](#reading-accounts) for Subscribed.
 
 Use `1` for **Community**, `2` for **Local** or `3` for **All**, or choose from
 the **Show** menu. The menu beside it sorts by **Hot**, **New**, **Active** or
-**Top day**. **Load more** (`m`) adds 25 posts at a time, up to 100 pages. Highlighting sends no request. **Discussion**
+**Top day**. **Load 25 more** (`m`) goes on for up to 100 pages. Highlighting sends no request. **Discussion**
 names the browsing server. **Source** shows its local post address and the
 original federated link. Public API requests go to the browsing server. Preview requests go to the destination you approve.
 Folio asks for replies from every server the browsing server knows.
@@ -207,7 +207,7 @@ Folio reads public posts anonymously. Try another server or a public account
 if a timeline is restricted.
 
 Use `1` for **Local**, `2` for **Federated**, `3` for **Account** and `4` for
-**Tag**. **Load more** (`m`) adds older posts, up to 100 pages of 20 results.
+**Tag**. **Load 20 more** (`m`) adds older posts, up to 100 pages.
 Boosts credit the person who shared the post. Open the original author's
 posts with **Browse account**. **Earlier posts** and replies show the
 [conversation](https://docs.joinmastodon.org/methods/statuses/) known to
