@@ -1035,6 +1035,12 @@ static void exec_shader_draw_ui_batch(hal_ctx_t *ctx, struct hal_shader_req *req
         if (ss->u_resolution >= 0) {
             glUniform2f(ss->u_resolution, (float)width, (float)height);
         }
+        {
+            GLint env_loc = slot_get_uniform_loc(ss, "u_ui_env");
+            if (env_loc >= 0) {
+                glUniform4fv(env_loc, 1, ctx->shader_ui_env);
+            }
+        }
         if (req->atlas_tex != 0) {
             GLint loc = slot_get_uniform_loc(ss, "u_atlas");
             glActiveTexture(GL_TEXTURE0);
@@ -1511,4 +1517,12 @@ int hal_shader_draw_ui_batch(hal_ctx_t *ctx, hal_handle_t pipe_id,
     req.out_rc = -1;
     if (!shader_submit_req(ctx, &req)) return -1;
     return req.out_rc;
+}
+
+void hal_shader_set_ui_env(hal_ctx_t *ctx, float x, float y, float z, float w) {
+    if (!ctx) return;
+    ctx->shader_ui_env[0] = x;
+    ctx->shader_ui_env[1] = y;
+    ctx->shader_ui_env[2] = z;
+    ctx->shader_ui_env[3] = w;
 }

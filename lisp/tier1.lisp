@@ -19,7 +19,9 @@
             engine-output-backdrop-textures engine-output-lock-textures engine-output-overview-textures
             engine-output-index
             engine-output-backdrop-texture engine-output-lock-texture engine-output-overview-texture
-            engine-clear-output-textures engine-emit-overview-quads)))
+            engine-clear-output-textures engine-emit-overview-quads
+            *window-springs-enabled-p* *suppress-window-springs*
+            engine-window-springs-active-p engine-step-window-springs)))
 
 (defstruct output-entry
   (id 0 :type (unsigned-byte 64))
@@ -80,6 +82,19 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
   (app-id "" :type simple-string)
   (title "" :type simple-string)
   (gpu-quads nil :type list)             ;; Embedded Tier 0 GPU sub-quads (0 B when NIL)
+  ;; Phase A.2 120 Hz unboxed compositor window geometry springs (0 B GC)
+  (anim-has-geom-p nil :type boolean)
+  (anim-active-p nil :type boolean)
+  (anim-from-x 0.0f0 :type single-float)
+  (anim-from-y 0.0f0 :type single-float)
+  (anim-from-w 0.0f0 :type single-float)
+  (anim-from-h 0.0f0 :type single-float)
+  (anim-cur-x 0.0f0 :type single-float)
+  (anim-cur-y 0.0f0 :type single-float)
+  (anim-cur-w 0.0f0 :type single-float)
+  (anim-cur-h 0.0f0 :type single-float)
+  (anim-start-ms 0 :type fixnum)
+  (anim-dur-ms 0 :type fixnum)
   (ext nil))
 
 (setf (documentation 'surface-entry-gpu-quads 'function)
@@ -359,6 +374,68 @@ and *LITHO-MIN-WINDOW-GAP* from the active theme.")
   "Minimum positive tiled window gap enforced by the active theme (0 under Motif, 10 under Litho).")
 (declaim (type fixnum *litho-min-window-gap*))
 
+(defvar *window-springs-enabled-p* t
+  "When non-NIL (and :ui-motion-profile is not :instant), smoothly spring-interpolate window
+layout geometry transitions at native display refresh (0 B steady-state when settled).")
+
+(defvar *suppress-window-springs* nil
+  "Bound dynamically to T during interactive pointer move/resize drags to keep geometry 1:1.")
+
+(defun engine-window-springs-active-p (engine)
+  "Return T when any active window in ENGINE has an in-flight geometry spring (0 B GC)."
+  (declare (type tier1-engine engine) (optimize (speed 3) (safety 1)))
+  (let ((surfaces (engine-surfaces engine))
+        (n (engine-surface-count engine)))
+    (declare (type simple-vector surfaces) (type fixnum n))
+    (dotimes (i n nil)
+      (let ((e (the surface-entry (svref surfaces i))))
+        (when (and (surface-entry-active-p e) (surface-entry-anim-active-p e))
+          (return t))))))
+
+(defun engine-step-window-springs (engine &optional now-ms)
+  "Advance all active compositor window geometry springs on ENGINE to NOW-MS (0 B GC).
+Returns T while any window spring is still moving, or NIL once all have settled."
+  (declare (type tier1-engine engine) (optimize (speed 3) (safety 1)))
+  (let* ((surfaces (engine-surfaces engine))
+         (n (engine-surface-count engine))
+         (now (if now-ms (the fixnum (values (floor now-ms))) (generix.motion::now-ms)))
+         (profile (setting-value :ui-motion-profile))
+         (any-moving nil)
+         (any-stepped nil))
+    (declare (type simple-vector surfaces) (type fixnum n now))
+    (dotimes (i n)
+      (let ((e (the surface-entry (svref surfaces i))))
+        (when (and (surface-entry-active-p e) (surface-entry-anim-active-p e))
+          (setf any-stepped t)
+          (let ((elapsed (the fixnum (- now (surface-entry-anim-start-ms e))))
+                (dur (surface-entry-anim-dur-ms e))
+                (tx (float (surface-entry-x e) 1.0f0))
+                (ty (float (surface-render-y e) 1.0f0))
+                (tw (float (surface-entry-width e) 1.0f0))
+                (th (float (surface-render-height e) 1.0f0)))
+            (declare (type fixnum elapsed dur) (type single-float tx ty tw th))
+            (if (or (>= elapsed dur) (<= dur 0) (eq profile :instant))
+                (setf (surface-entry-anim-cur-x e) tx
+                      (surface-entry-anim-cur-y e) ty
+                      (surface-entry-anim-cur-w e) tw
+                      (surface-entry-anim-cur-h e) th
+                      (surface-entry-anim-active-p e) nil)
+                (let* ((u (/ (float (max 0 elapsed) 1.0f0) (float dur 1.0f0)))
+                       (k (generix.motion:motion-eval-curve u profile))
+                       (fx (surface-entry-anim-from-x e))
+                       (fy (surface-entry-anim-from-y e))
+                       (fw (surface-entry-anim-from-w e))
+                       (fh (surface-entry-anim-from-h e)))
+                  (declare (type single-float u k fx fy fw fh))
+                  (setf (surface-entry-anim-cur-x e) (+ fx (* (- tx fx) k))
+                        (surface-entry-anim-cur-y e) (+ fy (* (- ty fy) k))
+                        (surface-entry-anim-cur-w e) (max 32.0f0 (+ fw (* (- tw fw) k)))
+                        (surface-entry-anim-cur-h e) (max 24.0f0 (+ fh (* (- th fh) k)))
+                        any-moving t)))))))
+    (when any-stepped
+      (engine-mark-dirty engine))
+    any-moving))
+
 (defun surface-client-decorated-p (entry) (getf (surface-entry-ext entry) :csd))
 (defun surface-shaded-p (entry) (not (null (getf (surface-entry-ext entry) :shade-height))))
 (defun surface-visible-height (entry) (or (getf (surface-entry-ext entry) :shade-height) (surface-entry-height entry)))
@@ -633,7 +710,9 @@ Returns T if at least one quad was emitted."
       (when (and (not fs-p) (surface-entry-gpu-quads entry))
         (%emit-window-gpu-quads fbuf-sap off-ops entry x y w h))
       (return-from %emit-one-window))
-    (let ((rh (float (surface-render-height entry) 1.0f0)))
+    (let ((rh (if (surface-entry-anim-active-p entry)
+                  h
+                  (float (surface-render-height entry) 1.0f0))))
       (if (eq kind :foreign)
           (let ((ctex (surface-entry-chrome-texture-id entry)))
             (if (and motif-p (/= ctex +hal-handle-null+))
@@ -664,9 +743,13 @@ Returns T if at least one quad was emitted."
            (type sb-sys:system-area-pointer fbuf-sap) (optimize (speed 3)))
   (let ((ov-tex (engine-overlay-texture engine)))
     (when (/= ov-tex +hal-handle-null+)
-      (let ((r (engine-overlay-rect engine)))
+      (let ((r (engine-overlay-rect engine))
+            (dy (if (generix.motion:motion-active-p :overlay-reveal)
+                    (generix.motion:motion-value :overlay-reveal 0.0f0)
+                    0.0f0)))
+        (declare (type single-float dy))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops ov-tex
-                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3))))))
+                                         (aref r 0) (+ (aref r 1) dy) (aref r 2) (aref r 3))))))
 
 (defun %emit-bars (engine fbuf-sap off-ops)
   (declare (type tier1-engine engine)
@@ -717,9 +800,13 @@ Returns T if at least one quad was emitted."
                                          (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
   (let ((sp-tex (engine-subpanel-texture engine)))
     (when (/= sp-tex +hal-handle-null+)
-      (let ((r (engine-subpanel-rect engine)))
+      (let ((r (engine-subpanel-rect engine))
+            (dy (if (generix.motion:motion-active-p :subpanel-reveal)
+                    (generix.motion:motion-value :subpanel-reveal 0.0f0)
+                    0.0f0)))
+        (declare (type single-float dy))
         (frame-buffer-emit-textured-quad fbuf-sap off-ops sp-tex
-                                         (aref r 0) (aref r 1) (aref r 2) (aref r 3)))))
+                                         (aref r 0) (+ (aref r 1) dy) (aref r 2) (aref r 3)))))
   (let ((ttex (engine-toast-texture engine)))
     (when (/= ttex +hal-handle-null+)
       (let ((r (engine-toast-rect engine)))
@@ -747,8 +834,11 @@ Returns T if at least one quad was emitted."
            (optimize (speed 3) (safety 1)))
   (let* ((offs *floating-shadow-offsets*) (cols *floating-shadow-colors*)
          (focused (= (surface-entry-id entry) (engine-focused-surface-id engine)))
-         (x (float (surface-entry-x entry) 1f0)) (y (float (surface-render-y entry) 1f0))
-         (w (float (surface-entry-width entry) 1f0)) (h (float (surface-render-height entry) 1f0)))
+         (anim-p (surface-entry-anim-active-p entry))
+         (x (if anim-p (surface-entry-anim-cur-x entry) (float (surface-entry-x entry) 1f0)))
+         (y (if anim-p (surface-entry-anim-cur-y entry) (float (surface-render-y entry) 1f0)))
+         (w (if anim-p (surface-entry-anim-cur-w entry) (float (surface-entry-width entry) 1f0)))
+         (h (if anim-p (surface-entry-anim-cur-h entry) (float (surface-render-height entry) 1f0))))
     (declare (type (simple-array single-float (4)) offs)
              (type (simple-array (unsigned-byte 32) (2)) cols)
              (type single-float x y w h))
@@ -900,18 +990,19 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
           (when (and (%entry-tiled-visible-p engine e)
                      (or (not (eq :tabbed (engine-output-layout-mode engine (surface-entry-output-id e))))
                          (position i chosen)))
-            (let ((x (float (surface-entry-x e) 1f0))
-                  (y (float (surface-entry-y e) 1f0))
-                  (w (float (surface-entry-width e) 1f0))
-                  (h (float (surface-entry-height e) 1f0)))
+            (let* ((anim-p (surface-entry-anim-active-p e))
+                   (x (if anim-p (surface-entry-anim-cur-x e) (float (surface-entry-x e) 1f0)))
+                   (y (if anim-p (surface-entry-anim-cur-y e) (float (surface-entry-y e) 1f0)))
+                   (w (if anim-p (surface-entry-anim-cur-w e) (float (surface-entry-width e) 1f0)))
+                   (h (if anim-p (surface-entry-anim-cur-h e) (float (surface-entry-height e) 1f0))))
               (declare (type single-float x y w h))
               (when (and tiled-shadow-p (/= (surface-entry-id e) fs-id))
                 (let* ((foc-p (= (surface-entry-id e) foc-id))
                        (ox (aref offs (if foc-p 0 2)))
                        (oy (aref offs (if foc-p 1 3)))
                        (shadow-rgba (aref cols (if foc-p 0 1)))
-                       (sy (float (surface-render-y e) 1f0))
-                       (sh (float (surface-render-height e) 1f0)))
+                       (sy (if anim-p y (float (surface-render-y e) 1f0)))
+                       (sh (if anim-p h (float (surface-render-height e) 1f0))))
                   (declare (type single-float ox oy sy sh)
                            (type (unsigned-byte 32) shadow-rgba))
                   (frame-buffer-emit-rect sap off (+ x ox) (+ sy oy) w sh
@@ -1410,7 +1501,18 @@ Checks floating windows in descending Z-order first, then tiled windows."
   (incf (engine-geometry-generation engine))
   (setf (engine-scene-dirty-p engine) t)
   (let ((active (engine-list-active-surfaces engine)) (outputs (engine-list-outputs engine)))
+    ;; Snapshot current visual rects before layout so moved/resized tiles can spring smoothly.
     (dolist (entry active)
+      (when (surface-entry-anim-has-geom-p entry)
+        (if (surface-entry-anim-active-p entry)
+            (setf (surface-entry-anim-from-x entry) (surface-entry-anim-cur-x entry)
+                  (surface-entry-anim-from-y entry) (surface-entry-anim-cur-y entry)
+                  (surface-entry-anim-from-w entry) (surface-entry-anim-cur-w entry)
+                  (surface-entry-anim-from-h entry) (surface-entry-anim-cur-h entry))
+            (setf (surface-entry-anim-from-x entry) (float (surface-entry-x entry) 1.0f0)
+                  (surface-entry-anim-from-y entry) (float (surface-render-y entry) 1.0f0)
+                  (surface-entry-anim-from-w entry) (float (surface-entry-width entry) 1.0f0)
+                  (surface-entry-anim-from-h entry) (float (surface-render-height entry) 1.0f0))))
       (unless (engine-find-output engine (surface-entry-output-id entry))
         (setf (surface-entry-output-id entry) (engine-output-id engine))))
     (let ((forest (getf (engine-ext engine) :bsp-workspaces)))
@@ -1422,7 +1524,42 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (if outputs
         (dolist (o outputs)
           (reconfigure-output engine o (remove-if-not (lambda (e) (= (output-entry-id o) (surface-entry-output-id e))) active)))
-        (reconfigure-output engine nil active))))
+        (reconfigure-output engine nil active))
+    ;; Arm 120 Hz geometry springs for any existing visible windows whose rect moved or resized.
+    (let* ((profile (setting-value :ui-motion-profile))
+           (dur (generix.motion:motion-profile-duration profile))
+           (animate-p (and *window-springs-enabled-p*
+                           (not *suppress-window-springs*)
+                           (not (eq profile :instant))
+                           (plusp dur)))
+           (now (if animate-p (generix.motion::now-ms) 0)))
+      (dolist (entry active)
+        (let ((tx (float (surface-entry-x entry) 1.0f0))
+              (ty (float (surface-render-y entry) 1.0f0))
+              (tw (float (surface-entry-width entry) 1.0f0))
+              (th (float (surface-render-height entry) 1.0f0)))
+          (cond
+            ((and animate-p
+                  (surface-entry-anim-has-geom-p entry)
+                  (not (surface-shaded-p entry))
+                  (or (>= (abs (- tx (surface-entry-anim-from-x entry))) 2.0f0)
+                      (>= (abs (- ty (surface-entry-anim-from-y entry))) 2.0f0)
+                      (>= (abs (- tw (surface-entry-anim-from-w entry))) 2.0f0)
+                      (>= (abs (- th (surface-entry-anim-from-h entry))) 2.0f0)))
+             (setf (surface-entry-anim-cur-x entry) (surface-entry-anim-from-x entry)
+                   (surface-entry-anim-cur-y entry) (surface-entry-anim-from-y entry)
+                   (surface-entry-anim-cur-w entry) (surface-entry-anim-from-w entry)
+                   (surface-entry-anim-cur-h entry) (surface-entry-anim-from-h entry)
+                   (surface-entry-anim-start-ms entry) now
+                   (surface-entry-anim-dur-ms entry) dur
+                   (surface-entry-anim-active-p entry) t))
+            (t
+             (setf (surface-entry-anim-cur-x entry) tx
+                   (surface-entry-anim-cur-y entry) ty
+                   (surface-entry-anim-cur-w entry) tw
+                   (surface-entry-anim-cur-h entry) th
+                   (surface-entry-anim-active-p entry) nil
+                   (surface-entry-anim-has-geom-p entry) t))))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(normalize-layout-mode activity-last-focused-id engine-bsp-swap-windows
@@ -2230,6 +2367,9 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                 (surface-entry-float-y entry) cy
                 (surface-entry-x entry) cx
                 (surface-entry-y entry) cy
+                (surface-entry-anim-cur-x entry) (float cx 1.0f0)
+                (surface-entry-anim-cur-y entry) (float cy 1.0f0)
+                (surface-entry-anim-active-p entry) nil
                 (engine-scene-dirty-p engine) t)
           (loop with x = (+ cx (floor (surface-entry-width entry) 2))
                 with y = (+ cy (min 16 (floor (surface-entry-height entry) 2)))
@@ -2275,6 +2415,9 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                 (surface-entry-float-height entry) ch
                 (surface-entry-width entry) cw
                 (surface-entry-height entry) ch
+                (surface-entry-anim-cur-w entry) (float cw 1.0f0)
+                (surface-entry-anim-cur-h entry) (float ch 1.0f0)
+                (surface-entry-anim-active-p entry) nil
                 (surface-entry-chrome-dirty-p entry) t
                 (engine-scene-dirty-p engine) t)
           (when (eq (surface-entry-kind entry) :foreign)

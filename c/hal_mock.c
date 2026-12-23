@@ -843,3 +843,11 @@ int hal_shader_draw_ui_batch(hal_ctx_t *ctx, hal_handle_t pipe_id,
     (void)ca;
     return -1;
 }
+
+void hal_shader_set_ui_env(hal_ctx_t *ctx, float x, float y, float z, float w) {
+    (void)ctx;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)w;
+}
