@@ -512,7 +512,7 @@
 
 (asdf:defsystem "generix/smallweb"
   :description "Folio feed, small-web, Hacker News, Lobsters, Lemmy and Mastodon reader"
-  :version "0.7.0"
+  :version "0.8.0"
   :depends-on ("generix/base" "generix/agentic" "sb-bsd-sockets")
   :components
   ((:module "apps/smallweb"
