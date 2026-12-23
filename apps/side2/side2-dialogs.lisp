@@ -1038,7 +1038,7 @@ for TARGET's Side2 Tree Ops modal."
                            ((not current) "Workspace changed. Reopen dialog to verify the target.")
                            ((null ep) "Connect to a side2d host first.")
                            ((and (eq mode :create) (string= tpl "nanocoder") can-create)
-                            "Terminal only. Requires nanocoder on the host's side2d PATH.")
+                            "Use Terminal here. The Nanocoder launcher enables saved Chat in SIDE2 Remote.")
                            ((eq mode :create)
                             (cond
                               ((eq kind :space)

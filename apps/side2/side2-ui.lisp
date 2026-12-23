@@ -4033,7 +4033,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (when term (side2-transcript-unsubscribe term))))
 
 (defun nanocoder-terminal-p (terminal)
-  "True for a Nanocoder PTY, which has no supported transcript stream."
+  "True for a Nanocoder terminal. Workbench uses the PTY for its interactive controls."
   (let* ((agent (and terminal (side2-terminal-agent terminal)))
          (pane (and terminal (not agent) (side2-terminal-pane terminal))))
     (string-equal "nanocoder" (cond (agent (side2-agent-harness agent))
@@ -4083,7 +4083,7 @@ format) into a list of CHAT-MESSAGE structs. Malformed or partial lines are skip
     (if app (term-view-mode app) :pty)))
 
 (defun set-side2-terminal-view-mode (target mode)
-  "Select :PTY or :CHAT. Nanocoder stays in :PTY because it has no transcript stream."
+  "Select :PTY or :CHAT. Nanocoder stays in :PTY here. SIDE2 Remote can show saved turns."
   (let ((app (%resolve-mc-app target)))
     (when app
       (let* ((term-view (widget app :terminal-view))

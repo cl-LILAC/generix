@@ -3549,6 +3549,10 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                      (row (mc::widget app :side2-ops-tpl-row)))
                  (funcall (ui-action button) button)
                  (ui-layout (ui-app-root app) 0 0 800 600)
+                 (let ((hint (ui-label-text (mc::widget app :side2-ops-status))))
+                   (check "The Nanocoder starter distinguishes Terminal here from saved Chat in Remote"
+                     (and (search "Terminal" hint) (search "launcher" hint)
+                          (search "Chat in SIDE2 Remote" hint))))
                  (check "Nanocoder button fits the Create picker and selects a direct terminal command"
                    (and (equal '("nanocoder") (side2-template-argv :nanocoder))
                         (ui-button-primary-p button)
