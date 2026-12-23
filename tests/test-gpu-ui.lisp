@@ -222,7 +222,8 @@
                           ;; Test 2: Motif brushed metal + pointer catch-light on machined bevel
                           (switch-theme :motif-crimson)
                           (gpu:gpu-dl-reset dl)
-                          (generix.canvas::canvas-fill-machined-bevel c-off 4 4 120 48 #x9A3B4EFF :sunken-p nil)
+                          (generix.canvas::canvas-fill-machined-bevel
+                           c-off 4 4 120 48 #x9A3B4EFF #xC86B7EFF #x5E1F2BFF :sunken-p nil)
                           (let ((gpu:*gpu-ui-materials-mode* :off))
                             (gpu:gpu-dl-flush-to-target dl tid :pointer-x 64.0f0 :pointer-y 28.0f0)
                             (shal:egl-shader-readback-to-canvas tid c-off))

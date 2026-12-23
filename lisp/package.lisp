@@ -1452,6 +1452,7 @@
    #:draw-panel-text
    #:*active-session*
    #:*global-keymap*
+   #:default-hal-library
    #:desktop-session
    #:session-backend
    #:session-engine
