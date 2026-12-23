@@ -310,7 +310,7 @@
                   (app (w:native-window-app win)))
              (pump s)
              (capture s name)
-             (run-check "Samples available offline" (and (f::demo-p app) (= 8 (length (f::rows app)))))
+             (run-check "Samples available offline" (and (f::demo-p app) (= 5 (length (f::rows app)))))
              (when (= width 1280) (idle-check s win) (interactions s win app) (subscription-checks app))
              (art-screen s win app (< width 500))
              (reading-screen s win app (< width 500))))

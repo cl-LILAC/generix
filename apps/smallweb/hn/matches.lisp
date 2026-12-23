@@ -80,7 +80,7 @@
       (when (eq :unavailable (gethash :separate (f::source-data app)))
         (return-from match-control (f::text-block "Matching disabled. Check separate.json." :warning)))
       (let ((apart (separated-p app s)) (id (namespaced (story-id s))))
-        (ui-btn (if apart "Restore article matches" "Separate this submission")
+        (ui-row :padding 0 (ui-btn (if apart "Restore article matches" "Separate this submission")
           (lambda ()
             (f::safely app
               (let ((next (if apart (remove id (exclusions) :test #'equal)
@@ -89,7 +89,7 @@
                 (setf (gethash :separate (f::source-data app)) next))
               (f::draw-page app)
               (f::status app (if apart "Matches restored." "Submission separated."))))
-          :id :separate)))))
+          :id :separate))))))
 
 (defun open-reference (app ref)
   (let* ((loc (reference-location ref)) (v (f::location-source loc)) (s (reference-story ref)))
@@ -110,7 +110,7 @@
   (let* ((name (ecase network (:hn "HN") (:lobsters "Lobsters") (:lemmy "Lemmy") (:mastodon "Mastodon")))
          (s (reference-story (first refs)))
          (v (f::source app)))
-    (ui-btn (if (rest refs) (format nil "~A (~D)" name (length refs))
+    (f::quiet (if (rest refs) (format nil "~A (~D)" name (length refs))
                 (format nil "~A ~D" name (story-descendants s)))
       (lambda ()
         (f::safely app
@@ -123,7 +123,7 @@
                                     (story-title post) (story-descendants post))
                             (lambda () (f::safely app (open-reference app ref)))))))
               (open-reference app (first refs)))))
-      :weight 1 :id (ecase network (:mastodon :match-mastodon) (:lemmy :match-lemmy) (:lobsters :match-lobsters) (:hn :match-hn))
+      :id (ecase network (:mastodon :match-mastodon) (:lemmy :match-lemmy) (:lobsters :match-lobsters) (:hn :match-hn))
       :tooltip (format nil "~A · ~A" name (story-title s))
       :active-fn (lambda () (and (view-p v) (eq :discussion (view-mode v)) (eq network (network-id v)))))))
 
@@ -137,9 +137,10 @@
                           (t (push ref hn))))
       (when (> (+ (if feed 1 0) (length hn) (length lobsters) (length lemmy) (length mastodon)) 1)
         (remove nil
-          (list (when feed
-                  (ui-btn "Feed" (lambda () (f::safely app (f::visit app feed)))
-                          :id :match-feed :weight 1 :tooltip (f:document-source feed)
+          (list (ui-lbl "Also in" :color-role :muted)
+                (when feed
+                  (f::quiet "Feed" (lambda () (f::safely app (f::visit app feed)))
+                          :id :match-feed :tooltip (f:document-source feed)
                           :active-fn (lambda () (eq feed (f::shown app)))))
                 (when hn (discussion-choice app hn :hn))
                 (when lobsters (discussion-choice app lobsters :lobsters))

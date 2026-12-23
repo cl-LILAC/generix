@@ -95,24 +95,28 @@
             (labels ((v () (f::source app))
                      (node (id) (f::widget app id))
                      (click (id) (generix.ui::activate (node id)) (settle s app))
+                     (visit (text) (f::go-to app text) (settle s app))
+                     (choose-list (feed) (f::choose (node :feeds) feed) (settle s app))
+                     (offers (key) (assoc key (hn::reply-actions app (v) (hn::selected (v)))))
+                     (reply (key) (hn::run-reply-action app key) (settle s app))
                      (open-first () (hn::open-post app (hn::hn-story-list-selected (node :hn-list))) (settle s app)))
               (pump s)
               (click :mastodon)
               (run-check "Mastodon starts empty and does not contact a default server"
-                (and (hn::mastodon-view-p (v)) (not (f::active app)) (equal "" (ui-value (node :mastodon-server)))))
-              (setf (hn::view-backend (v)) backend (ui-value (node :mastodon-server)) "North.example.org")
-              (f::source-key (v) app 49) (settle s app)
+                (and (hn::mastodon-view-p (v)) (not (f::active app)) (equal "" (hn::browsing-instance (v))) (node :list-note)))
+              (setf (hn::view-backend (v)) backend)
+              (visit "North.example.org")
               (run-check "A server requiring login explains the restriction in the pane"
-                (search "login" (hn::mastodon-view-message (v))))
+                (and (search "login" (hn::view-message (v))) (node :list-note)))
               (when (> width 1000) (capture s "mastodon-restricted"))
-              (setf (ui-value (node :search)) "#radio") (click :search-hn)
+              (visit "#radio")
               (run-check "Hashtags browse without adding to Inbox"
                 (and (eq :tag (hn::view-feed (v))) (= 3 (length (hn::view-posts (v)))) (null (hn::mastodon-inbox app))))
               (f::source-key (v) app 50) (settle s app)
-              (click :next-page)
-              (run-check "Older page uses max_id and stops at an empty page"
-                (and (= 2 (hn::view-page (v))) (null (hn::view-posts (v))) (not (ui-enabled-p (node :next-page)))))
-              (click :prev-page)
+              (click :load-more)
+              (run-check "Loading older posts uses max_id, keeps the rows and stops at an empty page"
+                (and (equal '("101" nil) (hn::mastodon-view-cursors (v))) (= 3 (length (hn::view-posts (v))))
+                     (not (node :load-more))))
               (when (< width 500) (capture s "mastodon-list-narrow"))
               (let ((n (length (f::calls http))))
                 (hn::open-post app (second (hn::view-posts (v)))) (settle s app)
@@ -146,15 +150,17 @@
                 (f::move-history app t) (settle s app)
                 (run-check "Media descriptions make no external requests" (= n (length (f::calls http)))))
               (hn::hn-comment-tree-select-index (node :tree) 3 :notify t)
-              (click :reveal-reply)
+              (run-check "A warned reply offers Show and keeps its media closed"
+                (and (offers :reveal) (not (offers :media))))
+              (reply :reveal)
               (run-check "Only the selected reply reveals sensitive text and media"
                 (and (search "secret" (hn::reply-display-text (hn::selected (v))))
-                     (ui-enabled-p (node :reply-media))))
-              (click :reply-media)
+                     (offers :media)))
+              (reply :media)
               (run-check "Revealed reply media opens inline with a separate request button"
                 (let ((url (aref (aref (hn::status-media (hn::selected (v))) 0) 1)))
                   (and (node (list :load-preview url)) (not (f::modal-p app)))))
-              (click :reply-media)
+              (reply :media)
               (hn::save-comment app) (hn::save-post app)
               (click :browse-account)
               (run-check "Browse account stays on the chosen server and excludes boosts by others"
@@ -163,7 +169,7 @@
               (f::move-history app t) (settle s app)
               (run-check "Back restores selection and hides a previously revealed reply"
                 (and (equal "CW: Loud audio" (hn::reply-display-text (hn::selected (v))))
-                     (not (ui-enabled-p (node :reply-media)))))
+                     (not (offers :media))))
               (f::move-history app nil) (settle s app)
               (let ((n (length (f::calls http))))
                 (click :mastodon-inbox)
@@ -176,11 +182,11 @@
                 (f::toggle-offline app)
                 (click :mastodon) (click :mastodon-inbox)
                 (remhash :mastodon-store (f::source-data app))
-                (click :saved-replies) (open-first)
+                (choose-list :replies) (open-first)
                 (run-check "Offline removal preserves saves and re-hides the saved reply and media"
                   (and (= n (length (f::calls http))) (null (hn::load-communities :mastodon))
                        (equal "CW: Loud audio" (hn::reply-display-text (hn::selected (v))))
-                       (not (ui-enabled-p (node :reply-media)))
+                       (not (offers :media))
                        (= 1 (length (hn:hn-saved-stories-list (hn::store-state (hn::load-store :mastodon)))))))))))
       (s:destroy-desktop-session s))))
 

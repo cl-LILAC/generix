@@ -1,7 +1,7 @@
 ;;;; Local inclusion only. No account, write request or background polling.
 (in-package #:generix.folio-hn)
 
-(declaim (ftype function node focus-list open-post page-buttons data))
+(declaim (ftype function node focus-list open-post data))
 
 (defstruct community host address posts)
 
@@ -66,7 +66,8 @@
       (loop for g in groups collect
         (vector (community-host g) (community-address g) (map 'vector #'pack-story (community-posts g)))))
     (setf (gethash (inbox-key network) (f::source-data app)) groups)
-    (when (eq action :add) (setf (f::demo-p app) nil))))
+    (when (eq action :add) (setf (f::demo-p app) nil))
+    (f::refresh-rail app)))
 
 (defun cached-community (app group network)
   (let* ((last (gethash (last-key network) (f::source-data app)))
@@ -98,83 +99,64 @@
 (defun lemmy-inbox (app) (local-inbox app :lemmy))
 (defun mastodon-inbox (app) (local-inbox app :mastodon))
 
-(defun manage-communities (app)
-  (f::stop-request app)
-  (let* ((network (network-id (f::source app))) (mastodon (eq network :mastodon)))
-    (f::prompt app (if mastodon "Mastodon accounts" "Lemmy communities")
-      (cons (f::text-block "Open a local copy and refresh it with r. Removing it keeps saved posts and replies.")
-            (loop for g in (communities app network) append
-              (let ((v (cached-community app g network)))
-                (list (f::text-block (format nil "~A~A via ~A" (if mastodon "@" "!")
-                                             (view-query v) (browsing-instance v)) :heading)
-                      (ui-row :padding 0
-                        (ui-btn "Open copy" (lambda () (f::safely app (f::visit app nil :source v) (focus-list app)))
-                                :weight 1)
-                        (ui-btn "Remove" (lambda ()
-                                           (f::safely app
-                                             (update-communities app v :remove)
-                                             (f::draw-page app nil (f::before-prompt app))
-                                             (f::status app "Removed from Inbox.")))
-                                :weight 1)))))))))
+(defun open-community (app network host address)
+  "Open the local copy of an included community or account. Send no request."
+  (let ((group (find-if (lambda (g) (and (equal host (community-host g)) (equal address (community-address g))))
+                        (communities app network))))
+    (f::required group "No longer in Inbox.")
+    (f::visit app nil :source (cached-community app group network))
+    (focus-list app)))
 
-(defun inbox-controls (app v)
+(defun community-places (app network)
+  "Return the included communities or accounts to nest below their network."
+  (handler-case
+      (let ((groups (communities app network)))
+        (when groups
+          (let ((read (hn-state-read-ids (store-state (data app network))))
+                (feed (if (eq network :mastodon) :account :community)))
+            (loop for g in groups collect
+              (let ((host (community-host g)) (address (community-address g))
+                    (new (count-if-not (lambda (s) (gethash (story-id s) read)) (community-posts g))))
+                (list (list :community network host address)
+                      (f::cat (if (eq network :mastodon) "@" "!") (subseq address 0 (position #\@ address)))
+                      (when (plusp new) (princ-to-string new))
+                      (lambda () (open-community app network host address))
+                      (lambda ()
+                        (let ((v (f::source app)))
+                          (and (view-p v) (eq network (network-id v)) (eq feed (view-feed v))
+                               (equal host (browsing-instance v)) (equal address (view-query v)))))))))))
+    (error () nil)))
+(defun lemmy-places (app) (community-places app :lemmy))
+(defun mastodon-places (app) (community-places app :mastodon))
+
+(defun inbox-row (app v)
+  "Name the open community or account and offer to keep it in the local Inbox."
   (let ((mastodon (mastodon-view-p v)))
-    (ui-row :padding 0
-      (when (eq (view-feed v) (if mastodon :account :community))
-        (ui-btn "Add to Inbox"
+    (when (and (eq (view-feed v) (if mastodon :account :community)) (string/= "" (view-query v)))
+      (ui-row :padding 0
+        (ui-lbl (f::cat (if mastodon "@" "!") (view-query v)) :weight 1 :shrink-p t :color-role :muted)
+        (f::quiet "Add to Inbox"
           (lambda ()
             (f::safely app
               (let ((remove (find-community v (communities app (network-id v)))))
                 (update-communities app v (if remove :remove :add))
                 (f::sync-controls app)
                 (f::status app (if remove "Removed from Inbox." "Added to Inbox on this device.")))))
-          :id (if mastodon :mastodon-inbox :lemmy-inbox) :weight 1))
-      (ui-btn (if mastodon "Inbox list" "Communities") (lambda () (f::safely app (manage-communities app)))
-              :id (if mastodon :inbox-accounts :communities) :weight 1))))
+          :id (if mastodon :mastodon-inbox :lemmy-inbox))))))
 
-(defun open-lemmy (app backend feed &key (host "") (query "") (sort :hot) (page 1) initial)
+(defun open-lemmy (app backend feed &key (host "") (query "") (sort :hot) initial)
   (let ((local (or initial (member feed '(:saved :replies)))))
     (unless local
-      (f::required (instance-p host) "Enter a server name such as lemmy.world, without https://.")
+      (f::required (not (f::offline-p app)) "Offline. Open Saved posts or Saved replies.")
+      (f::required (instance-p host) "Type a Lemmy server in the address field, for example lemmy.world.")
       (when (eq feed :community) (setf query (normalize-community query host))))
     (data app :lemmy)
-    (f::visit app nil :source (make-lemmy-view :backend backend :instance host :sort sort :feed feed
-                                               :query query :page page))
+    (f::visit app nil :source (make-lemmy-view :backend backend :instance host :sort sort :feed feed :query query))
     (focus-list app)
     (unless local (request app :feed feed))))
 
-(defun browse-lemmy (app v feed &optional (sort (lemmy-view-sort v)))
-  (open-lemmy app (view-backend v) feed :sort sort
-              :host (string-downcase (f::trim (ui-value (node app :lemmy-server))))
-              :query (f::trim (ui-value (node app :search)))))
-
-(defun lemmy-controls (app v)
-  (let ((feed (view-feed v)))
-    (flet ((browse (n) (declare (ignore n))
-             (f::safely app (browse-lemmy app v (if (member feed '(:local :all)) feed :community))))
-           (community (n) (declare (ignore n)) (f::safely app (browse-lemmy app v :community))))
-      (list
-        (ui-row :padding 0
-          (ui-lbl "Server")
-          (make-instance 'ui-text-input :id :lemmy-server :weight 1 :value (lemmy-view-instance v)
-                         :action #'browse :tooltip "Browsing server, for example lemmy.world"))
-        (ui-row :padding 0
-          (ui-lbl "!")
-          (make-instance 'ui-text-input :id :search :weight 1 :value (view-query v)
-                         :action #'community :tooltip "Community name or !name@server")
-          (ui-btn "Go" (lambda () (community nil)) :id :search-hn))
-        (make-instance 'ui-segmented-bar :id :feeds :value feed
-          :options '((:community "Community") (:local "Local") (:all "All"))
-          :on-change (lambda (n choice)
-                       (setf (ui-value n) feed)
-                       (f::safely app (browse-lemmy app v choice))))
-        (make-instance 'ui-segmented-bar :id :lemmy-sort :value (lemmy-view-sort v)
-          :options '((:hot "Hot") (:new "New") (:active "Active") (:day "Top day"))
-          :on-change (lambda (n order)
-                       (setf (ui-value n) (lemmy-view-sort v))
-                       (f::safely app (browse-lemmy app v (if (member feed '(:local :all)) feed :community) order))))
-        (unless (member feed '(:saved :replies)) (page-buttons app v))
-        (inbox-controls app v)))))
+(defun browse-lemmy (app v feed &key (sort (lemmy-view-sort v)) (host (lemmy-view-instance v)) (query (view-query v)))
+  (open-lemmy app (view-backend v) feed :sort sort :host (string-downcase host) :query query))
 
 (defun sync-inbox-controls (app v)
   (let ((button (node app (if (mastodon-view-p v) :mastodon-inbox :lemmy-inbox))))

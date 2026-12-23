@@ -7,6 +7,7 @@
 (defstruct (grant (:print-object print-private)) host id secret scope verifier expires)
 (defvar *account-http* nil) ; dynamically supplied only by offline fixtures
 (defvar *account-command* #'bounded)
+(defvar *known-server* nil) ; function of the app and service, set by the public readers
 
 (defun print-private (object stream)
   (print-unreadable-object (object stream :type t) (write-string "private" stream)))
@@ -392,9 +393,9 @@
       (account-browser app url))))
 
 (defun server-field (app service)
-  (let ((field (widget app (if (eq service :lemmy) :lemmy-server :mastodon-server))))
-    (make-instance 'ui-text-input :id :login-host :min-w 60
-      :value (or (and field (nonempty (ui-value field))) (if (eq service :mastodon) "mastodon.social" "lemmy.world")))))
+  (make-instance 'ui-text-input :id :login-host :min-w 60
+    :value (or (and *known-server* (funcall *known-server* app service))
+               (if (eq service :mastodon) "mastodon.social" "lemmy.world"))))
 
 (defun server-form (app service)
   (let* ((field (server-field app service)) (mast (eq service :mastodon))

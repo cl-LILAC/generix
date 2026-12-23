@@ -578,6 +578,7 @@
 (load (merge-pathnames "folio-lobsters.lisp" *load-truename*))
 (load (merge-pathnames "folio-lemmy.lisp" *load-truename*))
 (load (merge-pathnames "folio-mastodon.lisp" *load-truename*))
+(load (merge-pathnames "folio-dock.lisp" *load-truename*))
 
 (defun exercise-reader ()
   (run-check "Folio owns the launcher, window and storage" (folio-only-p))
@@ -590,6 +591,7 @@
   (exercise-lobsters)
   (exercise-lemmy)
   (exercise-mastodon)
+  (exercise-dock)
   (with-temp-dir (dir "import-" :in "build/") (migration dir))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 1380 :litho-stone "hn"))
   (with-temp-dir (dir "folio-hn-" :in "build/") (screen dir 410 :litho-charcoal "hn-narrow")))

@@ -11,6 +11,7 @@
                (:file "transport")
                (:file "library")
                (:file "gopher-view")
+               (:file "controls")
                (:file "reader")
                (:file "folio")
                (:file "previews")

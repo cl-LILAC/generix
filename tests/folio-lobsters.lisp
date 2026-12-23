@@ -119,7 +119,8 @@
   (let* ((f::*storage-root* dir) (hn:*hn-state-path* (merge-pathnames "legacy" dir))
          (generix.settings:*auto-save-config-p* nil)
          (s (s:make-workspace-session :library "build/libhal_wlroots.so" :headless-p t :nested-p nil
-                                      :width width :height 840 :launch-listener-p nil :launch-inspector-p nil))
+                                      ;; Short enough for the folded thread to scroll.
+                                      :width width :height (if (< width 500) 560 840) :launch-listener-p nil :launch-inspector-p nil))
          (s:*active-session* s) (backend (make-instance 'fixture)) (http (lobster-http))
          (lobsters (make-instance 'hn::lobsters-backend :transport http)))
     (unwind-protect
@@ -133,6 +134,7 @@
                      (open-first ()
                        (hn::open-post app (hn::hn-story-list-selected (node :hn-list))) (settle s app))
                      (selected () (hn::view-selected (v)))
+                     (reload () (hn::refresh-listing app) (settle s app))
                      (choose (i) (hn::hn-comment-tree-select-index (node :tree) i :notify t)))
               (pump s)
               (hn::open-feed app :top :backend backend) (settle s app) (open-first)
@@ -143,16 +145,18 @@
                   (hn::move app 1) (hn::move app -1)
                   (and (= 1 (length (f::calls http))) (= 3 (length (hn::view-posts (v))))
                        (not (f::read-p app entry)) (not (hn::view-story (v)))))
-                (click :next-page)
-                (run-check "Next loads the correct second page and Back can restore the first"
-                  (and (= 2 (hn::lobsters-view-page (v)))
-                       (equal "s/def345" (hn::view-highlighted (v)))
-                       (progn (click :prev-page) (= 1 (hn::lobsters-view-page (v))))))
-                (setf (ui-value (node :search)) "Lisp") (click :search-hn)
-                (run-check "Tag control and pagination preserve the tag"
+                (click :load-more)
+                (run-check "Loading more appends the correct second page and reloading restores the first"
+                  (let ((ids (mapcar #'hn:story-id (hn::view-posts (v)))))
+                    (and (= 2 (hn::lobsters-view-page (v))) (member "s/def345" ids :test #'equal)
+                         (> (length ids) 3) (equal ids (remove-duplicates ids :test #'equal))
+                         (progn (reload) (= 1 (hn::lobsters-view-page (v)))) (= 3 (length (hn::view-posts (v)))))))
+                (f::go-to app "Lisp") (settle s app)
+                (run-check "A typed tag and loading more preserve the tag"
                   (and (eq :tag (hn::view-feed (v))) (equal "lisp" (hn::view-query (v)))
-                       (progn (click :next-page) (equal "https://lobste.rs/t/lisp/page/2.json" (first (f::calls http))))))
-                (click :prev-page)
+                       (equal "Lobsters / #lisp" (ui-value (node :address)))
+                       (progn (click :load-more) (equal "https://lobste.rs/t/lisp/page/2.json" (first (f::calls http))))))
+                (reload)
                 (when (< width 500) (capture s "lobsters-list-narrow"))
                 (open-first)
                 (run-check "One RSS story links two independent full-width discussions"
@@ -211,7 +215,7 @@
                            (not (hn::store-replies other)))))
                   (f::toggle-offline app)
                   (remhash :lobsters-store (f::source-data app))
-                  (click :saved-replies) (open-first)
+                  (f::choose (node :feeds) :replies) (settle s app) (open-first)
                   (run-check "Reopen Lobsters reply and parents offline without replacing a live thread"
                     (and (equal '("c/p00001" "c/c00001") (mapcar #'hn:comment-id (hn::view-comments (v))))
                          (= n (length (f::calls http))) (not (node :match-hn)) (discussion-fills-pane-p app)))

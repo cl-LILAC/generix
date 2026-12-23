@@ -548,4 +548,6 @@ When BOOSTED-ONLY-P is true, retain only boosted stories."
 (defclass adapter (f::backend) ())
 (defstruct view backend (feed :top) (query "") boosted posts highlighted
            story comments selected loaded excerpt (mode :discussion) (focus :list)
-           list-restricted restricted (positions nil) list-token detail-token)
+           list-restricted restricted (positions nil) list-token detail-token
+           ;; MORE continues the listing. MESSAGE and PROBLEM explain a failed list or discussion.
+           more message problem)

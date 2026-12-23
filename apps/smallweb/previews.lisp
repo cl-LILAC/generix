@@ -169,15 +169,17 @@
          (caption (and alt (nonempty alt))))
     (labels ((line (s style) (when (and s (nonempty s)) (text-block s style)))
              (load-button (label target image-p)
-               (ui-btn (cat label "  " (short (authority target) 20))
-                 (lambda () (prompt-preview app target image-p url))
-                 :id (list :load-preview target) :enabled-p (not (offline-p app))))
+               (ui-row :padding 0
+                 (ui-btn (cat label "  " (short (authority target) 20))
+                   (lambda () (prompt-preview app target image-p url))
+                   :id (list :load-preview target) :enabled-p (not (offline-p app)))))
              (figure (image) (when image (make-instance 'ui-article-image :image image))))
       (cond ((eq mode :text) (when caption (text-block caption :caption)))
             ((and (not open) (or details local caption))
-             (ui-btn (if photo "Show image details" "Show link details")
-               (lambda () (pushnew url (expanded app) :test #'equal)
-                          (draw-page app (hints app) (offset app))) :id (list :show-preview url)))
+             (ui-row :padding 0
+               (ui-btn (if photo "Show image details" "Show link details")
+                 (lambda () (pushnew url (expanded app) :test #'equal)
+                            (draw-page app (hints app) (offset app))) :id (list :show-preview url))))
             (t
              (ui-col :padding 0 :gap 5 :id (list :preview url)
                (figure (or local (and details (card-image details))))
@@ -188,6 +190,34 @@
                  (or (and loaded (figure (card-image loaded))) (load-button "Load thumbnail" thumb t)))
                (unless (or local details)
                  (load-button (if photo "Load image" "Preview link") url photo))))))))
+
+(defun heading-preview (app url supplied)
+  "Return a small picture to sit beside a heading, a summary, and a (label function id) action.
+Any of them is NIL when there is nothing to show. Nothing here sends a request."
+  (let* ((cached (cdr (assoc url (previews app) :test #'equal)))
+         (details (or cached supplied)) (thumb (and details (card-thumbnail details)))
+         (target (cond ((image-link-p url) url) ((preview-url-p thumb) thumb)))
+         (loaded (and target (cdr (assoc target (previews app) :test #'equal))))
+         (image (or (and details (card-image details)) (and loaded (card-image loaded))))
+         (summary (and details (nonempty (or (card-summary details) ""))))
+         (open (or (eq :inline (preview-mode app)) (member url (expanded app) :test #'equal))))
+    (flet ((expand () (pushnew url (expanded app) :test #'equal)
+                      (draw-page app (hints app) (offset app))))
+      (unless (eq :text (preview-mode app))
+        (values
+          (when (or target image)
+            (make-instance 'picture-box :id (list :preview url) :children
+              (cond ((and image open) (list (make-instance 'ui-article-image :image image)))
+                    (image (list (ui-btn "Show image" #'expand :id (list :show-preview url))))
+                    (t (list (ui-btn "Load image" (lambda () (prompt-preview app target t url))
+                                     :id (list :load-preview target) :enabled-p (not (offline-p app)))
+                             (ui-lbl (cat "from " (short (nth-value 1 (endpoint target)) 20))
+                                     :font :mono-small :color-role :muted :align :center))))))
+          (when open summary)
+          (cond ((and (null details) (not target))
+                 (list "Preview link" (lambda () (prompt-preview app url nil url)) (list :load-preview url)))
+                ((and summary (not open) (not image))
+                 (list "Link details" #'expand (list :show-preview url)))))))))
 
 (defun supplied-card (title summary image)
   (flet ((clean (s n) (and (stringp s) (nonempty (short (safe-label s) n)))))

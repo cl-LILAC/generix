@@ -30,11 +30,15 @@
               w)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; 2. Zero-Allocation Ranked Story List Widget (HN-STORY-LIST)
+;;; 2. Story List Widget (HN-STORY-LIST): one line per post, or titles over details
 ;;; ---------------------------------------------------------------------------
 
 (defstruct (hn-story-row (:conc-name srow-))
-  story reply header footer lines rank-str boost-str delta-str saved-p read-p)
+  story reply saved-p read-p boost delta
+  from                                  ; what tells this post apart: community, author or site
+  (lines nil) (footer "") (origin "")
+  (score "") (score-w 0 :type fixnum) (replies "") (replies-w 0 :type fixnum) (age "") (age-w 0 :type fixnum)
+  (boost-w 0 :type fixnum) (top 0 :type fixnum) (height 0 :type fixnum))
 
 (defclass hn-story-list (ui-node)
   ((rows :initform #() :accessor s-list-rows)
@@ -42,11 +46,10 @@
    (hovered-index :initform -1 :accessor s-list-hovered-index)
    (width :initform -1 :accessor rows-width)
    (generation :initform nil :accessor rows-generation)
+   (total-h :initform 0 :accessor rows-height)
    (on-select :initarg :on-select :initform nil :accessor s-list-on-select))
-  (:default-initargs :focusable-p t :min-w 260 :min-h 120)
-  (:documentation "Ranked stories or saved replies, wrapped to the available width."))
-
-(defun row-height () (+ 30 (* 4 *ui-font-size*)))
+  (:default-initargs :focusable-p t :min-w 100 :min-h 1)
+  (:documentation "Posts or saved replies. A wide list is a table with one line per post. A narrow one wraps titles."))
 
 (defun row-object (row) (or (srow-reply row) (srow-story row)))
 (defun item-id (item) (if (typep item 'hn-comment) (comment-id item) (story-id item)))
@@ -57,16 +60,22 @@
     (when (and (<= 0 idx) (< idx (length rows)))
       (row-object (svref rows idx)))))
 
-(defun hn-story-list-rebuild-cache (widget stories &key keep-story-id replies)
+(defmethod f::selected-span ((w hn-story-list))
+  (let ((rows (s-list-rows w)) (i (s-list-selected-index w)))
+    (when (< -1 i (length rows))
+      (values (+ (ui-y w) (srow-top (svref rows i))) (srow-height (svref rows i))))))
+
+(declaim (ftype function post-origin))
+(defun hn-story-list-rebuild-cache (widget stories &key keep-story-id replies by-author)
   "Cache the current listing and preserve its selected item across refresh."
   (let* ((n (length stories)) (vec (make-array n)) (new-sel 0))
     (loop for s in stories for i from 0 for reply = (pop replies)
           for tag = (story-boost-tag s) for delta = (story-new-comments-delta s) do
       (when (equal (item-id (or reply s)) keep-story-id) (setf new-sel i))
       (setf (svref vec i)
-            (make-hn-story-row :story s :reply reply :rank-str (format nil "~2,'0D" (1+ i))
-                               :boost-str (when tag (format nil "[~A]" tag))
-                               :delta-str (when (plusp delta) (format nil "+~D new" delta))
+            (make-hn-story-row :story s :reply reply :from (if by-author (story-by s) (post-origin s reply))
+                               :boost (when tag (format nil "[~A]" tag))
+                               :delta (when (plusp delta) (format nil "+~D new" delta))
                                :saved-p (story-saved-p s) :read-p (story-read-p s))))
     (setf (rows-width widget) -1)
     (setf (s-list-rows widget) vec
@@ -92,21 +101,23 @@
 (defmethod ui-pointer-action ((w hn-story-list) (button (eql 273)))
   (values :inspect "Inspect story or saved reply"))
 
+(defun row-at-y (w y)
+  (let ((rows (s-list-rows w)))
+    (dotimes (i (length rows) -1)
+      (let ((row (svref rows i)))
+        (when (and (<= (srow-top row) y) (< y (+ (srow-top row) (srow-height row)))) (return i))))))
+
 (defmethod ui-handle-pointer ((w hn-story-list) phase x y button mods)
   (declare (ignore x mods))
-  (let* ((rows (s-list-rows w))
-         (n (length rows))
-         (idx (if (plusp n) (floor (- y (ui-y w)) (row-height)) -1))
-         (valid (and (<= 0 idx) (< idx n))))
+  (let* ((rows (s-list-rows w)) (idx (row-at-y w (- y (ui-y w)))))
     (case phase
       (:motion
-       (let ((next (if valid idx -1)))
-         (unless (= next (s-list-hovered-index w))
-           (setf (s-list-hovered-index w) next)
-           (ui-invalidate w)))
+       (unless (= idx (s-list-hovered-index w))
+         (setf (s-list-hovered-index w) idx)
+         (ui-invalidate w))
        t)
       (:press
-       (when valid
+       (unless (minusp idx)
          (let ((story (row-object (svref rows idx))))
            (cond
              ((= button 272)
@@ -152,6 +163,10 @@
    (cached-gen :initform nil :accessor ctree-cached-gen)
    (line-h :initform 18 :accessor ctree-line-h)
    (total-h :initform 120 :accessor ctree-total-h)
+   ;; (key label width) actions, drawn on the header line of the selected reply.
+   (actions :initform nil :accessor ctree-actions)
+   (hot :initform nil :accessor ctree-hot)
+   (on-action :initarg :on-action :initform nil :accessor ctree-on-action)
    (on-select :initarg :on-select :initform nil :accessor ctree-on-select))
   (:default-initargs :focusable-p t :min-w 280 :min-h 120)
   (:documentation "Foldable nested Hacker News comment tree with color-coded depth bars and 0 B steady-state rendering."))
@@ -177,103 +192,103 @@
               (incf i)))))
     (nreverse result)))
 
-(defun %wrap-line-to-width (line max-w font)
-  (let ((limit (max 48 max-w))
-        (len (length line)))
-    (cond
-      ((zerop len) (list ""))
-      ((<= (measure-text line :font font) limit) (list line))
-      (t
-       (loop with start = 0
-             while (< start len)
-             for cut = (loop with last = start
-                             for sp = (position #\Space line :start start)
-                               then (position #\Space line :start (1+ sp))
-                             for seg-end = (or sp len)
-                             when (> (measure-text (subseq line start seg-end) :font font) limit)
-                               return (if (= start last)
-                                          ;; Single long word/URL: hard-break to fit
-                                          (loop for k from (min len (+ start 8)) to len
-                                                when (> (measure-text (subseq line start k) :font font) limit)
-                                                  return (max (1+ start) (1- k))
-                                                finally (return len))
-                                          last)
-                             unless sp return len
-                             do (setf last sp))
-             collect (subseq line start cut)
-             do (setf start (if (and (< cut len) (char= (char line cut) #\Space))
-                                (1+ cut) cut)))))))
+(defun row-title (row)
+  (let ((s (srow-story row)) (c (srow-reply row)))
+    (cond ((and (sensitive-p s) (typep s 'lemmy-story)) "NSFW - open to reveal")
+          ((sensitive-p s) (story-title s)) (c (reply-preview c)) (t (story-title s)))))
 
-;; Fit labels in the layout pass. A saved reply's footer is a full headline.
-(defun fit-row-label (text width &key (font :mono-small) continued)
-  (if (and (not continued) (<= (measure-text text :font font) width))
-      text
-      (let ((low 0) (high (length text))
-            (room (- width (measure-text "..." :font font))))
-        (loop while (< low high)
-              for mid = (ceiling (+ low high) 2)
-              do (if (<= (measure-text text :font font :end mid) room)
-                     (setf low mid)
-                     (setf high (1- mid))))
-        (concatenate 'string (string-right-trim " " (subseq text 0 low)) "..."))))
+(defun post-origin (s c)
+  "Return the community, author or site of post S, or the author of its saved reply C."
+  (typecase s
+    (mastodon-story (f::cat "@" (if c (comment-by c) (story-by s))))
+    (lemmy-story (if c (comment-by c) (lemmy-community s)))
+    (t (cond (c (comment-by c))
+             ((typep s 'lobster-story) (format nil "~A   ~{#~A~^ ~}" (story-domain s) (story-tags s)))
+             (t (or (f::nonempty (story-domain s)) (story-by s)))))))
 
-;; Folio's narrower list needs a full-width title between source and score.
+(defun row-details (row)
+  (let ((s (srow-story row)) (c (srow-reply row)))
+    (cond (c (if (sensitive-p s) "Saved reply" (story-title s)))
+          (t (format nil "~:[~;* ~]~@[~A ~]~@[~A ~]~:[~D · ~;~*~]~D repl~:@P~@[ · ~A~] · ~@[boosted by @~A · ~]~A"
+                     (srow-saved-p row) (srow-boost row) (srow-delta row)
+                     (typep s 'mastodon-story) (story-score s) (story-descendants s)
+                     (f::nonempty (hn-format-age (story-time s)))
+                     (when (typep s 'mastodon-story) (boosted-by s))
+                     ;; The index and the open post name the server. Here it would push out the name.
+                     (subseq (srow-from row) 0
+                             (and (typep s 'federated-item) (position #\@ (srow-from row) :start 1))))))))
+
+(defun row-face (row) (if (srow-read-p row) :ui :ui-bold))
+
+(defun fit-row (row width)
+  (let* ((label (row-title row)) (title (f::one-line label)) (s (srow-story row)))
+    (if (f::table-p width)
+        (multiple-value-bind (points replies left source age) (f::index-columns width)
+          (declare (ignore points replies))
+          (let* ((boost (srow-boost row)) (bw (if boost (+ 8 (measure-text boost :font :mono-small)) 0)))
+            (flet ((wide (text) (measure-text text :font :mono-small)))
+              (setf (srow-boost-w row) bw
+                    (srow-lines row) (list (f::fit-label title (- source left bw 14) :font (row-face row)))
+                    (srow-score row) (if (typep s 'mastodon-story) "" (princ-to-string (story-score s)))
+                    (srow-replies row) (format nil "~@[~A  ~]~D"
+                                               (when (srow-delta row) (format nil "+~D" (story-new-comments-delta s)))
+                                               (story-descendants s))
+                    (srow-age row) (hn-format-age (story-time s))
+                    (srow-score-w row) (wide (srow-score row))
+                    (srow-replies-w row) (wide (srow-replies row))
+                    (srow-age-w row) (wide (srow-age row))
+                    (srow-origin row) (f::fit-label (f::cat (if (srow-saved-p row) "* " "") (srow-from row))
+                                                    (- age source (srow-age-w row) 14))
+                    (srow-footer row) ""
+                    (srow-height row) (f::line-height*)))))
+        (let ((lines (f::two-lines title (- width 26) :ui-bold)))
+          (setf (srow-lines row) lines
+                (srow-footer row) (f::fit-label (row-details row) (- width 26))
+                (srow-height row) (f::compact-height (length lines)))))))
+
 ;; Reflow on resize or font change, never in the steady-state paint path.
 (defmethod ui-measure ((w hn-story-list) width height)
   (declare (ignore height))
   (unless (and (= width (rows-width w)) (eql (theme-generation) (rows-generation w)))
     (setf (rows-width w) width (rows-generation w) (theme-generation))
-    (loop for row across (s-list-rows w) for s = (srow-story row) for c = (srow-reply row)
-          for label = (cond ((and (sensitive-p s) (typep s 'lemmy-story)) "NSFW - open to reveal")
-                            ((sensitive-p s) (story-title s)) (c (reply-preview c)) (t (story-title s)))
-          for title = (substitute #\Space #\Newline (subseq label 0 (min 256 (length label))))
-          for room = (- width 24)
-          for lines = (%wrap-line-to-width title room :ui-bold)
-          for header = (format nil "~A   ~@[~A   ~]~A" (srow-rank-str row) (srow-boost-str row)
-                               (cond ((typep s 'mastodon-story)
-                                      (f::cat "@" (if c (comment-by c) (story-by s))))
-                                     ((typep s 'lemmy-story)
-                                      (format nil "!~A  via ~A" (lemmy-community s) (item-server (story-id s))))
-                                     (c (comment-by c))
-                                     ((typep s 'lobster-story)
-                                      (format nil "~A   ~{#~A~^ ~}" (story-domain s) (story-tags s)))
-                                     (t (story-domain s))))
-          for footer = (cond (c (if (sensitive-p s) "Saved reply" (story-title s)))
-                             ((typep s 'mastodon-story)
-                              (format nil "~:[~;* ~]~@[Boosted by @~A   ~]~D repl~:@P~@[   ~A~]"
-                                      (srow-saved-p row) (boosted-by s) (story-descendants s)
-                                      (f::nonempty (hn-format-age (story-time s)))))
-                             (t
-                           (format nil "~:[~;* ~]~@[~A ~]~D pts · ~D repl~:@P~@[ · ~A~] · ~A"
-                                   (srow-saved-p row) (srow-delta-str row) (story-score s)
-                                   (story-descendants s) (f::nonempty (hn-format-age (story-time s))) (story-by s))))
-          do
-      (when (or (cddr lines) (> (length label) (length title)))
-        (let ((end (or (cdr lines) lines)))
-          (setf (car end) (fit-row-label (car end) room :font :ui-bold :continued t)
-                (cdr end) nil)))
-      (setf (srow-lines row) lines
-            (srow-header row) (fit-row-label header room)
-            (srow-footer row) (fit-row-label footer room))))
-  (values (max (ui-min-w w) width) (max (ui-min-h w) (* (row-height) (length (s-list-rows w))))))
+    (let ((y 0))
+      (loop for row across (s-list-rows w) do
+        (fit-row row width)
+        (setf (srow-top row) y)
+        (incf y (srow-height row)))
+      (setf (rows-height w) y)))
+  (values (max (ui-min-w w) width) (max (ui-min-h w) (rows-height w))))
 
 (defmethod ui-render ((w hn-story-list) canvas theme root)
-  (let ((x (ui-draw-x w root)) (y (ui-draw-y w root)) (width (ui-w w)) (rh (row-height))
-        (accent (theme-semantic-fg theme :accent)) (muted (theme-semantic-fg theme :muted)))
-    (when (zerop (length (s-list-rows w)))
-      (canvas-draw-text canvas "No stories to show." (+ x 12) (+ y 12) muted :font :ui))
-    (loop for row across (s-list-rows w) for i from 0 for top = (+ y (* i rh))
-          for selected = (= i (s-list-selected-index w)) do
-      (with-widget-clip (canvas x top width rh)
-        (when (or selected (= i (s-list-hovered-index w)))
-          (canvas-fill-rect canvas x top width rh (theme-well-dim-bg theme)))
-        (when selected (canvas-fill-rect canvas x top 4 rh accent))
-        (canvas-draw-text canvas (srow-header row) (+ x 12) (+ top 6) (if selected accent muted) :font :mono-small)
-        (loop for line in (srow-lines row) for ly from (+ top 9 *ui-font-size*) by (+ 3 *ui-font-size*) do
-          (canvas-draw-text canvas line (+ x 12) ly (theme-well-fg theme)
-                            :font (if (and (srow-read-p row) (not selected)) :ui :ui-bold)))
-        (canvas-draw-text canvas (srow-footer row) (+ x 12) (+ top rh (- *ui-font-size*) -5) muted :font :mono-small)
-        (canvas-fill-rect canvas x (+ top rh -1) width 1 (theme-rule-muted theme))))))
+  (let* ((x (ui-draw-x w root)) (y (ui-draw-y w root)) (width (ui-w w)) (table (f::table-p width))
+         (hover (if (eq w (ui-hovered-node root)) (s-list-hovered-index w) -1))
+         (accent (theme-semantic-fg theme :accent)) (muted (theme-semantic-fg theme :muted))
+         (fg (theme-well-fg theme)) (rule (theme-rule-muted theme)))
+    (multiple-value-bind (points replies left source age) (f::index-columns width)
+      (loop for row across (s-list-rows w) for i from 0
+            for top = (+ y (srow-top row)) for h = (srow-height row)
+            for selected = (= i (s-list-selected-index w))
+            for ink = (if (and (srow-read-p row) (not selected)) muted fg)
+            for face = (row-face row) do
+        (with-widget-clip (canvas x top width h)
+          (when (or selected (= i hover)) (canvas-fill-rect canvas x top width h (theme-well-dim-bg theme)))
+          (when selected (canvas-fill-rect canvas x top 3 h accent))
+          (if table
+              (let ((ty (f::text-top top h)))
+                (canvas-draw-text canvas (srow-score row) (- (+ x points) (srow-score-w row)) ty muted :font :mono-small)
+                (canvas-draw-text canvas (srow-replies row) (- (+ x replies) (srow-replies-w row)) ty
+                                  (if (srow-delta row) accent muted) :font :mono-small)
+                (when (srow-boost row)
+                  (canvas-draw-text canvas (srow-boost row) (+ x left) ty accent :font :mono-small))
+                (canvas-draw-text canvas (first (srow-lines row)) (+ x left (srow-boost-w row)) ty ink :font face)
+                (canvas-draw-text canvas (srow-origin row) (+ x source) ty muted :font :mono-small)
+                (canvas-draw-text canvas (srow-age row) (- (+ x age) (srow-age-w row)) ty muted :font :mono-small))
+              (let ((ty (+ top 5)))
+                (dolist (line (srow-lines row))
+                  (canvas-draw-text canvas line (+ x 12) ty ink :font face)
+                  (incf ty (f::title-step)))
+                (canvas-draw-text canvas (srow-footer row) (+ x 12) ty muted :font :mono-small)))
+          (canvas-fill-rect canvas x (+ top h -1) width 1 rule))))))
 
 (defun %wrap-comment-body (text max-w)
   "Wrap TEXT into (VALUES LINES-VECTOR CODE-FLAGS-VECTOR)."
@@ -286,10 +301,10 @@
                              (string= "    " raw-line :end2 4))))
             (if code-p
                 (let ((trimmed (subseq raw-line 4)))
-                  (dolist (wl (%wrap-line-to-width trimmed (max 60 (- max-w 12)) :mono-small))
+                  (dolist (wl (f::wrap-line trimmed (max 60 (- max-w 12)) :mono-small))
                     (push wl lines)
                     (push t flags)))
-                (dolist (wl (%wrap-line-to-width raw-line max-w :ui))
+                (dolist (wl (f::wrap-line raw-line max-w :ui))
                   (push wl lines)
                   (push nil flags)))))
         (values (coerce (nreverse lines) 'simple-vector)
@@ -364,6 +379,36 @@
             (ctree-cached-gen widget) gen
             (ctree-line-h widget) line-h
             (ctree-total-h widget) (max 80 (+ y 12))))))
+
+(defun set-tree-actions (tree actions)
+  "Offer (key label) ACTIONS on the selected reply. The first ones win when space is short."
+  (unless (and (= (length actions) (length (ctree-actions tree)))
+               (every (lambda (a b) (and (eq (first a) (first b)) (equal (second a) (second b))))
+                      actions (ctree-actions tree)))
+    (setf (ctree-actions tree)
+          (loop for (key label) in actions
+                collect (list key label (+ 12 (measure-text label :font :mono-small)))))
+    (ui-invalidate tree)))
+
+(defun header-end (block)
+  "Return the x offset after the author, age and hidden count of BLOCK."
+  (+ 10 (* (cblk-depth block) 16) 7 (cblk-fold-w block) (cblk-author-w block)
+     (if (cblk-op-p block) 34 0) (cblk-age-w block) (cblk-hidden-w block)))
+(defun actions-start (tree block)
+  "Return the x offset of the first action beside BLOCK's header and the number that fit."
+  (let ((room (- (ui-w tree) 10 (header-end block) 8)) (used 0) (count 0))
+    (dolist (action (ctree-actions tree))
+      (when (> (+ used (third action)) room) (return))
+      (incf used (third action)) (incf count))
+    (values (- (ui-w tree) 10 used) count)))
+(defun action-at (tree rel-x rel-y)
+  (let* ((blocks (ctree-blocks tree)) (i (ctree-selected-index tree))
+         (block (when (< -1 i (length blocks)) (svref blocks i))))
+    (when (and block (<= 0 (- rel-y (cblk-y-offset block)) 21))
+      (multiple-value-bind (x count) (actions-start tree block)
+        (loop for action in (ctree-actions tree) repeat count do
+          (when (<= x rel-x (+ x (third action) -1)) (return (first action)))
+          (incf x (third action)))))))
 
 (defun refresh-folds (tree comment)
   ;; Only a user edit needs another layout. Measuring both possible scrollbar
@@ -452,7 +497,14 @@
               (when (cblk-hidden-str blk)
                 (let ((hw (cblk-hidden-w blk)))
                   (canvas-fill-rect c hx (- hy 2) hw 16 warn-bg)
-                  (canvas-draw-text c (cblk-hidden-str blk) (+ hx 4) hy warn-fg :font :mono-small))))
+                  (canvas-draw-text c (cblk-hidden-str blk) (+ hx 4) hy warn-fg :font :mono-small)))
+              (when selected-p
+                (multiple-value-bind (left count) (actions-start w blk)
+                  (loop for (key label width) in (ctree-actions w) repeat count do
+                    (let ((hot (and (eq key (ctree-hot w)) (eq w (ui-hovered-node root)))))
+                      (canvas-draw-text c label (+ x left 6) hy (if hot accent fg) :font :mono-small)
+                      (when hot (canvas-fill-rect c (+ x left 6) (+ by 18) (- width 12) 1 accent)))
+                    (incf left width)))))
             ;; Wrapped comment body lines
             (let ((lines (cblk-lines blk))
                   (flags (cblk-code-flags blk))
@@ -491,10 +543,19 @@
 
 (defmethod ui-handle-pointer ((w hn-comment-tree) phase x y button mods)
   (declare (ignore mods))
+  (when (eq phase :motion)
+    (let ((hot (action-at w (- x (ui-x w)) (- y (ui-y w)))))
+      (unless (eq hot (ctree-hot w)) (setf (ctree-hot w) hot) (ui-invalidate w)))
+    (return-from ui-handle-pointer t))
   (when (eq phase :press)
     (let* ((rel-x (- x (ui-x w)))
            (rel-y (- y (ui-y w)))
-           (idx (%comment-block-at-y w rel-y)))
+           (idx (%comment-block-at-y w rel-y))
+           (action (when (= button 272) (action-at w rel-x rel-y))))
+      (when (and action (ctree-on-action w))
+        (ui-play-sound :click)
+        (funcall (ctree-on-action w) action)
+        (return-from ui-handle-pointer t))
       (when (<= 0 idx)
         (let* ((blk (svref (ctree-blocks w) idx))
                (comment (cblk-comment blk))

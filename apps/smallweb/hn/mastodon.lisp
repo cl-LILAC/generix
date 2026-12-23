@@ -2,7 +2,7 @@
 (in-package #:generix.folio-hn)
 
 (defstruct (mastodon-view (:include view))
-  (instance "") (cursors '(nil)) more verified revealed message incomplete media-reply)
+  (instance "") (cursors '(nil)) verified revealed incomplete media-reply)
 (defstruct (mastodon-listing (:include listing)) more)
 (defstruct (mastodon-discussion (:include discussion)) unavailable)
 (defclass mastodon-backend ()

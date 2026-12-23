@@ -107,26 +107,31 @@
                      (node (id) (f::widget app id))
                      (click (id) (generix.ui::activate (node id)) (settle s app))
                      (open-first () (hn::open-post app (hn::hn-story-list-selected (node :hn-list))) (settle s app))
+                     (visit (text) (f::go-to app text) (settle s app))
+                     (choose-list (feed) (f::choose (node :feeds) feed) (settle s app))
+                     (reload () (hn::refresh-listing app) (settle s app))
                      (inbox () (remove-if-not (lambda (d) (typep d 'f::network-entry)) (f::rows app))))
               (pump s)
               (click :lemmy)
               (run-check "Lemmy starts empty without contacting a default server"
-                (and (hn::lemmy-view-p (v)) (not (f::active app)) (equal "" (ui-value (node :lemmy-server)))
-                     (not (ui-enabled-p (node :lemmy-inbox)))))
-              (setf (hn::view-backend (v)) backend (ui-value (node :lemmy-server)) "North.example.org"
-                    (ui-value (node :search)) "!mesh@radio.example.org")
-              (click :search-hn)
+                (and (hn::lemmy-view-p (v)) (not (f::active app)) (equal "" (hn::browsing-instance (v)))
+                     (node :list-note) (not (node :lemmy-inbox))))
+              (setf (hn::view-backend (v)) backend)
+              (visit "Lemmy / North.example.org / !mesh@radio.example.org")
               (run-check "Highlighting and browsing leave Inbox untouched"
                 (hn::move app 1) (hn::move app -1)
                 (and (= 3 (length (f::calls http))) (= 3 (length (hn::view-posts (v))))
                      (not (hn::lemmy-inbox app)) (not (hn::view-story (v)))))
-              (click :next-page)
-              (run-check "Pagination keeps instance, community and sorting"
-                (and (= 2 (hn::view-page (v))) (equal "lemmy/north.example.org/post/45" (hn::view-highlighted (v)))
-                     (not (ui-enabled-p (node :next-page)))))
-              (click :prev-page)
-              (run-check "Page changes keep the list visible even on narrow screens"
-                (ui-visible-p (node :library)))
+              (click :load-more)
+              (run-check "Loading more appends the second page, keeps the selection and stops at the end"
+                (and (= 2 (hn::lemmy-view-page (v))) (= 4 (length (hn::view-posts (v))))
+                     (equal "lemmy/north.example.org/post/42" (hn::view-highlighted (v)))
+                     (equal "lemmy/north.example.org/post/45" (hn:story-id (car (last (hn::view-posts (v))))))
+                     (not (node :load-more))))
+              (reload)
+              (run-check "Reloading returns to the first page and keeps the list visible on narrow screens"
+                (and (= 1 (hn::lemmy-view-page (v))) (= 3 (length (hn::view-posts (v))))
+                     (node :load-more) (ui-visible-p (node :library))))
               (when (< width 500) (capture s "lemmy-list-narrow"))
               (let ((n (length (f::calls http))))
                 (hn::open-post app (third (hn::view-posts (v)))) (settle s app)
@@ -143,11 +148,12 @@
                 (run-check "Add to Inbox is local and excludes sensitive posts"
                   (and (= n (length (f::calls http))) (= 2 (length (hn::lemmy-inbox app)))
                        (= 1 (length (hn::load-communities))))))
-              (click :next-page)
-              (run-check "Manually loading another page updates the included community"
-                (= 3 (length (hn::lemmy-inbox app))))
-              (click :prev-page)
-              (open-first)
+              (click :load-more)
+              (run-check "Loading more beside an open post updates the included community, not the reader"
+                (and (= 3 (length (hn::lemmy-inbox app))) (hn::view-loaded (v))
+                     (equal "lemmy/north.example.org/post/44" (hn:story-id (hn::view-story (v))))))
+              (reload)
+              (hn::open-post app (first (hn::view-posts (v)))) (settle s app)
               (run-check "Lemmy discussion uses the full pane, preserving the local feed article"
                 (and (discussion-fills-pane-p app) (node :match-lemmy) (node :match-feed)
                      (eq entry (hn::matched-entry app (v))) (not (f::read-p app entry))))
@@ -168,8 +174,7 @@
                        (equal "lemmy/north.example.org/comment/12" (hn::view-selected north))))
                 (hn::show-mode app :source) (pump s)
                 (when (> width 1000) (capture s "lemmy-source"))
-                (setf (ui-value (node :lemmy-server)) "south.example.org")
-                (f::source-key (v) app 51) (settle s app)
+                (visit "Lemmy / south.example.org / All")
                 (run-check "All on a second server never inherits the first server's read or saved state"
                   (let ((other (first (hn::view-posts (v)))))
                     (and (equal "lemmy/south.example.org/post/42" (hn:story-id other))
@@ -194,7 +199,7 @@
                        (equal "lemmy/north.example.org/post/43" (hn:story-id (hn::view-story (v))))))
                 (click :lemmy-inbox)
                 (remhash :lemmy-store (f::source-data app))
-                (click :saved-replies) (open-first)
+                (choose-list :replies) (open-first)
                 (run-check "Removing a community offline preserves the saved submission and reply chain"
                   (and (null (hn::load-communities)) (= n (length (f::calls http)))
                        (equal '("lemmy/north.example.org/comment/11" "lemmy/north.example.org/comment/12")
