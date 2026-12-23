@@ -101,14 +101,16 @@
         (studio-call "DRIVE-LIVE-TARGET" handle (reading-value input) :glide-ms (reading-ms input))
       (unless ok (error "~A" (or why "Control unavailable."))))
     (when hold
-      ;; Hold time starts after a preceding glide. Use the session clock,
-      ;; keeping the nearest deadline first so an idle poll is one comparison.
+      ;; Retrigger this handle in place, leaving other branches alone.
+      ;; Hold time starts after a glide. Keep the nearest deadline first.
       (let ((end (+ (get-internal-real-time)
                     (round (* (+ (reading-ms input) hold) internal-time-units-per-second) 1000))))
-        (setf (pulses app) (merge 'list (list (cons end handle)) (pulses app) #'< :key #'car))))))
+        (setf (pulses app)
+              (merge 'list (list (cons end handle))
+                     (delete handle (pulses app) :key #'cdr :test #'eq) #'< :key #'car))))))
 
 (defun expire-pulses (app &optional now)
-  ;; NIL cancels the previous event's remaining pulses before retriggering.
+  ;; NIL clears the previous build's indication before its replacement.
   (loop while (and (pulses app) (or (not now) (<= (caar (pulses app)) now)))
         do (ignore-errors (studio-call "RELEASE-LIVE-TARGET" (cdr (pop (pulses app)))))))
 
@@ -229,19 +231,14 @@
     (setf (dispatching-p app) t)
     (unwind-protect
          (handler-case
-             (let ((run (start-run (armed app) sample))
-                   (retrigger (observation-p sample)))
-               ;; A filtered file in the same burst must not cut short
-               ;; the previous photo's pulse.
-               (unless retrigger (expire-pulses app))
+             (let ((run (start-run (armed app) sample)))
+               ;; Only the most recent build result should light Beacon.
+               ;; Desktop pulses instead have independent deadlines per knob.
+               (when (build-result-p sample) (expire-pulses app))
                (setf (current-run app) run (run-number run) (incf (run-counter app))
                      (run-time run) (get-universal-time))
                (remember-run app run)
-               (loop for record = (step-run run) while record do
-                 (when (and retrigger (member (part-op (reading-node record)) '(:instrument :afterimage)))
-                   (expire-pulses app)
-                   (setf retrigger nil))
-                 (act app record))
+               (loop for record = (step-run run) while record do (act app record))
                (refresh app)
                (unless (reviewing app) (message-line app (trace-status run t))))
            (error (e)

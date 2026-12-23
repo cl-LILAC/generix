@@ -240,6 +240,37 @@
       (when (typep (win:native-window-app w) 'generix.afterimage:afterimage-app)
         (close-test-window s w)))))
 
+(defun test-overlapping-pulses (s app dir)
+  ;; Two independent branches of the same folder rule. One pulses Expose
+  ;; on photos, the other pulses Warmth on text files.
+  (let* ((nodes (photo-finish))
+         (warmth (knob-by-key (by-op nodes :instrument) "WARMTH")))
+    (setf (knob-shown warmth) t (knob-from warmth) 7)
+    (open-document app "Split" (append nodes (list (part 6 :contains 200 390 1 ".txt")
+                                                  (part 7 :pulse 405 390 6 5000)))))
+  (setf (ui-value (widget app :folder-path)) (uiop:native-namestring dir))
+  (arm-patch app)
+  (let* ((studio (first (editors app))) (editor (editor-window studio))
+         (photo (route-for studio "EXPOSE")) (text (route-for studio "WARMTH"))
+         (handle (getf (route-target photo) :handle)))
+    (write-test-file (merge-pathnames "first.png" dir))
+    (write-test-file (merge-pathnames "second.txt" dir))
+    (pump s)
+    (check "A pulse on Warmth leaves the earlier pulse on Expose running"
+      (and (= 2 (length (pulses app))) (eql 100 (route-meter photo)) (eql 100 (route-meter text))))
+    (let ((old (rassoc handle (pulses app))))
+      (write-test-file (merge-pathnames "third.png" dir))
+      (pump s)
+      (check "Retriggering Expose replaces just its deadline and keeps both controls driven"
+        (and old (= 2 (length (pulses app))) (not (member old (pulses app)))
+             (eq handle (cdar (pulses app))) (eql 100 (route-meter photo)) (eql 100 (route-meter text)))))
+    (setf (caar (pulses app)) 0)
+    (pump s)
+    (check "An expired Expose pulse releases only its own control"
+      (and (null (route-meter photo)) (eql 100 (route-meter text)) (= 1 (length (pulses app)))))
+    (stop-patch app :forget t)
+    (close-test-window s editor)))
+
 (defun send-display-transition (engine kind)
   ;; A real Tier 1 event record in a headless session. Leave no invented
   ;; output for the renderer to try to draw on the next frame.
@@ -413,6 +444,7 @@
       (pump s)
       (test-event-authoring s win app)
       (test-photo-finish s win app dir)
+      (test-overlapping-pulses s app dir)
       (test-engine-sources s win app)
       (test-timer-source s win app)
       (test-inotify-sources s win app dir))))
