@@ -475,6 +475,12 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                                                   :reverse-ties t)
           (palette-selected-index app) 0)))
 
+(defun %invoke-command-descriptor (cmd &optional arg)
+  "Invoke CMD descriptor with zero args when it declares no typed arguments, or with ARG otherwise."
+  (if (null (command-arg-specs cmd))
+      (invoke-command (command-name cmd))
+      (invoke-command (command-name cmd) arg)))
+
 (defun native-launch-item (descriptor engine &key command-palette-p)
   ;; Prefer the app's opening command: it knows about singleton windows,
   ;; workspace membership, and app-specific initialization.
@@ -502,7 +508,7 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                    (t (format nil "Generix  ~A  ~A" name opener)))
      :object descriptor
      :action-fn (lambda ()
-                  (if cmd (invoke-command (command-name cmd) nil)
+                  (if cmd (%invoke-command-descriptor cmd nil)
                       (let ((win (launch-application name engine)))
                         (push win (generix.session:session-native-windows generix.session:*active-session*))
                         (generix.session:reveal-window win)
@@ -523,12 +529,13 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
                                      (command-keybinding-hint cd)
                                      (command-documentation cd))
                      :object cd
-                     :action-fn (if (and sid (member cname '(park-in-shadow-realm close-window
-                                                              close-window-without-parking)))
-                                    (lambda ()
-                                      (let ((entry (generix.tier1::%find-surface-entry engine sid)))
-                                        (when entry (invoke-command cname entry))))
-                                    (lambda () (invoke-command cname nil))))))))
+                     :action-fn (let ((cd cd))
+                                  (if (and sid (member cname '(park-in-shadow-realm close-window
+                                                               close-window-without-parking)))
+                                      (lambda ()
+                                        (let ((entry (generix.tier1::%find-surface-entry engine sid)))
+                                          (when entry (invoke-command cname entry))))
+                                      (lambda () (%invoke-command-descriptor cd nil)))))))))
 
 (defun %menu-command-items ()
   "Commands that the Run Launcher lists under the names of a desktop menu."
@@ -541,7 +548,7 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
           collect (let ((cmd cmd))
                     (make-palette-item :kind :cmd :label label :detail (command-documentation cmd)
                                        :object cmd
-                                       :action-fn (lambda () (invoke-command (command-name cmd) nil))))))
+                                       :action-fn (lambda () (%invoke-command-descriptor cmd nil))))))
 
 (defun %desktop-app-items (disp xdisp)
   "Installed Linux XDG .desktop applications."
@@ -2895,7 +2902,7 @@ nothing to run and the dialog stays open."
                     (let ((arg (if (typep ctx-obj 'presentation-box)
                                    (presentation-box-object ctx-obj)
                                    ctx-obj)))
-                      (invoke-command (command-name (palette-item-object chosen)) arg)))
+                      (%invoke-command-descriptor (palette-item-object chosen) arg)))
                    (t
                     (let ((fn (cond
                                 ((and ctrl-p (functionp (palette-item-ctrl-action-fn chosen)))
