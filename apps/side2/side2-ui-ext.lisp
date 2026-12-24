@@ -763,14 +763,15 @@ transcripts with model metadata, thinking, inline images, tool args, mini-diffs,
   (refresh-chat-ui app))
 
 (defun %sync-chat-watch-ext (app)
-  "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP) and tab visibility,
-with error surfacing and large-transcript backfill / tail-skip catch-up."
+  "Ensure the active terminal's transcript watch matches (TERM-VIEW-MODE APP), tab visibility,
+or an open Activity/Thinking overlay, with error surfacing and large-transcript catch-up."
   (let* ((node (widget app :terminal-view))
-         (terminal (and node (term-terminal node)))
+         (terminal (or (and node (term-terminal node)) (term-choice app)))
          (want (and (not (closed-p app))
-                    (terminal-shown-p app)
-                    (eq (term-view-mode app) :chat)
                     terminal
+                    (not (nanocoder-terminal-p terminal))
+                    (or (and (terminal-shown-p app) (eq (term-view-mode app) :chat))
+                        (activity-overlay-open-p app))
                     (side2-daemon-live-p (side2-object-daemon terminal)))))
     (cond
       ((not want)
@@ -3120,6 +3121,10 @@ followed by tabs, spaces, and fleet hosts."
      t)
     ((and (= state 1) (= (logand mods #x4d) 5) (member ks '(#x51 #x71)))
      (toggle-prompt-sheet (embedded-control view))
+     t)
+    ((and (= state 1) (= (logand mods #x4d) 5) (member ks '(#x41 #x61))
+          (fboundp 'toggle-side2-activity-overlay))
+     (funcall 'toggle-side2-activity-overlay (embedded-control view))
      t)
     ((and (fboundp 'side2-handle-dialog-shortcut)
           (funcall 'side2-handle-dialog-shortcut (embedded-control view) ks mods state))

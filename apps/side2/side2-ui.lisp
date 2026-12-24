@@ -223,7 +223,15 @@ opened a prompt gets the prompt toast only."
    (tree-search-query :initform "" :accessor tree-search-query)
    (age-badge-minute-bucket :initform -1 :accessor age-badge-minute-bucket)
    (tree-rows-cache-key :initform nil :accessor tree-rows-cache-key)
-   (tree-rows-cache :initform nil :accessor tree-rows-cache))
+   (tree-rows-cache :initform nil :accessor tree-rows-cache)
+   ;; Floating in-view Activity/Thinking overlay state (see side2-activity.lisp)
+   (activity-overlay-open-p :initform nil :accessor activity-overlay-open-p)
+   (activity-overlay-scope :initform :turn :accessor activity-overlay-scope)
+   (activity-overlay-prev-focus :initform nil :accessor activity-overlay-prev-focus)
+   (activity-overlay-signature :initform :unset :accessor activity-overlay-signature)
+   (activity-overlay-widgets :initform (make-hash-table :test #'eq) :reader activity-overlay-widgets)
+   (activity-overlay-terminal :initform nil :accessor activity-overlay-terminal)
+   (activity-overlay-auto-expanded :initform nil :accessor activity-overlay-auto-expanded))
   (:default-initargs :title "Side2 Mission Control"))
 
 (defun widget (app id) (gethash id (widgets app)))
@@ -2988,6 +2996,8 @@ steady path allocates nothing."
           ;; A render of the whole window is due: it paints every row.
           ((and (native-window-dirty-p win) (null (generix.windows::window-damage win))) nil)
           ((or (term-sel-active node)
+               (and (fboundp 'side2-activity-overlay-open-p)
+                    (funcall 'side2-activity-overlay-open-p app))
                (not (terminal-layout-current-p node root canvas cols rows state)))
            (ui-invalidate node))
           (t
@@ -3312,6 +3322,11 @@ suffix origin). A non-NIL origin identifies remote Markdown, never a local path.
         (when owner
           (toggle-prompt-sheet owner)
           (return-from ui-handle-key t))))
+    ;; Ctrl+Shift+A toggles the floating Activity/Thinking overlay (never forwarded to PTY).
+    (when (and (= (logand mods #x4d) 5) (member ks '(#x41 #x61))
+               (fboundp 'side2-handle-activity-shortcut))
+      (when (funcall 'side2-handle-activity-shortcut node)
+        (return-from ui-handle-key t)))
     ;; Ctrl+K toggles the Side2 thread fuzzy finder (never forwarded to side2d).
     (when (and (= (logand mods #x4d) 4) (member ks '(#x6b #x4b))
                (fboundp 'side2-handle-finder-shortcut))
@@ -4279,6 +4294,8 @@ gets back any size claimed for it."
       (if (and (not chat-available) (eq (term-view-mode app) :chat))
           (set-side2-terminal-view-mode app :pty)
           (sync-chat-watch app)))
+    (when (and (activity-overlay-open-p app) (fboundp 'refresh-side2-activity-overlay))
+      (funcall 'refresh-side2-activity-overlay app))
     (refresh-terminal-status app)))
 
 (defun cycle-terminal (app)
@@ -6212,6 +6229,9 @@ Activity pairing switch, and with the Terminal tab shown two counters more."
      (funcall 'toggle-side2-finder app) t)
     ((and (= state 1) (= (logand mods #x4d) 5) (member ks '(#x51 #x71)))
      (toggle-prompt-sheet app) t)
+    ((and (= state 1) (= (logand mods #x4d) 5) (member ks '(#x41 #x61))
+          (fboundp 'toggle-side2-activity-overlay))
+     (funcall 'toggle-side2-activity-overlay app) t)
     ((and (fboundp 'side2-handle-dialog-shortcut)
           (funcall 'side2-handle-dialog-shortcut app ks mods state))
      t)
@@ -6337,10 +6357,15 @@ In compact Master-Detail mode:
                             :children (append (when (fboundp 'build-side2-finder-panel)
                                                 (list (funcall 'build-side2-finder-panel app)))
                                               (list tabs reopen-bar))))
+         (main-stage (control app (if (find-class 'side2-overlay-stage nil)
+                                      'side2-overlay-stage
+                                      'ui-container)
+                              :main-stage :weight 1
+                              :children (list main-col)))
          (card (control app 'ui-scroll-view :card-scroll :weight 1 :shrink-p t :auto-hide-p t
                         :children (list (control app 'side2-prompt-sheet :card :owner-app app))))
          (right (control app 'side2-prompt-dock-split :right :collapsed-p t
-                         :children (list main-col card)))
+                         :children (list main-stage card)))
          (outer (control app 'side2-nav-split :outer :weight 1
                          :on-reopen (lambda () (set-side2-nav-open app t))
                          :children (list (make-instance
@@ -6390,6 +6415,7 @@ In compact Master-Detail mode:
     (when (fboundp 'ensure-side2-dialogs) (funcall 'ensure-side2-dialogs app))
     (when (fboundp 'ensure-side2-detach-controls) (funcall 'ensure-side2-detach-controls app))
     (when (fboundp 'ensure-side2-cleanup-controls) (funcall 'ensure-side2-cleanup-controls app))
+    (when (fboundp 'ensure-side2-activity-overlay) (funcall 'ensure-side2-activity-overlay app))
     (apply-chrome-visibility app)
     (mission-control-sync app)
     (unless embedded (ui-focus (ui-app-root app) tabs))))
