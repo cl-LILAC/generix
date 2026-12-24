@@ -65,10 +65,11 @@
             do (push line lines)))
     (nreverse lines)))
 
-(defun spawn-wl-client (wayland-display &optional (title "Phase C Bridged Wayland Client"))
+(defun spawn-wl-client (wayland-display &optional (title "Phase C Bridged Wayland Client") extra-args)
   (sb-ext:run-program "/usr/bin/env"
-                      (list (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-                            "build/wl-bridge-client" title)
+                      (append (list (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+                                    "build/wl-bridge-client" title)
+                              extra-args)
                       :wait nil :input nil :output :stream :error nil))
 
 (defun stop-proc (proc)
@@ -138,11 +139,15 @@
              (let ((wb-win (invoke-command 'open-workbench nil)))
                (pump session 6 8)
                (switch-theme :litho-stone)
-               (invoke-command 'generix.session:toggle-gpu-ui)
-               (setf (setting-value :gpu-ui-materials) :rich)
+               (setf (setting-value :gpu-ui) t
+                     generix.gpu-ui:*gpu-ui-enabled-p* t
+                     (setting-value :gpu-ui-materials) :rich
+                     (native-window-dirty-p wb-win) t)
                (pump session 8 8)
                (check (eq :tier0-shared (generix.windows::%native-window-gpu-mode wb-win))
-                      "Workbench running in Tier 0 GPU-UI :TIER0-SHARED on libhal_kms.so")
+                      "Workbench running in Tier 0 GPU-UI :TIER0-SHARED on libhal_kms.so (mode=~S avail=~S)"
+                      (generix.windows::%native-window-gpu-mode wb-win)
+                      (generix.gpu-ui:gpu-ui-tier0-available-p be))
 
                ;; Start out-of-process generix-wl-bridge
                (let ((wl-disp (start-wl-bridge :session session :xwayland-p nil)))
@@ -180,7 +185,9 @@
                        (check (some (lambda (l) (search "EVENT:GLOBAL zwp_primary_selection_device_manager_v1" l)) lines)
                               "Bridge advertises zwp_primary_selection_device_manager_v1")
                        (check (some (lambda (l) (search "EVENT:GLOBAL wp_cursor_shape_manager_v1" l)) lines)
-                              "Bridge advertises wp_cursor_shape_manager_v1"))
+                              "Bridge advertises wp_cursor_shape_manager_v1")
+                       (check (some (lambda (l) (search "EVENT:GLOBAL zxdg_output_manager_v1" l)) lines)
+                              "Bridge advertises zxdg_output_manager_v1"))
 
                      ;; Capture visual PNG of Super-Workbench (GPU-UI) tiled beside real Wayland client!
                      (capture-session-png session "build/phase-c-tiled-wayland.png")
@@ -240,6 +247,25 @@
                            (check (some (lambda (l) (search "EVENT:CLIP_BYTES 8 89504e47" l)) lines)
                                   "Binary MIME clipboard (image/png) forwarded via memfd SCM_RIGHTS (lines=~S)" lines)))
 
+                       ;; 5b2. External clipboard watch/take history (Wayland client -> bridge -> KMS)!
+                       (let ((ext-buf (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)))
+                         (check (backend-watch-external-clipboard be t)
+                                "KMS backend-watch-external-clipboard enables cleanly")
+                         (check (zerop (backend-take-external-clipboard be ext-buf))
+                                "KMS external clipboard history starts empty")
+                         (hal-inject-key be 46 #x63 0 1) ; KEY_C: client publishes "bridge-external-clip-ok"
+                         (hal-inject-key be 46 #x63 0 0)
+                         (pump session 10 15)
+                         (let* ((n (backend-take-external-clipboard be ext-buf))
+                                (ext-txt (when (> n 0)
+                                           (sb-ext:octets-to-string ext-buf :end n :external-format :utf-8))))
+                           (check (string= "bridge-external-clip-ok" (or ext-txt ""))
+                                  "External Wayland client clipboard captured via backend-take-external-clipboard (~S)"
+                                  ext-txt))
+                         (check (zerop (backend-take-external-clipboard be ext-buf))
+                                "External clipboard entry consumed cleanly on take")
+                         (backend-watch-external-clipboard be nil))
+
                        ;; 5c. Wayland xdg_popup context menu compositing + priority hit-testing!
                        ;; Right-click (BTN_RIGHT = 273) on bridged window to open 180x110 popup at +(40,40)
                        (hal-inject-pointer-motion be (float fx 1.0f0) (float fy 1.0f0))
@@ -292,18 +318,38 @@
                    (setf client-proc nil))
 
                  ;; 7. Clean bridge restart & reconnect on the SAME live libhal_kms.so session!
+                 ;; Also test CSD geometry cropping (26px shadow margin) + child wl_subsurface compositing + pointer routing!
                  (let ((wl-disp2 (start-wl-bridge :session session :xwayland-p nil)))
                    (check (and (wl-bridge-running-p session) (stringp wl-disp2))
                           "Fresh generix-wl-bridge reconnected cleanly to same live KMS session (~S)" wl-disp2)
-                   (setf client2-proc (spawn-wl-client wl-disp2 "Reconnected Client"))
+                   (setf client2-proc (spawn-wl-client wl-disp2 "CSD Subsurface Client" '("--csd-subsurface")))
                    (let ((fe2 nil))
                      (loop repeat 40
                            do (session-step session :timeout-ms 15)
                               (setf fe2 (find-foreign-entry eng))
                            until fe2)
                      (check (not (null fe2))
-                            "Second Wayland client mapped cleanly after bridge restart")
+                            "Second Wayland client (CSD + wl_subsurface) mapped cleanly after bridge restart")
                      (when fe2
+                       (loop repeat 35 do (session-step session :timeout-ms 12))
+                       ;; Verify vivid orange subsurface (#xFF7820) composited at +(40+60, 40+40) = +(100, 80)
+                       ;; inside the cropped window (26px CSD transparent shadow stripped!)
+                       (let* ((sx (round (+ (surface-entry-x fe2) 100.0f0)))
+                              (sy (round (+ (surface-entry-y fe2) 80.0f0))))
+                         (multiple-value-bind (sr sg sb) (sample-region-rgb session sx sy)
+                           (check (and sr (> sr 210) (> sg 90) (< sg 155) (< sb 70))
+                                  "CSD geometry cropped & child wl_subsurface composited vivid orange RGB=(~D,~D,~D)"
+                                  sr sg sb))
+                         ;; Click directly on the child wl_subsurface -> verify wlr_surface_surface_at hit!
+                         (hal-inject-pointer-motion be (float sx 1.0f0) (float sy 1.0f0))
+                         (pump session 4 10)
+                         (hal-inject-pointer-button be 272 1 0)
+                         (pump session 3 10)
+                         (hal-inject-pointer-button be 272 0 0)
+                         (pump session 10 12)
+                         (let ((lines (drain-stream-lines (sb-ext:process-output client2-proc))))
+                           (check (some (lambda (l) (search "EVENT:SUBSURFACE_CLICKED" l)) lines)
+                                  "Pointer routed with CSD offset into child wl_subsurface (lines=~S)" lines)))
                        ;; Clean close via backend-close-surface -> xdg_toplevel_send_close
                        (backend-close-surface be (surface-entry-id fe2))
                        (loop repeat 30

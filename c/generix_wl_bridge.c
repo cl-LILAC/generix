@@ -46,6 +46,8 @@
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/dmabuf.h>
+#include <wlr/render/drm_format_set.h>
+#include <wlr/render/pass.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_compositor.h>
@@ -54,6 +56,7 @@
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
@@ -62,11 +65,22 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
 
 struct bridge_state;
+struct bridge_surface;
+
+struct bridge_subsurface {
+    struct wl_list link;
+    struct bridge_surface *root;
+    struct wlr_subsurface *wlr_sub;
+    struct wl_listener commit;
+    struct wl_listener new_subsurface;
+    struct wl_listener destroy;
+};
 
 struct bridge_surface {
     struct wl_list link;
@@ -83,10 +97,18 @@ struct bridge_surface {
     struct wlr_xwayland_surface *xw_surf;
     struct wlr_surface *wlr_surf;
 
+    /* Per-surface reusable offscreen buffer for subsurface compositing / CSD cropping */
+    struct wlr_buffer *comp_buf;
+    uint32_t comp_w;
+    uint32_t comp_h;
+
     /* Per-surface reusable memfd for zero-socket-copy SHM fallback */
     int      shm_fd;
     uint8_t *shm_map;
     size_t   shm_cap;
+
+    struct wl_list subsurfaces;
+    struct wl_listener new_subsurface;
 
     struct wl_listener map;
     struct wl_listener unmap;
@@ -108,6 +130,19 @@ struct bridge_clip_source {
     size_t len;
 };
 
+struct bridge_clip_read {
+    struct bridge_state *st;
+    struct wl_event_source *ev;
+    int fd;
+    bool is_text;
+    char mime[128];
+    char *text_buf;
+    size_t text_len;
+    size_t text_cap;
+    int mem_fd;
+    size_t bin_len;
+};
+
 struct bridge_state {
     int sock_fd;
     struct wl_display *wl_display;
@@ -118,6 +153,7 @@ struct bridge_state {
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
     struct wlr_compositor *compositor;
+    struct wlr_output_layout *output_layout;
     struct wlr_output *headless_out;
     struct wlr_xdg_shell *xdg_shell;
     struct wlr_xdg_decoration_manager_v1 *xdg_deco;
@@ -147,6 +183,7 @@ struct bridge_state {
     bool enable_xwayland;
     bool shm_only;
     bool clip_from_kms;
+    struct bridge_clip_read *active_clip_read;
 };
 
 static struct wl_display *g_sig_display = NULL;
@@ -187,6 +224,12 @@ static uint32_t make_deco_flags(const struct bridge_surface *s) {
 }
 
 static void surface_free_shm(struct bridge_surface *s) {
+    if (s->comp_buf) {
+        wlr_buffer_drop(s->comp_buf);
+        s->comp_buf = NULL;
+        s->comp_w = 0;
+        s->comp_h = 0;
+    }
     if (s->shm_map && s->shm_cap > 0) {
         munmap(s->shm_map, s->shm_cap);
         s->shm_map = NULL;
@@ -196,6 +239,119 @@ static void surface_free_shm(struct bridge_surface *s) {
         close(s->shm_fd);
         s->shm_fd = -1;
     }
+}
+
+static void push_surface_buffer(struct bridge_surface *s);
+static void notify_surface_scale(struct bridge_state *st, struct wlr_surface *surf);
+
+static void detach_subsurface(struct bridge_subsurface *bs) {
+    if (!bs) return;
+    wl_list_remove(&bs->commit.link);
+    wl_list_remove(&bs->new_subsurface.link);
+    wl_list_remove(&bs->destroy.link);
+    wl_list_remove(&bs->link);
+    free(bs);
+}
+
+static void detach_all_subsurfaces(struct bridge_surface *s) {
+    if (!s) return;
+    struct bridge_subsurface *bs, *tmp;
+    wl_list_for_each_safe(bs, tmp, &s->subsurfaces, link) {
+        detach_subsurface(bs);
+    }
+}
+
+static void attach_subsurface(struct bridge_surface *root, struct wlr_subsurface *wsub);
+
+static void on_sub_commit(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_subsurface *bs = wl_container_of(l, bs, commit);
+    if (bs->root && bs->root->mapped) {
+        push_surface_buffer(bs->root);
+    }
+}
+
+static void on_sub_new_subsurface(struct wl_listener *l, void *data) {
+    struct bridge_subsurface *bs = wl_container_of(l, bs, new_subsurface);
+    struct wlr_subsurface *child = data;
+    if (bs->root && child) {
+        attach_subsurface(bs->root, child);
+    }
+}
+
+static void on_sub_destroy(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_subsurface *bs = wl_container_of(l, bs, destroy);
+    struct bridge_surface *root = bs->root;
+    detach_subsurface(bs);
+    if (root && root->mapped) {
+        push_surface_buffer(root);
+    }
+}
+
+static void attach_existing_subsurfaces(struct bridge_surface *root, struct wlr_surface *parent_surf) {
+    if (!root || !parent_surf) return;
+    struct wlr_subsurface *child;
+    wl_list_for_each(child, &parent_surf->current.subsurfaces_below, current.link) {
+        attach_subsurface(root, child);
+    }
+    wl_list_for_each(child, &parent_surf->current.subsurfaces_above, current.link) {
+        attach_subsurface(root, child);
+    }
+}
+
+static void attach_subsurface(struct bridge_surface *root, struct wlr_subsurface *wsub) {
+    if (!root || !wsub || !wsub->surface) return;
+    struct bridge_subsurface *existing;
+    wl_list_for_each(existing, &root->subsurfaces, link) {
+        if (existing->wlr_sub == wsub) return;
+    }
+    struct bridge_subsurface *bs = calloc(1, sizeof(*bs));
+    if (!bs) return;
+    bs->root = root;
+    bs->wlr_sub = wsub;
+    wl_list_insert(&root->subsurfaces, &bs->link);
+
+    bs->commit.notify = on_sub_commit;
+    wl_signal_add(&wsub->surface->events.commit, &bs->commit);
+    bs->new_subsurface.notify = on_sub_new_subsurface;
+    wl_signal_add(&wsub->surface->events.new_subsurface, &bs->new_subsurface);
+    bs->destroy.notify = on_sub_destroy;
+    wl_signal_add(&wsub->events.destroy, &bs->destroy);
+
+    notify_surface_scale(root->st, wsub->surface);
+    if (root->st && root->st->headless_out) {
+        wlr_surface_send_enter(wsub->surface, root->st->headless_out);
+    }
+    attach_existing_subsurfaces(root, wsub->surface);
+}
+
+static void on_root_new_subsurface(struct wl_listener *l, void *data) {
+    struct bridge_surface *s = wl_container_of(l, s, new_subsurface);
+    struct wlr_subsurface *wsub = data;
+    attach_subsurface(s, wsub);
+}
+
+static void get_surface_geometry(const struct bridge_surface *s,
+                                 int *gx, int *gy, int *gw, int *gh) {
+    int x = 0, y = 0;
+    int w = (s && s->wlr_surf) ? s->wlr_surf->current.width : 0;
+    int h = (s && s->wlr_surf) ? s->wlr_surf->current.height : 0;
+    if (s && !s->is_xwayland) {
+        struct wlr_xdg_surface *xs = NULL;
+        if (!s->is_popup && s->xdg_tl && s->xdg_tl->base) xs = s->xdg_tl->base;
+        else if (s->is_popup && s->xdg_popup && s->xdg_popup->base) xs = s->xdg_popup->base;
+        if (xs && xs->geometry.width > 0 && xs->geometry.height > 0) {
+            x = xs->geometry.x;
+            y = xs->geometry.y;
+            w = xs->geometry.width;
+            h = xs->geometry.height;
+        }
+    }
+    if (gx) *gx = x;
+    if (gy) *gy = y;
+    if (gw) *gw = w;
+    if (gh) *gh = h;
 }
 
 static bool surface_ensure_shm(struct bridge_surface *s, size_t need, bool *created_new) {
@@ -223,14 +379,9 @@ static bool surface_ensure_shm(struct bridge_surface *s, size_t need, bool *crea
     return true;
 }
 
-/* Push the latest client wlr_buffer to libhal_kms.so (zero-copy DMA-BUF first,
- * falling back to zero-socket-copy memfd SHM via wlr_texture_read_pixels for
- * wl_shm / partial-damage software clients). */
-static void push_surface_buffer(struct bridge_surface *s) {
-    if (!s || !s->mapped || !s->wlr_surf || !s->wlr_surf->buffer) return;
-    struct wlr_client_buffer *cb = s->wlr_surf->buffer;
-    struct wlr_buffer *buf = &cb->base;
-    if (buf->width <= 0 || buf->height <= 0) return;
+static void send_wlr_buffer(struct bridge_surface *s, struct wlr_buffer *buf,
+                            struct wlr_texture *opt_tex) {
+    if (!s || !buf || buf->width <= 0 || buf->height <= 0) return;
 
     /* 1. Zero-copy Linux DMA-BUF fast path (skipped when --shm-only for remote streaming) */
     struct wlr_dmabuf_attributes dmabuf;
@@ -249,15 +400,12 @@ static void push_surface_buffer(struct bridge_surface *s) {
         c.damage_h = c.height;
         kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_COMMIT_DMABUF,
                             s->bridge_id, &c, sizeof(c), dmabuf.fd[0]);
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        wlr_surface_send_frame_done(s->wlr_surf, &now);
         return;
     }
 
     /* 2. SHM fallback via persistent per-surface memfd (1 fd send per resize).
-     * Always read from cb->texture when available because wlroots updates
-     * cb->texture in-place on same-size wl_shm partial-damage commits! */
+     * Prefer opt_tex / texture readback when available so partial-damage wl_shm
+     * updates and GPU-only buffers always read the latest composited pixels. */
     uint32_t w = (uint32_t)buf->width;
     uint32_t h = (uint32_t)buf->height;
     uint32_t stride = w * 4u;
@@ -266,7 +414,7 @@ static void push_surface_buffer(struct bridge_surface *s) {
     bool copied = false;
     uint32_t shm_fmt = KMS_BRIDGE_SHM_ARGB8888;
 
-    if (cb->texture && surface_ensure_shm(s, need, &new_fd)) {
+    if (opt_tex && surface_ensure_shm(s, need, &new_fd)) {
         struct wlr_texture_read_pixels_options opts = {
             .data = s->shm_map,
             .format = DRM_FORMAT_ARGB8888,
@@ -275,7 +423,7 @@ static void push_surface_buffer(struct bridge_surface *s) {
             .dst_y = 0,
             .src_box = { 0, 0, (int)w, (int)h },
         };
-        if (wlr_texture_read_pixels(cb->texture, &opts)) {
+        if (wlr_texture_read_pixels(opt_tex, &opts)) {
             copied = true;
             shm_fmt = KMS_BRIDGE_SHM_ARGB8888;
         }
@@ -301,6 +449,27 @@ static void push_surface_buffer(struct bridge_surface *s) {
         }
     }
 
+    if (!copied && !opt_tex && s->st->renderer) {
+        struct wlr_texture *tmp_tex = wlr_texture_from_buffer(s->st->renderer, buf);
+        if (tmp_tex) {
+            if (surface_ensure_shm(s, need, &new_fd)) {
+                struct wlr_texture_read_pixels_options opts = {
+                    .data = s->shm_map,
+                    .format = DRM_FORMAT_ARGB8888,
+                    .stride = stride,
+                    .dst_x = 0,
+                    .dst_y = 0,
+                    .src_box = { 0, 0, (int)w, (int)h },
+                };
+                if (wlr_texture_read_pixels(tmp_tex, &opts)) {
+                    copied = true;
+                    shm_fmt = KMS_BRIDGE_SHM_ARGB8888;
+                }
+            }
+            wlr_texture_destroy(tmp_tex);
+        }
+    }
+
     if (copied) {
         kms_b2k_commit_shm_t c;
         memset(&c, 0, sizeof(c));
@@ -315,10 +484,154 @@ static void push_surface_buffer(struct bridge_surface *s) {
         kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_COMMIT_SHM,
                             s->bridge_id, &c, sizeof(c), new_fd ? s->shm_fd : -1);
     }
+}
 
+struct sub_render_ctx {
+    struct wlr_render_pass *pass;
+    int gx;
+    int gy;
+    double sc;
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    wlr_surface_send_frame_done(s->wlr_surf, &now);
+};
+
+static void render_subsurface_iter(struct wlr_surface *surf, int sx, int sy, void *data) {
+    struct sub_render_ctx *rc = (struct sub_render_ctx *)data;
+    if (!surf || !rc || !rc->pass) return;
+    struct wlr_texture *tex = wlr_surface_get_texture(surf);
+    if (tex && surf->current.width > 0 && surf->current.height > 0) {
+        struct wlr_fbox src_box;
+        wlr_surface_get_buffer_source_box(surf, &src_box);
+        struct wlr_box dst_box = {
+            .x = (int)lround((double)(sx - rc->gx) * rc->sc),
+            .y = (int)lround((double)(sy - rc->gy) * rc->sc),
+            .width = (int)lround((double)surf->current.width * rc->sc),
+            .height = (int)lround((double)surf->current.height * rc->sc),
+        };
+        if (dst_box.width > 0 && dst_box.height > 0) {
+            struct wlr_render_texture_options topt = {
+                .texture = tex,
+                .src_box = src_box,
+                .dst_box = dst_box,
+                .transform = surf->current.transform,
+                .filter_mode = WLR_SCALE_FILTER_BILINEAR,
+                .blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+            };
+            wlr_render_pass_add_texture(rc->pass, &topt);
+        }
+    }
+    wlr_surface_send_frame_done(surf, &rc->now);
+}
+
+static bool surface_ensure_comp_buf(struct bridge_surface *s, uint32_t tw, uint32_t th) {
+    if (s->comp_buf && s->comp_w == tw && s->comp_h == th) return true;
+    if (s->comp_buf) {
+        wlr_buffer_drop(s->comp_buf);
+        s->comp_buf = NULL;
+        s->comp_w = 0;
+        s->comp_h = 0;
+    }
+    struct bridge_state *st = s->st;
+    if (!st || !st->allocator) return false;
+
+    const struct wlr_drm_format *fmt = NULL;
+    if (st->headless_out) {
+        const struct wlr_drm_format_set *set =
+            wlr_output_get_primary_formats(st->headless_out, st->allocator->buffer_caps);
+        if (set) {
+            fmt = wlr_drm_format_set_get(set, DRM_FORMAT_ARGB8888);
+            if (!fmt) fmt = wlr_drm_format_set_get(set, DRM_FORMAT_XRGB8888);
+        }
+    }
+    uint64_t fallback_mods[2] = { DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR };
+    struct wlr_drm_format fallback_fmt = {
+        .format = DRM_FORMAT_ARGB8888,
+        .len = 2,
+        .capacity = 2,
+        .modifiers = fallback_mods,
+    };
+    if (!fmt) fmt = &fallback_fmt;
+
+    s->comp_buf = wlr_allocator_create_buffer(st->allocator, (int)tw, (int)th, fmt);
+    if (!s->comp_buf && fmt != &fallback_fmt) {
+        s->comp_buf = wlr_allocator_create_buffer(st->allocator, (int)tw, (int)th, &fallback_fmt);
+    }
+    if (!s->comp_buf) return false;
+    s->comp_w = tw;
+    s->comp_h = th;
+    return true;
+}
+
+/* Push the latest client surface (compositing child wl_subsurfaces and cropping
+ * xdg_surface.geometry CSD shadow margins when needed, or taking the direct
+ * zero-copy DMA-BUF fast path for simple single-buffer surfaces). */
+static void push_surface_buffer(struct bridge_surface *s) {
+    if (!s || !s->mapped || !s->wlr_surf) return;
+
+    bool has_subs = !wl_list_empty(&s->wlr_surf->current.subsurfaces_below) ||
+                    !wl_list_empty(&s->wlr_surf->current.subsurfaces_above);
+    if (!has_subs && !s->wlr_surf->buffer) return;
+
+    int gx = 0, gy = 0, gw = 0, gh = 0;
+    get_surface_geometry(s, &gx, &gy, &gw, &gh);
+    bool needs_crop = (gx != 0 || gy != 0 ||
+                       (gw > 0 && gw != s->wlr_surf->current.width) ||
+                       (gh > 0 && gh != s->wlr_surf->current.height));
+
+    /* Direct zero-copy fast path when there are no subsurfaces and no CSD shadow crop */
+    if (!has_subs && !needs_crop) {
+        struct wlr_client_buffer *cb = s->wlr_surf->buffer;
+        if (!cb) return;
+        send_wlr_buffer(s, &cb->base, cb->texture);
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_surface_send_frame_done(s->wlr_surf, &now);
+        return;
+    }
+
+    if (gw <= 0 || gh <= 0) return;
+    double out_sc = (s->st->output_scale > 0.25f) ? (double)s->st->output_scale : 1.0;
+    double surf_sc = (s->wlr_surf->current.scale > 0) ? (double)s->wlr_surf->current.scale : 1.0;
+    double sc = (surf_sc > out_sc) ? surf_sc : out_sc;
+    long tw_l = lround((double)gw * sc);
+    long th_l = lround((double)gh * sc);
+    if (tw_l < 1) tw_l = 1;
+    if (th_l < 1) th_l = 1;
+    if (tw_l > 8192) tw_l = 8192;
+    if (th_l > 8192) th_l = 8192;
+
+    if (!surface_ensure_comp_buf(s, (uint32_t)tw_l, (uint32_t)th_l)) {
+        /* Fallback to direct root buffer if offscreen allocation fails */
+        if (s->wlr_surf->buffer) {
+            send_wlr_buffer(s, &s->wlr_surf->buffer->base, s->wlr_surf->buffer->texture);
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_surface_send_frame_done(s->wlr_surf, &now);
+        return;
+    }
+
+    struct wlr_render_pass *pass =
+        wlr_renderer_begin_buffer_pass(s->st->renderer, s->comp_buf, NULL);
+    if (!pass) return;
+
+    struct wlr_render_rect_options clear_opt = {
+        .box = { 0, 0, (int)tw_l, (int)th_l },
+        .color = { 0.0f, 0.0f, 0.0f, 0.0f },
+        .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+    };
+    wlr_render_pass_add_rect(pass, &clear_opt);
+
+    struct sub_render_ctx rc;
+    rc.pass = pass;
+    rc.gx = gx;
+    rc.gy = gy;
+    rc.sc = sc;
+    clock_gettime(CLOCK_MONOTONIC, &rc.now);
+    wlr_surface_for_each_surface(s->wlr_surf, render_subsurface_iter, &rc);
+
+    if (wlr_render_pass_submit(pass)) {
+        send_wlr_buffer(s, s->comp_buf, NULL);
+    }
 }
 
 static void send_surface_meta(struct bridge_surface *s) {
@@ -383,6 +696,10 @@ static void on_xdg_map(struct wl_listener *l, void *data) {
     s->mapped = true;
     s->wlr_surf = s->xdg_tl->base->surface;
     notify_surface_scale(s->st, s->wlr_surf);
+    if (s->st->headless_out) {
+        wlr_surface_send_enter(s->wlr_surf, s->st->headless_out);
+    }
+    attach_existing_subsurfaces(s, s->wlr_surf);
 
     struct wlr_box geo = s->xdg_tl->base->geometry;
     uint32_t iw = geo.width > 0 ? (uint32_t)geo.width
@@ -479,6 +796,8 @@ static void on_xdg_destroy(struct wl_listener *l, void *data) {
         s->mapped = false;
         kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
     }
+    detach_all_subsurfaces(s);
+    wl_list_remove(&s->new_subsurface.link);
     wl_list_remove(&s->map.link);
     wl_list_remove(&s->unmap.link);
     wl_list_remove(&s->commit.link);
@@ -504,7 +823,12 @@ static void on_new_xdg_toplevel(struct wl_listener *l, void *data) {
     s->xdg_tl = tl;
     s->wlr_surf = tl->base->surface;
     s->shm_fd = -1;
+    wl_list_init(&s->subsurfaces);
     wl_list_insert(&st->surfaces, &s->link);
+
+    s->new_subsurface.notify = on_root_new_subsurface;
+    wl_signal_add(&tl->base->surface->events.new_subsurface, &s->new_subsurface);
+    attach_existing_subsurfaces(s, tl->base->surface);
 
     s->map.notify = on_xdg_map;
     wl_signal_add(&tl->base->surface->events.map, &s->map);
@@ -606,6 +930,10 @@ static void on_xdg_popup_map(struct wl_listener *l, void *data) {
     s->mapped = true;
     s->wlr_surf = s->xdg_popup->base->surface;
     notify_surface_scale(s->st, s->wlr_surf);
+    if (s->st->headless_out) {
+        wlr_surface_send_enter(s->wlr_surf, s->st->headless_out);
+    }
+    attach_existing_subsurfaces(s, s->wlr_surf);
 
     int rx = 0, ry = 0;
     wlr_xdg_popup_get_toplevel_coords(s->xdg_popup, 0, 0, &rx, &ry);
@@ -661,6 +989,8 @@ static void on_xdg_popup_destroy(struct wl_listener *l, void *data) {
         s->mapped = false;
         kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_POPUP_UNMAP, s->bridge_id, NULL, 0, -1);
     }
+    detach_all_subsurfaces(s);
+    wl_list_remove(&s->new_subsurface.link);
     wl_list_remove(&s->map.link);
     wl_list_remove(&s->unmap.link);
     wl_list_remove(&s->commit.link);
@@ -681,7 +1011,12 @@ static void on_new_xdg_popup(struct wl_listener *l, void *data) {
     s->xdg_popup = popup;
     s->wlr_surf = popup->base->surface;
     s->shm_fd = -1;
+    wl_list_init(&s->subsurfaces);
     wl_list_insert(&st->surfaces, &s->link);
+
+    s->new_subsurface.notify = on_root_new_subsurface;
+    wl_signal_add(&popup->base->surface->events.new_subsurface, &s->new_subsurface);
+    attach_existing_subsurfaces(s, popup->base->surface);
 
     s->map.notify = on_xdg_popup_map;
     wl_signal_add(&popup->base->surface->events.map, &s->map);
@@ -703,6 +1038,9 @@ static void on_xw_map(struct wl_listener *l, void *data) {
     s->mapped = true;
     s->wlr_surf = s->xw_surf->surface;
     notify_surface_scale(s->st, s->wlr_surf);
+    if (s->st->headless_out && s->wlr_surf) {
+        wlr_surface_send_enter(s->wlr_surf, s->st->headless_out);
+    }
 
     if (s->xw_surf->override_redirect) {
         s->is_popup = true;
@@ -765,6 +1103,9 @@ static void on_xw_associate(struct wl_listener *l, void *data) {
     struct bridge_surface *s = wl_container_of(l, s, associate);
     if (!s->xw_surf || !s->xw_surf->surface) return;
     s->wlr_surf = s->xw_surf->surface;
+    s->new_subsurface.notify = on_root_new_subsurface;
+    wl_signal_add(&s->wlr_surf->events.new_subsurface, &s->new_subsurface);
+    attach_existing_subsurfaces(s, s->wlr_surf);
     s->map.notify = on_xw_map;
     wl_signal_add(&s->wlr_surf->events.map, &s->map);
     s->unmap.notify = on_xw_unmap;
@@ -776,7 +1117,9 @@ static void on_xw_associate(struct wl_listener *l, void *data) {
 static void on_xw_dissociate(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, dissociate);
+    detach_all_subsurfaces(s);
     if (s->wlr_surf) {
+        wl_list_remove(&s->new_subsurface.link);
         wl_list_remove(&s->map.link);
         wl_list_remove(&s->unmap.link);
         wl_list_remove(&s->commit.link);
@@ -793,7 +1136,9 @@ static void on_xw_destroy(struct wl_listener *l, void *data) {
                             s->is_popup ? KMS_B2K_POPUP_UNMAP : KMS_B2K_SURFACE_UNMAP,
                             s->bridge_id, NULL, 0, -1);
     }
+    detach_all_subsurfaces(s);
     if (s->wlr_surf) {
+        wl_list_remove(&s->new_subsurface.link);
         wl_list_remove(&s->map.link);
         wl_list_remove(&s->unmap.link);
         wl_list_remove(&s->commit.link);
@@ -818,6 +1163,7 @@ static void on_new_xw_surface(struct wl_listener *l, void *data) {
     s->is_xwayland = true;
     s->xw_surf = xs;
     s->shm_fd = -1;
+    wl_list_init(&s->subsurfaces);
     wl_list_insert(&st->surfaces, &s->link);
 
     s->associate.notify = on_xw_associate;
@@ -947,6 +1293,80 @@ static void publish_kms_clipboard_data(struct bridge_state *st, const char *mime
     st->clip_from_kms = false;
 }
 
+static void cancel_active_clip_read(struct bridge_state *st) {
+    if (!st || !st->active_clip_read) return;
+    struct bridge_clip_read *cr = st->active_clip_read;
+    st->active_clip_read = NULL;
+    if (cr->ev) wl_event_source_remove(cr->ev);
+    if (cr->fd >= 0) close(cr->fd);
+    if (cr->mem_fd >= 0) close(cr->mem_fd);
+    free(cr->text_buf);
+    free(cr);
+}
+
+static int on_clip_read_event(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    struct bridge_clip_read *cr = (struct bridge_clip_read *)data;
+    struct bridge_state *st = cr->st;
+    bool done = false;
+
+    if (cr->is_text) {
+        for (;;) {
+            if (cr->text_len >= cr->text_cap) { done = true; break; }
+            ssize_t n = read(cr->fd, cr->text_buf + cr->text_len, cr->text_cap - cr->text_len);
+            if (n > 0) {
+                cr->text_len += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            done = true;
+            break;
+        }
+    } else {
+        const size_t max_bin = 8u * 1024u * 1024u;
+        uint8_t chunk[16384];
+        for (;;) {
+            if (cr->bin_len >= max_bin) { done = true; break; }
+            size_t want = sizeof(chunk);
+            if (cr->bin_len + want > max_bin) want = max_bin - cr->bin_len;
+            ssize_t n = read(cr->fd, chunk, want);
+            if (n > 0) {
+                ssize_t w = write(cr->mem_fd, chunk, (size_t)n);
+                if (w <= 0) { done = true; break; }
+                cr->bin_len += (size_t)w;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            done = true;
+            break;
+        }
+    }
+
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        done = true;
+    }
+
+    if (done) {
+        if (cr->is_text) {
+            if (cr->text_len > 0) {
+                kms_bridge_send_msg(st->sock_fd, KMS_B2K_CLIPBOARD_TEXT, 0,
+                                    cr->text_buf, (uint32_t)cr->text_len, -1);
+            }
+        } else if (cr->bin_len > 0 && cr->mem_fd >= 0) {
+            kms_bridge_clip_data_t cd;
+            memset(&cd, 0, sizeof(cd));
+            snprintf(cd.mime_type, sizeof(cd.mime_type), "%s", cr->mime);
+            cd.data_len = (uint32_t)cr->bin_len;
+            kms_bridge_send_msg(st->sock_fd, KMS_B2K_CLIPBOARD_DATA, 0,
+                                &cd, sizeof(cd), cr->mem_fd);
+        }
+        cancel_active_clip_read(st);
+    }
+    return 0;
+}
+
 static void on_req_set_selection(struct wl_listener *l, void *data) {
     struct bridge_state *st = wl_container_of(l, st, req_set_selection);
     struct wlr_seat_request_set_selection_event *ev = data;
@@ -971,52 +1391,57 @@ static void on_req_set_selection(struct wl_listener *l, void *data) {
     bool is_text = (text_mime != NULL);
     if (!want_mime) return;
 
+    cancel_active_clip_read(st);
+
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0) return;
-    wlr_data_source_send(ev->source, want_mime, fds[1]);
+    int rfl = fcntl(fds[0], F_GETFL, 0);
+    if (rfl >= 0) fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK);
 
-    if (is_text) {
-        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
-        char buf[65535];
-        size_t got = 0;
-        while (got < sizeof(buf) && poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
-            ssize_t n = read(fds[0], buf + got, sizeof(buf) - got);
-            if (n <= 0) break;
-            got += (size_t)n;
-        }
+    struct bridge_clip_read *cr = calloc(1, sizeof(*cr));
+    if (!cr) {
         close(fds[0]);
-        if (got > 0) {
-            kms_bridge_send_msg(st->sock_fd, KMS_B2K_CLIPBOARD_TEXT, 0, buf, (uint32_t)got, -1);
-        }
-    } else {
-        const size_t max_bin = 8u * 1024u * 1024u;
-        int mfd = memfd_create("gx-clip-b2k", MFD_CLOEXEC);
-        if (mfd < 0) {
+        close(fds[1]);
+        return;
+    }
+    cr->st = st;
+    cr->fd = fds[0];
+    cr->mem_fd = -1;
+    cr->is_text = is_text;
+    snprintf(cr->mime, sizeof(cr->mime), "%s", want_mime);
+    if (is_text) {
+        cr->text_cap = 65535u;
+        cr->text_buf = malloc(cr->text_cap);
+        if (!cr->text_buf) {
             close(fds[0]);
+            close(fds[1]);
+            free(cr);
             return;
         }
-        uint8_t chunk[16384];
-        size_t total = 0;
-        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
-        while (total < max_bin && poll(&pfd, 1, 80) > 0 && (pfd.revents & POLLIN)) {
-            size_t want = sizeof(chunk);
-            if (total + want > max_bin) want = max_bin - total;
-            ssize_t n = read(fds[0], chunk, want);
-            if (n <= 0) break;
-            ssize_t w = write(mfd, chunk, (size_t)n);
-            if (w <= 0) break;
-            total += (size_t)w;
+    } else {
+        cr->mem_fd = memfd_create("gx-clip-b2k", MFD_CLOEXEC);
+        if (cr->mem_fd < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            free(cr);
+            return;
         }
-        close(fds[0]);
-        if (total > 0) {
-            kms_bridge_clip_data_t cd;
-            memset(&cd, 0, sizeof(cd));
-            snprintf(cd.mime_type, sizeof(cd.mime_type), "%s", want_mime);
-            cd.data_len = (uint32_t)total;
-            kms_bridge_send_msg(st->sock_fd, KMS_B2K_CLIPBOARD_DATA, 0, &cd, sizeof(cd), mfd);
-        }
-        close(mfd);
     }
+
+    wlr_data_source_send(ev->source, want_mime, fds[1]);
+    wl_display_flush_clients(st->wl_display);
+
+    cr->ev = wl_event_loop_add_fd(st->wl_loop, cr->fd,
+                                  WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+                                  on_clip_read_event, cr);
+    if (!cr->ev) {
+        if (cr->mem_fd >= 0) close(cr->mem_fd);
+        close(cr->fd);
+        free(cr->text_buf);
+        free(cr);
+        return;
+    }
+    st->active_clip_read = cr;
 }
 
 /* --------------------------------------------------------------------------
@@ -1144,8 +1569,19 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         const kms_k2b_pointer_motion_t *pm = (const kms_k2b_pointer_motion_t *)payload;
         struct bridge_surface *s = find_surface(st, hdr->bridge_id);
         if (s && s->wlr_surf) {
-            wlr_seat_pointer_notify_enter(st->seat, s->wlr_surf, pm->sx, pm->sy);
-            wlr_seat_pointer_notify_motion(st->seat, now_msec(), pm->sx, pm->sy);
+            int gx = 0, gy = 0, gw = 0, gh = 0;
+            get_surface_geometry(s, &gx, &gy, &gw, &gh);
+            double rx = (double)pm->sx + (double)gx;
+            double ry = (double)pm->sy + (double)gy;
+            double sub_x = rx, sub_y = ry;
+            struct wlr_surface *target = wlr_surface_surface_at(s->wlr_surf, rx, ry, &sub_x, &sub_y);
+            if (!target) {
+                target = s->wlr_surf;
+                sub_x = rx;
+                sub_y = ry;
+            }
+            wlr_seat_pointer_notify_enter(st->seat, target, sub_x, sub_y);
+            wlr_seat_pointer_notify_motion(st->seat, now_msec(), sub_x, sub_y);
             wlr_seat_pointer_notify_frame(st->seat);
         } else {
             wlr_seat_pointer_clear_focus(st->seat);
@@ -1272,6 +1708,23 @@ static int on_sock_event(int fd, uint32_t mask, void *data) {
 
 static const struct wlr_keyboard_impl k_vkb_impl = { .name = "generix-bridge-kbd" };
 
+static bool ensure_render_drm_device(bool shm_only) {
+    if (shm_only) return false;
+    const char *existing = getenv("WLR_RENDER_DRM_DEVICE");
+    if (existing && existing[0] != '\0') return false;
+    const char *renderer = getenv("WLR_RENDERER");
+    if (renderer && strcmp(renderer, "pixman") == 0) return false;
+    for (int i = 128; i <= 135; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
+        if (access(path, R_OK | W_OK) == 0) {
+            setenv("WLR_RENDER_DRM_DEVICE", path, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ensure_xdg_runtime_dir(void) {
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && rt[0] != '\0') return;
@@ -1346,7 +1799,12 @@ int main(int argc, char **argv) {
     st.wl_loop = wl_display_get_event_loop(st.wl_display);
     st.backend = wlr_headless_backend_create(st.wl_loop);
     if (!st.backend) return 1;
+    bool auto_drm = ensure_render_drm_device(st.shm_only);
     st.renderer = wlr_renderer_autocreate(st.backend);
+    if (!st.renderer && auto_drm) {
+        unsetenv("WLR_RENDER_DRM_DEVICE");
+        st.renderer = wlr_renderer_autocreate(st.backend);
+    }
     if (!st.renderer) return 1;
     wlr_renderer_init_wl_display(st.renderer, st.wl_display);
     st.allocator = wlr_allocator_autocreate(st.backend, st.renderer);
@@ -1367,10 +1825,17 @@ int main(int argc, char **argv) {
     }
     st.rel_ptr_mgr = wlr_relative_pointer_manager_v1_create(st.wl_display);
 
+    st.output_layout = wlr_output_layout_create(st.wl_display);
     st.headless_out = wlr_headless_add_output(st.backend, 1280, 720);
     if (st.headless_out) {
         wlr_output_init_render(st.headless_out, st.allocator, st.renderer);
         wlr_output_create_global(st.headless_out, st.wl_display);
+        if (st.output_layout) {
+            wlr_output_layout_add_auto(st.output_layout, st.headless_out);
+        }
+    }
+    if (st.output_layout) {
+        wlr_xdg_output_manager_v1_create(st.wl_display, st.output_layout);
     }
 
     st.xdg_shell = wlr_xdg_shell_create(st.wl_display, 3);
@@ -1411,6 +1876,13 @@ int main(int argc, char **argv) {
             wl_signal_add(&st.xwayland->events.new_surface, &st.new_xw_surface);
             st.xw_ready.notify = on_xw_ready;
             wl_signal_add(&st.xwayland->events.ready, &st.xw_ready);
+            /* Lazy XWayland allocates display_name immediately; announce it in
+             * the initial HELLO so X11/CEF apps (e.g. Nyxt) get DISPLAY right
+             * away and wake Xwayland on first connection. */
+            if (st.xwayland->display_name && st.xwayland->display_name[0] != '\0') {
+                snprintf(st.xwayland_display, sizeof(st.xwayland_display),
+                         "%s", st.xwayland->display_name);
+            }
         }
     }
 
@@ -1433,6 +1905,7 @@ int main(int argc, char **argv) {
 
     wl_display_run(st.wl_display);
 
+    cancel_active_clip_read(&st);
     if (st.sock_ev) wl_event_source_remove(st.sock_ev);
     if (st.xwayland) {
         wl_list_remove(&st.new_xw_surface.link);

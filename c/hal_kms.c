@@ -1425,6 +1425,11 @@ void hal_destroy(hal_ctx_t *ctx) {
     }
     free(ctx->clip_data);
     ctx->clip_data = NULL;
+    for (uint32_t i = 0; i < ctx->clip_ext_count && i < KMS_MAX_CLIP_EXT_HISTORY; i++) {
+        free(ctx->clip_ext_history[i]);
+        ctx->clip_ext_history[i] = NULL;
+    }
+    ctx->clip_ext_count = 0;
     if (ctx->wake_fd >= 0) close(ctx->wake_fd);
     if (ctx->cmd_fd >= 0)  close(ctx->cmd_fd);
     pthread_mutex_destroy(&ctx->input_lock);
