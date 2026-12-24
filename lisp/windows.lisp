@@ -156,7 +156,68 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    (gpu-target-id :initform 0   :accessor %native-window-gpu-target-id)
    (gpu-mode      :initform nil :accessor %native-window-gpu-mode)
    (gpu-ptr-x     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-x)
-   (gpu-ptr-y     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-y)))
+   (gpu-ptr-y     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-y)
+   ;; Per-window fault isolation state (0 B steady-state when healthy)
+   (fault-count           :initform 0   :accessor native-window-fault-count)
+   (input-fault-streak    :initform 0   :accessor %native-window-input-fault-streak)
+   (motion-cooldown-until :initform 0   :accessor %native-window-motion-cooldown-until)
+   (render-faulted-p      :initform nil :accessor native-window-render-faulted-p)
+   (last-fault-message    :initform nil :accessor native-window-last-fault-message)))
+
+(setf (documentation #'native-window-fault-count 'function)
+      "Return the cumulative number of isolated input/render faults recorded on this NATIVE-LISP-WINDOW."
+      (documentation #'native-window-render-faulted-p 'function)
+      "Return T when this NATIVE-LISP-WINDOW is quarantined from automatic repaints after a render fault."
+      (documentation #'native-window-last-fault-message 'function)
+      "Return the most recent isolated fault message recorded on this NATIVE-LISP-WINDOW, or NIL.")
+
+(defun reset-native-window-faults (win &key clear-count-p)
+  "Clear render quarantine and high-frequency input cooldown on NATIVE-LISP-WINDOW WIN.
+When CLEAR-COUNT-P is true, also resets NATIVE-WINDOW-FAULT-COUNT to 0."
+  (when (typep win 'native-lisp-window)
+    (setf (%native-window-input-fault-streak win) 0
+          (%native-window-motion-cooldown-until win) 0
+          (native-window-render-faulted-p win) nil
+          (native-window-last-fault-message win) nil)
+    (when clear-count-p
+      (setf (native-window-fault-count win) 0)))
+  win)
+
+(defun native-window-motion-throttled-p (win &optional now)
+  "Return T when high-frequency pointer/hover dispatch to WIN is temporarily throttled after a fault (0 B)."
+  (when (typep win 'native-lisp-window)
+    (let ((until (%native-window-motion-cooldown-until win)))
+      (and (plusp until)
+           (< (or now (get-internal-real-time)) until)))))
+
+(defun note-native-window-input-fault (win message &key motion-p)
+  "Record an isolated input fault on WIN and engage bounded motion backoff when appropriate."
+  (when (typep win 'native-lisp-window)
+    (incf (native-window-fault-count win))
+    (setf (native-window-last-fault-message win) message)
+    (let ((streak (incf (%native-window-input-fault-streak win))))
+      (when (or motion-p (>= streak 3))
+        (let* ((secs (min 5 (ash 1 (min 2 (max 0 (1- streak))))))
+               (until (+ (get-internal-real-time)
+                         (* secs internal-time-units-per-second))))
+          (setf (%native-window-motion-cooldown-until win) until)))))
+  win)
+
+(defun note-native-window-input-ok (win)
+  "Clear any consecutive input-fault streak on WIN after a clean callback (0 B when healthy)."
+  (when (and (typep win 'native-lisp-window)
+             (not (zerop (%native-window-input-fault-streak win))))
+    (setf (%native-window-input-fault-streak win) 0
+          (%native-window-motion-cooldown-until win) 0))
+  nil)
+
+(defun note-native-window-render-fault (win message)
+  "Record an isolated render fault on WIN and quarantine automatic repaints until reload or force."
+  (when (typep win 'native-lisp-window)
+    (incf (native-window-fault-count win))
+    (setf (native-window-last-fault-message win) message
+          (native-window-render-faulted-p win) t))
+  win)
 
 (defmethod (setf native-window-dirty-p) :after (value (win native-lisp-window))
   (declare (ignore value))
@@ -829,6 +890,58 @@ has NOT been closed or recycled by another window (foreign or native)."
 (defun native-window-sync (w engine &key force)
   (when force (setf (native-window-dirty-p w) t))
   (window-render-content w engine))
+
+(defun render-native-window-fault-fallback (win engine message)
+  "Paint a guaranteed-safe fallback frame for a render-faulted NATIVE-LISP-WINDOW WIN
+without calling any methods on its broken application object, preserving live titlebar gadgets."
+  (when (native-window-live-p win)
+    (%ensure-native-backing win engine)
+    (let* ((canvas (native-window-canvas win))
+           (entry (window-entry win))
+           (title (or (and entry (surface-entry-title entry)) "Faulted Window"))
+           (msg (or message "Application render fault"))
+           (w (canvas-width canvas))
+           (h (canvas-height canvas))
+           (dl (%native-window-gpu-dl win))
+           (mode (%native-window-gpu-mode win))
+           (backend (engine-backend engine))
+           (tex-id (surface-entry-texture-id entry))
+           (th (active-theme)))
+      (flet ((paint ()
+               (with-canvas-clip (canvas 0 0 w h)
+                 (let ((pane (pane-begin win engine :clear-p t)))
+                   (pane-header pane title :badge "FAULT")
+                   (pane-text-line pane "App render fault caught (desktop kept alive)"
+                                   :color (theme-chrome-err-fg th) :font :ui)
+                   (pane-divider pane)
+                   (pane-text-line pane msg :color (theme-chrome-warn-fg th) :font :mono)
+                   (pane-text-line pane "Fix code & Super+Shift+R to reload, or close window."
+                                   :color (theme-chrome-muted-fg th) :font :ui)
+                   (pane-end pane)))))
+        (if (and dl mode)
+            (progn
+              (generix.gpu-ui:gpu-dl-reset dl)
+              (paint)
+              (ecase mode
+                (:tier0-shared
+                 (generix.gpu-ui:gpu-dl-flush-to-hal dl backend tex-id :clear-p t
+                                                     :pointer-x -10000.0f0 :pointer-y -10000.0f0))
+                (:egl
+                 (let ((tid (%native-window-gpu-target-id win)))
+                   (when (plusp tid)
+                     (generix.gpu-ui:gpu-dl-flush-to-target dl tid
+                                                            :pointer-x -10000.0f0 :pointer-y -10000.0f0)
+                     (when (generix.shader-hal:egl-shader-readback-to-canvas tid canvas)
+                       (backend-upload-texture backend tex-id
+                                               0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                                               (canvas-sap canvas) (canvas-stride canvas))))))))
+            (progn
+              (paint)
+              (backend-upload-texture backend tex-id
+                                      0 0 (canvas-pixel-width canvas) (canvas-pixel-height canvas)
+                                      (canvas-sap canvas) (canvas-stride canvas)))))
+      (engine-mark-dirty engine)
+      t)))
 
 (defmethod window-handle-hover ((w native-lisp-window) engine sx sy)
   (let* ((box (native-window-hit-test w sx sy))
