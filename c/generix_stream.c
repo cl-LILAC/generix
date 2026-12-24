@@ -152,6 +152,12 @@ struct srv_surface {
     uint32_t             venc_h;
     uint8_t             *venc_pkt_buf;
     size_t               venc_pkt_cap;
+
+    /* Milestone 3: adaptive --auto LZ4 <-> H.264 motion tracker */
+    bool                 auto_use_h264;
+    uint32_t             auto_motion_streak;
+    uint64_t             auto_last_commit_ms;
+    uint64_t             auto_last_motion_ms;
 };
 
 struct server_ctx {
@@ -162,6 +168,7 @@ struct server_ctx {
     char                host_label[64];
 
     uint32_t            codec_id;
+    bool                auto_codec;
     uint32_t            bitrate_kbps;
     bool                enable_audio;
     bool                enable_gamepad;
@@ -278,12 +285,43 @@ static int srv_send_surface_frame(struct server_ctx *sc, struct srv_surface *s,
         return 0;
     }
 
+    /* Milestone 3: Adaptive --auto codec selection (LZ4 for crisp UI/static,
+     * automatic hardware H.264 promotion during sustained full-area motion,
+     * and crisp LZ4 restoration once motion calms down). */
+    uint32_t active_codec = sc->codec_id;
+    if (sc->auto_codec) {
+        uint64_t tnow = now_ms();
+        uint64_t dt = (s->auto_last_commit_ms > 0 && tnow >= s->auto_last_commit_ms)
+                          ? (tnow - s->auto_last_commit_ms)
+                          : 1000ULL;
+        s->auto_last_commit_ms = tnow;
+        uint64_t dmg_area = (uint64_t)rw * (uint64_t)rh;
+        uint64_t full_area = (uint64_t)s->width * (uint64_t)s->height;
+        bool big_fast = (dt <= 90ULL) && (full_area > 0) && (dmg_area * 10u >= full_area * 4u);
+        if (big_fast) {
+            s->auto_motion_streak++;
+            s->auto_last_motion_ms = tnow;
+            if (!s->auto_use_h264 && s->auto_motion_streak >= 5u) {
+                s->auto_use_h264 = true;
+                force_full = true;
+            }
+        } else {
+            s->auto_motion_streak = 0;
+            if (s->auto_use_h264 &&
+                (tnow - s->auto_last_motion_ms) >= 1500ULL) {
+                s->auto_use_h264 = false;
+                force_full = true;
+            }
+        }
+        active_codec = s->auto_use_h264 ? GXBR_CODEC_H264 : GXBR_CODEC_LZ4_RECT;
+    }
+
     /* Milestone 2: Hardware H.264 / HEVC video encode path */
-    if (sc->codec_id == GXBR_CODEC_H264 || sc->codec_id == GXBR_CODEC_HEVC) {
-        bool force_idr = full || !s->venc || s->venc_w != s->width || s->venc_h != s->height;
+    if (active_codec == GXBR_CODEC_H264 || active_codec == GXBR_CODEC_HEVC) {
+        bool force_idr = full || force_full || !s->venc || s->venc_w != s->width || s->venc_h != s->height;
         if (!s->venc || s->venc_w != s->width || s->venc_h != s->height) {
             if (s->venc) { gx_video_enc_destroy(s->venc); s->venc = NULL; }
-            s->venc = gx_video_enc_create(sc->codec_id, s->width, s->height, 60u, sc->bitrate_kbps);
+            s->venc = gx_video_enc_create(active_codec, s->width, s->height, 60u, sc->bitrate_kbps);
             s->venc_w = s->width;
             s->venc_h = s->height;
         }
@@ -311,7 +349,7 @@ static int srv_send_surface_frame(struct server_ctx *sc, struct srv_surface *s,
                 fhdr.height = s->height;
                 fhdr.full_stride = s->stride;
                 fhdr.pixel_format = s->pixel_format;
-                fhdr.codec_id = sc->codec_id;
+                fhdr.codec_id = active_codec;
                 fhdr.flags = is_kf ? GX_STREAM_FRAME_FLAG_FULL : 0u;
                 fhdr.damage_x = 0;
                 fhdr.damage_y = 0;
@@ -349,7 +387,7 @@ static int srv_send_surface_frame(struct server_ctx *sc, struct srv_surface *s,
                row_bytes);
     }
 
-    uint32_t use_codec = sc->codec_id;
+    uint32_t use_codec = active_codec;
     size_t max_payload = (use_codec == GXBR_CODEC_LZ4_RECT)
                              ? (size_t)LZ4_compressBound((int)raw_len)
                              : raw_len;
@@ -639,8 +677,8 @@ static void srv_handle_sender_msg(struct server_ctx *sc, const kms_bridge_hdr_t 
 }
 
 static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint,
-                      bool daemonize, uint32_t codec_id, uint32_t bitrate_kbps,
-                      bool enable_audio, bool enable_gamepad,
+                      bool daemonize, uint32_t codec_id, bool auto_codec,
+                      uint32_t bitrate_kbps, bool enable_audio, bool enable_gamepad,
                       bool generix_mode, bool attach_mode, bool no_xwayland,
                       int cmd_argc, char **cmd_argv) {
     int ready_pipe[2] = { -1, -1 };
@@ -670,6 +708,7 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
     sc.listen_fd = -1;
     sc.sender_fd = -1;
     sc.codec_id = codec_id;
+    sc.auto_codec = auto_codec;
     sc.bitrate_kbps = bitrate_kbps;
     sc.enable_audio = enable_audio;
     sc.enable_gamepad = enable_gamepad;
@@ -1478,7 +1517,8 @@ static void append_shell_quoted(char *dst, size_t cap, const char *arg) {
     dst[len] = '\0';
 }
 
-static const char *codec_flag_name(uint32_t codec_id) {
+static const char *codec_flag_name(uint32_t codec_id, bool auto_codec) {
+    if (auto_codec) return "--auto";
     switch (codec_id) {
     case GXBR_CODEC_RAW:  return "--raw";
     case GXBR_CODEC_H264: return "--hardware";
@@ -1488,7 +1528,7 @@ static const char *codec_flag_name(uint32_t codec_id) {
 }
 
 static int run_ssh_bootstrap(const char *host, const char *remote_bin,
-                             uint32_t codec_id, uint32_t bitrate_kbps,
+                             uint32_t codec_id, bool auto_codec, uint32_t bitrate_kbps,
                              bool enable_audio, bool enable_gamepad,
                              bool generix_mode, bool attach_mode,
                              bool no_xwayland, const char *sink_mode,
@@ -1499,7 +1539,7 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
     if (bitrate_kbps > 0) snprintf(br_flag, sizeof(br_flag), " --bitrate %u", bitrate_kbps);
     snprintf(rcmd, sizeof(rcmd), "%s --serve --daemonize %s%s%s%s%s%s%s --",
              (remote_bin && remote_bin[0]) ? remote_bin : "generix-stream",
-             codec_flag_name(codec_id),
+             codec_flag_name(codec_id, auto_codec),
              br_flag,
              enable_audio ? " --audio" : "",
              enable_gamepad ? " --gamepad" : "",
@@ -1571,10 +1611,10 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
 static void print_usage(void) {
     fprintf(stderr,
         "Usage:\n"
-        "  generix-stream <host>:<cmd> [--lz4|--raw|--hardware|--hevc] [--audio] [--gamepad] [--sink auto|kms|wayland]\n"
-        "  generix-stream <host> [--lz4|--raw|--hardware|--hevc] [--bitrate <kbps>] [--audio] [--gamepad] -- <cmd> [args...]\n"
-        "  generix-stream <host> -g|--generix [--attach] [--lz4|--hardware|--hevc] [--audio] <app-or-title>\n"
-        "  generix-stream --serve [--bind 0.0.0.0] [--port 0] [--daemonize] [--lz4|--raw|--hardware|--hevc] [--audio] [--generix] -- <cmd...>\n"
+        "  generix-stream <host>:<cmd> [--lz4|--raw|--hardware|--hevc|--auto] [--audio] [--gamepad] [--sink auto|kms|wayland]\n"
+        "  generix-stream <host> [--lz4|--raw|--hardware|--hevc|--auto] [--bitrate <kbps>] [--audio] [--gamepad] -- <cmd> [args...]\n"
+        "  generix-stream <host> -g|--generix [--attach] [--lz4|--hardware|--hevc|--auto] [--audio] <app-or-title>\n"
+        "  generix-stream --serve [--bind 0.0.0.0] [--port 0] [--daemonize] [--lz4|--raw|--hardware|--hevc|--auto] [--audio] [--generix] -- <cmd...>\n"
         "  generix-stream --connect <host>:<port> --pin <sha256> [--host-label <name>] [--audio] [--gamepad] [--sink auto|kms|wayland] [--kms-socket <path>]\n");
 }
 
@@ -1590,6 +1630,7 @@ int main(int argc, char **argv) {
     bool no_xwayland = false;
     bool enable_audio = false;
     bool enable_gamepad = false;
+    bool auto_codec = false;
     uint32_t codec_id = GXBR_CODEC_LZ4_RECT;
     uint32_t bitrate_kbps = 0;
 
@@ -1634,12 +1675,19 @@ int main(int argc, char **argv) {
             remote_bin = argv[++i];
         } else if (strcmp(argv[i], "--lz4") == 0) {
             codec_id = GXBR_CODEC_LZ4_RECT;
+            auto_codec = false;
         } else if (strcmp(argv[i], "--raw") == 0) {
             codec_id = GXBR_CODEC_RAW;
+            auto_codec = false;
         } else if (strcmp(argv[i], "--hardware") == 0 || strcmp(argv[i], "--h264") == 0) {
             codec_id = GXBR_CODEC_H264;
+            auto_codec = false;
         } else if (strcmp(argv[i], "--hevc") == 0 || strcmp(argv[i], "--h265") == 0) {
             codec_id = GXBR_CODEC_HEVC;
+            auto_codec = false;
+        } else if (strcmp(argv[i], "--auto") == 0) {
+            codec_id = GXBR_CODEC_LZ4_RECT;
+            auto_codec = true;
         } else if (strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
             bitrate_kbps = (uint32_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--audio") == 0) {
@@ -1669,9 +1717,9 @@ int main(int argc, char **argv) {
     }
 
     if (serve_mode) {
-        return run_server(argv[0], bind_ip, port_hint, daemonize, codec_id, bitrate_kbps,
-                          enable_audio, enable_gamepad, generix_mode, attach_mode,
-                          no_xwayland, cmd_argc, cmd_argv);
+        return run_server(argv[0], bind_ip, port_hint, daemonize, codec_id, auto_codec,
+                          bitrate_kbps, enable_audio, enable_gamepad, generix_mode,
+                          attach_mode, no_xwayland, cmd_argc, cmd_argv);
     }
 
     if (connect_arg) {
@@ -1713,7 +1761,7 @@ int main(int argc, char **argv) {
             print_usage();
             return 2;
         }
-        return run_ssh_bootstrap(target_host, remote_bin, codec_id, bitrate_kbps,
+        return run_ssh_bootstrap(target_host, remote_bin, codec_id, auto_codec, bitrate_kbps,
                                  enable_audio, enable_gamepad, generix_mode,
                                  attach_mode, no_xwayland, sink_mode, kms_sock_arg,
                                  cmd_argc, cmd_argv);

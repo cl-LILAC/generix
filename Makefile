@@ -211,6 +211,7 @@ test-generix-stream: kms wlroots wl-bridge quic gxbr-client stream $(BUILD_DIR)/
 	./$(BUILD_DIR)/test_generix_audio
 	$(TEST_SBCL) --load tests/test-generix-stream.lisp
 	$(TEST_SBCL) --load tests/test-generix-stream-m2.lisp
+	$(TEST_SBCL) --load tests/test-generix-stream-m3.lisp
 	$(TEST_SBCL) --load tests/test-generix-stream-wl-sink.lisp
 
 shader: $(SHADER_SO)

@@ -19,9 +19,16 @@
         #:generix.windows
         #:generix.session)
   (:export #:generix-quic-available-p
+           #:remote-stream-surface-p
            #:start-native-window-stream
            #:stop-native-window-stream
-           #:active-native-streams))
+           #:active-native-streams
+           #:send-window-to-host
+           #:pull-window-from-host
+           #:stream-remote-app
+           #:list-active-streams
+           #:stop-all-streams
+           #:*stream-remote-launcher*))
 
 (in-package #:generix.stream)
 
@@ -417,3 +424,235 @@ offscreen in Shadow Realm while streaming so the sender desktop layout stays int
     (dolist (st targets)
       (%teardown-native-stream st))
     (length targets)))
+
+;;; ---------------------------------------------------------------------------
+;;; Milestone 3: Live Window Handoff & Meta-Run Remote Streaming Commands
+;;; ---------------------------------------------------------------------------
+
+(defvar *managed-stream-procs* nil
+  "List of managed generix-stream child processes started by Meta-Run commands.")
+
+(defvar *stream-remote-launcher* nil
+  "Optional test/override hook (FUNCTION (KIND ARGS)) replacing SSH/generix-stream
+process launches in SEND-WINDOW-TO-HOST, PULL-WINDOW-FROM-HOST, and STREAM-REMOTE-APP.")
+
+(defun remote-stream-surface-p (entry)
+  "Return (VALUES HOST-LABEL BASE-TITLE) if SURFACE-ENTRY ENTRY represents a remote
+streamed window carrying a [host] title prefix, or (VALUES NIL NIL) otherwise."
+  (when (and (typep entry 'surface-entry)
+             (surface-entry-active-p entry)
+             (eq (surface-entry-kind entry) :foreign))
+    (let ((title (surface-entry-title entry)))
+      (when (and (stringp title)
+                 (>= (length title) 4)
+                 (char= (char title 0) #\[))
+        (let ((close-idx (position #\] title :start 1)))
+          (when (and close-idx (> close-idx 1) (< (1+ close-idx) (length title))
+                     (char= (char title (1+ close-idx)) #\Space))
+            (return-from remote-stream-surface-p
+              (values (subseq title 1 close-idx)
+                      (subseq title (+ close-idx 2)))))))))
+  (values nil nil))
+
+(defun %resolve-stream-binary ()
+  (let ((candidates
+          (list (merge-pathnames "build/generix-stream"
+                                 (or (ignore-errors (asdf:system-source-directory "generix/base"))
+                                     *default-pathname-defaults*))
+                #p"build/generix-stream"
+                #p"/usr/local/bin/generix-stream")))
+    (let ((found (find-if #'probe-file candidates)))
+      (if found (namestring (truename found)) "generix-stream"))))
+
+(defun %codec-cli-flag (codec)
+  (ecase codec
+    ((:lz4 nil) "--lz4")
+    (:raw       "--raw")
+    ((:hardware :h264) "--hardware")
+    ((:hevc :h265)     "--hevc")
+    (:auto      "--auto")))
+
+(defun %local-hostname-short ()
+  (let ((h (or (ignore-errors (uiop:hostname)) "generix")))
+    (let ((dot (position #\. h)))
+      (if dot (subseq h 0 dot) h))))
+
+(defun %parse-gxquic-bootstrap (stream)
+  (let ((line (read-line stream nil nil)))
+    (when (and line (eql 0 (search "GXQUIC " line)))
+      (let* ((rest1 (subseq line 7))
+             (sp (position #\Space rest1)))
+        (when sp
+          (values (parse-integer rest1 :end sp)
+                  (string-trim '(#\Space #\Return #\Newline) (subseq rest1 (1+ sp)))))))))
+
+(defun %cleanup-dead-stream-procs ()
+  (setf *managed-stream-procs*
+        (remove-if-not (lambda (p) (and p (ignore-errors (sb-ext:process-alive-p p))))
+                       *managed-stream-procs*)))
+
+(defun send-window-to-host (host &key target (codec :lz4) audio-p (session *active-session*))
+  "Hand off the focused (or TARGET) native Generix window to HOST over QUIC.
+Parks the window in Shadow Realm locally while streaming its live pixels and
+accepting remote input; restores the window locally if HOST disconnects."
+  (unless (and (stringp host) (plusp (length host)))
+    (error "SEND-WINDOW-TO-HOST requires a non-empty target HOST."))
+  (unless session
+    (error "No active Generix session for SEND-WINDOW-TO-HOST."))
+  (let* ((eng (session-engine session))
+         (win (cond
+                ((typep target 'native-lisp-window) target)
+                (target (or (%find-open-native-window eng target)
+                            (error "No open native Generix window matching ~S." target)))
+                (t
+                 (let* ((fid (engine-focused-surface-id eng))
+                        (fe (and (/= fid +hal-handle-null+)
+                                 (loop for i below (engine-surface-count eng)
+                                       for e = (engine-surface-at eng i)
+                                       when (and e (surface-entry-active-p e)
+                                                 (= (surface-entry-id e) fid))
+                                         return e))))
+                   (or (and fe (eq (surface-entry-kind fe) :native)
+                            (typep (surface-entry-peer fe) 'native-lisp-window)
+                            (surface-entry-peer fe))
+                       (first (%collect-live-native-windows eng))
+                       (error "No open native Generix window available to hand off."))))))
+         (title (or (surface-entry-title (window-entry win)) "Generix"))
+         (stream-bin (%resolve-stream-binary))
+         (srv-args (append (list "--serve" "--bind" "0.0.0.0" (%codec-cli-flag codec) "--generix")
+                           (when audio-p (list "--audio"))))
+         (srv-proc (sb-ext:run-program stream-bin srv-args
+                                       :output :stream :error nil :wait nil)))
+    (push srv-proc *managed-stream-procs*)
+    (multiple-value-bind (qport qpin)
+        (%parse-gxquic-bootstrap (sb-ext:process-output srv-proc))
+      (unless (and qport (plusp qport) (= (length (or qpin "")) 64))
+        (ignore-errors (sb-ext:process-kill srv-proc 15))
+        (error "Failed to bootstrap local generix-stream server for handoff."))
+      (let* ((rt (or (sb-ext:posix-getenv "XDG_RUNTIME_DIR") "/tmp"))
+             (srv-sock (format nil "~A/gx-stream-srv-~D.sock" rt (sb-ext:process-pid srv-proc)))
+             (my-host (%local-hostname-short)))
+        (dotimes (_ 40)
+          (when (probe-file srv-sock) (return))
+          (sleep 0.02))
+        (let ((sid (start-native-window-stream title srv-sock
+                                               :attach-p t
+                                               :session session
+                                               :host-label my-host))
+              (remote-cmd (format nil "generix-stream --connect ~A:~D --pin ~A --host-label ~A~A"
+                                  my-host qport qpin my-host
+                                  (if audio-p " --audio" ""))))
+          (if *stream-remote-launcher*
+              (funcall *stream-remote-launcher* :send
+                       (list :host host :port qport :pin qpin :stream-id sid
+                             :srv-sock srv-sock :remote-cmd remote-cmd))
+              (let ((ssh-proc (sb-ext:run-program
+                               "ssh"
+                               (list "-o" "BatchMode=yes" "-o" "ConnectTimeout=10" host remote-cmd)
+                               :output nil :error nil :wait nil)))
+                (push ssh-proc *managed-stream-procs*)))
+          (list :host host :port qport :pin qpin :stream-id sid :title title))))))
+
+(defun pull-window-from-host (host target &key (codec :lz4) audio-p (generix-p t) (attach-p t)
+                                               (session *active-session*))
+  "Pull a running or launchable window TARGET from remote HOST into this Generix desktop."
+  (unless (and (stringp host) (plusp (length host)))
+    (error "PULL-WINDOW-FROM-HOST requires a non-empty remote HOST."))
+  (unless (and target (plusp (length (princ-to-string target))))
+    (error "PULL-WINDOW-FROM-HOST requires a window or app TARGET."))
+  (let* ((stream-bin (%resolve-stream-binary))
+         (be (and session (session-backend session)))
+         (kms-sock (and be (ignore-errors (backend-bridge-socket be))))
+         (use-kms (and (stringp kms-sock) (plusp (length kms-sock))))
+         (args (append (list host (%codec-cli-flag codec))
+                       (when generix-p (list "--generix"))
+                       (when attach-p (list "--attach"))
+                       (when audio-p (list "--audio"))
+                       (if use-kms
+                           (list "--sink" "kms" "--kms-socket" kms-sock)
+                           (list "--sink" "wayland"))
+                       (list "--" (princ-to-string target)))))
+    (if *stream-remote-launcher*
+        (funcall *stream-remote-launcher* :pull
+                 (list :host host :target (princ-to-string target) :args args))
+        (let ((proc (sb-ext:run-program stream-bin args :output nil :error nil :wait nil)))
+          (push proc *managed-stream-procs*)
+          proc))))
+
+(defun stream-remote-app (host command &key (codec :lz4) audio-p gamepad-p
+                                            (session *active-session*))
+  "Launch foreign Linux app COMMAND on remote HOST and display its windows locally over QUIC."
+  (unless (and (stringp host) (plusp (length host)))
+    (error "STREAM-REMOTE-APP requires a non-empty remote HOST."))
+  (unless (and command (plusp (length (princ-to-string command))))
+    (error "STREAM-REMOTE-APP requires a remote COMMAND."))
+  (let* ((stream-bin (%resolve-stream-binary))
+         (be (and session (session-backend session)))
+         (kms-sock (and be (ignore-errors (backend-bridge-socket be))))
+         (use-kms (and (stringp kms-sock) (plusp (length kms-sock))))
+         (args (append (list host (%codec-cli-flag codec))
+                       (when audio-p (list "--audio"))
+                       (when gamepad-p (list "--gamepad"))
+                       (if use-kms
+                           (list "--sink" "kms" "--kms-socket" kms-sock)
+                           (list "--sink" "wayland"))
+                       (list "--" (princ-to-string command)))))
+    (if *stream-remote-launcher*
+        (funcall *stream-remote-launcher* :run
+                 (list :host host :command (princ-to-string command) :args args))
+        (let ((proc (sb-ext:run-program stream-bin args :output nil :error nil :wait nil)))
+          (push proc *managed-stream-procs*)
+          proc))))
+
+(defun list-active-streams (&key (session *active-session*))
+  "Return a plist summarizing :OUTBOUND native streams and :INBOUND remote surfaces."
+  (%cleanup-dead-stream-procs)
+  (let ((outbound (mapcar (lambda (st)
+                            (let ((w (native-window-stream-win st)))
+                              (list :id (native-window-stream-id st)
+                                    :title (and (native-window-live-p w)
+                                                (surface-entry-title (window-entry w)))
+                                    :owned-p (native-window-stream-owned-p st)
+                                    :width (native-window-stream-width st)
+                                    :height (native-window-stream-height st))))
+                          *native-streams*))
+        (inbound nil))
+    (when session
+      (let ((eng (session-engine session)))
+        (dotimes (i (engine-surface-count eng))
+          (let ((e (engine-surface-at eng i)))
+            (multiple-value-bind (host base-title) (remote-stream-surface-p e)
+              (when host
+                (push (list :surface-id (surface-entry-id e)
+                            :host host
+                            :title base-title
+                            :width (surface-entry-width e)
+                            :height (surface-entry-height e))
+                      inbound)))))))
+    (list :outbound outbound
+          :inbound (nreverse inbound)
+          :managed-procs (length *managed-stream-procs*))))
+
+(defun stop-all-streams ()
+  "Stop all active outbound native window streams and managed generix-stream child processes."
+  (let ((stopped (stop-native-window-stream :all))
+        (killed 0))
+    (dolist (p *managed-stream-procs*)
+      (when (and p (ignore-errors (sb-ext:process-alive-p p)))
+        (ignore-errors (sb-ext:process-kill p 15))
+        (ignore-errors (sb-ext:process-wait p nil))
+        (incf killed)))
+    (setf *managed-stream-procs* nil)
+    (values stopped killed)))
+
+;;; Register Meta-Run commands so users can invoke stream handoff directly
+(define-command send-window-to-host-cmd ((host string))
+    (:keybinding nil)
+  "Hand off the focused native Generix window to a remote host over QUIC."
+  (send-window-to-host host))
+
+(define-command stop-all-streams-cmd ((ignored presentation-object))
+    (:keybinding nil)
+  "Stop all active generix-stream native exports and managed remote stream processes."
+  (declare (ignore ignored))
+  (stop-all-streams))
