@@ -586,56 +586,57 @@ modules with :loaded, :redefined (disk newer than compiled image), or :disk."
                           (find-symbol "DEFINITION-SOURCE-FILE-WRITE-DATE" "SB-INTROSPECT"))))
     (dolist (m (insight-graph-modules graph))
       (when (string-equal (insight-module-ext m) ".lisp")
-        (let* ((pkg-name (insight-module-package-name m))
-               (pkg (and (plusp (length pkg-name))
-                         (find-package (string-upcase pkg-name)))))
-          (if (null pkg)
-              (setf (insight-module-live-state m) :disk
-                    (insight-module-live-details m) "Package not loaded in current SBCL image.")
-              (let ((live-fns 0)
-                    (live-classes 0)
-                    (live-generics 0)
-                    (matched-file-p nil)
-                    (stale-in-image-p nil)
-                    (mod-path (%module-truename-str graph m))
-                    (disk-mtime nil))
-                (when mod-path
-                  (setf disk-mtime (ignore-errors (file-write-date mod-path))))
-                ;; Sample symbols belonging to this module (bounded for fast O(1) per-module probe)
-                (dolist (sym-rec (insight-module-symbols m))
-                  (let* ((sname (string-upcase (insight-symbol-name sym-rec)))
-                         (sym (find-symbol sname pkg)))
-                    (when sym
-                      (when (fboundp sym)
-                        (incf live-fns)
-                        (when (typep (symbol-function sym) 'generic-function)
-                          (incf live-generics))
-                        (when (and find-src-fn src-path-fn (fboundp find-src-fn))
-                          (let* ((dsrc (ignore-errors (funcall find-src-fn (symbol-function sym))))
-                                 (dpath (and dsrc (ignore-errors (funcall src-path-fn dsrc))))
-                                 (dtime (and dsrc src-time-fn (ignore-errors (funcall src-time-fn dsrc)))))
-                            (when (and dpath mod-path
-                                       (string-equal (file-namestring dpath) (insight-module-name m)))
-                              (setf matched-file-p t)
-                              (when (and disk-mtime dtime (> disk-mtime (+ dtime 2)))
-                                (setf stale-in-image-p t))))))
-                      (when (find-class sym nil)
-                        (incf live-classes)))))
-                (cond
-                  ((and matched-file-p stale-in-image-p)
-                   (setf (insight-module-live-state m) :redefined
-                         (insight-module-live-details m)
-                         (format nil "Live SBCL image differs from disk (~D fns, ~D classes, ~D generics)."
-                                 live-fns live-classes live-generics)))
-                  ((or matched-file-p (plusp live-fns) (plusp live-classes))
-                   (setf (insight-module-live-state m) :loaded
-                         (insight-module-live-details m)
-                         (format nil "Loaded in SBCL :~A (~D fns, ~D classes, ~D generics)."
-                                 pkg-name live-fns live-classes live-generics)))
-                  (t
-                   (setf (insight-module-live-state m) :disk
-                         (insight-module-live-details m)
-                         (format nil "Package :~A exists, module forms not bound." pkg-name))))))))))
+        (ignore-errors
+          (let* ((pkg-name (insight-module-package-name m))
+                 (pkg (and (plusp (length pkg-name))
+                           (find-package (string-upcase pkg-name)))))
+            (if (null pkg)
+                (setf (insight-module-live-state m) :disk
+                      (insight-module-live-details m) "Package not loaded in current SBCL image.")
+                (let ((live-fns 0)
+                      (live-classes 0)
+                      (live-generics 0)
+                      (matched-file-p nil)
+                      (stale-in-image-p nil)
+                      (mod-path (%module-truename-str graph m))
+                      (disk-mtime nil))
+                  (when mod-path
+                    (setf disk-mtime (ignore-errors (file-write-date mod-path))))
+                  ;; Sample symbols belonging to this module (bounded for fast O(1) per-module probe)
+                  (dolist (sym-rec (insight-module-symbols m))
+                    (let* ((sname (string-upcase (insight-symbol-name sym-rec)))
+                           (sym (find-symbol sname pkg)))
+                      (when sym
+                        (when (fboundp sym)
+                          (incf live-fns)
+                          (when (typep (symbol-function sym) 'generic-function)
+                            (incf live-generics))
+                          (when (and find-src-fn src-path-fn (fboundp find-src-fn))
+                            (let* ((dsrc (ignore-errors (funcall find-src-fn (symbol-function sym))))
+                                   (dpath (and dsrc (ignore-errors (funcall src-path-fn dsrc))))
+                                   (dtime (and dsrc src-time-fn (ignore-errors (funcall src-time-fn dsrc)))))
+                              (when (and dpath mod-path
+                                         (string-equal (file-namestring dpath) (insight-module-name m)))
+                                (setf matched-file-p t)
+                                (when (and disk-mtime dtime (> disk-mtime (+ dtime 2)))
+                                  (setf stale-in-image-p t))))))
+                        (when (find-class sym nil)
+                          (incf live-classes)))))
+                  (cond
+                    ((and matched-file-p stale-in-image-p)
+                     (setf (insight-module-live-state m) :redefined
+                           (insight-module-live-details m)
+                           (format nil "Live SBCL image differs from disk (~D fns, ~D classes, ~D generics)."
+                                   live-fns live-classes live-generics)))
+                    ((or matched-file-p (plusp live-fns) (plusp live-classes))
+                     (setf (insight-module-live-state m) :loaded
+                           (insight-module-live-details m)
+                           (format nil "Loaded in SBCL :~A (~D fns, ~D classes, ~D generics)."
+                                   pkg-name live-fns live-classes live-generics)))
+                    (t
+                     (setf (insight-module-live-state m) :disk
+                           (insight-module-live-details m)
+                           (format nil "Package :~A exists, module forms not bound." pkg-name)))))))))))
   graph)
 
 ;;; ---------------------------------------------------------------------------

@@ -70,16 +70,14 @@
    (insp-summary-lbl :accessor %iv-insp-summary-lbl)
    (insp-packet-lbl :accessor %iv-insp-packet-lbl)
    (insp-commits-lbl :accessor %iv-insp-commits-lbl)
-   ;; Async completion mailbox (thread-safe handoff -> 0 B idle poll)
-   (pending-results :initform nil :accessor %iv-pending-results)
-   (pending-lock :initform (sb-thread:make-mutex :name "code-insight-results") :reader %iv-pending-lock))
+   ;; Lock-free async completion channel (0 B idle drain via generix.async)
+   (async-channel :initform (generix.async:make-async-channel) :reader %iv-async-channel))
   (:default-initargs :id :code-insight-view :weight 1 :gap 0 :padding 0)
   (:documentation "Shared spatial architecture & live-image explorer widget hosted in
 Super-Workbench (:insight mode) and in standalone Code Insight windows."))
 
 (defun %iv-push-result (view item)
-  (sb-thread:with-mutex ((%iv-pending-lock view))
-    (push item (%iv-pending-results view))))
+  (generix.async:channel-post (%iv-async-channel view) item))
 
 (defun %iv-update-rail-badge (view)
   (let ((g (insight-view-graph view)))
@@ -331,20 +329,21 @@ Runs asynchronously unless SYNC-P is true."
       (progn
         (generix.async:submit-async-job
          (lambda ()
-           (let ((g (build-insight-graph target :provider provider :live-sbcl-p (eq provider :local-git))))
-             (%iv-push-result view (list :graph g))
-             g))
+           (handler-case
+               (let ((g (build-insight-graph target :provider provider :live-sbcl-p (eq provider :local-git))))
+                 (%iv-push-result view (list :graph g))
+                 g)
+             (serious-condition (c)
+               (%iv-push-result view (list :error (format nil "Index error: ~A" c)))
+               nil)))
          :name "Code Insight index repo"
-         :channel :code-insight-index)
+         :channel nil)
         nil)))
 
 (defun insight-view-poll (view)
   "Drain completed background index/summarize jobs into VIEW. Strictly 0 B when idle."
-  (when (%iv-pending-results view)
-    (let ((items nil))
-      (sb-thread:with-mutex ((%iv-pending-lock view))
-        (setf items (nreverse (%iv-pending-results view))
-              (%iv-pending-results view) nil))
+  (let ((items (generix.async:channel-drain (%iv-async-channel view))))
+    (when items
       (dolist (it items)
         (case (first it)
           (:graph
@@ -353,8 +352,10 @@ Runs asynchronously unless SYNC-P is true."
            (let ((res (second it)))
              (when (getf res :message)
                (setf (ui-label-text (%iv-status-lbl view)) (getf res :message)))
-             (%iv-refresh-inspector view)))))
-      (not (null items)))))
+             (%iv-refresh-inspector view)))
+          (:error
+           (setf (ui-label-text (%iv-status-lbl view)) (or (second it) "Background job failed.")))))
+      t)))
 
 (defun insight-view-mcp-focus (view &key module-id highlight-ids overlay message)
   "Focus VIEW on MODULE-ID / HIGHLIGHT-IDS (blast radius) from an MCP agent call."
@@ -893,7 +894,7 @@ and the Module Inspector + Pluggable Agent Summarize panel."
 
 (defun code-insight-package-version ()
   "Return the active Code Insight package SemVer string."
-  "0.1.0")
+  "0.1.1")
 
 (defun code-insight-package-self-check ()
   "Verify Code Insight IR, layout, providers, summarizer registry, and widget

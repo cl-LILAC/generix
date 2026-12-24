@@ -372,6 +372,8 @@
   (when (or (null (%map-cache-canvas map))
             (/= (%map-cache-w map) w)
             (/= (%map-cache-h map) h))
+    (when (%map-cache-canvas map)
+      (ignore-errors (destroy-rgba-canvas (%map-cache-canvas map))))
     (setf (%map-cache-canvas map) (make-rgba-canvas w h)
           (%map-cache-w map) w
           (%map-cache-h map) h))
@@ -583,9 +585,10 @@
 
 (defmethod ui-handle-pointer ((map ui-insight-map) phase x y button mods)
   (declare (ignore mods))
-  (let* ((root (ui-root-of map))
-         (lx (- x (ui-draw-x map root)))
-         (ly (- y (ui-draw-y map root))))
+  (let ((root (ui-root-of map)))
+    (unless root (return-from ui-handle-pointer nil))
+    (let ((lx (- x (ui-draw-x map root)))
+          (ly (- y (ui-draw-y map root))))
     (case phase
       (:down
        (when (eql button 272)
@@ -641,7 +644,7 @@
                                    (%map-last-click-ms map) now)
                              (insight-map-select map mod-id :notify-p t))))))))))
          t))
-      (t nil))))
+      (t nil)))))
 
 (defmethod ui-handle-scroll ((map ui-insight-map) dx dy discrete)
   (declare (ignore dx))

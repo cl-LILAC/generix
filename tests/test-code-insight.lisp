@@ -207,7 +207,54 @@
     (check "Tier 2 package self-check and version succeed"
       (let ((res (ci:code-insight-package-self-check)))
         (and (getf res :ok)
-             (string= (ci:code-insight-package-version) "0.1.0"))))))
+             (string= (ci:code-insight-package-version) "0.1.1"))))))
+
+(defun run-live-async-and-host-regression-tests ()
+  ;; Regression test for the live crash: async :sync-p NIL must NOT pass a keyword
+  ;; :channel to generix.async:submit-async-job (which would throw unhandled in worker thread).
+  (let* ((repo-dir (namestring (truename ".")))
+         (app (make-instance 'ci:code-insight-app :repo-path repo-dir :sync-p nil))
+         (view (slot-value app 'ci::view))
+         (root (ui-app-root app))
+         (canvas (make-rgba-canvas 1280 760))
+         (crimson (find-theme :motif-crimson)))
+    ;; Render while background indexing is still in flight (graph = NIL)
+    (ui-layout root 0 0 1280 760)
+    (ui-render root canvas crimson root)
+    ;; Wait boundedly for real background thread to post graph onto lock-free async channel
+    (let ((loaded nil))
+      (loop repeat 120 do
+        (ci:insight-view-poll view)
+        (when (ci:insight-view-graph view)
+          (setf loaded t)
+          (return))
+        (sleep 0.05))
+      (ui-render root canvas crimson root)
+      (check "Async standalone code-insight-app completes background indexing without crashing"
+        (and loaded
+             (not (null (ci:insight-view-graph view)))
+             (plusp (length (ci:insight-graph-modules (ci:insight-view-graph view)))))))
+    ;; Also exercise live Super-Workbench :insight lazy host mount + mode entry
+    (let ((wb (make-instance 'wb:workbench-app)))
+      (wb::ensure-studio wb)
+      (wb:select-mode wb :insight)
+      (let ((wroot (ui-app-root wb)))
+        (ui-layout wroot 0 0 1280 760)
+        (ui-render wroot canvas crimson wroot)
+        (let ((host (gethash wb ci::*wb-insight-hosts*)))
+          (check "Super-Workbench :insight mode mounts lazily and renders cleanly"
+            (and host
+                 (not (null (ci::%ci-host-view host)))))
+          (when (and host (ci::%ci-host-view host))
+            (let ((wv (ci::%ci-host-view host)))
+              (loop repeat 120 do
+                (ci::%insight-poll-cb wb)
+                (when (ci:insight-view-graph wv) (return))
+                (sleep 0.05))
+              (ui-render wroot canvas crimson wroot)
+              (check "Super-Workbench :insight async poll delivers live graph and badge"
+                (and (not (null (ci:insight-view-graph wv)))
+                     (stringp (ci::%insight-badge-cb wb)))))))))))
 
 (defun run-docstring-audit ()
   (let ((missing nil)
@@ -248,4 +295,5 @@
     (run-code-search-provider-tests)
     (run-summarizer-tests g)
     (run-ui-zero-alloc-and-capture-tests g)
+    (run-live-async-and-host-regression-tests)
     (run-docstring-audit)))
