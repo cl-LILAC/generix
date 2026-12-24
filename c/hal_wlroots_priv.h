@@ -267,7 +267,10 @@ struct output_request {
     const hal_output_config_t *heads;
     hal_output_info_t *info;
     hal_output_mode_t *modes;
+    hal_handle_t target_id;
     uint32_t index, count;
+    int power_op; /* 0 = none, 1 = set_power, 2 = get_power */
+    int power_on;
     int result;
 };
 

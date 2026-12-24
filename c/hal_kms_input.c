@@ -94,8 +94,36 @@ void kms_input_apply_xkb(hal_ctx_t *ctx) {
 /* --------------------------------------------------------------------------
  * libinput device policy application
  * -------------------------------------------------------------------------- */
+static void sync_leds_locked(hal_ctx_t *ctx) {
+    if (!ctx || !ctx->xkb_state) return;
+    enum libinput_led leds = 0;
+    if (xkb_state_led_name_is_active(ctx->xkb_state, XKB_LED_NAME_CAPS) > 0)
+        leds |= LIBINPUT_LED_CAPS_LOCK;
+    if (xkb_state_led_name_is_active(ctx->xkb_state, XKB_LED_NAME_NUM) > 0)
+        leds |= LIBINPUT_LED_NUM_LOCK;
+    if (xkb_state_led_name_is_active(ctx->xkb_state, XKB_LED_NAME_SCROLL) > 0)
+        leds |= LIBINPUT_LED_SCROLL_LOCK;
+    if ((uint32_t)leds == ctx->kb_leds) return;
+    ctx->kb_leds = (uint32_t)leds;
+    for (uint32_t i = 0; i < KMS_MAX_LI_DEVICES; i++) {
+        if (g_li_devices[i] && libinput_device_has_capability(g_li_devices[i], LIBINPUT_DEVICE_CAP_KEYBOARD)) {
+            libinput_device_led_update(g_li_devices[i], leds);
+        }
+    }
+}
+
+void kms_input_sync_leds(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->input_lock);
+    sync_leds_locked(ctx);
+    pthread_mutex_unlock(&ctx->input_lock);
+}
+
 static void apply_policy_to_device(hal_ctx_t *ctx, struct libinput_device *dev) {
     if (!ctx || !dev) return;
+    if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD)) {
+        libinput_device_led_update(dev, (enum libinput_led)ctx->kb_leds);
+    }
     if (libinput_device_config_tap_get_finger_count(dev) > 0) {
         libinput_device_config_tap_set_enabled(
             dev, ctx->tp_tap ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
@@ -322,10 +350,12 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
                                      (kstate == LIBINPUT_KEY_STATE_PRESSED)
                                          ? XKB_KEY_DOWN : XKB_KEY_UP);
                 ctx->modifiers = xkb_state_to_mods(ctx->xkb_state);
+                sync_leds_locked(ctx);
             }
             uint32_t em_code = ctx->emergency_keycode;
             uint32_t em_mods = ctx->emergency_mods;
             pthread_mutex_unlock(&ctx->input_lock);
+            if (state == HAL_KEY_PRESSED) kms_wake_outputs_if_blanked(ctx);
 
             /* Hardware VT switching: Ctrl+Alt+F1..F12 handled directly in Tier 0. */
             unsigned vt = 0u;
@@ -388,7 +418,11 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ctx->pointer_x = nx;
             ctx->pointer_y = ny;
             pthread_mutex_unlock(&ctx->input_lock);
+            kms_wake_outputs_if_blanked(ctx);
             atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+            if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+                atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+            }
 
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
@@ -419,7 +453,11 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ctx->pointer_x = nx;
             ctx->pointer_y = ny;
             pthread_mutex_unlock(&ctx->input_lock);
+            kms_wake_outputs_if_blanked(ctx);
             atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+            if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+                atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+            }
 
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
@@ -432,6 +470,115 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_motion.abs_y = ny;
             kms_push_event(ctx, &ev);
             kms_bridge_forward_pointer_motion(ctx, nx, ny);
+            break;
+        }
+
+        case LIBINPUT_EVENT_TOUCH_DOWN: {
+            struct libinput_event_touch *tev = libinput_event_get_touch_event(lev);
+            if (libinput_event_touch_get_slot(tev) != 0) break;
+            float min_x = 0.0f, min_y = 0.0f, max_x = 1280.0f, max_y = 720.0f;
+            kms_get_desktop_bounds(ctx, &min_x, &min_y, &max_x, &max_y);
+            uint32_t span_w = (max_x > min_x) ? (uint32_t)(max_x - min_x) : 1280u;
+            uint32_t span_h = (max_y > min_y) ? (uint32_t)(max_y - min_y) : 720u;
+            float nx = min_x + (float)libinput_event_touch_get_x_transformed(tev, span_w);
+            float ny = min_y + (float)libinput_event_touch_get_y_transformed(tev, span_h);
+            pthread_mutex_lock(&ctx->input_lock);
+            float dx = nx - ctx->pointer_x;
+            float dy = ny - ctx->pointer_y;
+            uint32_t mods = ctx->modifiers;
+            ctx->pointer_x = nx;
+            ctx->pointer_y = ny;
+            pthread_mutex_unlock(&ctx->input_lock);
+            kms_wake_outputs_if_blanked(ctx);
+            atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+            if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+                atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+            }
+
+            hal_event_t mev;
+            memset(&mev, 0, sizeof(mev));
+            mev.kind = HAL_EV_POINTER_MOTION;
+            mev.time_ns = kms_monotonic_ns();
+            mev.target = 1u;
+            mev.u.pointer_motion.dx = dx;
+            mev.u.pointer_motion.dy = dy;
+            mev.u.pointer_motion.abs_x = nx;
+            mev.u.pointer_motion.abs_y = ny;
+            kms_push_event(ctx, &mev);
+            kms_bridge_forward_pointer_motion(ctx, nx, ny);
+
+            hal_event_t bev;
+            memset(&bev, 0, sizeof(bev));
+            bev.kind = HAL_EV_POINTER_BUTTON;
+            bev.time_ns = kms_monotonic_ns();
+            bev.target = 1u;
+            bev.u.pointer_button.button = BTN_LEFT;
+            bev.u.pointer_button.state = 1u;
+            bev.u.pointer_button.modifiers = mods;
+            kms_push_event(ctx, &bev);
+            kms_bridge_forward_pointer_button(ctx, BTN_LEFT, 1u, mods);
+            break;
+        }
+
+        case LIBINPUT_EVENT_TOUCH_MOTION: {
+            struct libinput_event_touch *tev = libinput_event_get_touch_event(lev);
+            if (libinput_event_touch_get_slot(tev) != 0) break;
+            float min_x = 0.0f, min_y = 0.0f, max_x = 1280.0f, max_y = 720.0f;
+            kms_get_desktop_bounds(ctx, &min_x, &min_y, &max_x, &max_y);
+            uint32_t span_w = (max_x > min_x) ? (uint32_t)(max_x - min_x) : 1280u;
+            uint32_t span_h = (max_y > min_y) ? (uint32_t)(max_y - min_y) : 720u;
+            float nx = min_x + (float)libinput_event_touch_get_x_transformed(tev, span_w);
+            float ny = min_y + (float)libinput_event_touch_get_y_transformed(tev, span_h);
+            pthread_mutex_lock(&ctx->input_lock);
+            float dx = nx - ctx->pointer_x;
+            float dy = ny - ctx->pointer_y;
+            ctx->pointer_x = nx;
+            ctx->pointer_y = ny;
+            pthread_mutex_unlock(&ctx->input_lock);
+            atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+            if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+                atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+            }
+
+            hal_event_t mev;
+            memset(&mev, 0, sizeof(mev));
+            mev.kind = HAL_EV_POINTER_MOTION;
+            mev.time_ns = kms_monotonic_ns();
+            mev.target = 1u;
+            mev.u.pointer_motion.dx = dx;
+            mev.u.pointer_motion.dy = dy;
+            mev.u.pointer_motion.abs_x = nx;
+            mev.u.pointer_motion.abs_y = ny;
+            kms_push_event(ctx, &mev);
+            kms_bridge_forward_pointer_motion(ctx, nx, ny);
+            break;
+        }
+
+        case LIBINPUT_EVENT_TOUCH_UP: {
+            struct libinput_event_touch *tev = libinput_event_get_touch_event(lev);
+            if (libinput_event_touch_get_slot(tev) != 0) break;
+            pthread_mutex_lock(&ctx->input_lock);
+            uint32_t mods = ctx->modifiers;
+            pthread_mutex_unlock(&ctx->input_lock);
+            hal_event_t bev;
+            memset(&bev, 0, sizeof(bev));
+            bev.kind = HAL_EV_POINTER_BUTTON;
+            bev.time_ns = kms_monotonic_ns();
+            bev.target = 1u;
+            bev.u.pointer_button.button = BTN_LEFT;
+            bev.u.pointer_button.state = 0u;
+            bev.u.pointer_button.modifiers = mods;
+            kms_push_event(ctx, &bev);
+            kms_bridge_forward_pointer_button(ctx, BTN_LEFT, 0u, mods);
+            break;
+        }
+
+        case LIBINPUT_EVENT_SWITCH_TOGGLE: {
+            struct libinput_event_switch *sev = libinput_event_get_switch_event(lev);
+            if (libinput_event_switch_get_switch(sev) == LIBINPUT_SWITCH_LID) {
+                bool closed = (libinput_event_switch_get_switch_state(sev) == LIBINPUT_SWITCH_STATE_ON);
+                kms_set_output_power_on_render_thread(ctx, HAL_HANDLE_NULL, closed ? 0 : 1);
+            }
             break;
         }
 
@@ -573,10 +720,9 @@ static void put_px_scaled(uint32_t *buf, int x, int y, int s, uint32_t argb) {
     }
 }
 
-void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale) {
-    if (!bo) return;
-    uint32_t px[64 * 64];
-    memset(px, 0, sizeof(px));
+void kms_cursor_paint_pixels(uint32_t *px, uint32_t shape, float scale) {
+    if (!px) return;
+    memset(px, 0, 64u * 64u * sizeof(uint32_t));
 
     int s = (scale >= 2.5f) ? 3 : ((scale >= 1.4f) ? 2 : 1);
     const uint32_t white = 0xFFFFFFFFu;
@@ -640,7 +786,12 @@ void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale) {
         }
         break;
     }
+}
 
+void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale) {
+    if (!bo) return;
+    uint32_t px[64 * 64];
+    kms_cursor_paint_pixels(px, shape, scale);
     gbm_bo_write(bo, px, sizeof(px));
 }
 
@@ -667,6 +818,9 @@ void hal_cursor_set_shape(hal_ctx_t *ctx, hal_handle_t seat_id, uint32_t shape) 
     if (!ctx) return;
     atomic_store_explicit(&ctx->pending_cursor_shape, shape, memory_order_release);
     atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+    if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+        atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+    }
     kms_wake_render_thread(ctx);
 }
 
@@ -937,6 +1091,10 @@ void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
     ctx->pointer_x = abs_x;
     ctx->pointer_y = abs_y;
     pthread_mutex_unlock(&ctx->input_lock);
+    if (atomic_load_explicit(&ctx->sw_cursor_active, memory_order_acquire)) {
+        atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+        kms_wake_render_thread(ctx);
+    }
 
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));

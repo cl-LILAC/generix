@@ -2313,6 +2313,19 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
   (setf (setting-value :gpu-ui :by :command)
         (not (setting-value :gpu-ui))))
 
+(define-command blank-displays () ()
+  "Turn off connected displays via hardware DPMS (auto-wakes on next key or pointer input)."
+  (when *active-session*
+    (backend-set-output-power (session-backend *active-session*) +hal-handle-null+ nil)))
+
+(define-command wake-displays () ()
+  "Power on all connected displays via hardware DPMS and schedule an immediate repaint."
+  (when *active-session*
+    (let ((ok (backend-set-output-power (session-backend *active-session*) +hal-handle-null+ t)))
+      (when (session-engine *active-session*)
+        (engine-mark-dirty (session-engine *active-session*)))
+      ok)))
+
 (define-session-setting-handler :gpu-ui (session new-val)
   (setf generix.gpu-ui:*gpu-ui-enabled-p* (not (null new-val)))
   (when (session-front-panel session)

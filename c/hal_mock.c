@@ -287,6 +287,16 @@ done:
     return rc;
 }
 
+int hal_set_output_power(hal_ctx_t *ctx, hal_handle_t output_id, int on) {
+    (void)output_id; (void)on;
+    return ctx ? 0 : -1;
+}
+
+int hal_get_output_power(hal_ctx_t *ctx, hal_handle_t output_id) {
+    (void)output_id;
+    return ctx ? 1 : -1;
+}
+
 int hal_start(hal_ctx_t *ctx) {
     if (!ctx) return -1;
     if (atomic_exchange(&ctx->running, true)) return 0;

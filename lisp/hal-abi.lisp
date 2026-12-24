@@ -1244,7 +1244,8 @@ Return true on success. Disabling capture leaves the ordinary clipboard alone.")
 ;;; Output transactions are cold-path operations. All coordinates are logical,
 ;;; while mode dimensions and refresh rates are physical pixels and millihertz.
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(backend-probe-outputs backend-apply-output-config)))
+  (export '(backend-probe-outputs backend-apply-output-config
+            backend-set-output-power backend-get-output-power)))
 
 (sb-alien:define-alien-type output-config
   (sb-alien:struct output-config
@@ -1263,8 +1264,26 @@ Return true on success. Disabling capture leaves the ordinary clipboard alone.")
   (modes (* output-mode)) (capacity (sb-alien:unsigned 32)))
 (sb-alien:define-alien-routine ("hal_apply_output_config" %apply-output-config) sb-alien:int
   (ctx sb-sys:system-area-pointer) (configs (* output-config)) (count (sb-alien:unsigned 32)))
+(sb-alien:define-alien-routine ("hal_set_output_power" %set-output-power) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (output-id (sb-alien:unsigned 64)) (on sb-alien:int))
+(sb-alien:define-alien-routine ("hal_get_output_power" %get-output-power) sb-alien:int
+  (ctx sb-sys:system-area-pointer) (output-id (sb-alien:unsigned 64)))
 
 (defgeneric backend-apply-output-config (backend configs))
+
+(defgeneric backend-set-output-power (backend output-id on-p)
+  (:documentation "Set DPMS display power state for OUTPUT-ID (or 0 / +HAL-HANDLE-NULL+ for all outputs). Returns T on success."))
+
+(defgeneric backend-get-output-power (backend output-id)
+  (:documentation "Return T if OUTPUT-ID (or primary output when 0) is powered on, NIL if blanked, or :UNSUPPORTED."))
+
+(defmethod backend-set-output-power (backend output-id on-p)
+  (declare (ignore backend output-id on-p))
+  nil)
+
+(defmethod backend-get-output-power (backend output-id)
+  (declare (ignore backend output-id))
+  :unsupported)
 
 (defun probe-head (backend index)
   (sb-alien:with-alien ((info output-info))
@@ -1305,3 +1324,19 @@ Return true on success. Disabling capture leaves the ordinary clipboard alone.")
                           (sb-alien:slot h 'enabled) (if (getf spec :enabled) 1 0)))
            (zerop (%apply-output-config (c-hal-backend-ctx backend) heads n)))
       (sb-alien:free-alien heads))))
+
+(defmethod backend-set-output-power ((backend c-hal-backend) output-id on-p)
+  (if (sb-sys:find-foreign-symbol-address "hal_set_output_power")
+      (zerop (%set-output-power (c-hal-backend-ctx backend)
+                                (or output-id +hal-handle-null+)
+                                (if on-p 1 0)))
+      nil))
+
+(defmethod backend-get-output-power ((backend c-hal-backend) output-id)
+  (if (sb-sys:find-foreign-symbol-address "hal_get_output_power")
+      (let ((rc (%get-output-power (c-hal-backend-ctx backend)
+                                   (or output-id +hal-handle-null+))))
+        (cond ((= rc 1) t)
+              ((= rc 0) nil)
+              (t :unsupported)))
+      :unsupported))

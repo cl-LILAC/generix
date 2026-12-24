@@ -65,11 +65,14 @@ struct kms_fb {
 struct kms_output {
     bool                 in_use;
     bool                 enabled;
+    bool                 dpms_on;
     bool                 announced;
     bool                 modeset_done;
     bool                 flip_pending;
     bool                 vrr_supported;
     bool                 vrr_enabled;
+    bool                 hw_cursor_failed;
+    bool                 use_sw_cursor;
     uint32_t             gen;
     hal_handle_t         handle;
 
@@ -77,6 +80,7 @@ struct kms_output {
     uint32_t             conn_id;
     uint32_t             crtc_id;
     uint32_t             vrr_prop_id;
+    uint32_t             dpms_prop_id;
     drmModeModeInfo      mode;
     drmModeCrtcPtr       saved_crtc;
 
@@ -172,7 +176,8 @@ enum kms_gl_op {
     KMS_GL_OP_DRAW_UI_BATCH,
     KMS_GL_OP_CAPTURE_RGBA,
     KMS_GL_OP_DESTROY_TEX,
-    KMS_GL_OP_APPLY_OUTPUT_CONFIG
+    KMS_GL_OP_APPLY_OUTPUT_CONFIG,
+    KMS_GL_OP_SET_OUTPUT_POWER
 };
 
 struct kms_gl_req {
@@ -217,6 +222,7 @@ struct kms_gl_req {
 
     const hal_output_config_t  *output_heads;
     uint32_t                    output_head_count;
+    int                         power_on;
 };
 
 struct hal_ctx {
@@ -255,6 +261,7 @@ struct hal_ctx {
     struct xkb_state           *xkb_state;
     pthread_mutex_t             input_lock;
     uint32_t                    modifiers;
+    uint32_t                    kb_leds;
     float                       pointer_x;
     float                       pointer_y;
     uint32_t                    cursor_shape;
@@ -329,6 +336,11 @@ struct hal_ctx {
     uint64_t                    frame_seq;
     _Atomic uint32_t            pending_cursor_shape;
     _Atomic bool                cursor_dirty;
+    _Atomic bool                sw_cursor_active;
+    bool                        sw_cursor_forced;
+    GLuint                      sw_cursor_tex;
+    uint32_t                    sw_cursor_shape;
+    float                       sw_cursor_scale;
 
     /* In-process clipboard (text + binary MIME) */
     pthread_mutex_t             clip_lock;
@@ -447,6 +459,8 @@ void kms_seat_close_dev(hal_ctx_t *ctx, int fd);
 void kms_get_desktop_bounds(hal_ctx_t *ctx, float *min_x, float *min_y, float *max_x, float *max_y);
 int  kms_apply_output_config_on_render_thread(hal_ctx_t *ctx,
                                               const hal_output_config_t *heads, uint32_t count);
+int  kms_set_output_power_on_render_thread(hal_ctx_t *ctx, hal_handle_t output_id, int on);
+void kms_wake_outputs_if_blanked(hal_ctx_t *ctx);
 
 /* GLES compositor & shader engine (hal_kms_gl.c) */
 bool kms_gl_init(hal_ctx_t *ctx);
@@ -468,6 +482,8 @@ void kms_input_dispatch(hal_ctx_t *ctx);
 void kms_input_on_seat_active(hal_ctx_t *ctx, bool active);
 void kms_input_apply_xkb(hal_ctx_t *ctx);
 void kms_input_apply_pointer_policy(hal_ctx_t *ctx);
+void kms_input_sync_leds(hal_ctx_t *ctx);
+void kms_cursor_paint_pixels(uint32_t *argb_64x64, uint32_t shape, float scale);
 void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale);
 
 /* Out-of-process multi-peer foreign-surface bridge server (hal_kms_bridge.c) */

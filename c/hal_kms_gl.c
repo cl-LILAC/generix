@@ -542,6 +542,10 @@ void kms_gl_shutdown(hal_ctx_t *ctx) {
         if (ctx->prog_quad) glDeleteProgram(ctx->prog_quad);
         if (ctx->unit_quad_vbo) glDeleteBuffers(1, &ctx->unit_quad_vbo);
         if (ctx->ui_inst_vbo) glDeleteBuffers(1, &ctx->ui_inst_vbo);
+        if (ctx->sw_cursor_tex) {
+            glDeleteTextures(1, &ctx->sw_cursor_tex);
+            ctx->sw_cursor_tex = 0;
+        }
         free(ctx->ui_gles2_buf);
         ctx->ui_gles2_buf = NULL;
         ctx->ui_gles2_cap = 0;
@@ -1058,6 +1062,62 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
         }
     }
 
+    /* GLES software cursor fallback: automatically engaged on rotated outputs,
+     * ARM/embedded DRM drivers without a 64x64 ARGB cursor plane, or when
+     * GENERIX_KMS_SW_CURSOR=1 is set. Composited above all windows & popups! */
+    if (out->use_sw_cursor || ctx->sw_cursor_forced) {
+        uint32_t want_shape = atomic_load_explicit(&ctx->pending_cursor_shape, memory_order_acquire);
+        if (want_shape != HAL_CURSOR_HIDDEN) {
+            pthread_mutex_lock(&ctx->input_lock);
+            float px = ctx->pointer_x;
+            float py = ctx->pointer_y;
+            pthread_mutex_unlock(&ctx->input_lock);
+
+            float sc = (out->scale > 0.1f) ? out->scale : 1.0f;
+            float bmp_s = (sc >= 2.5f) ? 3.0f : ((sc >= 1.4f) ? 2.0f : 1.0f);
+            float hs_x = 0.0f, hs_y = 0.0f;
+            if (want_shape == HAL_CURSOR_TEXT) { hs_x = 8.0f; hs_y = 10.0f; }
+            else if (want_shape == HAL_CURSOR_PROBE || want_shape == HAL_CURSOR_RESIZE) {
+                hs_x = 10.0f; hs_y = 10.0f;
+            }
+            float cw = 64.0f / bmp_s;
+            float ch = 64.0f / bmp_s;
+            float lx = (px - ox) - hs_x;
+            float ly = (py - oy) - hs_y;
+
+            if (lx + cw > 0.0f && ly + ch > 0.0f && lx < log_w && ly < log_h) {
+                if (!ctx->sw_cursor_tex || ctx->sw_cursor_shape != want_shape ||
+                    fabsf(ctx->sw_cursor_scale - bmp_s) > 0.05f) {
+                    uint32_t cpx[64 * 64];
+                    kms_cursor_paint_pixels(cpx, want_shape, bmp_s);
+                    if (!ctx->sw_cursor_tex) {
+                        glGenTextures(1, &ctx->sw_cursor_tex);
+                    }
+                    glBindTexture(GL_TEXTURE_2D, ctx->sw_cursor_tex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0,
+                                 GL_RGBA, GL_UNSIGNED_BYTE, cpx);
+                    ctx->sw_cursor_shape = want_shape;
+                    ctx->sw_cursor_scale = bmp_s;
+                }
+                glUseProgram(ctx->prog_quad);
+                glUniform2f(ctx->quad_u_res, log_w, log_h);
+                glUniform4f(ctx->quad_u_rect, lx, ly, cw, ch);
+                glUniform4f(ctx->quad_u_uv, 0.0f, 0.0f, 1.0f, 1.0f);
+                glUniform1f(ctx->quad_u_bgra, 1.0f); /* ARGB8888 LE -> BGRA */
+                if (ctx->quad_u_xform >= 0) glUniform1f(ctx->quad_u_xform, xform_f);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, ctx->sw_cursor_tex);
+                glUniform1i(ctx->quad_u_tex, 0);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+        }
+    }
+
     glDisableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glFlush();
@@ -1546,6 +1606,9 @@ void kms_gl_exec_req(hal_ctx_t *ctx, struct kms_gl_req *req) {
     case KMS_GL_OP_DESTROY_TEX:         kms_gl_sync_textures(ctx); req->out_rc = 0; break;
     case KMS_GL_OP_APPLY_OUTPUT_CONFIG:
         req->out_rc = kms_apply_output_config_on_render_thread(ctx, req->output_heads, req->output_head_count);
+        break;
+    case KMS_GL_OP_SET_OUTPUT_POWER:
+        req->out_rc = kms_set_output_power_on_render_thread(ctx, req->output_id, req->power_on);
         break;
     default: break;
     }
