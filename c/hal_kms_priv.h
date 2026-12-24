@@ -389,14 +389,17 @@ struct kms_foreign_surface {
     int32_t      popup_rel_y;
     uint32_t     buf_w;
     uint32_t     buf_h;
+    uint32_t     logical_w;
+    uint32_t     logical_h;
 
-    /* Pending zero-copy DMA-BUF import (render thread imports & closes fd) */
-    int          pending_dmabuf_fd;
+    /* Pending zero-copy multi-plane DMA-BUF import (render thread imports & closes fds) */
+    uint32_t     pending_dmabuf_n_planes;
+    int          pending_dmabuf_fds[4];
     uint32_t     pending_dmabuf_w;
     uint32_t     pending_dmabuf_h;
     uint32_t     pending_dmabuf_fmt;
-    uint32_t     pending_dmabuf_stride;
-    uint32_t     pending_dmabuf_offset;
+    uint32_t     pending_dmabuf_strides[4];
+    uint32_t     pending_dmabuf_offsets[4];
     uint64_t     pending_dmabuf_mod;
 
     /* Zero-socket-copy memfd SHM mapping (reused across frames!) */

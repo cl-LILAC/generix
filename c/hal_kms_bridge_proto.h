@@ -25,6 +25,7 @@
 #define KMS_BRIDGE_PROTO_VER   1u
 #define KMS_BRIDGE_PROTO_VER_2 2u
 #define KMS_BRIDGE_MAX_CLIP    65000u
+#define KMS_BRIDGE_MAX_FDS     4
 
 /* Peer kinds for KMS_B2K_HELLO_V2 */
 #define GXBR_PEER_LOCAL_WL_BRIDGE 0u
@@ -135,6 +136,12 @@ typedef struct kms_b2k_commit_dmabuf {
     int32_t  damage_y;
     uint32_t damage_w;
     uint32_t damage_h;
+    /* Extended fields (checked via payload_len for backward compatibility) */
+    uint32_t logical_w;
+    uint32_t logical_h;
+    uint32_t n_planes;
+    uint32_t strides[KMS_BRIDGE_MAX_FDS];
+    uint32_t offsets[KMS_BRIDGE_MAX_FDS];
 } kms_b2k_commit_dmabuf_t;
 
 typedef struct kms_b2k_commit_shm {
@@ -148,6 +155,9 @@ typedef struct kms_b2k_commit_shm {
     int32_t  damage_y;
     uint32_t damage_w;
     uint32_t damage_h;
+    /* Extended fields (checked via payload_len for backward compatibility) */
+    uint32_t logical_w;
+    uint32_t logical_h;
 } kms_b2k_commit_shm_t;
 
 typedef struct kms_b2k_surface_request {
@@ -291,11 +301,12 @@ typedef struct kms_k2b_gamepad {
     int16_t  axes[6];
 } kms_k2b_gamepad_t;
 
-/* Inline SEQPACKET send/recv with optional single SCM_RIGHTS fd */
-static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
-                                      const void *payload, uint32_t payload_len,
-                                      int pass_fd) {
+/* Inline SEQPACKET send/recv with optional SCM_RIGHTS fds (0..KMS_BRIDGE_MAX_FDS) */
+static inline int kms_bridge_send_msg_fds(int fd, uint16_t kind, uint32_t bridge_id,
+                                          const void *payload, uint32_t payload_len,
+                                          const int *pass_fds, int nfds) {
     if (fd < 0) return -1;
+    if (nfds < 0 || nfds > KMS_BRIDGE_MAX_FDS) return -1;
     kms_bridge_hdr_t hdr;
     hdr.magic = KMS_BRIDGE_MAGIC;
     hdr.version = KMS_BRIDGE_PROTO_VER;
@@ -319,18 +330,19 @@ static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
     msg.msg_iovlen = iovlen;
 
     union {
-        char buf[CMSG_SPACE(sizeof(int))];
+        char buf[CMSG_SPACE(sizeof(int) * KMS_BRIDGE_MAX_FDS)];
         struct cmsghdr align;
     } cmsg_u;
-    if (pass_fd >= 0) {
+    if (pass_fds && nfds > 0) {
+        size_t fd_bytes = (size_t)nfds * sizeof(int);
         memset(&cmsg_u, 0, sizeof(cmsg_u));
         msg.msg_control = cmsg_u.buf;
-        msg.msg_controllen = sizeof(cmsg_u.buf);
+        msg.msg_controllen = CMSG_SPACE(fd_bytes);
         struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
         cm->cmsg_level = SOL_SOCKET;
         cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+        cm->cmsg_len = CMSG_LEN(fd_bytes);
+        memcpy(CMSG_DATA(cm), pass_fds, fd_bytes);
     }
 
     ssize_t n;
@@ -340,11 +352,23 @@ static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
     return (n >= (ssize_t)sizeof(hdr)) ? 0 : -1;
 }
 
+static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
+                                      const void *payload, uint32_t payload_len,
+                                      int pass_fd) {
+    if (pass_fd >= 0) {
+        return kms_bridge_send_msg_fds(fd, kind, bridge_id, payload, payload_len, &pass_fd, 1);
+    }
+    return kms_bridge_send_msg_fds(fd, kind, bridge_id, payload, payload_len, NULL, 0);
+}
+
 /* Returns: 1 on complete message, 0 on clean EOF, -1 on EAGAIN/error (check errno). */
-static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
-                                      void *payload_buf, uint32_t payload_cap,
-                                      int *out_fd) {
-    if (out_fd) *out_fd = -1;
+static inline int kms_bridge_recv_msg_fds(int fd, kms_bridge_hdr_t *out_hdr,
+                                          void *payload_buf, uint32_t payload_cap,
+                                          int *out_fds, int max_fds, int *out_nfds) {
+    if (out_nfds) *out_nfds = 0;
+    if (out_fds) {
+        for (int i = 0; i < max_fds; i++) out_fds[i] = -1;
+    }
     if (fd < 0 || !out_hdr) return -1;
 
     struct iovec iov[2];
@@ -358,7 +382,7 @@ static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
     }
 
     union {
-        char buf[CMSG_SPACE(sizeof(int) * 2)];
+        char buf[CMSG_SPACE(sizeof(int) * (KMS_BRIDGE_MAX_FDS + 2))];
         struct cmsghdr align;
     } cmsg_u;
     memset(&cmsg_u, 0, sizeof(cmsg_u));
@@ -377,12 +401,22 @@ static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
     if (n == 0) return 0;
     if (n < 0) return -1;
 
-    int recv_fd = -1;
+    int got_fds[KMS_BRIDGE_MAX_FDS + 2];
+    int ngot = 0;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
         if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
             cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            memcpy(&recv_fd, CMSG_DATA(cm), sizeof(int));
-            break;
+            size_t data_len = cm->cmsg_len - CMSG_LEN(0);
+            int count = (int)(data_len / sizeof(int));
+            const int *src = (const int *)CMSG_DATA(cm);
+            for (int i = 0; i < count; i++) {
+                int rfd = src[i];
+                if (ngot < KMS_BRIDGE_MAX_FDS + 2) {
+                    got_fds[ngot++] = rfd;
+                } else if (rfd >= 0) {
+                    close(rfd);
+                }
+            }
         }
     }
 
@@ -390,16 +424,31 @@ static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
         out_hdr->magic != KMS_BRIDGE_MAGIC ||
         out_hdr->version < KMS_BRIDGE_PROTO_VER ||
         out_hdr->version > KMS_BRIDGE_PROTO_VER_2) {
-        if (recv_fd >= 0) close(recv_fd);
+        for (int i = 0; i < ngot; i++) {
+            if (got_fds[i] >= 0) close(got_fds[i]);
+        }
         errno = EPROTO;
         return -1;
     }
-    if (out_fd) {
-        *out_fd = recv_fd;
-    } else if (recv_fd >= 0) {
-        close(recv_fd);
+
+    int keep = (out_fds && max_fds > 0) ? (ngot < max_fds ? ngot : max_fds) : 0;
+    for (int i = 0; i < keep; i++) out_fds[i] = got_fds[i];
+    for (int i = keep; i < ngot; i++) {
+        if (got_fds[i] >= 0) close(got_fds[i]);
     }
+    if (out_nfds) *out_nfds = keep;
     return 1;
+}
+
+static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
+                                      void *payload_buf, uint32_t payload_cap,
+                                      int *out_fd) {
+    int fds[1] = { -1 };
+    int nfds = 0;
+    int rc = kms_bridge_recv_msg_fds(fd, out_hdr, payload_buf, payload_cap,
+                                     out_fd ? fds : NULL, out_fd ? 1 : 0, &nfds);
+    if (out_fd) *out_fd = (nfds > 0) ? fds[0] : -1;
+    return rc;
 }
 
 #endif /* GENERIX_HAL_KMS_BRIDGE_PROTO_H */
