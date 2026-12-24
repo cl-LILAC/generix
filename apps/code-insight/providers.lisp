@@ -772,34 +772,109 @@ When NIL, invokes curl with the pinned watson.lan Caddy CA if present.")
 ;;; 8. Local Repository Discovery Helper
 ;;; ---------------------------------------------------------------------------
 
-(defun discover-local-repos ()
-  "Return a list of (LABEL . PATH-NAMESTRING) for local Generix/LILAC and configured repos."
+(defun discover-local-repos (&key active-path)
+  "Return a list of (LABEL . PATH-NAMESTRING) for local Generix/LILAC and ~/Repos git repos."
   (let ((found nil)
-        (seen (make-hash-table :test #'equal)))
-    (flet ((consider (dir)
+        (seen (make-hash-table :test #'equal))
+        (priority '("generix" "lilac-os" "lilac-init" "generix-handbook"
+                    "herbarium" "glisp" "glish" "side2d" "cl-side2"
+                    "cadrlet" "switchyard")))
+    (flet ((consider (dir &key allow-wt-p)
              (when dir
                (let ((tr (ignore-errors (truename (uiop:ensure-directory-pathname dir)))))
-                 (when (and tr (probe-file (merge-pathnames ".git" tr)))
+                 (when (and tr
+                            (if allow-wt-p
+                                (probe-file (merge-pathnames ".git" tr))
+                                (uiop:directory-exists-p (merge-pathnames ".git/" tr))))
                    (let ((ns (namestring tr))
                          (label (or (car (last (pathname-directory tr))) "repo")))
-                     (unless (gethash ns seen)
+                     (unless (or (and (not allow-wt-p) (search "-wt-" label))
+                                 (gethash ns seen))
                        (setf (gethash ns seen) t)
                        (push (cons label ns) found))))))))
-      ;; Current Workbench workspace root + Generix system source dir
-      (consider (ignore-errors (asdf:system-source-directory :generix)))
+      ;; Active repo path + Generix system dir + user-configured extra repo paths
+      (when active-path (consider active-path :allow-wt-p t))
+      (consider (ignore-errors (asdf:system-source-directory :generix)) :allow-wt-p t)
       (let ((extra (ignore-errors (setting-value :code-insight-repo-paths))))
         (when (or (listp extra) (vectorp extra))
-          (dolist (p (coerce extra 'list)) (consider p))))
-      ;; Common sibling repo locations
-      (dolist (parent '("Repos/cl-lilac/" "Repos/lilac/" "Repos/"))
-        (let ((base (merge-pathnames parent (user-homedir-pathname))))
-          (when (probe-file base)
+          (dolist (p (coerce extra 'list)) (consider p :allow-wt-p t))))
+      ;; Scan sibling repos beside active-path / generix root, plus ~/Repos/*
+      (let ((scan-parents nil))
+        (dolist (seed (list active-path (ignore-errors (asdf:system-source-directory :generix))))
+          (when seed
+            (let* ((tr (ignore-errors (truename (uiop:ensure-directory-pathname seed))))
+                   (parent (and tr (uiop:pathname-parent-directory-pathname tr))))
+              (when (and parent (probe-file parent))
+                (pushnew parent scan-parents :test #'equal)))))
+        (dolist (rel '("Repos/cl-lilac/" "Repos/lilac/" "Repos/"))
+          (let ((base (merge-pathnames rel (user-homedir-pathname))))
+            (when (probe-file base)
+              (pushnew base scan-parents :test #'equal))))
+        (let ((ordered (nreverse scan-parents)))
+          (dolist (base ordered)
+            (dolist (sub (ignore-errors (uiop:subdirectories base)))
+              (let ((nm (car (last (pathname-directory sub)))))
+                (when (and nm (member nm priority :test #'string=))
+                  (consider sub)))))
+          (dolist (base ordered)
             (dolist (sub (ignore-errors (uiop:subdirectories base)))
               (let ((nm (car (last (pathname-directory sub)))))
                 (when (and nm
                            (not (search "-wt-" nm))
-                           (member nm '("generix" "lilac-os" "lilac-init" "generix-handbook"
-                                        "herbarium" "glisp" "glish" "side2d" "cl-side2"
-                                        "cadrlet" "switchyard") :test #'string=))
+                           (not (uiop:string-prefix-p "." nm))
+                           (< (length found) 24))
                   (consider sub))))))))
     (nreverse found)))
+
+(defun %probe-repo-card (label path)
+  "Collect fast lightweight git metadata for one local repository card."
+  (let* ((branch (%trim (%run-git path "rev-parse" "--abbrev-ref" "HEAD")))
+         (c7-str (%trim (%run-git path "rev-list" "--count" "--since=7.days" "HEAD")))
+         (c7 (or (ignore-errors (parse-integer c7-str)) 0))
+         (ls-out (%run-git path "ls-files"))
+         (files (%split-lines ls-out))
+         (fcount (length files))
+         (lisp-n 0) (c-n 0) (py-n 0) (js-n 0) (rs-n 0) (go-n 0) (md-n 0))
+    (dolist (f files)
+      (let ((ext (%path-ext f)))
+        (cond
+          ((member ext '(".lisp" ".asd" ".cl") :test #'string=) (incf lisp-n))
+          ((member ext '(".c" ".h" ".cpp" ".hpp") :test #'string=) (incf c-n))
+          ((string= ext ".py") (incf py-n))
+          ((member ext '(".js" ".ts" ".tsx") :test #'string=) (incf js-n))
+          ((string= ext ".rs") (incf rs-n))
+          ((string= ext ".go") (incf go-n))
+          ((string= ext ".md") (incf md-n)))))
+    (let* ((counts (list (cons "Lisp" lisp-n) (cons "C/C++" c-n) (cons "Python" py-n)
+                         (cons "JS/TS" js-n) (cons "Rust" rs-n) (cons "Go" go-n)
+                         (cons "Docs" md-n)))
+           (best (first (sort counts #'> :key #'cdr)))
+           (lang (if (and best (plusp (cdr best))) (car best) "Misc"))
+           (role (cond
+                   ((member label '("generix" "lilac-os" "lilac-init" "herbarium") :test #'string=) :core)
+                   ((member label '("glisp" "glish" "cadrlet") :test #'string=) :studio)
+                   ((string= lang "C/C++") :hal)
+                   ((string= lang "Docs") :test)
+                   (t :app))))
+      (make-insight-repo-card
+       :id label
+       :name label
+       :path path
+       :branch (if (plusp (length branch)) branch "main")
+       :commits-7d c7
+       :file-count fcount
+       :primary-lang lang
+       :role role))))
+
+(defun build-insight-workspace (&key entries (root-label "~/Repos"))
+  "Scan discovered local repositories (or ENTRIES alist of (LABEL . PATH)) into a laid-out
+INSIGHT-WORKSPACE for Code Insight's top-level ~/Repos semantic zoom level."
+  (let* ((pairs (or entries (discover-local-repos)))
+         (cards (loop for (label . path) in pairs
+                      collect (%probe-repo-card label path)))
+         (ws (make-insight-workspace
+              :root-label (or root-label "~/Repos")
+              :repos cards
+              :built-at (get-universal-time))))
+    (compute-workspace-layout ws)
+    ws))
