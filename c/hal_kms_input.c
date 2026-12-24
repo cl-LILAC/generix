@@ -1067,17 +1067,43 @@ int hal_clipboard_get_data(hal_ctx_t *ctx, const char *mime_type,
     return (int)len;
 }
 
+static void kms_clip_ext_drop_head_locked(hal_ctx_t *ctx) {
+    if (!ctx || ctx->clip_ext_count == 0) return;
+    free(ctx->clip_ext_history[0]);
+    ctx->clip_ext_count--;
+    if (ctx->clip_ext_count > 0) {
+        memmove(ctx->clip_ext_history, ctx->clip_ext_history + 1,
+                ctx->clip_ext_count * sizeof(ctx->clip_ext_history[0]));
+    }
+    ctx->clip_ext_history[ctx->clip_ext_count] = NULL;
+}
+
 int hal_clipboard_watch_external(hal_ctx_t *ctx, int enabled) {
-    (void)ctx;
-    (void)enabled;
-    return -1; /* Pure native KMS backend has no external Wayland clients yet (Phase C). */
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    ctx->clip_ext_enabled = (enabled != 0);
+    while (ctx->clip_ext_count > 0) kms_clip_ext_drop_head_locked(ctx);
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return 0;
 }
 
 int hal_clipboard_take_external(hal_ctx_t *ctx, char *out_buf, uint32_t cap) {
-    (void)ctx;
-    (void)out_buf;
-    (void)cap;
-    return -1;
+    if (!ctx || !out_buf) return -1;
+    pthread_mutex_lock(&ctx->clip_lock);
+    int result = 0;
+    if (ctx->clip_ext_count > 0 && ctx->clip_ext_history[0]) {
+        const char *s = ctx->clip_ext_history[0];
+        size_t len = strlen(s);
+        if (len <= cap) {
+            if (len > 0) memcpy(out_buf, s, len);
+            result = (int)len;
+            kms_clip_ext_drop_head_locked(ctx);
+        } else {
+            result = -1;
+        }
+    }
+    pthread_mutex_unlock(&ctx->clip_lock);
+    return result;
 }
 
 /* --------------------------------------------------------------------------

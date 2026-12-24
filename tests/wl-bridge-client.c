@@ -30,6 +30,7 @@ struct client_state {
     struct wl_display             *display;
     struct wl_registry            *registry;
     struct wl_compositor          *compositor;
+    struct wl_subcompositor       *subcompositor;
     struct wl_shm                 *shm;
     struct xdg_wm_base            *wm_base;
     struct wl_seat                *seat;
@@ -37,10 +38,17 @@ struct client_state {
     struct wl_keyboard            *keyboard;
     struct wl_data_device_manager *ddm;
     struct wl_data_device         *data_device;
+    struct wl_data_source         *clip_source;
 
     struct wl_surface    *surface;
     struct xdg_surface   *xdg_surface;
     struct xdg_toplevel  *xdg_toplevel;
+
+    struct wl_surface    *sub_surface;
+    struct wl_subsurface *subsurface;
+    bool                  csd_subsurface_mode;
+    bool                  pointer_on_sub;
+    uint32_t              last_serial;
 
     struct wl_surface    *popup_surface;
     struct xdg_surface   *popup_xdg_surface;
@@ -55,11 +63,40 @@ struct client_state {
     bool    running;
 };
 
+static void paint_subsurface(struct client_state *st) {
+    if (!st->sub_surface) return;
+    int32_t sw = 120, sh = 80;
+    int32_t stride = sw * 4;
+    size_t size = (size_t)stride * (size_t)sh;
+    int fd = memfd_create("wl-bridge-sub-shm", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return; }
+    uint32_t *px = (uint32_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return; }
+    for (int32_t y = 0; y < sh; y++) {
+        for (int32_t x = 0; x < sw; x++) {
+            px[y * sw + x] = 0xFFFF7820u; /* vivid orange subsurface */
+        }
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool, 0, sw, sh, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    munmap(px, size);
+    close(fd);
+    wl_surface_attach(st->sub_surface, buf, 0, 0);
+    wl_surface_damage_buffer(st->sub_surface, 0, 0, sw, sh);
+    wl_surface_commit(st->sub_surface);
+}
+
 static void paint_and_commit(struct client_state *st) {
     int32_t w = st->width > 0 ? st->width : 480;
     int32_t h = st->height > 0 ? st->height : 360;
-    int32_t stride = w * 4;
-    size_t size = (size_t)stride * (size_t)h;
+    int32_t pad = st->csd_subsurface_mode ? 26 : 0;
+    int32_t bw = w + 2 * pad;
+    int32_t bh = h + 2 * pad;
+    int32_t stride = bw * 4;
+    size_t size = (size_t)stride * (size_t)bh;
 
     int fd = memfd_create("wl-bridge-client-shm", MFD_CLOEXEC);
     if (fd < 0) return;
@@ -79,8 +116,14 @@ static void paint_and_commit(struct client_state *st) {
     uint32_t accent = st->clicked ? 0xFF4EE896u : 0xFFE8B44Cu;
     uint32_t band   = st->clicked ? 0xFF1E8E58u : 0xFF1F6F78u;
 
-    for (int32_t y = 0; y < h; y++) {
-        for (int32_t x = 0; x < w; x++) {
+    for (int32_t by = 0; by < bh; by++) {
+        for (int32_t bx = 0; bx < bw; bx++) {
+            int32_t x = bx - pad;
+            int32_t y = by - pad;
+            if (x < 0 || y < 0 || x >= w || y >= h) {
+                px[by * bw + bx] = 0x00000000u; /* transparent CSD shadow margin */
+                continue;
+            }
             uint32_t col = bg;
             if (y < 42) {
                 col = band;
@@ -95,19 +138,26 @@ static void paint_and_commit(struct client_state *st) {
             if (abs(x - cx) < 70 && abs(y - cy) < 36) {
                 col = (abs(x - cx) < 64 && abs(y - cy) < 30) ? accent : 0xFF0E1A22u;
             }
-            px[y * w + x] = col;
+            px[by * bw + bx] = col;
         }
     }
 
     struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size);
     struct wl_buffer *buf = wl_shm_pool_create_buffer(
-        pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        pool, 0, bw, bh, stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     munmap(px, size);
     close(fd);
 
+    if (st->csd_subsurface_mode) {
+        xdg_surface_set_window_geometry(st->xdg_surface, pad, pad, w, h);
+        if (st->subsurface) {
+            wl_subsurface_set_position(st->subsurface, pad + 40, pad + 40);
+            paint_subsurface(st);
+        }
+    }
     wl_surface_attach(st->surface, buf, 0, 0);
-    wl_surface_damage_buffer(st->surface, 0, 0, w, h);
+    wl_surface_damage_buffer(st->surface, 0, 0, bw, bh);
     wl_surface_commit(st->surface);
     wl_display_flush(st->display);
 }
@@ -239,11 +289,13 @@ static const struct xdg_toplevel_listener k_toplevel_listener = {
 
 static void on_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
                          struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)p; (void)serial;
+    (void)p;
     struct client_state *st = (struct client_state *)data;
+    st->last_serial = serial;
     st->pointer_on_popup = (st->popup_surface != NULL && s == st->popup_surface);
+    st->pointer_on_sub   = (st->sub_surface != NULL && s == st->sub_surface);
     printf("EVENT:POINTER_ENTER %s %.1f %.1f\n",
-           st->pointer_on_popup ? "POPUP" : "TOPLEVEL",
+           st->pointer_on_popup ? "POPUP" : (st->pointer_on_sub ? "SUBSURFACE" : "TOPLEVEL"),
            wl_fixed_to_double(sx), wl_fixed_to_double(sy));
     fflush(stdout);
 }
@@ -251,14 +303,16 @@ static void on_ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, stru
     (void)p; (void)serial;
     struct client_state *st = (struct client_state *)data;
     if (s == st->popup_surface) st->pointer_on_popup = false;
+    if (s == st->sub_surface)   st->pointer_on_sub = false;
 }
 static void on_ptr_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
     (void)data; (void)p; (void)t; (void)sx; (void)sy;
 }
 static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
                           uint32_t t, uint32_t button, uint32_t state) {
-    (void)p; (void)serial; (void)t;
+    (void)p; (void)t;
     struct client_state *st = (struct client_state *)data;
+    st->last_serial = serial;
     printf("EVENT:POINTER_BUTTON %u %u\n", button, state);
     fflush(stdout);
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -266,6 +320,9 @@ static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
             printf("EVENT:POPUP_CLICKED\n");
             fflush(stdout);
             destroy_popup(st);
+        } else if (st->pointer_on_sub) {
+            printf("EVENT:SUBSURFACE_CLICKED\n");
+            fflush(stdout);
         } else if (button == 273u) { /* BTN_RIGHT: open xdg_popup context menu */
             open_popup(st);
         } else {
@@ -307,11 +364,50 @@ static void on_kb_enter(void *data, struct wl_keyboard *k, uint32_t serial,
 static void on_kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
     (void)data; (void)k; (void)serial; (void)s;
 }
+static void on_ds_target(void *data, struct wl_data_source *s, const char *mime) {
+    (void)data; (void)s; (void)mime;
+}
+static void on_ds_send(void *data, struct wl_data_source *s, const char *mime, int32_t fd) {
+    (void)data; (void)s; (void)mime;
+    const char *txt = "bridge-external-clip-ok";
+    ssize_t unused = write(fd, txt, strlen(txt));
+    (void)unused;
+    close(fd);
+}
+static void on_ds_cancelled(void *data, struct wl_data_source *s) {
+    struct client_state *st = (struct client_state *)data;
+    if (st->clip_source == s) st->clip_source = NULL;
+    wl_data_source_destroy(s);
+}
+static const struct wl_data_source_listener k_ds_listener = {
+    .target = on_ds_target,
+    .send = on_ds_send,
+    .cancelled = on_ds_cancelled,
+};
+
+static void publish_client_clipboard(struct client_state *st, uint32_t serial) {
+    if (!st->ddm || !st->data_device) return;
+    if (st->clip_source) {
+        wl_data_source_destroy(st->clip_source);
+        st->clip_source = NULL;
+    }
+    st->clip_source = wl_data_device_manager_create_data_source(st->ddm);
+    wl_data_source_add_listener(st->clip_source, &k_ds_listener, st);
+    wl_data_source_offer(st->clip_source, "text/plain;charset=utf-8");
+    wl_data_device_set_selection(st->data_device, st->clip_source, serial);
+    wl_display_flush(st->display);
+}
+
 static void on_kb_key(void *data, struct wl_keyboard *k, uint32_t serial,
                       uint32_t t, uint32_t key, uint32_t state) {
-    (void)data; (void)k; (void)serial; (void)t;
+    (void)k; (void)t;
+    struct client_state *st = (struct client_state *)data;
+    st->last_serial = serial;
     printf("EVENT:KEY %u %u\n", key, state);
     fflush(stdout);
+    if (key == 46u && state == WL_KEYBOARD_KEY_STATE_PRESSED) { /* KEY_C: publish clipboard text */
+        publish_client_clipboard(st, serial);
+    }
 }
 static void on_kb_mods(void *data, struct wl_keyboard *k, uint32_t serial,
                        uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -410,12 +506,15 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
     struct client_state *st = (struct client_state *)data;
     if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 ||
         strcmp(iface, "zwp_primary_selection_device_manager_v1") == 0 ||
-        strcmp(iface, "wp_cursor_shape_manager_v1") == 0) {
+        strcmp(iface, "wp_cursor_shape_manager_v1") == 0 ||
+        strcmp(iface, "zxdg_output_manager_v1") == 0) {
         printf("EVENT:GLOBAL %s\n", iface);
         fflush(stdout);
     }
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
         st->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
+    } else if (strcmp(iface, wl_subcompositor_interface.name) == 0) {
+        st->subcompositor = wl_registry_bind(reg, name, &wl_subcompositor_interface, 1);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         st->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -437,9 +536,16 @@ static const struct wl_registry_listener k_reg_listener = {
 };
 
 int main(int argc, char **argv) {
-    const char *title = (argc > 1 && argv[1][0]) ? argv[1] : "Phase C Bridged Wayland Client";
+    const char *title = "Phase C Bridged Wayland Client";
     struct client_state st;
     memset(&st, 0, sizeof(st));
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--csd-subsurface") == 0) {
+            st.csd_subsurface_mode = true;
+        } else if (argv[i][0] != '\0') {
+            title = argv[i];
+        }
+    }
     st.width = 480;
     st.height = 360;
     st.running = true;
@@ -464,6 +570,12 @@ int main(int argc, char **argv) {
     }
 
     st.surface = wl_compositor_create_surface(st.compositor);
+    if (st.csd_subsurface_mode && st.subcompositor) {
+        st.sub_surface = wl_compositor_create_surface(st.compositor);
+        st.subsurface = wl_subcompositor_get_subsurface(
+            st.subcompositor, st.sub_surface, st.surface);
+        wl_subsurface_set_desync(st.subsurface);
+    }
     st.xdg_surface = xdg_wm_base_get_xdg_surface(st.wm_base, st.surface);
     xdg_surface_add_listener(st.xdg_surface, &k_xdg_surface_listener, &st);
     st.xdg_toplevel = xdg_surface_get_toplevel(st.xdg_surface);

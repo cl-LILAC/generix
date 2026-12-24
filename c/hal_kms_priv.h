@@ -48,6 +48,7 @@
 #define KMS_MAX_UNIFORMS         32u
 #define KMS_MAX_CLIP_STACK       32u
 #define KMS_MAX_MODES_CACHE      64u
+#define KMS_MAX_CLIP_EXT_HISTORY 16u
 
 struct kms_bridge_peer {
     bool     active;
@@ -342,13 +343,16 @@ struct hal_ctx {
     uint32_t                    sw_cursor_shape;
     float                       sw_cursor_scale;
 
-    /* In-process clipboard (text + binary MIME) */
+    /* In-process clipboard (text + binary MIME) + external bridge history */
     pthread_mutex_t             clip_lock;
     char                        clip_text[65536];
     uint32_t                    clip_text_len;
     char                        clip_mime[128];
     uint8_t                    *clip_data;
     uint32_t                    clip_data_len;
+    bool                        clip_ext_enabled;
+    char                       *clip_ext_history[KMS_MAX_CLIP_EXT_HISTORY];
+    uint32_t                    clip_ext_count;
 
     /* Out-of-process multi-peer foreign-surface bridge server (Phase C + GXBR v2, zero Wayland!) */
     int                         bridge_listen_fd;

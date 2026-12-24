@@ -686,6 +686,7 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
         if (recv_fd >= 0) close(recv_fd);
         uint32_t len = hdr->payload_len;
         if (len > 65535u) len = 65535u;
+        bool pushed_ext = false;
         pthread_mutex_lock(&ctx->clip_lock);
         free(ctx->clip_data);
         ctx->clip_data = NULL;
@@ -694,7 +695,22 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
         if (len > 0) memcpy(ctx->clip_text, payload, len);
         ctx->clip_text[len] = '\0';
         ctx->clip_text_len = len;
+        if (ctx->clip_ext_enabled && len > 0 && memchr(ctx->clip_text, 0, len) == NULL) {
+            char *copy = strdup(ctx->clip_text);
+            if (copy) {
+                if (ctx->clip_ext_count >= KMS_MAX_CLIP_EXT_HISTORY) {
+                    free(ctx->clip_ext_history[0]);
+                    ctx->clip_ext_count--;
+                    memmove(ctx->clip_ext_history, ctx->clip_ext_history + 1,
+                            ctx->clip_ext_count * sizeof(ctx->clip_ext_history[0]));
+                    ctx->clip_ext_history[ctx->clip_ext_count] = NULL;
+                }
+                ctx->clip_ext_history[ctx->clip_ext_count++] = copy;
+                pushed_ext = true;
+            }
+        }
         pthread_mutex_unlock(&ctx->clip_lock);
+        if (pushed_ext) hal_wake(ctx);
         break;
     }
 
