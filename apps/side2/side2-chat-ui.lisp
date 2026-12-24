@@ -1211,7 +1211,9 @@ fetches it asynchronously from DAEMON and updates the widget in place."
                 (ui-rebuild-children drawer (%build-tool-drawer-children msg)))
               (ui-invalidate card :layout t)
               (when (widget app :chat-minimap)
-                (ui-invalidate (widget app :chat-minimap))))))))))
+                (ui-invalidate (widget app :chat-minimap)))))))
+      (when (and (activity-overlay-open-p app) (fboundp 'refresh-side2-activity-overlay))
+        (funcall 'refresh-side2-activity-overlay app)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 5. Visual Message Cards & Checkpoint Divider (0 B render)
@@ -2644,7 +2646,9 @@ Returns the new expanded state (T or NIL)."
       (setf (ui-scroll-y scroll) 1000000)
       (ui-invalidate scroll :layout t))
     (when rail (ui-invalidate rail))
-    (refresh-moshi-chat-prompt-bar app)))
+    (refresh-moshi-chat-prompt-bar app))
+  (when (and (activity-overlay-open-p app) (fboundp 'refresh-side2-activity-overlay))
+    (funcall 'refresh-side2-activity-overlay app :scroll-to-end scroll-to-end)))
 
 (defun %chat-following-p (app)
   (let ((scroll (widget app :chat-scroll)))
@@ -2682,7 +2686,9 @@ Returns the new expanded state (T or NIL)."
       (ui-rebuild-children box nil)
       (ui-invalidate box :layout t))
     (when rail (ui-invalidate rail)))
-  (refresh-moshi-chat-header app))
+  (refresh-moshi-chat-header app)
+  (when (and (activity-overlay-open-p app) (fboundp 'refresh-side2-activity-overlay))
+    (funcall 'refresh-side2-activity-overlay app :force t)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 8a. Daemon-Side TranscriptStream Projection (side2.v2 monotonic rev upserts)
