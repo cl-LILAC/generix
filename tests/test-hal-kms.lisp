@@ -267,7 +267,21 @@
                   backend
                   (list (list :id oid :x 0 :y 0 :width 1280 :height 800
                               :refresh-mhz 60000 :scale 1.0f0 :transform 0 :enabled t)))
-                 (pump session 6))
+                 (pump session 6)
+
+                 ;; 6e. Hardware DPMS display power control (blank & wake round-trip)
+                 (check (eq t (backend-get-output-power backend oid))
+                        "Output DPMS power starts ON")
+                 (check (and (backend-set-output-power backend oid nil)
+                             (null (backend-get-output-power backend oid)))
+                        "backend-set-output-power blanks display (DPMS OFF)")
+                 (check (and (backend-set-output-power backend oid t)
+                             (eq t (backend-get-output-power backend oid)))
+                        "backend-set-output-power wakes display (DPMS ON)")
+                 (check (and (stringp (documentation 'generix.session:blank-displays 'function))
+                             (stringp (documentation 'generix.session:wake-displays 'function)))
+                        "blank-displays and wake-displays carry non-empty docstrings")
+                 (pump session 4))
 
                ;; 7. 100-frame repaint benchmark on libhal_kms.so (GPU-UI :litho-stone)
                (setf (setting-value :backdrop-shader) nil)

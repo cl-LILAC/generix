@@ -1566,7 +1566,9 @@
    #:*shader-backdrop-animate-p*
    #:set-backdrop-shader
    #:cycle-backdrop-shader
-   #:toggle-gpu-ui))
+   #:toggle-gpu-ui
+   #:blank-displays
+   #:wake-displays))
 
 (defpackage #:generix-user
   (:nicknames #:gx)

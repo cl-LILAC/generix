@@ -284,6 +284,10 @@ int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
                      hal_output_mode_t *modes, uint32_t capacity);
 /* Synchronous complete-head transaction. Zero on success. */
 int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, uint32_t count);
+/* Display power management (DPMS). output_id == HAL_HANDLE_NULL applies to all outputs.
+ * hal_get_output_power returns 1 when powered on, 0 when blanked, or -1 if unsupported/invalid. */
+int hal_set_output_power(hal_ctx_t *ctx, hal_handle_t output_id, int on);
+int hal_get_output_power(hal_ctx_t *ctx, hal_handle_t output_id);
 
 
 /* Runtime ABI verification (returns HAL_ABI_VERSION) */

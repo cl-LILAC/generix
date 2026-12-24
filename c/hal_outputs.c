@@ -519,11 +519,36 @@ void hal_priv_on_new_output(struct wl_listener *listener, void *data) {
     hal_priv_update_xw_scale(ctx);
 }
 
+static int handle_output_power(hal_ctx_t *ctx, struct output_request *r) {
+    bool set_p = (r->power_op == 1);
+    bool want_on = (r->power_on != 0);
+    int matched = 0;
+    for (uint32_t i = 0; i < MAX_OUTPUTS; i++) {
+        struct hal_output_slot *slot = &ctx->outputs[i];
+        if (!slot->in_use || !slot->wlr_output) continue;
+        if (r->target_id != HAL_HANDLE_NULL && slot->handle != r->target_id) continue;
+        if (!set_p) {
+            return slot->wlr_output->enabled ? 1 : 0;
+        }
+        matched++;
+        if (slot->wlr_output->enabled != want_on) {
+            struct wlr_output_state st;
+            wlr_output_state_init(&st);
+            wlr_output_state_set_enabled(&st, want_on);
+            wlr_output_commit_state(slot->wlr_output, &st);
+            wlr_output_state_finish(&st);
+            if (want_on) wlr_output_schedule_frame(slot->wlr_output);
+        }
+    }
+    return set_p ? (matched > 0 ? 0 : -1) : -1;
+}
+
 void hal_priv_service_output_request(hal_ctx_t *ctx) {
     pthread_mutex_lock(&ctx->init_lock);
     struct output_request *r = ctx->output_request;
     if (r) {
-        r->result = r->info ? probe_output(ctx, r) : apply_heads(ctx, r->heads, r->count);
+        if (r->power_op != 0) r->result = handle_output_power(ctx, r);
+        else r->result = r->info ? probe_output(ctx, r) : apply_heads(ctx, r->heads, r->count);
         ctx->output_request = NULL;
         pthread_cond_broadcast(&ctx->init_cond);
     }
@@ -570,5 +595,15 @@ int hal_probe_output(hal_ctx_t *ctx, uint32_t slot, hal_output_info_t *info,
                      hal_output_mode_t *modes, uint32_t capacity) {
     if (!info || (!modes && capacity)) return -1;
     struct output_request r = {.index = slot, .info = info, .modes = modes, .count = capacity, .result = -1};
+    return request_outputs(ctx, &r);
+}
+
+int hal_set_output_power(hal_ctx_t *ctx, hal_handle_t output_id, int on) {
+    struct output_request r = {.target_id = output_id, .power_op = 1, .power_on = on ? 1 : 0, .result = -1};
+    return request_outputs(ctx, &r);
+}
+
+int hal_get_output_power(hal_ctx_t *ctx, hal_handle_t output_id) {
+    struct output_request r = {.target_id = output_id, .power_op = 2, .result = -1};
     return request_outputs(ctx, &r);
 }

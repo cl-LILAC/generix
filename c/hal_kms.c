@@ -356,6 +356,7 @@ static void parse_edid_blob(const uint8_t *edid, size_t len, struct kms_output *
 }
 
 static void probe_connector_edid(int drm_fd, uint32_t conn_id, struct kms_output *out) {
+    out->dpms_prop_id = 0;
     drmModeObjectPropertiesPtr props =
         drmModeObjectGetProperties(drm_fd, conn_id, DRM_MODE_OBJECT_CONNECTOR);
     if (!props) return;
@@ -371,8 +372,8 @@ static void probe_connector_edid(int drm_fd, uint32_t conn_id, struct kms_output
                 }
                 drmModeFreePropertyBlob(blob);
             }
-            drmModeFreeProperty(p);
-            break;
+        } else if (strcmp(p->name, "DPMS") == 0) {
+            out->dpms_prop_id = p->prop_id;
         }
         drmModeFreeProperty(p);
     }
@@ -592,6 +593,8 @@ static void kms_scan_outputs(hal_ctx_t *ctx) {
         memset(out, 0, sizeof(*out));
         out->in_use = true;
         out->enabled = true;
+        out->dpms_on = true;
+        out->use_sw_cursor = ctx->sw_cursor_forced;
         out->gen = ++ctx->output_gen;
         out->handle = kms_make_handle(out->gen, slot_idx);
         out->conn_id = conn->connector_id;
@@ -744,6 +747,8 @@ static void kms_rescan_outputs(hal_ctx_t *ctx) {
         memset(out, 0, sizeof(*out));
         out->in_use = true;
         out->enabled = true;
+        out->dpms_on = true;
+        out->use_sw_cursor = ctx->sw_cursor_forced;
         out->gen = ++ctx->output_gen;
         out->handle = kms_make_handle(out->gen, slot_idx);
         out->conn_id = conn->connector_id;
@@ -817,7 +822,13 @@ static void on_drm_page_flip(int fd, unsigned int frame, unsigned int sec,
 }
 
 static void kms_update_hw_cursor(hal_ctx_t *ctx) {
-    if (ctx->cfg.headless_p || ctx->drm_fd < 0 || !atomic_load(&ctx->seat_active)) return;
+    if (ctx->cfg.headless_p) {
+        if (ctx->sw_cursor_forced) {
+            atomic_store_explicit(&ctx->sw_cursor_active, true, memory_order_release);
+        }
+        return;
+    }
+    if (ctx->drm_fd < 0 || !atomic_load(&ctx->seat_active)) return;
     if (!atomic_exchange_explicit(&ctx->cursor_dirty, false, memory_order_acq_rel)) return;
 
     uint32_t want_shape = atomic_load_explicit(&ctx->pending_cursor_shape, memory_order_acquire);
@@ -826,10 +837,28 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
     float py = ctx->pointer_y;
     pthread_mutex_unlock(&ctx->input_lock);
 
+    bool any_sw = ctx->sw_cursor_forced;
     pthread_mutex_lock(&ctx->out_lock);
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
-        if (!o->in_use || !o->enabled || !o->modeset_done || !o->cursor_bo) continue;
+        if (!o->in_use || !o->enabled || !o->dpms_on || !o->modeset_done) continue;
+
+        /* Engage GLES software cursor automatically when HW cursor BO is absent,
+         * DRM driver rejected drmModeSetCursor (e.g. ARM imx-drm / simpledrm),
+         * output is rotated (DRM cursor planes do not auto-rotate), or forced. */
+        bool need_sw = ctx->sw_cursor_forced || !o->cursor_bo ||
+                       o->hw_cursor_failed || ((o->transform & 3u) != 0u);
+        if (need_sw) {
+            if (o->cursor_visible) {
+                drmModeSetCursor(ctx->drm_fd, o->crtc_id, 0, 0, 0);
+                o->cursor_visible = false;
+            }
+            o->use_sw_cursor = true;
+            any_sw = true;
+            continue;
+        }
+        o->use_sw_cursor = false;
+
         float sc = o->scale > 0.1f ? o->scale : 1.0f;
         if (o->cursor_shape != want_shape || fabsf(o->cursor_scale - sc) > 0.05f) {
             o->cursor_shape = want_shape;
@@ -839,8 +868,15 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
                 drmModeSetCursor(ctx->drm_fd, o->crtc_id, 0, 0, 0);
                 o->cursor_visible = false;
             } else {
-                drmModeSetCursor(ctx->drm_fd, o->crtc_id,
-                                 gbm_bo_get_handle(o->cursor_bo).u32, 64, 64);
+                if (drmModeSetCursor(ctx->drm_fd, o->crtc_id,
+                                     gbm_bo_get_handle(o->cursor_bo).u32, 64, 64) != 0) {
+                    o->hw_cursor_failed = true;
+                    o->use_sw_cursor = true;
+                    o->cursor_visible = false;
+                    any_sw = true;
+                    atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+                    continue;
+                }
                 o->cursor_visible = true;
             }
         }
@@ -849,29 +885,18 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
         float lx = px - (float)o->x;
         float ly = py - (float)o->y;
         bool inside = (lx >= -64.0f && lx < (float)lw && ly >= -64.0f && ly < (float)lh);
-        int cx = 0, cy = 0;
-        switch (o->transform & 3u) {
-        case 1u:
-            cx = (int)lroundf(ly * sc);
-            cy = (int)o->height - 1 - (int)lroundf(lx * sc);
-            break;
-        case 2u:
-            cx = (int)o->width  - 1 - (int)lroundf(lx * sc);
-            cy = (int)o->height - 1 - (int)lroundf(ly * sc);
-            break;
-        case 3u:
-            cx = (int)o->width  - 1 - (int)lroundf(ly * sc);
-            cy = (int)lroundf(lx * sc);
-            break;
-        default:
-            cx = (int)lroundf(lx * sc);
-            cy = (int)lroundf(ly * sc);
-            break;
-        }
+        int cx = (int)lroundf(lx * sc);
+        int cy = (int)lroundf(ly * sc);
         if (want_shape != HAL_CURSOR_HIDDEN && inside) {
             if (!o->cursor_visible) {
-                drmModeSetCursor(ctx->drm_fd, o->crtc_id,
-                                 gbm_bo_get_handle(o->cursor_bo).u32, 64, 64);
+                if (drmModeSetCursor(ctx->drm_fd, o->crtc_id,
+                                     gbm_bo_get_handle(o->cursor_bo).u32, 64, 64) != 0) {
+                    o->hw_cursor_failed = true;
+                    o->use_sw_cursor = true;
+                    any_sw = true;
+                    atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+                    continue;
+                }
                 o->cursor_visible = true;
             }
             drmModeMoveCursor(ctx->drm_fd, o->crtc_id, cx, cy);
@@ -881,6 +906,7 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
         }
     }
     pthread_mutex_unlock(&ctx->out_lock);
+    atomic_store_explicit(&ctx->sw_cursor_active, any_sw, memory_order_release);
 }
 
 static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb) {
@@ -890,7 +916,7 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
     pthread_mutex_lock(&ctx->out_lock);
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
-        if (!o->in_use || !o->enabled) continue;
+        if (!o->in_use || !o->enabled || !o->dpms_on) continue;
         if (fb->output_id != HAL_HANDLE_NULL && fb->output_id != o->handle) continue;
 
         if (ctx->cfg.headless_p) {
@@ -1003,6 +1029,8 @@ static bool kms_setup_headless_output(hal_ctx_t *ctx) {
     memset(out, 0, sizeof(*out));
     out->in_use = true;
     out->enabled = true;
+    out->dpms_on = true;
+    out->use_sw_cursor = ctx->sw_cursor_forced;
     out->gen = ++ctx->output_gen;
     out->handle = kms_make_handle(out->gen, 0u);
     out->x = 0;
@@ -1320,6 +1348,9 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     atomic_init(&ctx->gles_version, 0);
     atomic_init(&ctx->pending_cursor_shape, HAL_CURSOR_DEFAULT);
     atomic_init(&ctx->cursor_dirty, false);
+    const char *sw_env = getenv("GENERIX_KMS_SW_CURSOR");
+    ctx->sw_cursor_forced = (sw_env && strcmp(sw_env, "1") == 0);
+    atomic_init(&ctx->sw_cursor_active, ctx->sw_cursor_forced);
     atomic_init(&ctx->foreign_repaint_pending, false);
 
     ctx->tp_tap = 1;
@@ -1618,6 +1649,86 @@ int hal_apply_output_config(hal_ctx_t *ctx, const hal_output_config_t *heads, ui
     };
     if (!kms_gl_submit_req(ctx, &req)) return -1;
     return req.out_rc;
+}
+
+int kms_set_output_power_on_render_thread(hal_ctx_t *ctx, hal_handle_t output_id, int on) {
+    if (!ctx) return -1;
+    bool want_on = (on != 0);
+    int matched = 0;
+    pthread_mutex_lock(&ctx->out_lock);
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        struct kms_output *o = &ctx->outputs[i];
+        if (!o->in_use || !o->enabled) continue;
+        if (output_id != HAL_HANDLE_NULL && o->handle != output_id) continue;
+        matched++;
+        if (o->dpms_on == want_on) continue;
+        o->dpms_on = want_on;
+        if (!ctx->cfg.headless_p && ctx->drm_fd >= 0 && atomic_load(&ctx->seat_active)) {
+            if (!want_on && o->cursor_visible) {
+                drmModeSetCursor(ctx->drm_fd, o->crtc_id, 0, 0, 0);
+                o->cursor_visible = false;
+            }
+            if (o->dpms_prop_id) {
+                drmModeConnectorSetProperty(ctx->drm_fd, o->conn_id, o->dpms_prop_id,
+                                            want_on ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
+            } else if (!want_on) {
+                drmModeSetCrtc(ctx->drm_fd, o->crtc_id, 0, 0, 0, NULL, 0, NULL);
+                o->modeset_done = false;
+            } else {
+                o->modeset_done = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
+    if (want_on && matched > 0) {
+        ctx->last_applied_commit = 0;
+        atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
+        atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
+    }
+    return matched > 0 ? 0 : -1;
+}
+
+void kms_wake_outputs_if_blanked(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    bool any_blanked = false;
+    pthread_mutex_lock(&ctx->out_lock);
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use && ctx->outputs[i].enabled && !ctx->outputs[i].dpms_on) {
+            any_blanked = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
+    if (any_blanked) {
+        kms_set_output_power_on_render_thread(ctx, HAL_HANDLE_NULL, 1);
+    }
+}
+
+int hal_set_output_power(hal_ctx_t *ctx, hal_handle_t output_id, int on) {
+    if (!ctx) return -1;
+    struct kms_gl_req req = {
+        .op = KMS_GL_OP_SET_OUTPUT_POWER,
+        .output_id = output_id,
+        .power_on = on ? 1 : 0,
+        .out_rc = -1,
+    };
+    if (!kms_gl_submit_req(ctx, &req)) return -1;
+    return req.out_rc;
+}
+
+int hal_get_output_power(hal_ctx_t *ctx, hal_handle_t output_id) {
+    if (!ctx) return -1;
+    int result = -1;
+    pthread_mutex_lock(&ctx->out_lock);
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        struct kms_output *o = &ctx->outputs[i];
+        if (!o->in_use || !o->enabled) continue;
+        if (output_id != HAL_HANDLE_NULL && o->handle != output_id) continue;
+        result = o->dpms_on ? 1 : 0;
+        break;
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
+    return result;
 }
 
 /* Foreign surface entrypoints (hal_surface_configure/focus/close/tap_navigation_key)
