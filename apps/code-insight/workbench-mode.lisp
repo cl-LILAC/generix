@@ -699,8 +699,9 @@ and the Module Inspector + Pluggable Agent Summarize panel."
   (when (eq window *standalone-insight-window*)
     (setf *standalone-insight-window* nil)))
 
-(defun %poll-standalone-insight-apps ()
+(defun %poll-standalone-insight-apps (&optional session)
   "Session poller draining background Code Insight tasks for standalone windows (0 B when idle)."
+  (declare (ignore session))
   (let ((changed nil))
     (dolist (app *active-standalone-insight-apps*)
       (unless (%insight-app-closed-p app)
@@ -894,7 +895,7 @@ and the Module Inspector + Pluggable Agent Summarize panel."
 
 (defun code-insight-package-version ()
   "Return the active Code Insight package SemVer string."
-  "0.1.1")
+  "0.1.2")
 
 (defun code-insight-package-self-check ()
   "Verify Code Insight IR, layout, providers, summarizer registry, and widget

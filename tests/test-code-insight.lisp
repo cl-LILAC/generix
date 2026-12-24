@@ -14,9 +14,10 @@
 
 (defpackage #:generix.code-insight-tests
   (:use #:cl #:generix.ui #:generix.windows #:generix.theme #:generix.canvas
-        #:generix.protocol #:generix.test-helpers)
+        #:generix.protocol #:generix.session #:generix.test-helpers)
   (:local-nicknames (#:ci #:generix.code-insight)
-                    (#:wb #:generix.workbench)))
+                    (#:wb #:generix.workbench)
+                    (#:gpu #:generix.gpu-ui)))
 (in-package #:generix.code-insight-tests)
 
 (defmacro check (label &body body) `(run-check ,label ,@body))
@@ -207,7 +208,7 @@
     (check "Tier 2 package self-check and version succeed"
       (let ((res (ci:code-insight-package-self-check)))
         (and (getf res :ok)
-             (string= (ci:code-insight-package-version) "0.1.1"))))))
+             (string= (ci:code-insight-package-version) "0.1.2"))))))
 
 (defun run-live-async-and-host-regression-tests ()
   ;; Regression test for the live crash: async :sync-p NIL must NOT pass a keyword
@@ -256,6 +257,104 @@
                 (and (not (null (ci:insight-view-graph wv)))
                      (stringp (ci::%insight-badge-cb wb)))))))))))
 
+(defun run-headless-wlroots-session-tests ()
+  "Run a real headless wlroots + GPU-UI desktop session exercising Super-Workbench :insight,
+standalone Code Insight (open-code-insight & Meta-Run open-session-tool), poll-session,
+pointer/key interactions, and a 4,096-step 0 B steady-state idle gate."
+  (when (probe-file "build/libhal_wlroots.so")
+    (with-temp-dir (home "ci-wlroots-" :in "build/")
+      (let* ((wb:*notes-dir* (merge-pathnames "notes/" home))
+             (wb:*notes-outbox-dir* (merge-pathnames "outbox/" home))
+             (wb::*notes-cache-dir* (merge-pathnames "cache/" home))
+             (wb:*workbench-pins-path* (merge-pathnames "pins.sexp" home))
+             (wb:*workbench-state-path* (merge-pathnames "state.sexp" home))
+             (wb::*workbench-pins-loaded-path* :unloaded)
+             (wb:*switchyard-notes-provider* nil))
+        (ensure-directories-exist wb:*notes-dir*)
+        (ensure-directories-exist wb:*notes-outbox-dir*)
+        (ensure-fonts-loaded)
+        (let ((session (make-workspace-session
+                        :library "build/libhal_wlroots.so"
+                        :headless-p t :nested-p nil :width 1280 :height 800
+                        :launch-listener-p nil :launch-inspector-p nil)))
+          (unwind-protect
+               (flet ((pump (&optional (n 8))
+                        (dotimes (i n) (session-step session :timeout-ms 8))))
+                 (pump 4)
+                 ;; Exercise live GPU-UI path (matching real DRM/KMS desktops)
+                 (setf (setting-value :gpu-ui :by :test) t)
+                 (pump 4)
+                 ;; 1. Open Super-Workbench in :insight mode
+                 (let ((wb-win (invoke-command 'ci:open-workbench-insight nil)))
+                   (check "Headless session opens Super-Workbench in :insight mode under GPU-UI"
+                     (not (null wb-win)))
+                   (pump 24))
+                 ;; 2. Open standalone Code Insight (exact Meta-Run / DETACH path -> exercises poll-session!)
+                 (let ((st-win (ci:open-code-insight)))
+                   (check "Headless session opens standalone Code Insight without crashing poll-session"
+                     (and st-win (native-window-live-p st-win)))
+                   (let ((st-app (native-window-app st-win)))
+                     (loop repeat 80 do
+                       (session-step session :timeout-ms 15)
+                       (when (ci:insight-view-graph (slot-value st-app 'ci::view))
+                         (return)))
+                     (let* ((v (slot-value st-app 'ci::view))
+                            (m (ci:insight-view-map v)))
+                       (check "Standalone Code Insight completes async load inside live wlroots session"
+                         (and (not (null (ci:insight-view-graph v)))
+                              (plusp (length (ci:insight-graph-modules (ci:insight-view-graph v))))))
+                       ;; Exercise interactive controls & overlays under GPU-UI
+                       (ci:insight-view-set-overlay v :churn)
+                       (pump 3)
+                       (ci:insight-view-set-overlay v :live)
+                       (pump 3)
+                       (ci:insight-view-set-diff-slice v :recent-5)
+                       (pump 3)
+                       (ci:insight-view-set-diff-slice v :all)
+                       (ci:insight-view-set-overlay v :layers)
+                       (ci:insight-map-rotate m 1)
+                       (pump 3)
+                       (ci:insight-map-fit m)
+                       (pump 3)
+                       (ci:insight-view-set-page v :focus)
+                       (pump 3)
+                       (ci:insight-view-set-page v :ledger)
+                       (pump 3)
+                       (ci:insight-view-set-page v :map)
+                       (pump 4)
+                       ;; Capture full live GPU-UI session screenshot
+                       (capture-session-png session "build/code-insight-session-gpu.png"))))
+                 ;; 3. Also test launching via open-session-tool 'code-insight directly
+                 (let ((st2 (open-session-tool 'ci::code-insight)))
+                   (check "open-session-tool 'code-insight launches and survives session-step"
+                     (not (null st2)))
+                   (let ((st2-app (and st2 (native-window-app st2))))
+                     (loop repeat 120 do
+                       (session-step session :timeout-ms 15)
+                       (when (and st2-app (ci:insight-view-graph (slot-value st2-app 'ci::view)))
+                         (return))))
+                   (pump 12))
+                 ;; 4. Strict 0 B idle gate across 4,096 real session-step frames under GPU-UI
+                 (generix.notifications:dismiss-notification :all)
+                 (setf (generix.session::next-widget-poll session) most-positive-fixnum)
+                 (let ((fp (session-front-panel session)))
+                   (when fp
+                     (setf (generix.front-panel::lambda-pulse-until fp) 0)
+                     (generix.front-panel::update-lambda-led fp)))
+                 (dotimes (i 64) (session-step session :timeout-ms 0))
+                 (sb-ext:gc :full t)
+                 (sb-impl::run-pending-finalizers)
+                 (sb-ext:gc :full t)
+                 (let ((b0 (sb-ext:get-bytes-consed)))
+                   (dotimes (i 4096) (session-step session :timeout-ms 0))
+                   (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                     (format t "~&[code-insight] 4,096 live wlroots GPU-UI idle session-steps: ~D B~%" delta)
+                     (check "4,096 live wlroots GPU-UI idle session-step frames allocate strictly 0 B"
+                       (zerop delta))))
+                 (setf (setting-value :gpu-ui :by :test) nil))
+            (destroy-desktop-session session)
+            (gpu:gpu-ui-shutdown)))))))
+
 (defun run-docstring-audit ()
   (let ((missing nil)
         (pkg (find-package "GENERIX.CODE-INSIGHT")))
@@ -296,4 +395,5 @@
     (run-summarizer-tests g)
     (run-ui-zero-alloc-and-capture-tests g)
     (run-live-async-and-host-regression-tests)
+    (run-headless-wlroots-session-tests)
     (run-docstring-audit)))

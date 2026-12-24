@@ -1,7 +1,7 @@
 ;;;; Live-updatable Tier 2 package definition for Generix Code Insight.
 (asdf:defsystem "generix-pkg-code-insight"
   :description "Live-updatable Generix Workbench Code Insight spatial architecture & live-image explorer"
-  :version "0.1.1"
+  :version "0.1.2"
   :depends-on ("generix/base")
   :serial t
   :components ((:file "package")

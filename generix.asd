@@ -693,7 +693,7 @@
 
 (asdf:defsystem "generix/code-insight"
   :description "Code Insight: spatial isometric architecture map, coupling/drift analyzer, live SBCL introspection, code-search provider, and pluggable Agent Summarize for Super-Workbench"
-  :version "0.1.1"
+  :version "0.1.2"
   :depends-on ("generix/core")
   :components
   ((:module "apps/code-insight"
