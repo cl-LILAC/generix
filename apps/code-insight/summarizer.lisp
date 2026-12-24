@@ -111,12 +111,101 @@ Sent to Agent Summarize targets so summaries stay grounded in real metrics and e
         (format s "  :recent-commits (~{~S~^ ~})~%" commits))
       (format s ")"))))
 
-(defun %build-agent-prompt (graph module)
-  (format nil
-          "Summarize the architectural role, key responsibilities, coupling risks, and recent changes of ~A in ~A in 3-4 concise sentences. Ground your explanation strictly in this deterministic Code Insight IR packet (and inspect the file if helpful):~%~%~A"
-          (insight-module-id module)
-          (insight-graph-repo-id graph)
-          (format-insight-ir-packet graph module)))
+(defun format-subsystem-ir-packet (graph subsystem)
+  "Format a deterministic S-expression ground-truth IR packet for SUBSYSTEM in GRAPH."
+  (when (or (null graph) (null subsystem))
+    (return-from format-subsystem-ir-packet "(code-insight-subsystem-packet :empty t)"))
+  (let* ((sid (insight-subsystem-id subsystem))
+         (mods (sort (remove-if-not (lambda (m) (string= (insight-module-subsystem m) sid))
+                                    (insight-graph-modules graph))
+                     #'> :key #'insight-module-loc))
+         (cycles (count-if #'insight-module-cycle-p mods))
+         (monoliths (count-if (lambda (m) (>= (insight-module-loc m) 1500)) mods))
+         (se (compute-subsystem-edges graph))
+         (ins (loop for e in se when (string= (insight-subsystem-edge-target e) sid)
+                    collect (insight-subsystem-edge-source e)))
+         (outs (loop for e in se when (string= (insight-subsystem-edge-source e) sid)
+                     collect (insight-subsystem-edge-target e)))
+         (top-mods (loop for m in mods for i below 8 collect (insight-module-id m))))
+    (with-output-to-string (s)
+      (format s "(code-insight-subsystem-packet~%")
+      (format s "  :repo ~S :branch ~S :subsystem ~S~%"
+              (insight-graph-repo-id graph)
+              (insight-graph-branch graph)
+              (insight-subsystem-name subsystem))
+      (format s "  :metrics (:files ~D :loc ~D :commits-7d ~D :cycles ~D :monoliths ~D)~%"
+              (insight-subsystem-file-count subsystem)
+              (insight-subsystem-loc subsystem)
+              (insight-subsystem-commits-7d subsystem)
+              cycles monoliths)
+      (format s "  :callers (~{~S~^ ~})~%" ins)
+      (format s "  :deps (~{~S~^ ~})~%" outs)
+      (format s "  :top-modules (~{~S~^ ~})~%)" top-mods))))
+
+(defun format-repo-ir-packet (repo-card)
+  "Format a deterministic S-expression ground-truth IR packet for a workspace REPO-CARD."
+  (if (null repo-card)
+      "(code-insight-repo-packet :empty t)"
+      (format nil
+              "(code-insight-repo-packet~%  :repo ~S :path ~S :branch ~S~%  :lang ~S :files ~D :commits-7d ~D)"
+              (insight-repo-card-name repo-card)
+              (insight-repo-card-path repo-card)
+              (insight-repo-card-branch repo-card)
+              (insight-repo-card-primary-lang repo-card)
+              (insight-repo-card-file-count repo-card)
+              (insight-repo-card-commits-7d repo-card))))
+
+(defun context-agent-action (lens kind obj)
+  "Return a plist (:action-kind :label :prompt-prefix) tuned to the active Question LENS
+and selected item KIND (:repo, :subsystem, or :module) + OBJ."
+  (let ((issue-p (case kind
+                   (:module (and obj (or (insight-module-cycle-p obj)
+                                         (plusp (length (insight-module-boundary-warn obj)))
+                                         (>= (insight-module-loc obj) 1500))))
+                   (:subsystem t)
+                   (t nil))))
+    (cond
+      ((eq lens :changed)
+       (list :action-kind :review-diff
+             :label "Review Blast Radius in agy"
+             :prompt-prefix "Review recent changes, blast radius, and regression risks for"))
+      ((and (eq lens :health) issue-p)
+       (list :action-kind :refactor
+             :label "Plan Refactor in agy"
+             :prompt-prefix "Analyze the cycles, layer leaks, or monolith bloat and propose a concrete refactor plan for"))
+      (t
+       (list :action-kind :explain
+             :label "Explain in agy (SIDE2)"
+             :prompt-prefix "Summarize the architectural role, key responsibilities, coupling risks, and recent changes of")))))
+
+(defun %build-agent-prompt (graph module &key (lens :structure))
+  (let ((act (context-agent-action lens :module module)))
+    (format nil
+            "~A ~A in ~A in 3-4 concise sentences. Ground your explanation strictly in this deterministic Code Insight IR packet (and inspect the file if helpful):~%~%~A"
+            (getf act :prompt-prefix)
+            (insight-module-id module)
+            (insight-graph-repo-id graph)
+            (format-insight-ir-packet graph module))))
+
+(defun %build-target-prompt (lens kind obj &key graph)
+  (let ((act (context-agent-action lens kind obj)))
+    (case kind
+      (:module (%build-agent-prompt graph obj :lens lens))
+      (:subsystem
+       (format nil
+               "~A subsystem ~A in ~A. Ground your answer in this deterministic Code Insight subsystem IR packet:~%~%~A"
+               (getf act :prompt-prefix)
+               (insight-subsystem-name obj)
+               (if graph (insight-graph-repo-id graph) "repo")
+               (format-subsystem-ir-packet graph obj)))
+      (:repo
+       (format nil
+               "~A repository ~A (~A). Ground your answer in this workspace IR packet:~%~%~A"
+               (getf act :prompt-prefix)
+               (insight-repo-card-name obj)
+               (insight-repo-card-path obj)
+               (format-repo-ir-packet obj)))
+      (t "Inspect the active Code Insight selection."))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Pluggable Summarizer Targets (Default: New side2d agy Session)
@@ -189,7 +278,7 @@ RUNNER-FN takes (GRAPH MODULE &key ON-COMPLETE) and returns a status plist."
         (format s " Recent (~D/7d): ~A." (insight-module-commits-7d module)
                 (insight-commit-subject last-c))))))
 
-(defun %spawn-side2-agent-session (template graph module &key on-complete)
+(defun %spawn-side2-agent-session (template graph module &key on-complete (lens :structure))
   "Open a new side2d session with TEMPLATE (:agy, :claude, :codex, :nanocoder)
 and paste the grounded IR prompt into it."
   (let* ((cwd (let ((r (insight-graph-repo-root graph)))
@@ -197,7 +286,7 @@ and paste the grounded IR prompt into it."
                     r
                     (namestring (user-homedir-pathname)))))
          (title (format nil "Insight: ~A" (insight-module-stem module)))
-         (prompt (%build-agent-prompt graph module)))
+         (prompt (%build-agent-prompt graph module :lens lens)))
     (when *side2-spawn-fn*
       (let ((res (funcall *side2-spawn-fn* template cwd title prompt)))
         (when on-complete (funcall on-complete res))
@@ -351,3 +440,95 @@ and paste the grounded IR prompt into it."
          (spec (or (find-summarizer-target tid)
                    (find-summarizer-target :side2-agy))))
     (funcall (getf spec :runner-fn) graph module :on-complete on-complete)))
+
+(defun summarize-target (kind obj &key graph (lens :structure) target on-complete)
+  "Run pluggable context-aware Agent Summarize on KIND (:repo, :subsystem, or :module) + OBJ,
+tailoring the prompt to LENS (:structure, :changed, :health, :live) and launching TARGET."
+  (when (and (eq kind :module) graph obj (eq lens :structure))
+    (return-from summarize-target
+      (summarize-module graph obj :target target :on-complete on-complete)))
+  (let* ((tid (or target
+                  (ignore-errors (setting-value :code-insight-summarizer-target))
+                  :side2-agy))
+         (title (case kind
+                  (:repo (format nil "Insight: ~A" (insight-repo-card-name obj)))
+                  (:subsystem (format nil "Insight: ~A" (insight-subsystem-name obj)))
+                  (:module (format nil "Insight: ~A" (insight-module-stem obj)))
+                  (t "Insight")))
+         (cwd (cond
+                ((eq kind :repo) (insight-repo-card-path obj))
+                ((and graph (plusp (length (insight-graph-repo-root graph)))
+                      (not (uiop:string-prefix-p "code-search://" (insight-graph-repo-root graph))))
+                 (insight-graph-repo-root graph))
+                (t (namestring (user-homedir-pathname)))))
+         (prompt (%build-target-prompt lens kind obj :graph graph)))
+    (case tid
+      (:deterministic
+       (let* ((txt (case kind
+                     (:module (%synthesize-deterministic-summary graph obj))
+                     (:subsystem (subsystem-blurb obj))
+                     (:repo (format nil "~A (~A): ~D files, ~D commits/7d, primary ~A."
+                                    (insight-repo-card-name obj)
+                                    (insight-repo-card-branch obj)
+                                    (insight-repo-card-file-count obj)
+                                    (insight-repo-card-commits-7d obj)
+                                    (insight-repo-card-primary-lang obj)))
+                     (t "")))
+              (res (list :ok t :text txt :message "Generated deterministic IR summary.")))
+         (when (and (eq kind :module) graph obj)
+           (store-module-summary (insight-graph-repo-id graph) (insight-module-id obj)
+                                 txt :target :deterministic :sha (%module-current-sha graph obj)))
+         (when on-complete (funcall on-complete res))
+         res))
+      ((:side2-agy :side2-claude :side2-codex :side2-nanocoder)
+       (let ((tmpl (case tid
+                     (:side2-claude :claude)
+                     (:side2-codex :codex)
+                     (:side2-nanocoder :nanocoder)
+                     (t :agy))))
+         (when *side2-spawn-fn*
+           (let ((res (funcall *side2-spawn-fn* tmpl cwd title prompt)))
+             (when on-complete (funcall on-complete res))
+             (return-from summarize-target res)))
+         ;; Reuse %spawn-side2-agent-session via lightweight proxy when module, else direct side2 call
+         (if (and (eq kind :module) graph obj)
+             (%spawn-side2-agent-session tmpl graph obj :on-complete on-complete :lens lens)
+             (let* ((daemons-fn (and (find-package "GENERIX.SIDE2")
+                                     (find-symbol "SIDE2-DAEMONS" "GENERIX.SIDE2")))
+                    (create-tab-fn (and (find-package "GENERIX.SIDE2")
+                                        (find-symbol "SIDE2-CREATE-TAB" "GENERIX.SIDE2")))
+                    (paste-fn (and (find-package "GENERIX.SIDE2")
+                                   (find-symbol "SIDE2-PASTE-TO-TERMINAL" "GENERIX.SIDE2")))
+                    (spaces-fn (and (find-package "GENERIX.SIDE2")
+                                    (find-symbol "SIDE2-DAEMON-SPACES" "GENERIX.SIDE2")))
+                    (tab-term-fn (and (find-package "GENERIX.SIDE2")
+                                      (find-symbol "SIDE2-TAB-ACTIVE-TERMINAL" "GENERIX.SIDE2")))
+                    (daemon (first (and daemons-fn (fboundp daemons-fn) (ignore-errors (funcall daemons-fn)))))
+                    (space (first (and daemon spaces-fn (fboundp spaces-fn) (ignore-errors (funcall spaces-fn daemon))))))
+               (if (and space create-tab-fn (fboundp create-tab-fn))
+                   (progn
+                     (funcall create-tab-fn space :title title :cwd cwd :template tmpl
+                              :continuation
+                              (lambda (ok tab-or-err)
+                                (let ((term (and ok tab-or-err tab-term-fn (fboundp tab-term-fn)
+                                                 (ignore-errors (funcall tab-term-fn tab-or-err)))))
+                                  (when (and term paste-fn (fboundp paste-fn))
+                                    (ignore-errors (funcall paste-fn term (concatenate 'string prompt (string #\Newline)))))
+                                  (when on-complete
+                                    (funcall on-complete
+                                             (list :ok (not (null term)) :mode :side2 :template tmpl :title title
+                                                   :message (format nil "Opened side2d ~A tab (~A)."
+                                                                    (string-downcase (symbol-name tmpl)) title)))))))
+                     (list :ok t :pending t :mode :side2 :template tmpl :title title
+                           :message (format nil "Launching side2d ~A tab (~A)..."
+                                            (string-downcase (symbol-name tmpl)) title)))
+                   (let ((res (list :ok nil :mode :side2 :template tmpl
+                                    :message "No live side2d daemon connected. Connect SIDE2 Desk or switch target.")))
+                     (when on-complete (funcall on-complete res))
+                     res))))))
+      (t
+       (if (and (eq kind :module) graph obj)
+           (summarize-module graph obj :target tid :on-complete on-complete)
+           (let ((res (list :ok nil :message "CLI summarizer applies to individual modules; select a module or use SIDE2.")))
+             (when on-complete (funcall on-complete res))
+             res))))))

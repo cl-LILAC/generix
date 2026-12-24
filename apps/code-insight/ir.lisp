@@ -355,3 +355,124 @@ and visible modules in GRAPH. Modifies layout fields in place and returns GRAPH.
          (when found
            (dolist (f (insight-commit-files found)) (setf (gethash f set) t))))))
     set))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. v0.2 Additions (New Structs Only -- Zero Mutations to v0.1 Struct Layouts!)
+;;; ---------------------------------------------------------------------------
+
+(defstruct insight-subsystem-edge
+  "Aggregated directed dependency edge between two subsystem IDs."
+  (source "" :type string)
+  (target "" :type string)
+  (weight 1 :type fixnum)
+  (cycle-p nil :type boolean)
+  (warning "" :type string))
+
+(defstruct insight-repo-card
+  "Lightweight summary card for a local repository in the ~/Repos workspace zoom level."
+  (id "" :type string)
+  (name "" :type string)
+  (path "" :type string)
+  (branch "main" :type string)
+  (commits-7d 0 :type fixnum)
+  (file-count 0 :type fixnum)
+  (primary-lang "Lisp" :type string)
+  (role :app :type keyword)
+  (wx 0.0f0 :type single-float)
+  (wy 0.0f0 :type single-float)
+  (ww 10.0f0 :type single-float)
+  (wh 10.0f0 :type single-float)
+  (cached-meta "" :type string)
+  (cached-branch "" :type string))
+
+(defstruct insight-workspace
+  "Multi-repository constellation snapshot for the top-level ~/Repos semantic zoom level."
+  (root-label "~/Repos" :type string)
+  (repos nil :type list)
+  (world-w 1040.0f0 :type single-float)
+  (world-h 620.0f0 :type single-float)
+  (built-at 0 :type integer))
+
+(defparameter *%subsystem-blurbs*
+  '(("ui-editor"     . "Retained Motif toolkit, Evil+SLIME editor & syntax engine.")
+    ("side2"         . "Multi-host AI terminal bridge, Mission Control & chat desk.")
+    ("c-hal"         . "Thin C11 Wayland/wlroots, DRM/KMS, EGL, font & PTY shims.")
+    ("session-shell" . "Compositor loop, windows, Front Panel, Meta-Run & plugins.")
+    ("workbench"     . "Super-Workbench shell: Code, REPL, Notes, Docs, Insight & MCP.")
+    ("code-insight"  . "2D Blueprint, 4-level semantic zoom & live SBCL explorer.")
+    ("visual-prog"   . "Conductor node-graph boards & Afterimage GLisp studio.")
+    ("rendering"     . "Canvas rasterizer, Motif/Lithograph themes & GPU-UI.")
+    ("core-kernel"   . "Foundational packages, protocols, World/Sandbox & Tier-1.")
+    ("chroma-gbc"    . "CHROMA GBC macro-assembler/GOAL & SameBoy debugger studio.")
+    ("dev-ai-apps"   . "Epoch updater, Handbook, Git, Microbench & Agent Bus.")
+    ("system-apps"   . "File Browser, Process Inspector, Calendar, Service Mgr.")
+    ("creative-apps" . "LispAmp, Smallweb/Folio HN reader, Garden & Image Studios.")
+    ("tests"         . "Headless verification suites & 0 B idle allocation gates.")))
+
+(defun subsystem-blurb (subsystem)
+  "Return a concise deterministic 1-line architectural description for SUBSYSTEM."
+  (if (null subsystem)
+      ""
+      (or (cdr (assoc (insight-subsystem-id subsystem) *%subsystem-blurbs* :test #'string=))
+          (format nil "~D modules | ~,1Fk LOC | ~D commits/7d."
+                  (insight-subsystem-file-count subsystem)
+                  (/ (float (insight-subsystem-loc subsystem) 1.0f0) 1000.0f0)
+                  (insight-subsystem-commits-7d subsystem)))))
+
+(defun compute-subsystem-edges (graph)
+  "Roll up module edges in GRAPH into a list of weighted INSIGHT-SUBSYSTEM-EDGEs."
+  (when (null graph) (return-from compute-subsystem-edges nil))
+  (let ((table (make-hash-table :test #'equal))
+        (edges nil))
+    (dolist (e (insight-graph-edges graph))
+      (let ((sm (find-insight-module graph (insight-edge-source e)))
+            (tm (find-insight-module graph (insight-edge-target e))))
+        (when (and sm tm
+                   (plusp (insight-module-ww sm))
+                   (plusp (insight-module-ww tm))
+                   (not (string= (insight-module-subsystem sm)
+                                 (insight-module-subsystem tm))))
+          (let* ((sa (insight-module-subsystem sm))
+                 (sb (insight-module-subsystem tm))
+                 (key (cons sa sb))
+                 (se (or (gethash key table)
+                         (setf (gethash key table)
+                               (make-insight-subsystem-edge :source sa :target sb :weight 0)))))
+            (incf (insight-subsystem-edge-weight se))
+            (when (insight-edge-cycle-p e)
+              (setf (insight-subsystem-edge-cycle-p se) t))
+            (when (and (plusp (length (insight-edge-warning e)))
+                       (zerop (length (insight-subsystem-edge-warning se))))
+              (setf (insight-subsystem-edge-warning se) (insight-edge-warning e)))))))
+    (maphash (lambda (k v)
+               (when (gethash (cons (cdr k) (car k)) table)
+                 (setf (insight-subsystem-edge-cycle-p v) t))
+               (push v edges))
+             table)
+    (sort edges #'> :key #'insight-subsystem-edge-weight)))
+
+(defun compute-workspace-layout (workspace)
+  "Compute deterministic spacious 2D squarified treemap coordinates for all repo cards in WORKSPACE."
+  (when (null workspace) (return-from compute-workspace-layout nil))
+  (let* ((repos (insight-workspace-repos workspace))
+         (ww (insight-workspace-world-w workspace))
+         (wh (insight-workspace-world-h workspace))
+         (weighted (loop for r in repos
+                         collect (cons r (max 18.0f0
+                                              (+ (float (max 8 (insight-repo-card-file-count r)) 1.0f0)
+                                                 (* 6.0f0 (float (insight-repo-card-commits-7d r) 1.0f0))))))))
+    (dolist (entry (%squarify-rects weighted 14.0f0 14.0f0 (- ww 28.0f0) (- wh 28.0f0)))
+      (destructuring-bind (card rx ry rw rh) entry
+        (let ((gap 9.0f0))
+          (setf (insight-repo-card-wx card) (+ rx gap)
+                (insight-repo-card-wy card) (+ ry gap)
+                (insight-repo-card-ww card) (max 40.0f0 (- rw (* 2.0f0 gap)))
+                (insight-repo-card-wh card) (max 34.0f0 (- rh (* 2.0f0 gap)))
+                (insight-repo-card-cached-meta card)
+                (format nil "~A | ~D files | ~Dc/7d"
+                        (insight-repo-card-primary-lang card)
+                        (insight-repo-card-file-count card)
+                        (insight-repo-card-commits-7d card))
+                (insight-repo-card-cached-branch card)
+                (format nil "branch: ~A" (insight-repo-card-branch card))))))
+    workspace))

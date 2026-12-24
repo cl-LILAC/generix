@@ -35,15 +35,30 @@
    #:insight-graph-branch #:insight-graph-head-sha
    #:insight-graph-subsystems #:insight-graph-modules #:insight-graph-edges
    #:insight-graph-recent-commits
+   #:insight-subsystem-edge #:make-insight-subsystem-edge
+   #:insight-subsystem-edge-source #:insight-subsystem-edge-target
+   #:insight-subsystem-edge-weight #:insight-subsystem-edge-cycle-p
+   #:insight-subsystem-edge-warning
+   #:insight-repo-card #:make-insight-repo-card
+   #:insight-repo-card-id #:insight-repo-card-name #:insight-repo-card-path
+   #:insight-repo-card-branch #:insight-repo-card-commits-7d
+   #:insight-repo-card-file-count #:insight-repo-card-primary-lang
+   #:insight-repo-card-role #:insight-repo-card-wx #:insight-repo-card-wy
+   #:insight-repo-card-ww #:insight-repo-card-wh
+   #:insight-workspace #:make-insight-workspace
+   #:insight-workspace-root-label #:insight-workspace-repos
+   #:insight-workspace-world-w #:insight-workspace-world-h
    #:find-insight-module #:find-insight-subsystem
    #:module-incoming-edges #:module-outgoing-edges
+   #:compute-subsystem-edges #:subsystem-blurb
    #:analyze-graph-metrics #:compute-architecture-layout
+   #:compute-workspace-layout
    #:diff-slice-module-set
 
    ;; Pluggable data providers (local git + live SBCL + remote code-search)
    #:*insight-providers*
    #:register-insight-provider #:find-insight-provider #:list-insight-providers
-   #:build-insight-graph
+   #:build-insight-graph #:build-insight-workspace
    #:annotate-graph-from-live-sbcl
    #:*code-search-http-get-fn*
    #:code-search-base-url #:list-code-search-repos
@@ -54,24 +69,36 @@
    #:summary-entry #:summary-entry-text #:summary-entry-target
    #:summary-entry-sha #:summary-entry-timestamp
    #:register-summarizer-target #:find-summarizer-target #:list-summarizer-targets
-   #:format-insight-ir-packet
+   #:format-insight-ir-packet #:format-subsystem-ir-packet #:format-repo-ir-packet
+   #:context-agent-action
    #:lookup-module-summary #:store-module-summary #:module-summary-status
-   #:summarize-module
+   #:summarize-module #:summarize-target
 
-   ;; Isometric Architecture Map canvas widget
+   ;; 2D Blueprint + Continuous Semantic Zoom + optional 2.5D Elevation canvas widget
    #:ui-insight-map #:make-insight-map
-   #:insight-map-graph #:insight-map-overlay #:insight-map-selected-id
-   #:insight-map-hover-id #:insight-map-diff-slice #:insight-map-rotation
-   #:insight-map-zoom #:insight-map-show-tests-p #:insight-map-show-flow-p
+   #:insight-map-graph #:insight-map-workspace #:insight-map-overlay
+   #:insight-map-lens #:insight-map-mode-25d-p
+   #:insight-map-selected-kind #:insight-map-selected-id
+   #:insight-map-hover-kind #:insight-map-hover-id
+   #:insight-map-diff-slice #:insight-map-health-filter #:insight-map-live-filter
+   #:insight-map-trace-callers-p #:insight-map-trace-deps-p
+   #:insight-map-rotation #:insight-map-zoom #:insight-map-zoom-level
+   #:insight-map-show-tests-p #:insight-map-show-flow-p
    #:insight-map-highlight-ids #:insight-map-dirty-p
-   #:insight-map-set-graph #:insight-map-select #:insight-map-fit
+   #:insight-map-set-graph #:insight-map-set-workspace
+   #:insight-map-select #:insight-map-select-item #:insight-map-clear-selection
+   #:insight-map-fit #:insight-map-zoom-to-workspace
+   #:insight-map-zoom-to-subsystem #:insight-map-zoom-to-module
    #:insight-map-rotate #:insight-map-center-on #:insight-map-invalidate
 
    ;; Super-Workbench mode, standalone app, commands & Tier 2 package hooks
    #:ui-code-insight-view #:make-code-insight-view
-   #:insight-view-graph #:insight-view-map #:insight-view-page
-   #:insight-view-set-page #:insight-view-select-module #:insight-view-set-overlay
-   #:insight-view-set-diff-slice #:insight-view-load-repo #:insight-view-poll
+   #:insight-view-graph #:insight-view-workspace #:insight-view-map #:insight-view-page
+   #:insight-view-lens #:insight-view-set-lens
+   #:insight-view-set-page #:insight-view-select-module #:insight-view-select-item
+   #:insight-view-clear-selection #:insight-view-set-overlay
+   #:insight-view-set-diff-slice #:insight-view-set-mode-25d
+   #:insight-view-load-repo #:insight-view-poll
    #:insight-view-rail-badge #:insight-view-mcp-focus
    #:code-insight-app #:open-code-insight #:open-workbench-insight
    #:code-insight-package-version #:code-insight-package-self-check))
