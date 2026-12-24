@@ -805,25 +805,32 @@ consume the event. This does not compose dead keys or run an input method."
            (optimize (speed 3) (safety 1)))
   (let* ((layout (c-hal-backend-layout backend))
          (ring-sap (c-hal-backend-ring-sap backend))
-         (event-slots (the simple-vector (c-hal-backend-event-slots backend)))
-         (strings-sap (c-hal-backend-strings-sap backend))
          (off-write (hal-layout-ring-off-write layout))
          (off-read (hal-layout-ring-off-read layout))
          (w (sb-sys:sap-ref-32 ring-sap off-write))
-         (r (sb-sys:sap-ref-32 ring-sap off-read))
-         (count 0))
-    (declare (type (unsigned-byte 32) off-write off-read w r)
-             (type fixnum count))
-    (sb-thread:barrier (:read))
-    (loop while (/= r w) do
-      (let ((slot (logand r +hal-event-ring-mask+)))
-        (funcall handler-fn (svref event-slots slot) strings-sap)
-        (setf r (logand (1+ r) #xFFFFFFFF))
-        (incf count)))
-    (when (> count 0)
-      (sb-thread:barrier (:write))
-      (setf (sb-sys:sap-ref-32 ring-sap off-read) r))
-    count))
+         (r (sb-sys:sap-ref-32 ring-sap off-read)))
+    (declare (type (unsigned-byte 32) off-write off-read w r))
+    (when (= r w)
+      (return-from backend-drain-events 0))
+    (let ((event-slots (the simple-vector (c-hal-backend-event-slots backend)))
+          (strings-sap (c-hal-backend-strings-sap backend))
+          (count 0))
+      (declare (type fixnum count))
+      (sb-thread:barrier (:read))
+      (unwind-protect
+           (loop while (/= r w) do
+             (let ((slot (logand r +hal-event-ring-mask+)))
+               ;; Advance the local consumer cursor before dispatching so a
+               ;; non-local exit still commits ring-sap[off-read] past the
+               ;; failing event once the handler unwinds (never wedging/replaying
+               ;; the ring, while keeping the slot protected until after unwind).
+               (setf r (logand (1+ r) #xFFFFFFFF))
+               (incf count)
+               (funcall handler-fn (svref event-slots slot) strings-sap)))
+        (when (> count 0)
+          (sb-thread:barrier (:write))
+          (setf (sb-sys:sap-ref-32 ring-sap off-read) r)))
+      count)))
 
 (defmethod backend-begin-frame ((backend c-hal-backend) output-id)
   (%hal-begin-frame (c-hal-backend-ctx backend) output-id))

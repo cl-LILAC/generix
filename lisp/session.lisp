@@ -220,6 +220,9 @@
    (mouse-doc-title    :initform nil :accessor %session-mouse-doc-title)
    (fault-count        :initform 0   :accessor session-fault-count)
    (last-fault         :initform nil :accessor session-last-fault)
+   (fault-log-window-start :initform 0 :accessor %session-fault-log-window-start)
+   (fault-log-window-count :initform 0 :accessor %session-fault-log-window-count)
+   (fault-suppressed-count :initform 0 :accessor session-fault-suppressed-count)
    ;; Minimal WM profile state (generix-desktop --minimal + cadrlet cockpit)
    (minimal-p          :initarg :minimal-p      :initform nil       :accessor session-minimal-p)
    (minimal-top-strip-visible-p :initform nil                       :accessor %session-minimal-top-strip-visible-p)
@@ -237,7 +240,9 @@
       (documentation #'session-minimal-p 'function)
       "Return T when SESSION is running in --minimal thin WM mode."
       (documentation #'session-cadrlet-app-id 'function)
-      "Return the Wayland app_id string used to identify the cadrlet cockpit window in SESSION.")
+      "Return the Wayland app_id string used to identify the cadrlet cockpit window in SESSION."
+      (documentation #'session-fault-suppressed-count 'function)
+      "Return the cumulative number of rate-limited fault log/toast emissions suppressed on SESSION.")
 
 (defun %make-desktop-session (&rest initargs)
   (apply #'make-instance 'desktop-session initargs))
@@ -1704,6 +1709,8 @@ Return the native window. Omitting EXISTING always creates a new instance."
             (set-active-theme desired-theme))
           (cancel-ui-capture session)
           (%disarm-key-repeat session)
+          (dolist (nw (session-native-windows session))
+            (reset-native-window-faults nw))
           (invalidate-ui-layouts session)
           (when eng
             (setf (engine-chrome-jewel-p eng) (eq (theme-chrome-finish) :jewel-hybrid)
@@ -3246,13 +3253,37 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
     (generix.litho-overlays:sync-litho-overlays session)
     (engine-tick eng :force-commit nil :drain-events nil)))
 
-(defun record-compositor-incident (session condition)
+(defparameter *fault-log-burst-limit* 5
+  "Maximum detailed fault logs/notifications/backtraces emitted per *FAULT-LOG-WINDOW-SECONDS*.")
+
+(defparameter *fault-log-window-seconds* 2
+  "Duration in seconds of the rolling compositor fault log rate-limit window.")
+
+(defun %safe-condition-message (condition)
+  "Extract a bounded diagnostic string from CONDITION without invoking user PRINT-OBJECT methods."
+  (let ((control (and (typep condition 'simple-condition)
+                      (simple-condition-format-control condition))))
+    (if (stringp control)
+        (subseq control 0 (min 256 (length control)))
+        (generix.worker::short-name (type-of condition)))))
+
+(defun %session-fault-recordable-p (session)
+  "Return T when SESSION has remaining detailed fault-capture budget in the current window."
+  (let* ((now (get-internal-real-time))
+         (start (%session-fault-log-window-start session))
+         (window-ticks (* *fault-log-window-seconds* internal-time-units-per-second)))
+    (or (zerop start)
+        (>= (- now start) window-ticks)
+        (< (%session-fault-log-window-count session) *fault-log-burst-limit*))))
+
+(defun record-compositor-incident (session condition &optional (phase :session-step))
   (unless (typep condition 'sb-sys:interactive-interrupt)
     ;; Both the snapshot and its history spine must outlive a Tier 1 arena rewind.
     (sb-vm:without-arena
-      (let* ((snapshot (generix.workbench-eval:capture-incident condition :compositor :session-step))
+      (let* ((snapshot (generix.workbench-eval:capture-incident condition :compositor phase))
              (previous (first (session-incidents session)))
              (repeated (and previous
+                            (equal (getf previous :phase) (getf snapshot :phase))
                             (equal (getf previous :condition) (getf snapshot :condition))
                             (equal (getf previous :message) (getf snapshot :message))
                             (equal (getf previous :frames) (getf snapshot :frames)))))
@@ -3261,45 +3292,128 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
         (push snapshot (session-incidents session))
         (let ((tail (nthcdr 7 (session-incidents session)))) (when tail (setf (cdr tail) nil)))))))
 
+(defun %report-session-fault (session condition &key (phase :session-step) window)
+  "Record a caught compositor/app fault on SESSION with rolling log/toast rate limiting."
+  (sb-vm:without-arena
+    (let* ((now (get-internal-real-time))
+           (start (%session-fault-log-window-start session))
+           (window-ticks (* *fault-log-window-seconds* internal-time-units-per-second))
+           (msg (or (and (first (session-incidents session))
+                         (eq (getf (first (session-incidents session)) :phase) phase)
+                         (getf (first (session-incidents session)) :message))
+                    (%safe-condition-message condition)))
+           (win-title (when (and window (typep window 'native-lisp-window))
+                        (let ((e (window-entry window)))
+                          (and e (surface-entry-title e))))))
+      (incf (session-fault-count session))
+      (setf (session-last-fault session) msg)
+      (when (or (zerop start) (>= (- now start) window-ticks))
+        (setf (%session-fault-log-window-start session) now
+              (%session-fault-log-window-count session) 0))
+      (let ((wcount (incf (%session-fault-log-window-count session))))
+        (cond
+          ((<= wcount *fault-log-burst-limit*)
+           (if win-title
+               (format *error-output*
+                       "~&[generix] FAULT CAUGHT (#~D, ~A in ~S, desktop kept alive): ~A~%"
+                       (session-fault-count session) phase win-title msg)
+               (format *error-output*
+                       "~&[generix] FAULT CAUGHT (#~D, ~A, desktop kept alive): ~A~%"
+                       (session-fault-count session) phase msg))
+           (ignore-errors
+             (push-notification :app-name "generix-fault"
+                                :summary (if win-title
+                                             (format nil "App Fault #~D: ~A"
+                                                     (session-fault-count session) win-title)
+                                             (format nil "Live Fault #~D (Desktop Alive)"
+                                                     (session-fault-count session)))
+                                :body msg
+                                :urgency :critical
+                                :timeout-ms 7000))
+           (when (session-front-panel session)
+             (ignore-errors
+               (front-panel-set-mouse-doc
+                (session-front-panel session)
+                (format nil "[FAULT #~D] ~A" (session-fault-count session) msg)
+                "Fix & Super+Shift+r Reload" "Open Listener (Super+l)" "Inspect" nil)))
+           (when (native-window-live-p (session-listener-win session))
+             (ignore-errors
+               (listener-app-push-history
+                (native-window-app (session-listener-win session))
+                "[compositor-fault-guard]" msg :error-p t))))
+          (t
+           (incf (session-fault-suppressed-count session))
+           (when (= wcount (1+ *fault-log-burst-limit*))
+             (format *error-output*
+                     "~&[generix] FAULT RATE-LIMITED (#~D, ~A~@[ in ~S~]): suppressing repeated fault logs for ~Ds (~A)~%"
+                     (session-fault-count session) phase win-title *fault-log-window-seconds* msg)))))))
+  0)
+
+(defun %finish-native-window-input-fault (session win condition phase motion-p)
+  "Post-unwind bookkeeping for an isolated native-window input fault."
+  (let ((msg (%safe-condition-message condition)))
+    (when win
+      (generix.windows::note-native-window-input-fault win msg :motion-p motion-p))
+    (%report-session-fault session condition :phase phase :window win))
+  nil)
+
+(defmacro with-native-window-input-guard ((session win &key (phase :input) motion-p on-fault) &body body)
+  "Execute BODY for native window WIN, isolating any Lisp ERROR so a broken app
+cannot unwind ENGINE-DRAIN-EVENTS, wedge the HAL ring, or starve other windows (0 B healthy path)."
+  (let ((s-var (gensym "SESSION"))
+        (w-var (gensym "WIN"))
+        (done (gensym "DONE"))
+        (on-err (gensym "ON-ERROR"))
+        (cond-var (gensym "COND"))
+        (fault-var (gensym "FAULT")))
+    `(let ((,s-var ,session)
+           (,w-var ,win)
+           (,fault-var nil))
+       (if ,(if motion-p
+                `(and ,w-var (generix.windows::native-window-motion-throttled-p ,w-var))
+                nil)
+           (values nil nil)
+           (multiple-value-prog1
+               (block ,done
+                 (flet ((,on-err (,cond-var)
+                          (unless (typep ,cond-var 'sb-sys:interactive-interrupt)
+                            (when (%session-fault-recordable-p ,s-var)
+                              (ignore-errors (record-compositor-incident ,s-var ,cond-var ,phase)))
+                            (setf ,fault-var ,cond-var)
+                            (return-from ,done (values nil nil)))))
+                   (declare (dynamic-extent #',on-err))
+                   (handler-bind ((error #',on-err))
+                     (multiple-value-prog1 (progn ,@body)
+                       (when ,w-var (generix.windows::note-native-window-input-ok ,w-var))))))
+             (when ,fault-var
+               (%finish-native-window-input-fault ,s-var ,w-var ,fault-var ,phase ,motion-p)
+               ,@(when on-fault (list on-fault))))))))
+
 (defun session-step-guarded (session &key (timeout-ms 16) step-fn)
   "Run one compositor cycle inside a Genera-style Fault Guard so a live-edit typo or runtime
 error inside rendering/input NEVER kills the compositor, Wayland clients, or :4005 REPL."
-  (handler-case
-      (handler-bind ((error (lambda (condition)
-                              (ignore-errors (record-compositor-incident session condition)))))
-        (if step-fn
-            (funcall step-fn session)
-            (session-step session :timeout-ms timeout-ms)))
-    (sb-sys:interactive-interrupt ()
-      (setf (session-running-p session) nil)
-      0)
-    (error (c)
+  (let ((faulted-cond nil))
+    (block done
+      (flet ((on-error (c)
+               (when (typep c 'sb-sys:interactive-interrupt)
+                 (setf (session-running-p session) nil)
+                 (return-from done 0))
+               (when (%session-fault-recordable-p session)
+                 (ignore-errors (record-compositor-incident session c :session-step)))
+               (setf faulted-cond c)
+               (return-from done 0)))
+        (declare (dynamic-extent #'on-error))
+        (handler-bind ((error #'on-error))
+          (return-from session-step-guarded
+            (if step-fn
+                (funcall step-fn session)
+                (session-step session :timeout-ms timeout-ms))))))
+    (when faulted-cond
       (ignore-errors (cancel-ui-capture session))
       (%disarm-key-repeat session)
-      (let ((msg (or (getf (first (session-incidents session)) :message) (symbol-name (type-of c)))))
-        (incf (session-fault-count session))
-        (setf (session-last-fault session) msg)
-        (format *error-output* "~&[generix] FAULT CAUGHT (#~D, desktop kept alive): ~A~%"
-                (session-fault-count session) msg)
-        (ignore-errors
-          (push-notification :app-name "generix-fault"
-                             :summary (format nil "Live Fault #~D (Desktop Alive)"
-                                              (session-fault-count session))
-                             :body msg
-                             :urgency :critical
-                             :timeout-ms 7000))
-        (when (session-front-panel session)
-          (ignore-errors
-            (front-panel-set-mouse-doc
-             (session-front-panel session)
-             (format nil "[FAULT #~D] ~A" (session-fault-count session) msg)
-             "Fix & Super+Shift+r Reload" "Open Listener (Super+l)" "Inspect" nil)))
-        (when (native-window-live-p (session-listener-win session))
-          (ignore-errors
-            (listener-app-push-history
-             (native-window-app (session-listener-win session))
-             "[compositor-fault-guard]" msg :error-p t)))
-        0))))
+      (%end-window-drag session)
+      (%report-session-fault session faulted-cond :phase :session-step))
+    0))
 
 (defun %load-user-config-safe ()
   "Load startup Lisp and generated settings, reporting errors without killing the desktop."

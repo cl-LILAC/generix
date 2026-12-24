@@ -828,6 +828,10 @@
    #:native-window-live-p
    #:native-window-sync
    #:native-window-hit-test
+   #:native-window-fault-count
+   #:native-window-render-faulted-p
+   #:native-window-last-fault-message
+   #:reset-native-window-faults
    #:launch-application
    ;; Minimal Reusable Pane Toolkit
    #:pane-ctx
@@ -1490,6 +1494,7 @@
    #:session-step
    #:session-step-guarded
    #:session-fault-count
+   #:session-fault-suppressed-count
    #:session-last-fault
    #:reload-generix
    #:session-sync-hud
