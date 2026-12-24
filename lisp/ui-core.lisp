@@ -578,6 +578,18 @@ In Chroma Lithograph themes, draws a clean 2px rectangular outline instead of co
       (when target (ui-handle-pointer target :motion x y 0 0)))))
 
 (defmethod app-pointer-button ((app ui-window-app) win eng sx sy button state mods)
+  ;; Frame/titlebar clicks (e.g. [CLOSE], [FLOAT], [MENU]) sit outside content
+  ;; bounds; route them straight to WINDOW-HANDLE-CLICK without touching the
+  ;; widget tree so a broken ui-measure/ui-layout/ui-hit-test never blocks closing.
+  (unless *captured-target*
+    (let ((entry (window-entry win)))
+      (multiple-value-bind (cx cy cw ch)
+          (frame-content-geometry (active-theme) (max 64 (surface-entry-width entry))
+                                  (max 64 (surface-entry-height entry)))
+        (let ((lx (- (floor sx) (surface-entry-x entry) cx))
+              (ly (- (floor sy) (surface-entry-y entry) cy)))
+          (when (or (< lx 0) (< ly 0) (>= lx cw) (>= ly ch))
+            (return-from app-pointer-button (call-next-method)))))))
   (multiple-value-bind (x y) (window-point win sx sy)
     (let* ((root (ui-app-root app)) (target (or *captured-target* (ui-hit-test root x y)))
            (phase (if (= state 1) :press :release)))

@@ -48,12 +48,16 @@
                                     (if pointer +hal-grab-pointer+ 0)))))
 
 (defun cancel-ui-capture (session &key released)
-  (let ((node (capture-target session)) (button (capture-button session)))
+  (let ((node (capture-target session))
+        (button (capture-button session))
+        (win (capture-window session)))
     (when node
       (unless released (pushnew button (cancelled-buttons session)))
       (setf (capture-target session) nil (capture-button session) nil (capture-window session) nil)
       (unwind-protect
-           (unless released (generix.ui:ui-handle-pointer node :cancel 0 0 button 0))
+           (unless released
+             (with-native-window-input-guard (session win :phase :input-cancel)
+               (generix.ui:ui-handle-pointer node :cancel 0 0 button 0)))
         (sync-input-grab session)))))
 
 (defun validate-input-owners (session)
@@ -339,13 +343,14 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 (defun %dispatch-native-key-press (session win kc ks mods)
   ;; A handler can replace its subtree, enter another mode or move focus.
   ;; Only the original target and an originally repeatable key may arm repeat.
-  (let* ((app (native-window-app win)) (target (app-repeat-target app))
-         (repeatable (and target (not (%modifier-keysym-p ks)) (app-repeatable-key-p app ks mods))))
-    (when (window-handle-key win (session-engine session) kc ks mods +hal-key-pressed+)
-      (when (and repeatable (native-window-live-p win) (eq target (app-repeat-target app))
-                 (eq (window-entry win) (focused-entry (session-engine session))))
-        (%arm-key-repeat session win target kc ks mods))
-      t)))
+  (with-native-window-input-guard (session win :phase :input-key :on-fault (%disarm-key-repeat session))
+    (let* ((app (native-window-app win)) (target (app-repeat-target app))
+           (repeatable (and target (not (%modifier-keysym-p ks)) (app-repeatable-key-p app ks mods))))
+      (when (window-handle-key win (session-engine session) kc ks mods +hal-key-pressed+)
+        (when (and repeatable (native-window-live-p win) (eq target (app-repeat-target app))
+                   (eq (window-entry win) (focused-entry (session-engine session))))
+          (%arm-key-repeat session win target kc ks mods))
+        t))))
 
 (defun %tick-key-repeat (session)
   (when (%session-repeat-active-p session)
@@ -359,9 +364,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                                      (setting-value :keyboard-repeat-rate)))))
         (let ((*active-session* session) (generix.ui::*input-host* session))
           (if (repeat-window session)
-              (window-handle-key (repeat-window session) (session-engine session)
-                                 (%session-repeat-kc session) (%session-repeat-ks session)
-                                 (%session-repeat-mods session) +hal-key-pressed+)
+              (let ((rwin (repeat-window session)))
+                (with-native-window-input-guard (session rwin :phase :input-key-repeat
+                                                         :on-fault (%disarm-key-repeat session))
+                  (window-handle-key rwin (session-engine session)
+                                     (%session-repeat-kc session) (%session-repeat-ks session)
+                                     (%session-repeat-mods session) +hal-key-pressed+)))
               (unless (backend-tap-navigation-key (session-backend session) (repeat-target session)
                                                   (%session-repeat-ks session))
                 (%disarm-key-repeat session))))))))
@@ -434,7 +442,9 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
 
 (defun %send-window-button (session win x y button state mods)
   (multiple-value-bind (handled owner)
-      (window-handle-pointer-button win (session-engine session) x y button state mods)
+      (with-native-window-input-guard (session win :phase :input-pointer-button
+                                               :on-fault (cancel-ui-capture session))
+        (window-handle-pointer-button win (session-engine session) x y button state mods))
     (when (and owner (= state 1) (native-window-live-p win)
                (generix.ui::eligible-p owner (generix.ui:ui-app-root (native-window-app win))))
       (%end-window-drag session)
@@ -456,7 +466,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
   (let ((old (hover-window session)))
     (unless (eq old win)
       (when (and old (typep (native-window-app old) 'generix.ui:ui-window-app))
-        (generix.ui::set-hover (generix.ui:ui-app-root (native-window-app old)) nil))
+        (with-native-window-input-guard (session old :phase :input-hover :motion-p t)
+          (generix.ui::set-hover (generix.ui:ui-app-root (native-window-app old)) nil)))
       (setf (hover-window session) win))))
 
 (defun %handle-workspace-input (session kind a b c d &optional (mods 0))
@@ -554,7 +565,8 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          (entry (unless overlay (engine-surface-at-point eng x y)))
          (win (and entry (not (surface-shaded-p entry)) (surface-entry-peer entry)))
          (node (and (typep win 'native-lisp-window) (typep (native-window-app win) 'generix.ui:ui-window-app)
-                    (generix.ui::window-node-at win x y)))
+                    (with-native-window-input-guard (session win :phase :input-inspect)
+                      (generix.ui::window-node-at win x y))))
          (box (or overlay
                   (and (typep win 'native-lisp-window) (native-window-hit-test win x y))
                   (and entry (eq (surface-entry-kind entry) :foreign)
@@ -974,8 +986,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
        (cond
          ((engine-locked-p eng) nil)
          ((capture-window session)
-          (let ((generix.ui::*captured-target* (capture-target session)))
-            (window-handle-pointer-motion (capture-window session) eng a b)))
+          (let ((cwin (capture-window session))
+                (generix.ui::*captured-target* (capture-target session)))
+            (with-native-window-input-guard (session cwin :phase :input-pointer-motion
+                                                     :motion-p t
+                                                     :on-fault (cancel-ui-capture session))
+              (window-handle-pointer-motion cwin eng a b))))
          ;; Pending tiled-titlebar drag: trigger auto-float move only after deliberate > 18px drag
          ((and (null (%session-drag-mode session))
                (%session-pending-drag-surf session)
@@ -1028,7 +1044,9 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
               ((and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
                     (typep (surface-entry-peer surf) 'native-lisp-window))
                (%foreign-strip-hover session nil 0 0)
-               (window-handle-pointer-motion (surface-entry-peer surf) eng a b))
+               (let ((nw (surface-entry-peer surf)))
+                 (with-native-window-input-guard (session nw :phase :input-pointer-motion :motion-p t)
+                   (window-handle-pointer-motion nw eng a b))))
               (t
                (when *foreign-strip-providers*
                  (let ((lx (if surf (- (truncate a) (surface-entry-x surf)) 0))
@@ -1045,8 +1063,10 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
          (cond
            ((and surf (not (surface-shaded-p surf)) (eq (surface-entry-kind surf) :native)
                  (typep (surface-entry-peer surf) 'native-lisp-window))
-            (when (window-handle-scroll (surface-entry-peer surf) eng a b c)
-              (engine-mark-dirty eng)))
+            (let ((nw (surface-entry-peer surf)))
+              (when (with-native-window-input-guard (session nw :phase :input-pointer-axis :motion-p t)
+                      (window-handle-scroll nw eng a b c))
+                (engine-mark-dirty eng))))
            ((and surf (eq (surface-entry-kind surf) :foreign))
             (let ((lx (- (truncate (engine-pointer-x eng)) (surface-entry-x surf)))
                   (ly (- (truncate (engine-pointer-y eng)) (surface-entry-y surf))))
@@ -1064,9 +1084,12 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
            ((capture-window session)
             (when (and (= d 1) (/= c (capture-button session))) (pushnew c (cancelled-buttons session)))
             (when (and (zerop d) (= c (capture-button session)))
-              (let ((generix.ui::*captured-target* (capture-target session)))
-                (window-handle-pointer-button (capture-window session) eng a b c d mods)
-                (cancel-ui-capture session :released t))
+              (let ((cwin (capture-window session))
+                    (generix.ui::*captured-target* (capture-target session)))
+                (unwind-protect
+                     (with-native-window-input-guard (session cwin :phase :input-pointer-button)
+                       (window-handle-pointer-button cwin eng a b c d mods))
+                  (cancel-ui-capture session :released t)))
               (%dispatch-workspace-input session :pointer-motion a b 0 0 mods)))
            ((and (inspect-press session) (= c 273) (zerop d))
             (destructuring-bind (sid x y) (inspect-press session)
@@ -1316,14 +1339,16 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                (when (and (%session-repeat-active-p session)
                           (= a (%session-repeat-kc session)))
                  (%disarm-key-repeat session))
-               (window-handle-key mr eng a b c d))
+               (with-native-window-input-guard (session mr :phase :input-key)
+                 (window-handle-key mr eng a b c d)))
               ((= d +hal-key-pressed+)
                (%disarm-key-repeat session)
                (cond
                  ((%meta-run-allowed-global-chord-p b c)
                   (%handle-global-chord session b c))
                  ((= b #xFF1B)
-                  (window-handle-key mr eng a b c d)
+                  (with-native-window-input-guard (session mr :phase :input-key)
+                    (window-handle-key mr eng a b c d))
                   (sync-input-grab session)
                   (%mark-bar-dirty session))
                  (t
@@ -1334,18 +1359,22 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                      (= a (%session-repeat-kc session)))
             (%disarm-key-repeat session))
           (let* ((entry (focused-entry eng)) (win (and entry (surface-entry-peer entry))))
-            (when (typep win 'native-lisp-window) (window-handle-key win eng a b c d))))
+            (when (typep win 'native-lisp-window)
+              (with-native-window-input-guard (session win :phase :input-key)
+                (window-handle-key win eng a b c d)))))
          ((= d +hal-key-pressed+)
           (let* ((foc (focused-entry eng))
                  (foc-nw (and foc (not (surface-shaded-p foc)) (eq (surface-entry-kind foc) :native)
                               (typep (surface-entry-peer foc) 'native-lisp-window)
                               (surface-entry-peer foc)))
                  (capturing-p (and foc-nw
-                                   (app-capturing-chords-p (native-window-app foc-nw)))))
+                                   (with-native-window-input-guard (session foc-nw :phase :input-key)
+                                     (app-capturing-chords-p (native-window-app foc-nw))))))
             (%disarm-key-repeat session)
             (if capturing-p
                 ;; Press-to-rebind capture intercepts ALL chords (including Super+...) before *global-keymap*!
-                (when (window-handle-key foc-nw eng a b c d)
+                (when (with-native-window-input-guard (session foc-nw :phase :input-key)
+                        (window-handle-key foc-nw eng a b c d))
                   (%mark-single-window-dirty session foc-nw :preserve-damage-p t)
                   (%mark-bar-dirty session))
                 (or (%handle-global-chord session b c a)
@@ -1354,7 +1383,7 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                         (%mark-single-window-dirty session foc-nw :preserve-damage-p t))
                       t))))))))))
 
-(defun %handle-session-input (session kind a b c d &optional (e 0))
+(defun %handle-session-input-body (session kind a b c d e)
   (when (member kind '(:key :pointer-motion :pointer-button :pointer-axis :gesture-swipe))
     (setf (session-last-input session) (get-internal-real-time))
     ;; Keep the HAL pointer grab through the matching release, including
@@ -1362,25 +1391,25 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
     (when (and (eq kind :pointer-button) (eql c (session-wake-button session)))
       (setf (session-wake-button session) nil)
       (sync-input-grab session)
-      (when (zerop d) (return-from %handle-session-input t)))
+      (when (zerop d) (return-from %handle-session-input-body t)))
     (when (and (eq kind :key) (eql a (session-wake-key session)))
       (unless (= d +hal-key-repeat+) (setf (session-wake-key session) nil))
-      (unless (= d +hal-key-pressed+) (return-from %handle-session-input t)))
+      (unless (= d +hal-key-pressed+) (return-from %handle-session-input-body t)))
     (when (session-screensaver session)
       (%screensaver-input session kind a c d)
-      (return-from %handle-session-input t)))
+      (return-from %handle-session-input-body t)))
   ;; Pair by physical key before routing a release to a new modal or window.
   (when (and (eq kind :key) (gethash a (session-mapped-keys session)))
     (cond ((= d +hal-key-released+)
            (%release-mapped-key session a)
-           (return-from %handle-session-input t))
+           (return-from %handle-session-input-body t))
           ;; Recover after a lost release (e.g. keyboard unplugged).
           ((= d +hal-key-pressed+) (remhash a (session-mapped-keys session)))))
   (when (and (quit-confirmation-p session)
              (member kind '(:key :pointer-button :pointer-motion :pointer-axis :gesture-swipe)))
     (let ((*active-session* session))
       (quit-confirmation-input session kind a b c d))
-    (return-from %handle-session-input t))
+    (return-from %handle-session-input-body t))
   (if (eq (session-workspace-mode session) :workspace)
       (%handle-workspace-input session kind a b c d e)
       ;; Legacy M1 bottom-HUD mode
@@ -1414,3 +1443,25 @@ CANCELLED accepts a Lisp boolean or a zero/nonzero HAL flag."
                    (setf (hud-input-buffer hud)
                          (concatenate 'string (hud-input-buffer hud) (string (code-char b)))
                          (hud-dirty-p hud) t)))))))))))
+
+(defun %handle-session-input (session kind a b c d &optional (e 0))
+  "Dispatch one HAL input/workspace event inside a per-event fault guard so a single
+failing event never aborts ENGINE-DRAIN-EVENTS or stalls remaining queued input (0 B healthy path)."
+  (let ((faulted-cond nil))
+    (block done
+      (flet ((on-error (c)
+               (unless (typep c 'sb-sys:interactive-interrupt)
+                 (when (%session-fault-recordable-p session)
+                   (ignore-errors (record-compositor-incident session c :input)))
+                 (setf faulted-cond c)
+                 (return-from done nil))))
+        (declare (dynamic-extent #'on-error))
+        (handler-bind ((error #'on-error))
+          (return-from %handle-session-input
+            (%handle-session-input-body session kind a b c d e)))))
+    (when faulted-cond
+      (ignore-errors (cancel-ui-capture session))
+      (%disarm-key-repeat session)
+      (%end-window-drag session)
+      (%report-session-fault session faulted-cond :phase :input))
+    nil))
