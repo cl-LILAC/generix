@@ -494,18 +494,6 @@
             (when (side2-fleet-mesh-available-p ep) (side2-list-fleet-peers ep)))
           t)))))
 
-(defun %restore-subscriptions (ep)
-  (let ((client (cl-endpoint-client ep)))
-    (maphash (lambda (sid grid)
-               (remhash sid (terminal-errors ep))
-               (cl-side2:attach-terminal client sid :sizing-policy "observer" :binary-frames-p t
-                                         :on-error (%terminal-failure ep sid grid)))
-             (cl-endpoint-grids ep))
-    (maphash (lambda (sid token)
-               (declare (ignore token))
-               (cl-side2:subscribe-transcript client sid))
-             (cl-endpoint-transcript-subs ep))))
-
 (sb-alien:define-alien-routine ("side2_grid_set_scrollback" %grid-set-scrollback) sb-alien:int
   (handle (sb-alien:unsigned 64)) (total (sb-alien:unsigned 64)) (start (sb-alien:unsigned 64))
   (lines sb-sys:system-area-pointer) (count sb-alien:unsigned-int))

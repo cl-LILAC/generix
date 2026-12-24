@@ -97,7 +97,8 @@
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
      (:file "side2-cl-backend"   :pathname "apps/side2/side2-cl-backend" :depends-on ("side2-client"))
-     (:file "side2-actions"      :pathname "apps/side2/side2-actions" :depends-on ("side2-cl-backend"))
+     (:file "side2-streams"      :pathname "apps/side2/side2-streams" :depends-on ("side2-cl-backend"))
+     (:file "side2-actions"      :pathname "apps/side2/side2-actions" :depends-on ("side2-streams"))
      (:file "front-panel"        :pathname "lisp/front-panel"        :depends-on ("hostd-client" "json" "async-jobs" "overlay" "apps" "editor" "settings" "side2-actions"))
      (:file "temperature"        :pathname "lisp/temperature"        :depends-on ("front-panel"))
      (:file "bar-widgets"        :pathname "lisp/bar-widgets"        :depends-on ("front-panel"))

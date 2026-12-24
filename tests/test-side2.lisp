@@ -1042,6 +1042,75 @@ exec sh -c \"$3\"
                  (equal answers (list (list a nil))))))
         (side2-disconnect ep)))))
 
+(defun stream-recovery-tests ()
+  (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
+         (ep (side2-connect :name "streams" :transport tr))
+         (answers nil))
+    (labels ((deliver (msg)
+               (cl-side2:mock-transport-inject-text tr (cl-side2:json-stringify msg))
+               (side2-poll))
+             (request (method)
+               (let ((req (cl-side2:json-parse (cdr (cl-side2:mock-transport-pop-sent tr)))))
+                 (assert (equal method (cl-side2:jget req "type")))
+                 (cl-side2:jget req "id")))
+             (fail (id code &optional (message "remote request timed out"))
+               (deliver (cl-side2:jhash "type" "response" "id" id "ok" :false
+                                        "error" (cl-side2:jhash "code" code "message" message))))
+             (answer (ev) (push (getf ev :kind) answers))
+             (quiet () (null (cl-side2:mock-transport-pop-sent tr))))
+      (unwind-protect
+           (progn
+             (check "SIDE2 live package checks recovery without daemon I/O"
+               (getf (side2-package-self-check) :ok))
+             (deliver (cl-side2:jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "streams"
+                                      "epoch" "1" "daemon_id" "918"
+                                      "terminals" (vector (cl-side2:jhash "session_id" "3" "alive" :true
+                                                                          "cols" 80 "rows" 24))))
+             (cl-side2:mock-transport-clear-sent tr)
+             (let ((term (side2-find-terminal (endpoint-daemon ep) 3)))
+               (side2-attach-terminal term)
+               (dotimes (i 3) (fail (request "terminal.attach") "io_error"))
+               (check "Observer attach retries two timeouts then paints the failure"
+                 (and (quiet) (= 3 (nth-value 2 (side2-terminal-geometry term)))))
+               (side2-detach-terminal term)
+               (request "terminal.detach")
+               (side2-attach-terminal term)
+               (let ((old (request "terminal.attach")))
+                 (side2-detach-terminal term)
+                 (request "terminal.detach")
+                 (side2-attach-terminal term)
+                 (let ((new (request "terminal.attach")))
+                   (fail old "io_error")
+                   (check "A late timeout cannot reopen or damage a replacement grid"
+                     (and (quiet) (/= 3 (nth-value 2 (side2-terminal-geometry term)))))
+                   (fail new "permission_denied")
+                   (check "A permission failure is final"
+                     (and (quiet) (= 3 (nth-value 2 (side2-terminal-geometry term)))))))
+               (side2-detach-terminal term)
+               (request "terminal.detach")
+               (side2-transcript-subscribe term :continuation #'answer)
+               (let ((old (request "transcript.subscribe")))
+                 (side2-transcript-unsubscribe term)
+                 (request "transcript.unsubscribe")
+                 (side2-transcript-subscribe term :continuation #'answer)
+                 (let ((new (request "transcript.subscribe")))
+                   (fail old "io")
+                   (check "An old chat failure leaves a new reader alone"
+                     (and (quiet) (null answers)))
+                   (fail new "io")
+                   (fail (request "transcript.subscribe") "timeout")
+                   (deliver (cl-side2:jhash "type" "response" "id" (request "transcript.subscribe")
+                                            "ok" :true "payload" (cl-side2:jhash)))
+                   (check "A chat retry keeps one reader and completes once"
+                     (and (equal answers '(:transcript-subscribed)) (quiet)))))
+               (side2-transcript-unsubscribe term)
+               (request "transcript.unsubscribe")
+               (side2-transcript-subscribe term :continuation #'answer)
+               (fail (request "transcript.subscribe") "transcript_unverified" "No verified owner")
+               (check "An unverified transcript never falls back to another session"
+                 (and (quiet) (equal answers '(:error :transcript-subscribed))))))
+        (side2-disconnect ep)))))
+
 (defun delete-shell-tests ()
   ;; Real projection, dialog and continuations. The transport is entirely local.
   (let* ((tr (cl-side2:make-mock-transport :auto-open-p t))
@@ -3775,6 +3844,7 @@ safe layout-bar close routing, 0 B steady-state modal render, and exported docst
                   (late-fleet-welcome-tests)
                   (committed-edit-tests)
                   (selection-update-tests)
+                  (stream-recovery-tests)
                   (delete-shell-tests)
                   (tree-ops-and-rename-tests)
                   (transcript-window-tests)

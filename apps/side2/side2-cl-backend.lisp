@@ -1090,38 +1090,6 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
         (side2-grid-set-state grid :missing))
       (%touch))))
 
-(defun %cl-attach-terminal (terminal)
-  (let* ((daemon (side2-object-daemon terminal))
-         (ep (side2-daemon-endpoint daemon))
-         (client (and ep (cl-endpoint-client ep)))
-         (sid (side2-object-id terminal)))
-    (cond
-      ((not (side2-grid-cabi-available-p))
-       (values nil *grid-library-problem*))
-      ((not (and client (cl-side2:client-connected-p client)))
-       (values nil "side2d is not connected"))
-      ((side2-terminal-attached-p terminal) t)
-      (t
-       (let ((grid (or (gethash sid (cl-endpoint-grids ep))
-                       (let ((g (side2-grid-create (max 1 (side2-terminal-cols terminal))
-                                                   (max 1 (side2-terminal-rows terminal)))))
-                         (when g (setf (gethash sid (cl-endpoint-grids ep)) g))
-                         g))))
-         (unless grid
-           (return-from %cl-attach-terminal (values nil "could not allocate native terminal grid")))
-         (handler-case
-             (progn
-               (remhash sid (terminal-errors ep))
-               (cl-side2:attach-terminal client sid
-                                         :on-error (%terminal-failure ep sid grid)
-                                         :sizing-policy "observer"
-                                         :binary-frames-p (cl-endpoint-binary-frames-p ep))
-               (setf (side2-terminal-attached-p terminal) t)
-               (%touch)
-               t)
-           (error (c)
-             (values nil (princ-to-string c)))))))))
-
 (defun %cl-detach-terminal (terminal)
   (let* ((daemon (side2-object-daemon terminal))
          (ep (side2-daemon-endpoint daemon))
@@ -1318,47 +1286,6 @@ Rebuild borrowed descriptor numbers each cycle so reconnects never leave stale w
              (cl-endpoint-client ep)
              (eq (cl-side2:client-protocol (cl-endpoint-client ep)) :v2)))
       t))
-
-(defun side2-transcript-subscribe (terminal &key cursor epoch limit continuation)
-  "Subscribe to daemon-side TranscriptStream entries for TERMINAL over cl-side2."
-  (let* ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal)))
-         (ep (and daemon (side2-daemon-endpoint daemon)))
-         (client (and (typep ep 'side2-cl-endpoint) (cl-endpoint-client ep))))
-    (if (and client (cl-side2:client-connected-p client))
-        (handler-case
-            (let ((sid (side2-object-id terminal)))
-              ;; Multiple Workbench windows can watch the same chat.
-              (when (> (incf (gethash sid (cl-endpoint-transcript-subs ep) 0)) 1)
-                (when continuation (funcall continuation (list :kind :transcript-subscribed)))
-                (return-from side2-transcript-subscribe t))
-              (cl-side2:subscribe-transcript
-               client sid :cursor cursor :epoch epoch :limit limit
-               :on-success (lambda (res)
-                             (when continuation
-                               (funcall continuation (list :kind :transcript-subscribed :result res))))
-               :on-error (lambda (err)
-                           (when (cl-side2:client-connected-p client)
-                             (remhash sid (cl-endpoint-transcript-subs ep)))
-                           (when continuation
-                             (funcall continuation (list :kind :error :message (princ-to-string err))))))
-              t)
-          (error (c) (values nil (princ-to-string c))))
-        (values nil "TranscriptStream requires a connected cl-side2 v2 endpoint"))))
-
-(defun side2-transcript-unsubscribe (terminal)
-  "Unsubscribe from daemon-side TranscriptStream entries for TERMINAL."
-  (let* ((daemon (and (typep terminal 'side2-terminal) (side2-object-daemon terminal)))
-         (ep (and daemon (side2-daemon-endpoint daemon)))
-         (client (and (typep ep 'side2-cl-endpoint) (cl-endpoint-client ep))))
-    (when (and ep (typep ep 'side2-cl-endpoint))
-      (let ((sid (side2-object-id terminal)))
-        (when (> (gethash sid (cl-endpoint-transcript-subs ep) 0) 1)
-          (decf (gethash sid (cl-endpoint-transcript-subs ep)))
-          (return-from side2-transcript-unsubscribe t))
-        (remhash sid (cl-endpoint-transcript-subs ep))
-        (when (and client (cl-side2:client-connected-p client))
-          (ignore-errors (cl-side2:unsubscribe-transcript client sid)))
-        t))))
 
 (defun side2-terminal-transcript-entries (terminal)
   "Return the ordered list of cl-side2:side2-chat-entry objects cached for TERMINAL, or NIL."

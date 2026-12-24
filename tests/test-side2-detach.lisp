@@ -700,6 +700,13 @@ using SETTLED-HEAP-BYTES."
                     (dismiss-notification :all)
                     ;; Warm up rendering and caches completely
                     (pump 16)
+                    ;; Fast hosts can run thousands of cycles before the tab
+                    ;; indicator finishes gliding. Advance its animation clock
+                    ;; and drain the final repaints before measuring idle.
+                    (generix.motion:motion-step-all (+ 2000 (funcall generix.motion:*motion-now-fn*)))
+                    (pump 2)
+                    (check "Detached windows have reached idle before sampling"
+                      (not (generix.motion:motion-any-active-p)))
                     (let ((b0 (settled-heap-bytes)))
                       (dotimes (i 4096)
                         (session-step *session* :timeout-ms 0))
