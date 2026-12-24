@@ -1005,6 +1005,7 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
                 for (uint32_t j = 0; j < KMS_MAX_FOREIGN_SURFACES; j++) {
                     struct kms_foreign_surface *p = &ctx->foreign_surfaces[j];
                     if (p->in_use && !p->pending_destroy &&
+                        p->peer_idx == fs->peer_idx &&
                         p->bridge_id == fs->parent_bridge_id && p->placed) {
                         abs_x = p->place_x + (float)fs->popup_rel_x;
                         abs_y = p->place_y + (float)fs->popup_rel_y;

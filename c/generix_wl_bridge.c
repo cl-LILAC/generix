@@ -56,6 +56,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -121,6 +122,7 @@ struct bridge_state {
     struct wlr_xdg_shell *xdg_shell;
     struct wlr_xdg_decoration_manager_v1 *xdg_deco;
     struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
+    struct wlr_relative_pointer_manager_v1 *rel_ptr_mgr;
     struct wlr_seat *seat;
     struct wlr_keyboard vkb;
     struct wlr_xwayland *xwayland;
@@ -143,6 +145,7 @@ struct bridge_state {
     char wayland_display[64];
     char xwayland_display[64];
     bool enable_xwayland;
+    bool shm_only;
     bool clip_from_kms;
 };
 
@@ -229,10 +232,11 @@ static void push_surface_buffer(struct bridge_surface *s) {
     struct wlr_buffer *buf = &cb->base;
     if (buf->width <= 0 || buf->height <= 0) return;
 
-    /* 1. Zero-copy Linux DMA-BUF fast path */
+    /* 1. Zero-copy Linux DMA-BUF fast path (skipped when --shm-only for remote streaming) */
     struct wlr_dmabuf_attributes dmabuf;
     memset(&dmabuf, 0, sizeof(dmabuf));
-    if (wlr_buffer_get_dmabuf(buf, &dmabuf) && dmabuf.n_planes >= 1 && dmabuf.fd[0] >= 0) {
+    if (!s->st->shm_only &&
+        wlr_buffer_get_dmabuf(buf, &dmabuf) && dmabuf.n_planes >= 1 && dmabuf.fd[0] >= 0) {
         kms_b2k_commit_dmabuf_t c;
         memset(&c, 0, sizeof(c));
         c.width = (uint32_t)dmabuf.width;
@@ -1222,6 +1226,18 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         break;
     }
 
+    case KMS_K2B_INPUT_POINTER_REL: {
+        if (recv_fd >= 0) close(recv_fd);
+        if (hdr->payload_len >= sizeof(kms_k2b_pointer_rel_t) && st->rel_ptr_mgr && st->seat) {
+            const kms_k2b_pointer_rel_t *pr = (const kms_k2b_pointer_rel_t *)payload;
+            wlr_relative_pointer_manager_v1_send_relative_motion(
+                st->rel_ptr_mgr, st->seat, (uint64_t)now_msec() * 1000ULL,
+                (double)pr->dx, (double)pr->dy,
+                (double)pr->unaccel_dx, (double)pr->unaccel_dy);
+        }
+        break;
+    }
+
     default:
         if (recv_fd >= 0) close(recv_fd);
         break;
@@ -1275,16 +1291,19 @@ int main(int argc, char **argv) {
     ensure_xdg_runtime_dir();
     const char *sock_path = getenv("GENERIX_KMS_BRIDGE_SOCK");
     bool enable_xwayland = true;
+    bool shm_only = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--no-xwayland") == 0) {
             enable_xwayland = false;
+        } else if (strcmp(argv[i], "--shm-only") == 0) {
+            shm_only = true;
         }
     }
     if (!sock_path || sock_path[0] == '\0') {
-        fprintf(stderr, "Usage: generix-wl-bridge --socket <path> [--no-xwayland]\n");
+        fprintf(stderr, "Usage: generix-wl-bridge --socket <path> [--no-xwayland] [--shm-only]\n");
         return 2;
     }
 
@@ -1311,6 +1330,7 @@ int main(int argc, char **argv) {
     memset(&st, 0, sizeof(st));
     st.sock_fd = sfd;
     st.enable_xwayland = enable_xwayland;
+    st.shm_only = shm_only;
     st.output_w = 1280u;
     st.output_h = 720u;
     st.output_scale = 1.0f;
@@ -1345,6 +1365,7 @@ int main(int argc, char **argv) {
         st.req_cursor_shape.notify = on_req_cursor_shape;
         wl_signal_add(&st.cursor_shape_mgr->events.request_set_shape, &st.req_cursor_shape);
     }
+    st.rel_ptr_mgr = wlr_relative_pointer_manager_v1_create(st.wl_display);
 
     st.headless_out = wlr_headless_add_output(st.backend, 1280, 720);
     if (st.headless_out) {

@@ -11,6 +11,12 @@ KMS_SRC     := c/hal_kms.c c/hal_kms_gl.c c/hal_kms_input.c c/hal_kms_bridge.c
 KMS_OBJ     := $(patsubst c/%.c,$(BUILD_DIR)/%.o,$(KMS_SRC))
 KMS_SO      := $(BUILD_DIR)/libhal_kms.so
 BRIDGE_BIN  := $(BUILD_DIR)/generix-wl-bridge
+QUIC_SO     := $(BUILD_DIR)/libgenerix_quic.so
+GXBR_CLI_SO := $(BUILD_DIR)/libgenerix_gxbr_client.so
+STREAM_BIN  := $(BUILD_DIR)/generix-stream
+QUIC_LIBS   := $(or $(strip $(shell pkg-config --libs libngtcp2 libngtcp2_crypto_gnutls gnutls 2>/dev/null)),-lngtcp2 -lngtcp2_crypto_gnutls -lgnutls)
+LZ4_LIBS    := $(or $(strip $(shell pkg-config --libs liblz4 2>/dev/null)),-llz4)
+STREAM_MEDIA_LIBS := $(or $(strip $(shell pkg-config --libs libavcodec libavutil libswscale opus 2>/dev/null)),-lavcodec -lavutil -lswscale -lopus) -lm -ldl
 SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
@@ -59,7 +65,7 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots kms wl-bridge shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-phase-c-bridge test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots kms wl-bridge quic gxbr-client stream shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-quic test-generix-stream test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-phase-c-bridge test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots $(if $(KMS_AVAILABLE),kms) shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
 
@@ -168,6 +174,45 @@ wl-bridge: $(BRIDGE_BIN)
 $(BRIDGE_BIN): c/generix_wl_bridge.c c/hal.h c/hal_kms_bridge_proto.h | $(BUILD_DIR)
 	@test -f $(XDG_HDR) || wayland-scanner server-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(XDG_HDR)
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) -o $@.tmp c/generix_wl_bridge.c $(WLR_LIBS) -lm && mv -f $@.tmp $@
+
+quic: $(QUIC_SO)
+
+$(QUIC_SO): c/generix_quic.h c/generix_quic.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/generix_quic.c $(QUIC_LIBS) && mv -f $@.tmp $@
+
+gxbr-client: $(GXBR_CLI_SO)
+
+$(GXBR_CLI_SO): c/gxbr_client.h c/gxbr_client.c c/hal_kms_bridge_proto.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/gxbr_client.c && mv -f $@.tmp $@
+
+stream: $(STREAM_BIN)
+
+$(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl_sink.h c/generix_stream_video.c c/generix_stream_video.h c/generix_stream_audio.c c/generix_stream_audio.h c/generix_stream_gamepad.c c/generix_stream_gamepad.h c/generix_stream_wire.h c/generix_quic.h c/hal_kms_bridge_proto.h $(QUIC_SO) | $(BUILD_DIR)
+	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
+	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_video.c c/generix_stream_audio.c c/generix_stream_gamepad.c $(BUILD_DIR)/xdg-shell-protocol.c \
+		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) -lwayland-client -lxkbcommon && mv -f $@.tmp $@
+
+$(BUILD_DIR)/test_generix_quic: tests/test_generix_quic.c c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_quic.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic && mv -f $@.tmp $@
+
+$(BUILD_DIR)/test_generix_video: tests/test_generix_video.c c/generix_stream_video.c c/generix_stream_video.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_video.c c/generix_stream_video.c $(STREAM_MEDIA_LIBS) && mv -f $@.tmp $@
+
+$(BUILD_DIR)/test_generix_audio: tests/test_generix_audio.c c/generix_stream_audio.c c/generix_stream_audio.h c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_audio.c c/generix_stream_audio.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(STREAM_MEDIA_LIBS) && mv -f $@.tmp $@
+
+test-quic: $(BUILD_DIR)/test_generix_quic
+	./$(BUILD_DIR)/test_generix_quic
+
+test-generix-stream: kms wlroots wl-bridge quic gxbr-client stream $(BUILD_DIR)/wl-bridge-client $(BUILD_DIR)/test_generix_quic $(BUILD_DIR)/test_generix_video $(BUILD_DIR)/test_generix_audio font pty term
+	./$(BUILD_DIR)/test_generix_quic
+	./$(BUILD_DIR)/test_generix_video
+	./$(BUILD_DIR)/test_generix_audio
+	$(TEST_SBCL) --load tests/test-generix-stream.lisp
+	$(TEST_SBCL) --load tests/test-generix-stream-m2.lisp
+	$(TEST_SBCL) --load tests/test-generix-stream-m3.lisp
+	$(TEST_SBCL) --load tests/test-generix-stream-wl-sink.lisp
 
 shader: $(SHADER_SO)
 

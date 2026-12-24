@@ -379,6 +379,8 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             struct libinput_event_pointer *pev = libinput_event_get_pointer_event(lev);
             float dx = (float)libinput_event_pointer_get_dx(pev);
             float dy = (float)libinput_event_pointer_get_dy(pev);
+            float udx = (float)libinput_event_pointer_get_dx_unaccelerated(pev);
+            float udy = (float)libinput_event_pointer_get_dy_unaccelerated(pev);
             pthread_mutex_lock(&ctx->input_lock);
             float nx = ctx->pointer_x + dx;
             float ny = ctx->pointer_y + dy;
@@ -399,6 +401,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.u.pointer_motion.abs_y = ny;
             kms_push_event(ctx, &ev);
             kms_bridge_forward_pointer_motion(ctx, nx, ny);
+            kms_bridge_forward_pointer_rel(ctx, dx, dy, udx, udy);
             break;
         }
 
