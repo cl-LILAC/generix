@@ -29,6 +29,19 @@
       (remhash sid (terminal-errors ep))
       (open-stream 2))))
 
+(defun %retry-observer (terminal)
+  "Request a fresh snapshot for an existing failed grid, preserving all its views."
+  (let* ((grid (%cl-terminal-grid terminal))
+         (ep (side2-daemon-endpoint (side2-object-daemon terminal)))
+         (client (and ep (cl-endpoint-client ep)))
+         (sid (side2-object-id terminal)))
+    (when (and grid client (cl-side2:client-connected-p client)
+               (eql 3 (nth-value 2 (side2-terminal-geometry terminal))))
+      (side2-grid-set-state grid :attaching)
+      (handler-case (%observe-grid ep sid grid)
+        (error (c) (funcall (%terminal-failure ep sid grid) c)))
+      (%touch))))
+
 (defun %cl-attach-terminal (terminal)
   (let* ((daemon (side2-object-daemon terminal))
          (ep (side2-daemon-endpoint daemon))
