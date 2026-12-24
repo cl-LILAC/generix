@@ -569,6 +569,11 @@ test-git-core:
 test-ui-diff: mock font
 	$(TEST_SBCL) --load tests/test-ui-diff.lisp
 
+.PHONY: test-code-insight
+test-all: test-code-insight
+test-code-insight: mock wlroots font
+	$(TEST_SBCL) --load tests/test-code-insight.lisp
+
 test-git-workbench: mock wlroots font
 	$(TEST_SBCL) --load tests/test-git-workbench.lisp
 

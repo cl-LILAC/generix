@@ -690,6 +690,20 @@
                  (:file "git-diff-parser")
                  (:file "git-plumbing")))))
 
+(asdf:defsystem "generix/code-insight"
+  :description "Code Insight: spatial isometric architecture map, coupling/drift analyzer, live SBCL introspection, code-search provider, and pluggable Agent Summarize for Super-Workbench"
+  :version "0.1.0"
+  :depends-on ("generix/core")
+  :components
+  ((:module "apps/code-insight"
+    :serial t
+    :components ((:file "package")
+                 (:file "ir")
+                 (:file "providers")
+                 (:file "summarizer")
+                 (:file "canvas-widget")
+                 (:file "workbench-mode")))))
+
 (asdf:defsystem "generix/git-workbench"
   :description "Interactive LazyGit x Magit Git & Diff Workbench (Super-Workbench :git mode and standalone window)"
   :version "0.1.0"
@@ -747,6 +761,7 @@
                "generix/agent-bus"
                "generix/git-core"
                "generix/git-workbench"
+               "generix/code-insight"
                "generix/hardware-rack"
                "generix/microbench"
                "generix/gbc-studio"
