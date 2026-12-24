@@ -14,9 +14,13 @@ BRIDGE_BIN  := $(BUILD_DIR)/generix-wl-bridge
 QUIC_SO     := $(BUILD_DIR)/libgenerix_quic.so
 GXBR_CLI_SO := $(BUILD_DIR)/libgenerix_gxbr_client.so
 STREAM_BIN  := $(BUILD_DIR)/generix-stream
+QUIC_CFLAGS := $(shell pkg-config --cflags libngtcp2 libngtcp2_crypto_gnutls gnutls 2>/dev/null)
 QUIC_LIBS   := $(or $(strip $(shell pkg-config --libs libngtcp2 libngtcp2_crypto_gnutls gnutls 2>/dev/null)),-lngtcp2 -lngtcp2_crypto_gnutls -lgnutls)
+LZ4_CFLAGS  := $(shell pkg-config --cflags liblz4 2>/dev/null)
 LZ4_LIBS    := $(or $(strip $(shell pkg-config --libs liblz4 2>/dev/null)),-llz4)
+STREAM_MEDIA_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil libswscale opus wayland-client xkbcommon 2>/dev/null)
 STREAM_MEDIA_LIBS := $(or $(strip $(shell pkg-config --libs libavcodec libavutil libswscale opus 2>/dev/null)),-lavcodec -lavutil -lswscale -lopus) -lm -ldl
+STREAM_WL_LIBS := $(or $(strip $(shell pkg-config --libs wayland-client xkbcommon 2>/dev/null)),-lwayland-client -lxkbcommon)
 SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
@@ -65,7 +69,7 @@ TS_CFLAGS    := $(shell pkg-config --cflags tree-sitter 2>/dev/null)
 TS_LIBS      := $(shell pkg-config --libs tree-sitter 2>/dev/null)
 TS_AVAILABLE := $(shell pkg-config --exists tree-sitter 2>/dev/null && echo yes)
 
-.PHONY: all mock wlroots kms wl-bridge quic gxbr-client stream shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-quic test-generix-stream test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-phase-c-bridge test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
+.PHONY: all mock wlroots kms wl-bridge quic gxbr-client stream shader font install-fonts pty term microbench side2 side2-grid gbc gamepad gbc-mcp-core gbc-test-rom ts test-quic test-generix-stream test-microbench-core test-microbench-mcp test-ide test-side2 test-shader-compiler test-shader-gpu test-shader-desktop test-gpu-ui test-hal-kms test-phase-c-bridge test-gbc-shim test-gbc-symbols test-gbc-ui test-gbc-agent test-gbc-gamepad-rewind test-gbc-cdl test-gbc-stage2-cdl test-gbc-power-debug test-gbc-mcp-stdio test-gbc-studio test-chroma-asm test-chroma-linker test-chroma-assets test-chroma-audio test-chroma-studio test-chroma-exprs test-chroma-entities test-chroma-game test-chroma-semantic test-chroma-layer3 test-chroma-wave4-audio-games test-chroma-wave4-hotpatch test-chroma check-wlroots-deps check-font-deps check-quic-deps check-stream-deps build-container bazzite-build bazzite-rebuild-image bazzite-run-nested bazzite-run-standalone lem-container lem-rebuild-image lem-install test test-wlroots test-slice3 test-m1 test-m2 test-hardening test-floating test-editor test-shell-palette test-settings test-clipboard-editor test-motif-theme test-all run-nested run-standalone clean
 
 all: mock wlroots $(if $(KMS_AVAILABLE),kms) shader font pty term microbench side2 gbc gamepad ts $(if $(shell pkg-config --exists openssl && echo yes),relay)
 
@@ -115,6 +119,48 @@ check-font-deps:
 	@if ! pkg-config --exists freetype2 2>/dev/null; then \
 		echo "ERROR: Missing FreeType2 build dependency: pkgconfig(freetype2)" >&2; \
 		echo "  Install freetype-devel (or freetype2), or run: make build-container" >&2; \
+		exit 1; \
+	fi
+
+check-quic-deps:
+	@missing=""; \
+	if command -v pkg-config >/dev/null 2>&1; then \
+		for pkg in libngtcp2 libngtcp2_crypto_gnutls gnutls; do \
+			pkg-config --exists "$$pkg" 2>/dev/null || missing="$$missing pkgconfig($$pkg)"; \
+		done; \
+	else \
+		printf '#include <ngtcp2/ngtcp2.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lngtcp2 2>/dev/null || missing="$$missing libngtcp2"; \
+		printf '#include <ngtcp2/ngtcp2_crypto_gnutls.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lngtcp2_crypto_gnutls -lngtcp2 -lgnutls 2>/dev/null || missing="$$missing libngtcp2_crypto_gnutls"; \
+		printf '#include <gnutls/gnutls.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lgnutls 2>/dev/null || missing="$$missing gnutls"; \
+	fi; \
+	if [ -n "$$missing" ]; then \
+		echo "ERROR: Missing generix-quic build dependencies:$$missing" >&2; \
+		echo "  Arch:   pacman -S libngtcp2 gnutls" >&2; \
+		echo "  Debian: apt-get install libngtcp2-dev libngtcp2-crypto-gnutls-dev libgnutls28-dev" >&2; \
+		exit 1; \
+	fi
+
+check-stream-deps: check-quic-deps
+	@missing=""; \
+	command -v wayland-scanner >/dev/null 2>&1 || missing="$$missing wayland-scanner"; \
+	test -f "$(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml" || missing="$$missing wayland-protocols(xdg-shell.xml)"; \
+	if command -v pkg-config >/dev/null 2>&1; then \
+		for pkg in liblz4 opus libavcodec libavutil libswscale wayland-client xkbcommon; do \
+			pkg-config --exists "$$pkg" 2>/dev/null || missing="$$missing pkgconfig($$pkg)"; \
+		done; \
+	else \
+		printf '#include <lz4.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -llz4 2>/dev/null || missing="$$missing liblz4"; \
+		printf '#include <opus/opus.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lopus 2>/dev/null || missing="$$missing opus"; \
+		printf '#include <libavcodec/avcodec.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lavcodec 2>/dev/null || missing="$$missing libavcodec"; \
+		printf '#include <libavutil/avutil.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lavutil 2>/dev/null || missing="$$missing libavutil"; \
+		printf '#include <libswscale/swscale.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lswscale 2>/dev/null || missing="$$missing libswscale"; \
+		printf '#include <wayland-client.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lwayland-client 2>/dev/null || missing="$$missing wayland-client"; \
+		printf '#include <xkbcommon/xkbcommon.h>\nint main(void){return 0;}\n' | $(CC) -x c - -o /dev/null -lxkbcommon 2>/dev/null || missing="$$missing xkbcommon"; \
+	fi; \
+	if [ -n "$$missing" ]; then \
+		echo "ERROR: Missing generix-stream build dependencies:$$missing" >&2; \
+		echo "  Arch:   pacman -S libngtcp2 gnutls lz4 opus ffmpeg wayland wayland-protocols libxkbcommon" >&2; \
+		echo "  Debian: apt-get install libngtcp2-dev libngtcp2-crypto-gnutls-dev libgnutls28-dev liblz4-dev libopus-dev libavcodec-dev libavutil-dev libswscale-dev libwayland-dev wayland-protocols libxkbcommon-dev" >&2; \
 		exit 1; \
 	fi
 
@@ -177,8 +223,8 @@ $(BRIDGE_BIN): c/generix_wl_bridge.c c/hal.h c/hal_kms_bridge_proto.h | $(BUILD_
 
 quic: $(QUIC_SO)
 
-$(QUIC_SO): c/generix_quic.h c/generix_quic.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@.tmp c/generix_quic.c $(QUIC_LIBS) && mv -f $@.tmp $@
+$(QUIC_SO): c/generix_quic.h c/generix_quic.c | $(BUILD_DIR) check-quic-deps
+	$(CC) $(CFLAGS) $(QUIC_CFLAGS) $(LDFLAGS) -o $@.tmp c/generix_quic.c $(QUIC_LIBS) && mv -f $@.tmp $@
 
 gxbr-client: $(GXBR_CLI_SO)
 
@@ -187,11 +233,11 @@ $(GXBR_CLI_SO): c/gxbr_client.h c/gxbr_client.c c/hal_kms_bridge_proto.h | $(BUI
 
 stream: $(STREAM_BIN)
 
-$(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl_sink.h c/generix_stream_video.c c/generix_stream_video.h c/generix_stream_audio.c c/generix_stream_audio.h c/generix_stream_gamepad.c c/generix_stream_gamepad.h c/generix_stream_wire.h c/generix_quic.h c/hal_kms_bridge_proto.h $(QUIC_SO) | $(BUILD_DIR)
+$(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl_sink.h c/generix_stream_video.c c/generix_stream_video.h c/generix_stream_audio.c c/generix_stream_audio.h c/generix_stream_gamepad.c c/generix_stream_gamepad.h c/generix_stream_wire.h c/generix_quic.h c/hal_kms_bridge_proto.h $(QUIC_SO) | $(BUILD_DIR) check-stream-deps
 	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
 	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_video.c c/generix_stream_audio.c c/generix_stream_gamepad.c $(BUILD_DIR)/xdg-shell-protocol.c \
-		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) -lwayland-client -lxkbcommon && mv -f $@.tmp $@
+	$(CC) $(CFLAGS) $(QUIC_CFLAGS) $(LZ4_CFLAGS) $(STREAM_MEDIA_CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_video.c c/generix_stream_audio.c c/generix_stream_gamepad.c $(BUILD_DIR)/xdg-shell-protocol.c \
+		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) $(STREAM_WL_LIBS) && mv -f $@.tmp $@
 
 $(BUILD_DIR)/test_generix_quic: tests/test_generix_quic.c c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_quic.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic && mv -f $@.tmp $@
@@ -280,7 +326,7 @@ gbc: $(GBC_SO)
 
 $(GBC_SO): c/gbc_sameboy_shim.h c/gbc_sameboy_shim.c $(SAMEBOY_DIR)/build/lib/libsameboy.so | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I$(SAMEBOY_DIR)/Core $(LDFLAGS) -o $@.tmp c/gbc_sameboy_shim.c \
-		-L$(SAMEBOY_DIR)/build/lib -Wl,-rpath,$(SAMEBOY_DIR)/build/lib -lsameboy -lm -ldl && mv -f $@.tmp $@
+		-L$(SAMEBOY_DIR)/build/lib -Wl,-rpath,'$$ORIGIN/../lib:$(SAMEBOY_DIR)/build/lib' -lsameboy -lm -ldl && mv -f $@.tmp $@
 	@if [ -d "$(SAMEBOY_DIR)/build/bin/BootROMs" ]; then \
 		mkdir -p $(BUILD_DIR)/bootroms && cp -f "$(SAMEBOY_DIR)"/build/bin/BootROMs/*.bin $(BUILD_DIR)/bootroms/ 2>/dev/null || true; \
 	fi
