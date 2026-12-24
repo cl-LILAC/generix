@@ -1107,10 +1107,12 @@ static void *kms_render_thread_main(void *arg) {
 
     bool frame_pending = false;
     while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
-        struct pollfd pfds[7];
+        struct pollfd pfds[6 + KMS_MAX_BRIDGE_PEERS];
         nfds_t nfds = 0;
         int idx_cmd = -1, idx_seat = -1, idx_drm = -1, idx_li = -1, idx_udev = -1;
-        int idx_blisten = -1, idx_bclient = -1;
+        int idx_blisten = -1;
+        int idx_bpeers[KMS_MAX_BRIDGE_PEERS];
+        for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) idx_bpeers[p] = -1;
 
         idx_cmd = (int)nfds;
         pfds[nfds++] = (struct pollfd){ .fd = ctx->cmd_fd, .events = POLLIN };
@@ -1134,10 +1136,14 @@ static void *kms_render_thread_main(void *arg) {
             idx_blisten = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = ctx->bridge_listen_fd, .events = POLLIN };
         }
-        if (ctx->bridge_client_fd >= 0) {
-            idx_bclient = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = ctx->bridge_client_fd, .events = POLLIN };
+        pthread_mutex_lock(&ctx->foreign_lock);
+        for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) {
+            if (ctx->bridge_peers[p].active && ctx->bridge_peers[p].fd >= 0) {
+                idx_bpeers[p] = (int)nfds;
+                pfds[nfds++] = (struct pollfd){ .fd = ctx->bridge_peers[p].fd, .events = POLLIN };
+            }
         }
+        pthread_mutex_unlock(&ctx->foreign_lock);
 
         int rc = poll(pfds, nfds, 100);
         if (rc < 0 && errno == EINTR) continue;
@@ -1172,8 +1178,10 @@ static void *kms_render_thread_main(void *arg) {
         if (idx_blisten >= 0 && (pfds[idx_blisten].revents & POLLIN)) {
             kms_bridge_accept(ctx);
         }
-        if (idx_bclient >= 0 && (pfds[idx_bclient].revents & (POLLIN | POLLHUP | POLLERR))) {
-            kms_bridge_dispatch_client(ctx);
+        for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) {
+            if (idx_bpeers[p] >= 0 && (pfds[idx_bpeers[p]].revents & (POLLIN | POLLHUP | POLLERR))) {
+                kms_bridge_dispatch_peer(ctx, (int)p);
+            }
         }
 
         /* Service synchronous Lisp -> GLES request immediately */
@@ -1280,7 +1288,12 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     ctx->li_fd   = -1;
     ctx->udev_fd = -1;
     ctx->bridge_listen_fd = -1;
-    ctx->bridge_client_fd = -1;
+    ctx->focused_foreign_peer_idx = -1;
+    ctx->hovered_foreign_peer_idx = -1;
+    for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) {
+        ctx->bridge_peers[p].active = false;
+        ctx->bridge_peers[p].fd = -1;
+    }
     ctx->egl_dpy = EGL_NO_DISPLAY;
     ctx->egl_ctx = EGL_NO_CONTEXT;
 

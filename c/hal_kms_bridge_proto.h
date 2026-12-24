@@ -23,7 +23,30 @@
 
 #define KMS_BRIDGE_MAGIC       0x52425847u /* "GXBR" */
 #define KMS_BRIDGE_PROTO_VER   1u
+#define KMS_BRIDGE_PROTO_VER_2 2u
 #define KMS_BRIDGE_MAX_CLIP    65000u
+
+/* Peer kinds for KMS_B2K_HELLO_V2 */
+#define GXBR_PEER_LOCAL_WL_BRIDGE 0u
+#define GXBR_PEER_REMOTE_STREAM   1u
+#define GXBR_PEER_NATIVE_GENERIX  2u
+
+/* Capability flags for KMS_B2K_HELLO_V2 */
+#define GXBR_CAP_CODEC_LZ4        (1u << 0)
+#define GXBR_CAP_CODEC_H264       (1u << 1)
+#define GXBR_CAP_CODEC_HEVC       (1u << 2)
+#define GXBR_CAP_CODEC_AV1        (1u << 3)
+#define GXBR_CAP_AUDIO_OPUS       (1u << 4)
+#define GXBR_CAP_POINTER_REL      (1u << 5)
+#define GXBR_CAP_GAMEPAD          (1u << 6)
+#define GXBR_CAP_HANDOFF          (1u << 7)
+
+/* Frame codecs for KMS_B2K_SURFACE_COMMIT_CODEC */
+#define GXBR_CODEC_RAW            0u
+#define GXBR_CODEC_LZ4_RECT       1u
+#define GXBR_CODEC_H264           2u
+#define GXBR_CODEC_HEVC           3u
+#define GXBR_CODEC_AV1            4u
 
 enum kms_bridge_msg_kind {
     /* Bridge -> KMS compositor */
@@ -39,6 +62,12 @@ enum kms_bridge_msg_kind {
     KMS_B2K_POPUP_UNMAP           = 10,
     KMS_B2K_CURSOR_SHAPE          = 11,
     KMS_B2K_CLIPBOARD_DATA        = 12, /* carries 1 SCM_RIGHTS memfd */
+    /* GXBR v2 extensions (networked streaming & reserved M2/M3 slots) */
+    KMS_B2K_HELLO_V2              = 13,
+    KMS_B2K_SURFACE_COMMIT_CODEC  = 14, /* coded/compressed frame header */
+    KMS_B2K_AUDIO_OPUS            = 15, /* reserved: Opus audio packet (M2) */
+    KMS_B2K_POINTER_LOCK          = 16, /* reserved: pointer lock hint (M2) */
+    KMS_B2K_SURFACE_HANDOFF       = 17, /* reserved: live window handoff (M3) */
 
     /* KMS compositor -> Bridge */
     KMS_K2B_SURFACE_CONFIGURE     = 101,
@@ -53,7 +82,11 @@ enum kms_bridge_msg_kind {
     KMS_K2B_OUTPUT_INFO           = 110,
     KMS_K2B_XKB_CONFIG            = 111,
     KMS_K2B_XWAYLAND_SCALE        = 112,
-    KMS_K2B_CLIPBOARD_DATA        = 113 /* carries 1 SCM_RIGHTS memfd */
+    KMS_K2B_CLIPBOARD_DATA        = 113, /* carries 1 SCM_RIGHTS memfd */
+    /* GXBR v2 extensions */
+    KMS_K2B_FRAME_ACK             = 114, /* credit-based frame pacing */
+    KMS_K2B_INPUT_POINTER_REL     = 115, /* reserved: relative pointer deltas (M2) */
+    KMS_K2B_INPUT_GAMEPAD         = 116  /* reserved: gamepad state (M2) */
 };
 
 /* SHM pixel formats for KMS_B2K_SURFACE_COMMIT_SHM */
@@ -193,6 +226,71 @@ typedef struct kms_k2b_xwayland_scale {
     uint32_t native_p;
 } kms_k2b_xwayland_scale_t;
 
+/* GXBR v2 payloads */
+typedef struct kms_b2k_hello_v2 {
+    uint32_t peer_kind;          /* GXBR_PEER_* */
+    uint32_t capabilities;       /* GXBR_CAP_* bitmask */
+    char     host_label[64];     /* e.g. "z13-lilac" (empty for local) */
+    char     wayland_display[64];
+    char     xwayland_display[64];
+} kms_b2k_hello_v2_t;
+
+typedef struct kms_b2k_commit_codec {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t pixel_format;       /* KMS_BRIDGE_SHM_ARGB8888 / XRGB8888 */
+    uint32_t codec_id;           /* GXBR_CODEC_* */
+    uint32_t flags;              /* bit 0 = keyframe / full frame */
+    uint64_t frame_seq;
+    int32_t  damage_x;
+    int32_t  damage_y;
+    uint32_t damage_w;
+    uint32_t damage_h;
+    uint32_t raw_len;
+    uint32_t payload_len;
+} kms_b2k_commit_codec_t;
+
+typedef struct kms_b2k_audio_opus {
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t frame_samples;
+    uint64_t seq;
+    uint32_t payload_len;
+    uint32_t reserved;
+} kms_b2k_audio_opus_t;
+
+typedef struct kms_b2k_pointer_lock {
+    uint32_t locked_p;
+    uint32_t reserved;
+} kms_b2k_pointer_lock_t;
+
+typedef struct kms_b2k_surface_handoff {
+    uint64_t handoff_token;
+    uint32_t flags;
+    uint32_t reserved;
+    char     target_host[64];
+} kms_b2k_surface_handoff_t;
+
+typedef struct kms_k2b_frame_ack {
+    uint64_t frame_seq;
+    uint32_t credits;
+    uint32_t decode_us;
+} kms_k2b_frame_ack_t;
+
+typedef struct kms_k2b_pointer_rel {
+    float dx;
+    float dy;
+    float unaccel_dx;
+    float unaccel_dy;
+} kms_k2b_pointer_rel_t;
+
+typedef struct kms_k2b_gamepad {
+    uint32_t pad_id;
+    uint32_t buttons;
+    int16_t  axes[6];
+} kms_k2b_gamepad_t;
+
 /* Inline SEQPACKET send/recv with optional single SCM_RIGHTS fd */
 static inline int kms_bridge_send_msg(int fd, uint16_t kind, uint32_t bridge_id,
                                       const void *payload, uint32_t payload_len,
@@ -290,7 +388,8 @@ static inline int kms_bridge_recv_msg(int fd, kms_bridge_hdr_t *out_hdr,
 
     if (n < (ssize_t)sizeof(*out_hdr) ||
         out_hdr->magic != KMS_BRIDGE_MAGIC ||
-        out_hdr->version != KMS_BRIDGE_PROTO_VER) {
+        out_hdr->version < KMS_BRIDGE_PROTO_VER ||
+        out_hdr->version > KMS_BRIDGE_PROTO_VER_2) {
         if (recv_fd >= 0) close(recv_fd);
         errno = EPROTO;
         return -1;

@@ -143,6 +143,7 @@ struct bridge_state {
     char wayland_display[64];
     char xwayland_display[64];
     bool enable_xwayland;
+    bool shm_only;
     bool clip_from_kms;
 };
 
@@ -229,10 +230,11 @@ static void push_surface_buffer(struct bridge_surface *s) {
     struct wlr_buffer *buf = &cb->base;
     if (buf->width <= 0 || buf->height <= 0) return;
 
-    /* 1. Zero-copy Linux DMA-BUF fast path */
+    /* 1. Zero-copy Linux DMA-BUF fast path (skipped when --shm-only for remote streaming) */
     struct wlr_dmabuf_attributes dmabuf;
     memset(&dmabuf, 0, sizeof(dmabuf));
-    if (wlr_buffer_get_dmabuf(buf, &dmabuf) && dmabuf.n_planes >= 1 && dmabuf.fd[0] >= 0) {
+    if (!s->st->shm_only &&
+        wlr_buffer_get_dmabuf(buf, &dmabuf) && dmabuf.n_planes >= 1 && dmabuf.fd[0] >= 0) {
         kms_b2k_commit_dmabuf_t c;
         memset(&c, 0, sizeof(c));
         c.width = (uint32_t)dmabuf.width;
@@ -1275,16 +1277,19 @@ int main(int argc, char **argv) {
     ensure_xdg_runtime_dir();
     const char *sock_path = getenv("GENERIX_KMS_BRIDGE_SOCK");
     bool enable_xwayland = true;
+    bool shm_only = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--no-xwayland") == 0) {
             enable_xwayland = false;
+        } else if (strcmp(argv[i], "--shm-only") == 0) {
+            shm_only = true;
         }
     }
     if (!sock_path || sock_path[0] == '\0') {
-        fprintf(stderr, "Usage: generix-wl-bridge --socket <path> [--no-xwayland]\n");
+        fprintf(stderr, "Usage: generix-wl-bridge --socket <path> [--no-xwayland] [--shm-only]\n");
         return 2;
     }
 
@@ -1311,6 +1316,7 @@ int main(int argc, char **argv) {
     memset(&st, 0, sizeof(st));
     st.sock_fd = sfd;
     st.enable_xwayland = enable_xwayland;
+    st.shm_only = shm_only;
     st.output_w = 1280u;
     st.output_h = 720u;
     st.output_scale = 1.0f;

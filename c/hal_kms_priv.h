@@ -44,9 +44,18 @@
 #define KMS_MAX_TEXTURES         2048u
 #define KMS_MAX_SHADERS          256u
 #define KMS_MAX_FOREIGN_SURFACES 256u
+#define KMS_MAX_BRIDGE_PEERS     16u
 #define KMS_MAX_UNIFORMS         32u
 #define KMS_MAX_CLIP_STACK       32u
 #define KMS_MAX_MODES_CACHE      64u
+
+struct kms_bridge_peer {
+    bool     active;
+    int      fd;
+    uint32_t peer_kind;
+    uint32_t capabilities;
+    char     host_label[64];
+};
 
 struct kms_fb {
     int      drm_fd;
@@ -329,16 +338,18 @@ struct hal_ctx {
     uint8_t                    *clip_data;
     uint32_t                    clip_data_len;
 
-    /* Out-of-process foreign-surface bridge server (Phase C, zero Wayland/wlroots!) */
+    /* Out-of-process multi-peer foreign-surface bridge server (Phase C + GXBR v2, zero Wayland!) */
     int                         bridge_listen_fd;
-    int                         bridge_client_fd;
+    struct kms_bridge_peer      bridge_peers[KMS_MAX_BRIDGE_PEERS];
     char                        bridge_sock_path[256];
     char                        bridge_wayland_display[64];
     char                        bridge_xwayland_display[64];
     int                         xw_scale_native;
     pthread_mutex_t             foreign_lock;
     uint32_t                    foreign_gen;
+    int                         focused_foreign_peer_idx;
     uint32_t                    focused_foreign_bridge_id;
+    int                         hovered_foreign_peer_idx;
     uint32_t                    hovered_foreign_bridge_id;
     struct kms_foreign_surface *foreign_surfaces; /* heap array [KMS_MAX_FOREIGN_SURFACES] */
     _Atomic bool                foreign_repaint_pending;
@@ -352,6 +363,7 @@ struct kms_foreign_surface {
     bool         buffer_is_dmabuf;
     bool         buffer_opaque;
     bool         dirty;
+    int          peer_idx;
     uint32_t     gen;
     hal_handle_t handle;
     uint32_t     bridge_id;
@@ -457,12 +469,13 @@ void kms_input_apply_xkb(hal_ctx_t *ctx);
 void kms_input_apply_pointer_policy(hal_ctx_t *ctx);
 void kms_cursor_render_bo(struct gbm_bo *bo, uint32_t shape, float scale);
 
-/* Out-of-process foreign-surface bridge server (hal_kms_bridge.c) */
+/* Out-of-process multi-peer foreign-surface bridge server (hal_kms_bridge.c) */
 bool kms_bridge_init(hal_ctx_t *ctx);
 void kms_bridge_shutdown(hal_ctx_t *ctx);
 void kms_bridge_accept(hal_ctx_t *ctx);
-void kms_bridge_dispatch_client(hal_ctx_t *ctx);
-void kms_bridge_disconnect_client(hal_ctx_t *ctx);
+void kms_bridge_dispatch_peer(hal_ctx_t *ctx, int peer_idx);
+void kms_bridge_disconnect_peer(hal_ctx_t *ctx, int peer_idx);
+void kms_bridge_disconnect_all(hal_ctx_t *ctx);
 void kms_bridge_send_output_info(hal_ctx_t *ctx);
 void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                             uint32_t modifiers, uint32_t state);
