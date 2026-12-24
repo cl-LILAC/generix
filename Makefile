@@ -16,6 +16,7 @@ GXBR_CLI_SO := $(BUILD_DIR)/libgenerix_gxbr_client.so
 STREAM_BIN  := $(BUILD_DIR)/generix-stream
 QUIC_LIBS   := $(or $(strip $(shell pkg-config --libs libngtcp2 libngtcp2_crypto_gnutls gnutls 2>/dev/null)),-lngtcp2 -lngtcp2_crypto_gnutls -lgnutls)
 LZ4_LIBS    := $(or $(strip $(shell pkg-config --libs liblz4 2>/dev/null)),-llz4)
+STREAM_MEDIA_LIBS := $(or $(strip $(shell pkg-config --libs libavcodec libavutil libswscale opus 2>/dev/null)),-lavcodec -lavutil -lswscale -lopus) -lm -ldl
 SHADER_SO   := $(BUILD_DIR)/libglisp_egl.so
 FONT_SO     := $(BUILD_DIR)/libgenerix_font.so
 PTY_SO      := $(BUILD_DIR)/libgenerix_pty.so
@@ -186,21 +187,30 @@ $(GXBR_CLI_SO): c/gxbr_client.h c/gxbr_client.c c/hal_kms_bridge_proto.h | $(BUI
 
 stream: $(STREAM_BIN)
 
-$(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl_sink.h c/generix_stream_wire.h c/generix_quic.h c/hal_kms_bridge_proto.h $(QUIC_SO) | $(BUILD_DIR)
+$(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl_sink.h c/generix_stream_video.c c/generix_stream_video.h c/generix_stream_audio.c c/generix_stream_audio.h c/generix_stream_gamepad.c c/generix_stream_gamepad.h c/generix_stream_wire.h c/generix_quic.h c/hal_kms_bridge_proto.h $(QUIC_SO) | $(BUILD_DIR)
 	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
 	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c $(BUILD_DIR)/xdg-shell-protocol.c \
-		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) -lwayland-client -lxkbcommon && mv -f $@.tmp $@
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_video.c c/generix_stream_audio.c c/generix_stream_gamepad.c $(BUILD_DIR)/xdg-shell-protocol.c \
+		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) -lwayland-client -lxkbcommon && mv -f $@.tmp $@
 
 $(BUILD_DIR)/test_generix_quic: tests/test_generix_quic.c c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_quic.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic && mv -f $@.tmp $@
 
+$(BUILD_DIR)/test_generix_video: tests/test_generix_video.c c/generix_stream_video.c c/generix_stream_video.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_video.c c/generix_stream_video.c $(STREAM_MEDIA_LIBS) && mv -f $@.tmp $@
+
+$(BUILD_DIR)/test_generix_audio: tests/test_generix_audio.c c/generix_stream_audio.c c/generix_stream_audio.h c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_audio.c c/generix_stream_audio.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(STREAM_MEDIA_LIBS) && mv -f $@.tmp $@
+
 test-quic: $(BUILD_DIR)/test_generix_quic
 	./$(BUILD_DIR)/test_generix_quic
 
-test-generix-stream: kms wlroots wl-bridge quic gxbr-client stream $(BUILD_DIR)/wl-bridge-client $(BUILD_DIR)/test_generix_quic font pty term
+test-generix-stream: kms wlroots wl-bridge quic gxbr-client stream $(BUILD_DIR)/wl-bridge-client $(BUILD_DIR)/test_generix_quic $(BUILD_DIR)/test_generix_video $(BUILD_DIR)/test_generix_audio font pty term
 	./$(BUILD_DIR)/test_generix_quic
+	./$(BUILD_DIR)/test_generix_video
+	./$(BUILD_DIR)/test_generix_audio
 	$(TEST_SBCL) --load tests/test-generix-stream.lisp
+	$(TEST_SBCL) --load tests/test-generix-stream-m2.lisp
 	$(TEST_SBCL) --load tests/test-generix-stream-wl-sink.lisp
 
 shader: $(SHADER_SO)

@@ -20,6 +20,9 @@
 #endif
 
 #include "generix_quic.h"
+#include "generix_stream_audio.h"
+#include "generix_stream_gamepad.h"
+#include "generix_stream_video.h"
 #include "generix_stream_wire.h"
 #include "generix_stream_wl_sink.h"
 #include "hal_kms_bridge_proto.h"
@@ -142,6 +145,13 @@ struct srv_surface {
     bool                 pending_dirty;
     int32_t              pend_dx, pend_dy;
     uint32_t             pend_dw, pend_dh;
+
+    /* Milestone 2: per-surface hardware H.264 / HEVC encoder */
+    gx_video_enc_t      *venc;
+    uint32_t             venc_w;
+    uint32_t             venc_h;
+    uint8_t             *venc_pkt_buf;
+    size_t               venc_pkt_cap;
 };
 
 struct server_ctx {
@@ -152,6 +162,9 @@ struct server_ctx {
     char                host_label[64];
 
     uint32_t            codec_id;
+    uint32_t            bitrate_kbps;
+    bool                enable_audio;
+    bool                enable_gamepad;
     bool                generix_mode;
     bool                attach_mode;
     bool                no_xwayland;
@@ -159,6 +172,12 @@ struct server_ctx {
     bool                client_explicit_close;
     uint64_t            disconnected_at_ms;
     uint64_t            started_at_ms;
+
+    gx_audio_tx_t      *audio_tx;
+    int                 audio_sink_mod_id;
+    char                audio_sink_name[96];
+    gx_gpad_uinput_t   *gpad_uinput;
+    bool                gpad_uinput_tried;
 
     pid_t               bridge_pid;
     pid_t               app_pid;
@@ -205,6 +224,8 @@ static struct srv_surface *srv_alloc_surf(struct server_ctx *sc, uint32_t bid) {
 
 static void srv_free_surf(struct srv_surface *s) {
     if (!s || !s->in_use) return;
+    if (s->venc) gx_video_enc_destroy(s->venc);
+    free(s->venc_pkt_buf);
     if (s->shm_map && s->shm_size > 0) munmap(s->shm_map, s->shm_size);
     if (s->shm_fd >= 0) close(s->shm_fd);
     memset(s, 0, sizeof(*s));
@@ -255,6 +276,62 @@ static int srv_send_surface_frame(struct server_ctx *sc, struct srv_surface *s,
             s->pend_dh = (uint32_t)(ny1 - ny0);
         }
         return 0;
+    }
+
+    /* Milestone 2: Hardware H.264 / HEVC video encode path */
+    if (sc->codec_id == GXBR_CODEC_H264 || sc->codec_id == GXBR_CODEC_HEVC) {
+        bool force_idr = full || !s->venc || s->venc_w != s->width || s->venc_h != s->height;
+        if (!s->venc || s->venc_w != s->width || s->venc_h != s->height) {
+            if (s->venc) { gx_video_enc_destroy(s->venc); s->venc = NULL; }
+            s->venc = gx_video_enc_create(sc->codec_id, s->width, s->height, 60u, sc->bitrate_kbps);
+            s->venc_w = s->width;
+            s->venc_h = s->height;
+        }
+        if (s->venc) {
+            uint32_t pkt_len = 0;
+            bool is_kf = false;
+            int erc = gx_video_enc_encode_bgra(s->venc, s->shm_map, s->stride, force_idr,
+                                               &s->venc_pkt_buf, &s->venc_pkt_cap,
+                                               &pkt_len, &is_kf);
+            if (erc == 0 && pkt_len > 0) {
+                size_t tx_need = sizeof(gx_stream_frame_hdr_t) + pkt_len;
+                if (tx_need > sc->scratch_tx_cap) {
+                    uint8_t *nb = (uint8_t *)realloc(sc->scratch_tx, tx_need);
+                    if (!nb) return -1;
+                    sc->scratch_tx = nb;
+                    sc->scratch_tx_cap = tx_need;
+                }
+                uint64_t fseq = ++s->next_frame_seq;
+                gx_stream_frame_hdr_t fhdr;
+                memset(&fhdr, 0, sizeof(fhdr));
+                fhdr.magic = GX_STREAM_FRAME_MAGIC;
+                fhdr.bridge_id = s->bridge_id;
+                fhdr.frame_seq = fseq;
+                fhdr.width = s->width;
+                fhdr.height = s->height;
+                fhdr.full_stride = s->stride;
+                fhdr.pixel_format = s->pixel_format;
+                fhdr.codec_id = sc->codec_id;
+                fhdr.flags = is_kf ? GX_STREAM_FRAME_FLAG_FULL : 0u;
+                fhdr.damage_x = 0;
+                fhdr.damage_y = 0;
+                fhdr.damage_w = s->width;
+                fhdr.damage_h = s->height;
+                fhdr.raw_len = s->width * s->height * 4u;
+                fhdr.payload_len = pkt_len;
+                memcpy(sc->scratch_tx, &fhdr, sizeof(fhdr));
+                memcpy(sc->scratch_tx + sizeof(fhdr), s->venc_pkt_buf, pkt_len);
+                int64_t uni_sid = -1;
+                int qrc = gx_quic_send_frame(sc->quic, sc->scratch_tx, (uint32_t)tx_need, &uni_sid);
+                if (qrc == 0) {
+                    s->last_uni_stream_id = uni_sid;
+                    s->sent_initial_frame = true;
+                    s->pending_dirty = false;
+                }
+                return qrc;
+            }
+            if (erc == 1) return 0; /* encoder buffering */
+        }
     }
 
     size_t row_bytes = (size_t)rw * 4u;
@@ -337,7 +414,9 @@ static void srv_replay_state_to_client(struct server_ctx *sc) {
     kms_b2k_hello_v2_t hello;
     memset(&hello, 0, sizeof(hello));
     hello.peer_kind = sc->generix_mode ? GXBR_PEER_NATIVE_GENERIX : GXBR_PEER_REMOTE_STREAM;
-    hello.capabilities = GXBR_CAP_CODEC_LZ4 | GXBR_CAP_HANDOFF;
+    hello.capabilities = GXBR_CAP_CODEC_LZ4 | GXBR_CAP_CODEC_H264 | GXBR_CAP_CODEC_HEVC |
+                         GXBR_CAP_AUDIO_OPUS | GXBR_CAP_POINTER_REL | GXBR_CAP_GAMEPAD |
+                         GXBR_CAP_HANDOFF;
     snprintf(hello.host_label, sizeof(hello.host_label), "%s", sc->host_label);
     quic_send_gxbr_ctrl(sc->quic, KMS_B2K_HELLO_V2, 0, &hello, sizeof(hello));
 
@@ -396,6 +475,16 @@ static void srv_on_quic_ctrl(void *user, const uint8_t *data, uint32_t len) {
         return;
     }
 
+    if (hdr.kind == KMS_K2B_INPUT_GAMEPAD && plen >= sizeof(kms_k2b_gamepad_t)) {
+        kms_k2b_gamepad_t gp;
+        memcpy(&gp, payload, sizeof(gp));
+        if (!sc->gpad_uinput && !sc->gpad_uinput_tried) {
+            sc->gpad_uinput_tried = true;
+            sc->gpad_uinput = gx_gpad_uinput_create("Generix Stream Virtual Gamepad");
+        }
+        if (sc->gpad_uinput) gx_gpad_uinput_apply(sc->gpad_uinput, &gp);
+    }
+
     if (hdr.kind == KMS_K2B_SURFACE_CLOSE) {
         sc->client_explicit_close = true;
     }
@@ -415,6 +504,7 @@ static void srv_spawn_foreign_app(struct server_ctx *sc) {
         if (sc->wl_display[0]) setenv("WAYLAND_DISPLAY", sc->wl_display, 1);
         if (sc->xw_display[0]) setenv("DISPLAY", sc->xw_display, 1);
         else unsetenv("DISPLAY");
+        if (sc->audio_sink_name[0]) setenv("PULSE_SINK", sc->audio_sink_name, 1);
         execvp(sc->cmd_argv[0], sc->cmd_argv);
         fprintf(stderr, "[generix-stream] execvp(%s) failed: %s\n",
                 sc->cmd_argv[0], strerror(errno));
@@ -549,8 +639,9 @@ static void srv_handle_sender_msg(struct server_ctx *sc, const kms_bridge_hdr_t 
 }
 
 static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint,
-                      bool daemonize, uint32_t codec_id, bool generix_mode,
-                      bool attach_mode, bool no_xwayland,
+                      bool daemonize, uint32_t codec_id, uint32_t bitrate_kbps,
+                      bool enable_audio, bool enable_gamepad,
+                      bool generix_mode, bool attach_mode, bool no_xwayland,
                       int cmd_argc, char **cmd_argv) {
     int ready_pipe[2] = { -1, -1 };
     if (daemonize) {
@@ -579,6 +670,10 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
     sc.listen_fd = -1;
     sc.sender_fd = -1;
     sc.codec_id = codec_id;
+    sc.bitrate_kbps = bitrate_kbps;
+    sc.enable_audio = enable_audio;
+    sc.enable_gamepad = enable_gamepad;
+    sc.audio_sink_mod_id = -1;
     sc.generix_mode = generix_mode;
     sc.attach_mode = attach_mode;
     sc.no_xwayland = no_xwayland;
@@ -681,6 +776,17 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
         if (bpid > 0) sc.bridge_pid = bpid;
     }
 
+    if (sc.enable_audio) {
+        char tag[32], mon[128] = {0};
+        snprintf(tag, sizeof(tag), "%d", (int)getpid());
+        sc.audio_sink_mod_id = gx_audio_create_virtual_sink(tag, sc.audio_sink_name,
+                                                            sizeof(sc.audio_sink_name),
+                                                            mon, sizeof(mon));
+        sc.audio_tx = gx_audio_tx_create(true,
+                                         (sc.audio_sink_mod_id > 0 && mon[0]) ? mon : NULL,
+                                         96000u);
+    }
+
     /* Emit Mosh-style bootstrap line */
     char boot_line[160];
     int blen = snprintf(boot_line, sizeof(boot_line), "GXQUIC %u %s\n", (unsigned)bound_port, pin);
@@ -700,12 +806,13 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
     }
 
     uint8_t rx_buf[65536];
+    uint8_t audio_dgram[GX_AUDIO_MAX_DGRAM];
     while (!g_stop) {
-        struct pollfd pfds[3];
+        struct pollfd pfds[4];
         nfds_t nfds = 0;
         int idx_quic = (int)nfds;
         pfds[nfds++] = (struct pollfd){ .fd = gx_quic_fd(sc.quic), .events = POLLIN };
-        int idx_listen = -1, idx_sender = -1;
+        int idx_listen = -1, idx_sender = -1, idx_audio = -1;
         if (sc.listen_fd >= 0) {
             idx_listen = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = sc.listen_fd, .events = POLLIN };
@@ -714,6 +821,10 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
             idx_sender = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = sc.sender_fd, .events = POLLIN };
         }
+        if (sc.audio_tx && gx_audio_tx_wake_fd(sc.audio_tx) >= 0) {
+            idx_audio = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = gx_audio_tx_wake_fd(sc.audio_tx), .events = POLLIN };
+        }
 
         int t = gx_quic_next_timeout_ms(sc.quic);
         if (t > 25) t = 25;
@@ -721,6 +832,15 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
 
         gx_quic_step(sc.quic);
         (void)idx_quic;
+
+        if (idx_audio >= 0 && (pfds[idx_audio].revents & POLLIN) && sc.audio_tx) {
+            uint32_t dlen;
+            while ((dlen = gx_audio_tx_pop_dgram(sc.audio_tx, audio_dgram, sizeof(audio_dgram))) > 0) {
+                if (gx_quic_is_connected(sc.quic)) {
+                    gx_quic_send_datagram(sc.quic, audio_dgram, dlen);
+                }
+            }
+        }
 
         if (idx_listen >= 0 && (pfds[idx_listen].revents & POLLIN)) {
             int cfd = accept(sc.listen_fd, NULL, NULL);
@@ -783,6 +903,9 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
         }
     }
 
+    if (sc.audio_tx) gx_audio_tx_destroy(sc.audio_tx);
+    if (sc.audio_sink_mod_id > 0) gx_audio_destroy_virtual_sink(sc.audio_sink_mod_id);
+    if (sc.gpad_uinput) gx_gpad_uinput_destroy(sc.gpad_uinput);
     if (sc.quic) {
         gx_quic_close(sc.quic, 0);
         gx_quic_destroy(sc.quic);
@@ -813,11 +936,22 @@ struct cli_kms_surface {
     bool     fd_sent;
 };
 
+struct cli_vdec_slot {
+    bool            in_use;
+    uint32_t        bridge_id;
+    uint32_t        codec_id;
+    gx_video_dec_t *dec;
+};
+
 struct client_ctx {
     gx_quic_endpoint_t   *quic;
     bool                  use_kms_sink;
     int                   kms_fd;
     gx_wl_sink_t         *wl_sink;
+    bool                  enable_audio;
+    bool                  enable_gamepad;
+    gx_audio_rx_t        *audio_rx;
+    gx_gpad_reader_t     *gpad_reader;
 
     char                  host_label[64];
     bool                  ever_connected;
@@ -827,9 +961,54 @@ struct client_ctx {
     uint32_t              mapped_surfaces;
 
     struct cli_kms_surface kms_surfs[MAX_SURFACES];
+    struct cli_vdec_slot   vdecs[MAX_SURFACES];
     uint8_t               *decode_buf;
     size_t                 decode_cap;
 };
+
+static gx_video_dec_t *cli_get_vdec(struct client_ctx *cc, uint32_t bid, uint32_t codec_id) {
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        if (cc->vdecs[i].in_use && cc->vdecs[i].bridge_id == bid) {
+            if (cc->vdecs[i].codec_id != codec_id) {
+                gx_video_dec_destroy(cc->vdecs[i].dec);
+                cc->vdecs[i].dec = gx_video_dec_create(codec_id);
+                cc->vdecs[i].codec_id = codec_id;
+            }
+            return cc->vdecs[i].dec;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        if (!cc->vdecs[i].in_use) {
+            cc->vdecs[i].in_use = true;
+            cc->vdecs[i].bridge_id = bid;
+            cc->vdecs[i].codec_id = codec_id;
+            cc->vdecs[i].dec = gx_video_dec_create(codec_id);
+            return cc->vdecs[i].dec;
+        }
+    }
+    return NULL;
+}
+
+static void cli_free_vdec(struct client_ctx *cc, uint32_t bid) {
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        if (cc->vdecs[i].in_use && cc->vdecs[i].bridge_id == bid) {
+            gx_video_dec_destroy(cc->vdecs[i].dec);
+            memset(&cc->vdecs[i], 0, sizeof(cc->vdecs[i]));
+        }
+    }
+}
+
+static void cli_on_quic_datagram(void *user, const uint8_t *data, uint32_t len) {
+    struct client_ctx *cc = (struct client_ctx *)user;
+    if (!cc->audio_rx) {
+        bool use_pulse = !(getenv("GENERIX_AUDIO_NO_PULSE") &&
+                           strcmp(getenv("GENERIX_AUDIO_NO_PULSE"), "1") == 0);
+        cc->audio_rx = gx_audio_rx_create(use_pulse, cc->host_label);
+    }
+    if (cc->audio_rx) {
+        gx_audio_rx_feed_dgram(cc->audio_rx, data, len, NULL, 0);
+    }
+}
 
 static struct cli_kms_surface *cli_find_kms_surf(struct client_ctx *cc, uint32_t bid) {
     for (uint32_t i = 0; i < MAX_SURFACES; i++) {
@@ -980,6 +1159,7 @@ static void cli_on_quic_ctrl(void *user, const uint8_t *data, uint32_t len) {
 
     if (hdr.kind == KMS_B2K_SURFACE_UNMAP) {
         if (cc->mapped_surfaces > 0) cc->mapped_surfaces--;
+        cli_free_vdec(cc, hdr.bridge_id);
         if (cc->use_kms_sink) {
             struct cli_kms_surface *s = cli_find_kms_surf(cc, hdr.bridge_id);
             if (s) cli_free_kms_surf(s);
@@ -1034,6 +1214,31 @@ static void cli_on_quic_frame(void *user, int64_t stream_id,
     } else if (fh.codec_id == GXBR_CODEC_RAW) {
         if (fh.payload_len != expect_raw) return;
         rect_pixels = src;
+    } else if (fh.codec_id == GXBR_CODEC_H264 || fh.codec_id == GXBR_CODEC_HEVC) {
+        gx_video_dec_t *dec = cli_get_vdec(cc, fh.bridge_id, fh.codec_id);
+        if (!dec) return;
+        size_t full_bytes = (size_t)fh.width * (size_t)fh.height * 4u;
+        if (full_bytes > cc->decode_cap) {
+            uint8_t *nb = (uint8_t *)realloc(cc->decode_buf, full_bytes);
+            if (!nb) return;
+            cc->decode_buf = nb;
+            cc->decode_cap = full_bytes;
+        }
+        int drc = gx_video_dec_decode_to_bgra(dec, src, fh.payload_len,
+                                              cc->decode_buf, fh.width, fh.height,
+                                              fh.width * 4u);
+        if (drc != 0) {
+            /* Send ACK even if decoder needs one more packet */
+            kms_k2b_frame_ack_t ack = { fh.frame_seq, GX_STREAM_DEFAULT_CREDITS, 0u };
+            quic_send_gxbr_ctrl(cc->quic, KMS_K2B_FRAME_ACK, fh.bridge_id, &ack, sizeof(ack));
+            return;
+        }
+        fh.damage_x = 0;
+        fh.damage_y = 0;
+        fh.damage_w = fh.width;
+        fh.damage_h = fh.height;
+        rect_stride = fh.width * 4u;
+        rect_pixels = cc->decode_buf;
     } else {
         return;
     }
@@ -1081,10 +1286,13 @@ static void cli_on_quic_frame(void *user, int64_t stream_id,
 
 static int run_client(const char *remote_host, uint16_t remote_port,
                       const char *pin_hex, const char *host_label,
-                      const char *sink_mode, const char *kms_sock_arg) {
+                      const char *sink_mode, const char *kms_sock_arg,
+                      bool enable_audio, bool enable_gamepad) {
     struct client_ctx cc;
     memset(&cc, 0, sizeof(cc));
     cc.kms_fd = -1;
+    cc.enable_audio = enable_audio;
+    cc.enable_gamepad = enable_gamepad;
     snprintf(cc.host_label, sizeof(cc.host_label), "%s",
              (host_label && host_label[0]) ? host_label : remote_host);
 
@@ -1129,7 +1337,12 @@ static int run_client(const char *remote_host, uint16_t remote_port,
     qcfg.cbs.on_disconnected = cli_on_quic_disconnected;
     qcfg.cbs.on_control_msg = cli_on_quic_ctrl;
     qcfg.cbs.on_frame_msg = cli_on_quic_frame;
+    qcfg.cbs.on_datagram = cli_on_quic_datagram;
     qcfg.user_data = &cc;
+
+    if (cc.enable_gamepad) {
+        cc.gpad_reader = gx_gpad_reader_create();
+    }
 
     cc.quic = gx_quic_client_create(remote_host, remote_port, pin_hex, &qcfg);
     if (!cc.quic) {
@@ -1162,6 +1375,13 @@ static int run_client(const char *remote_host, uint16_t remote_port,
         poll(pfds, nfds, t);
 
         gx_quic_step(cc.quic);
+
+        if (cc.gpad_reader && gx_quic_is_connected(cc.quic)) {
+            kms_k2b_gamepad_t gp;
+            if (gx_gpad_reader_poll(cc.gpad_reader, &gp)) {
+                quic_send_gxbr_ctrl(cc.quic, KMS_K2B_INPUT_GAMEPAD, 0, &gp, sizeof(gp));
+            }
+        }
 
         if (idx_sink >= 0 && (pfds[idx_sink].revents & (POLLIN | POLLHUP | POLLERR))) {
             if (cc.use_kms_sink) {
@@ -1211,6 +1431,13 @@ static int run_client(const char *remote_host, uint16_t remote_port,
                 cc.last_reconnect_ms = now;
                 gx_quic_client_reconnect(cc.quic);
                 gx_quic_step(cc.quic);
+
+        if (cc.gpad_reader && gx_quic_is_connected(cc.quic)) {
+            kms_k2b_gamepad_t gp;
+            if (gx_gpad_reader_poll(cc.gpad_reader, &gp)) {
+                quic_send_gxbr_ctrl(cc.quic, KMS_K2B_INPUT_GAMEPAD, 0, &gp, sizeof(gp));
+            }
+        }
             }
         }
     }
@@ -1219,7 +1446,12 @@ static int run_client(const char *remote_host, uint16_t remote_port,
         gx_quic_close(cc.quic, 0);
         gx_quic_destroy(cc.quic);
     }
-    for (uint32_t i = 0; i < MAX_SURFACES; i++) cli_free_kms_surf(&cc.kms_surfs[i]);
+    if (cc.audio_rx) gx_audio_rx_destroy(cc.audio_rx);
+    if (cc.gpad_reader) gx_gpad_reader_destroy(cc.gpad_reader);
+    for (uint32_t i = 0; i < MAX_SURFACES; i++) {
+        cli_free_kms_surf(&cc.kms_surfs[i]);
+        if (cc.vdecs[i].in_use) gx_video_dec_destroy(cc.vdecs[i].dec);
+    }
     if (cc.kms_fd >= 0) close(cc.kms_fd);
     if (cc.wl_sink) gx_wl_sink_destroy(cc.wl_sink);
     free(cc.decode_buf);
@@ -1246,15 +1478,31 @@ static void append_shell_quoted(char *dst, size_t cap, const char *arg) {
     dst[len] = '\0';
 }
 
+static const char *codec_flag_name(uint32_t codec_id) {
+    switch (codec_id) {
+    case GXBR_CODEC_RAW:  return "--raw";
+    case GXBR_CODEC_H264: return "--hardware";
+    case GXBR_CODEC_HEVC: return "--hevc";
+    default:              return "--lz4";
+    }
+}
+
 static int run_ssh_bootstrap(const char *host, const char *remote_bin,
-                             uint32_t codec_id, bool generix_mode, bool attach_mode,
+                             uint32_t codec_id, uint32_t bitrate_kbps,
+                             bool enable_audio, bool enable_gamepad,
+                             bool generix_mode, bool attach_mode,
                              bool no_xwayland, const char *sink_mode,
                              const char *kms_sock_arg,
                              int cmd_argc, char **cmd_argv) {
     char rcmd[4096];
-    snprintf(rcmd, sizeof(rcmd), "%s --serve --daemonize %s%s%s%s --",
+    char br_flag[48] = {0};
+    if (bitrate_kbps > 0) snprintf(br_flag, sizeof(br_flag), " --bitrate %u", bitrate_kbps);
+    snprintf(rcmd, sizeof(rcmd), "%s --serve --daemonize %s%s%s%s%s%s%s --",
              (remote_bin && remote_bin[0]) ? remote_bin : "generix-stream",
-             (codec_id == GXBR_CODEC_RAW) ? "--raw" : "--lz4",
+             codec_flag_name(codec_id),
+             br_flag,
+             enable_audio ? " --audio" : "",
+             enable_gamepad ? " --gamepad" : "",
              generix_mode ? " --generix" : "",
              attach_mode ? " --attach" : "",
              no_xwayland ? " --no-xwayland" : "");
@@ -1316,17 +1564,18 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
     char *dot = strchr(short_label, '.');
     if (dot) *dot = '\0';
 
-    return run_client(udp_host, (uint16_t)port, pin, short_label, sink_mode, kms_sock_arg);
+    return run_client(udp_host, (uint16_t)port, pin, short_label, sink_mode, kms_sock_arg,
+                      enable_audio, enable_gamepad);
 }
 
 static void print_usage(void) {
     fprintf(stderr,
         "Usage:\n"
-        "  generix-stream <host>:<cmd> [--lz4|--raw] [--sink auto|kms|wayland]\n"
-        "  generix-stream <host> [--lz4|--raw] [--sink auto|kms|wayland] -- <cmd> [args...]\n"
-        "  generix-stream <host> -g|--generix [--attach] [--lz4|--raw] <app-or-title>\n"
-        "  generix-stream --serve [--bind 0.0.0.0] [--port 0] [--daemonize] [--lz4|--raw] [--generix] -- <cmd...>\n"
-        "  generix-stream --connect <host>:<port> --pin <sha256> [--host-label <name>] [--sink auto|kms|wayland] [--kms-socket <path>]\n");
+        "  generix-stream <host>:<cmd> [--lz4|--raw|--hardware|--hevc] [--audio] [--gamepad] [--sink auto|kms|wayland]\n"
+        "  generix-stream <host> [--lz4|--raw|--hardware|--hevc] [--bitrate <kbps>] [--audio] [--gamepad] -- <cmd> [args...]\n"
+        "  generix-stream <host> -g|--generix [--attach] [--lz4|--hardware|--hevc] [--audio] <app-or-title>\n"
+        "  generix-stream --serve [--bind 0.0.0.0] [--port 0] [--daemonize] [--lz4|--raw|--hardware|--hevc] [--audio] [--generix] -- <cmd...>\n"
+        "  generix-stream --connect <host>:<port> --pin <sha256> [--host-label <name>] [--audio] [--gamepad] [--sink auto|kms|wayland] [--kms-socket <path>]\n");
 }
 
 int main(int argc, char **argv) {
@@ -1339,7 +1588,10 @@ int main(int argc, char **argv) {
     bool generix_mode = false;
     bool attach_mode = false;
     bool no_xwayland = false;
+    bool enable_audio = false;
+    bool enable_gamepad = false;
     uint32_t codec_id = GXBR_CODEC_LZ4_RECT;
+    uint32_t bitrate_kbps = 0;
 
     const char *bind_ip = "0.0.0.0";
     uint16_t port_hint = 0;
@@ -1384,9 +1636,16 @@ int main(int argc, char **argv) {
             codec_id = GXBR_CODEC_LZ4_RECT;
         } else if (strcmp(argv[i], "--raw") == 0) {
             codec_id = GXBR_CODEC_RAW;
-        } else if (strcmp(argv[i], "--hardware") == 0) {
-            fprintf(stderr, "[generix-stream] --hardware (VA-API -> Hantro H.264/HEVC) is reserved for Milestone 2; use --lz4 or --raw in PoC v0.\n");
-            return 2;
+        } else if (strcmp(argv[i], "--hardware") == 0 || strcmp(argv[i], "--h264") == 0) {
+            codec_id = GXBR_CODEC_H264;
+        } else if (strcmp(argv[i], "--hevc") == 0 || strcmp(argv[i], "--h265") == 0) {
+            codec_id = GXBR_CODEC_HEVC;
+        } else if (strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) {
+            bitrate_kbps = (uint32_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--audio") == 0) {
+            enable_audio = true;
+        } else if (strcmp(argv[i], "--gamepad") == 0) {
+            enable_gamepad = true;
         } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--generix") == 0) {
             generix_mode = true;
         } else if (strcmp(argv[i], "--attach") == 0) {
@@ -1410,8 +1669,9 @@ int main(int argc, char **argv) {
     }
 
     if (serve_mode) {
-        return run_server(argv[0], bind_ip, port_hint, daemonize, codec_id,
-                          generix_mode, attach_mode, no_xwayland, cmd_argc, cmd_argv);
+        return run_server(argv[0], bind_ip, port_hint, daemonize, codec_id, bitrate_kbps,
+                          enable_audio, enable_gamepad, generix_mode, attach_mode,
+                          no_xwayland, cmd_argc, cmd_argv);
     }
 
     if (connect_arg) {
@@ -1430,7 +1690,8 @@ int main(int argc, char **argv) {
         memcpy(chost, connect_arg, hlen);
         chost[hlen] = '\0';
         uint16_t cport = (uint16_t)atoi(colon + 1);
-        return run_client(chost, cport, pin_arg, host_label, sink_mode, kms_sock_arg);
+        return run_client(chost, cport, pin_arg, host_label, sink_mode, kms_sock_arg,
+                          enable_audio, enable_gamepad);
     }
 
     if (target_host) {
@@ -1452,7 +1713,8 @@ int main(int argc, char **argv) {
             print_usage();
             return 2;
         }
-        return run_ssh_bootstrap(target_host, remote_bin, codec_id, generix_mode,
+        return run_ssh_bootstrap(target_host, remote_bin, codec_id, bitrate_kbps,
+                                 enable_audio, enable_gamepad, generix_mode,
                                  attach_mode, no_xwayland, sink_mode, kms_sock_arg,
                                  cmd_argc, cmd_argv);
     }

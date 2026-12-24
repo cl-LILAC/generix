@@ -363,6 +363,7 @@ struct kms_foreign_surface {
     bool         buffer_is_dmabuf;
     bool         buffer_opaque;
     bool         dirty;
+    bool         pointer_locked;
     int          peer_idx;
     uint32_t     gen;
     hal_handle_t handle;
@@ -480,6 +481,8 @@ void kms_bridge_send_output_info(hal_ctx_t *ctx);
 void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                             uint32_t modifiers, uint32_t state);
 void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);
+void kms_bridge_forward_pointer_rel(hal_ctx_t *ctx, float dx, float dy,
+                                    float unaccel_dx, float unaccel_dy);
 void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
                                        uint32_t modifiers);
 void kms_bridge_forward_pointer_axis(hal_ctx_t *ctx, uint32_t source, int32_t discrete,

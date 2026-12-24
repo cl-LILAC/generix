@@ -266,6 +266,24 @@ int gxbr_client_poll_event(gxbr_client_t *c, gxbr_client_event_t *out_ev) {
             out_ev->f0 = oi->scale;
         }
         break;
+    case KMS_K2B_INPUT_POINTER_REL:
+        if (hdr.payload_len >= sizeof(kms_k2b_pointer_rel_t)) {
+            const kms_k2b_pointer_rel_t *pr = (const kms_k2b_pointer_rel_t *)buf;
+            out_ev->f0 = pr->dx;
+            out_ev->f1 = pr->dy;
+        }
+        break;
+    case KMS_K2B_INPUT_GAMEPAD:
+        if (hdr.payload_len >= sizeof(kms_k2b_gamepad_t)) {
+            const kms_k2b_gamepad_t *gp = (const kms_k2b_gamepad_t *)buf;
+            out_ev->u0 = gp->pad_id;
+            out_ev->u1 = gp->buttons;
+            out_ev->u2 = ((uint32_t)(uint16_t)gp->axes[0]) |
+                         (((uint32_t)(uint16_t)gp->axes[1]) << 16);
+            out_ev->u3 = ((uint32_t)(uint16_t)gp->axes[2]) |
+                         (((uint32_t)(uint16_t)gp->axes[3]) << 16);
+        }
+        break;
     default:
         break;
     }

@@ -56,6 +56,7 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -121,6 +122,7 @@ struct bridge_state {
     struct wlr_xdg_shell *xdg_shell;
     struct wlr_xdg_decoration_manager_v1 *xdg_deco;
     struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
+    struct wlr_relative_pointer_manager_v1 *rel_ptr_mgr;
     struct wlr_seat *seat;
     struct wlr_keyboard vkb;
     struct wlr_xwayland *xwayland;
@@ -1224,6 +1226,18 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         break;
     }
 
+    case KMS_K2B_INPUT_POINTER_REL: {
+        if (recv_fd >= 0) close(recv_fd);
+        if (hdr->payload_len >= sizeof(kms_k2b_pointer_rel_t) && st->rel_ptr_mgr && st->seat) {
+            const kms_k2b_pointer_rel_t *pr = (const kms_k2b_pointer_rel_t *)payload;
+            wlr_relative_pointer_manager_v1_send_relative_motion(
+                st->rel_ptr_mgr, st->seat, (uint64_t)now_msec() * 1000ULL,
+                (double)pr->dx, (double)pr->dy,
+                (double)pr->unaccel_dx, (double)pr->unaccel_dy);
+        }
+        break;
+    }
+
     default:
         if (recv_fd >= 0) close(recv_fd);
         break;
@@ -1351,6 +1365,7 @@ int main(int argc, char **argv) {
         st.req_cursor_shape.notify = on_req_cursor_shape;
         wl_signal_add(&st.cursor_shape_mgr->events.request_set_shape, &st.req_cursor_shape);
     }
+    st.rel_ptr_mgr = wlr_relative_pointer_manager_v1_create(st.wl_display);
 
     st.headless_out = wlr_headless_add_output(st.backend, 1280, 720);
     if (st.headless_out) {

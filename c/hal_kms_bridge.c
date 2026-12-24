@@ -814,6 +814,17 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
         break;
     }
 
+    case KMS_B2K_POINTER_LOCK: {
+        if (recv_fd >= 0) close(recv_fd);
+        if (hdr->payload_len < sizeof(kms_b2k_pointer_lock_t)) break;
+        const kms_b2k_pointer_lock_t *pl = (const kms_b2k_pointer_lock_t *)payload;
+        pthread_mutex_lock(&ctx->foreign_lock);
+        struct kms_foreign_surface *fs = find_by_peer_bridge_id_locked(ctx, peer_idx, hdr->bridge_id);
+        if (fs) fs->pointer_locked = (pl->locked_p != 0u);
+        pthread_mutex_unlock(&ctx->foreign_lock);
+        break;
+    }
+
     default:
         if (recv_fd >= 0) close(recv_fd);
         break;
@@ -1011,6 +1022,29 @@ void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y)
         kms_k2b_pointer_motion_t pm = { sx, sy };
         kms_bridge_send_msg(hit_cfd, KMS_K2B_INPUT_POINTER_MOTION, hit_bid, &pm, sizeof(pm), -1);
     }
+}
+
+void kms_bridge_forward_pointer_rel(hal_ctx_t *ctx, float dx, float dy,
+                                    float unaccel_dx, float unaccel_dy) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->input_lock);
+    uint32_t grab = ctx->input_grab;
+    pthread_mutex_unlock(&ctx->input_lock);
+    if (grab & HAL_GRAB_POINTER) return;
+
+    pthread_mutex_lock(&ctx->foreign_lock);
+    int peer = (ctx->hovered_foreign_peer_idx >= 0)
+                   ? ctx->hovered_foreign_peer_idx
+                   : ctx->focused_foreign_peer_idx;
+    uint32_t bid = (ctx->hovered_foreign_bridge_id != 0u)
+                       ? ctx->hovered_foreign_bridge_id
+                       : ctx->focused_foreign_bridge_id;
+    int cfd = peer_fd_locked(ctx, peer);
+    pthread_mutex_unlock(&ctx->foreign_lock);
+    if (cfd < 0 || bid == 0u) return;
+
+    kms_k2b_pointer_rel_t pr = { dx, dy, unaccel_dx, unaccel_dy };
+    kms_bridge_send_msg(cfd, KMS_K2B_INPUT_POINTER_REL, bid, &pr, sizeof(pr), -1);
 }
 
 void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
