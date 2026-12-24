@@ -69,11 +69,24 @@ static int peer_fd_locked(const hal_ctx_t *ctx, int peer_idx) {
     return ctx->bridge_peers[peer_idx].fd;
 }
 
-static void release_surface_cpu_resources_locked(struct kms_foreign_surface *fs) {
-    if (fs->pending_dmabuf_fd >= 0) {
-        close(fs->pending_dmabuf_fd);
-        fs->pending_dmabuf_fd = -1;
+static void close_fd_list(int *fds, int nfds) {
+    if (!fds) return;
+    for (int i = 0; i < nfds; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+            fds[i] = -1;
+        }
     }
+}
+
+static void release_surface_cpu_resources_locked(struct kms_foreign_surface *fs) {
+    for (int p = 0; p < 4; p++) {
+        if (fs->pending_dmabuf_fds[p] >= 0) {
+            close(fs->pending_dmabuf_fds[p]);
+            fs->pending_dmabuf_fds[p] = -1;
+        }
+    }
+    fs->pending_dmabuf_n_planes = 0;
     if (fs->shm_map && fs->shm_size > 0) {
         munmap(fs->shm_map, fs->shm_size);
         fs->shm_map = NULL;
@@ -122,7 +135,7 @@ bool kms_bridge_init(hal_ctx_t *ctx) {
     if (!ctx->foreign_surfaces) return false;
     for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
         ctx->foreign_surfaces[i].peer_idx = -1;
-        ctx->foreign_surfaces[i].pending_dmabuf_fd = -1;
+        for (int p = 0; p < 4; p++) ctx->foreign_surfaces[i].pending_dmabuf_fds[p] = -1;
         ctx->foreign_surfaces[i].shm_fd = -1;
     }
 
@@ -360,7 +373,11 @@ void kms_bridge_accept(hal_ctx_t *ctx) {
 
 static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                               const kms_bridge_hdr_t *hdr,
-                              const uint8_t *payload, int recv_fd) {
+                              const uint8_t *payload, int *recv_fds, int recv_nfds) {
+    int recv_fd = (recv_fds && recv_nfds > 0) ? recv_fds[0] : -1;
+    if (hdr->kind != KMS_B2K_SURFACE_COMMIT_DMABUF && recv_fds && recv_nfds > 1) {
+        close_fd_list(recv_fds + 1, recv_nfds - 1);
+    }
     switch (hdr->kind) {
     case KMS_B2K_HELLO: {
         if (hdr->payload_len >= sizeof(kms_b2k_hello_t)) {
@@ -421,7 +438,7 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                     fs->gen = ++ctx->foreign_gen;
                     fs->handle = kms_make_handle(fs->gen, i);
                     fs->bridge_id = hdr->bridge_id;
-                    fs->pending_dmabuf_fd = -1;
+                    for (int p = 0; p < 4; p++) fs->pending_dmabuf_fds[p] = -1;
                     fs->shm_fd = -1;
                     break;
                 }
@@ -431,6 +448,8 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
             handle = fs->handle;
             fs->buf_w = m->init_w;
             fs->buf_h = m->init_h;
+            fs->logical_w = m->init_w;
+            fs->logical_h = m->init_h;
             if (m->parent_bridge_id) {
                 struct kms_foreign_surface *p =
                     find_by_peer_bridge_id_locked(ctx, peer_idx, m->parent_bridge_id);
@@ -503,33 +522,49 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
     }
 
     case KMS_B2K_SURFACE_COMMIT_DMABUF: {
-        if (hdr->payload_len < sizeof(kms_b2k_commit_dmabuf_t) || recv_fd < 0) {
-            if (recv_fd >= 0) close(recv_fd);
+        const size_t min_len = offsetof(kms_b2k_commit_dmabuf_t, logical_w);
+        if (hdr->payload_len < min_len || !recv_fds || recv_nfds < 1 || recv_fds[0] < 0) {
+            close_fd_list(recv_fds, recv_nfds);
             break;
         }
         const kms_b2k_commit_dmabuf_t *c = (const kms_b2k_commit_dmabuf_t *)payload;
+        bool has_ext = (hdr->payload_len >= sizeof(kms_b2k_commit_dmabuf_t));
+        uint32_t np = (has_ext && c->n_planes >= 1u && c->n_planes <= 4u) ? c->n_planes : 1u;
+        if ((int)np > recv_nfds) np = (uint32_t)recv_nfds;
+        uint32_t lw = (has_ext && c->logical_w > 0) ? c->logical_w : c->width;
+        uint32_t lh = (has_ext && c->logical_h > 0) ? c->logical_h : c->height;
         bool emit_commit = false;
         hal_handle_t handle = HAL_HANDLE_NULL;
 
         pthread_mutex_lock(&ctx->foreign_lock);
         struct kms_foreign_surface *fs = find_by_peer_bridge_id_locked(ctx, peer_idx, hdr->bridge_id);
-        if (fs && c->width > 0 && c->height > 0) {
-            if (fs->pending_dmabuf_fd >= 0) close(fs->pending_dmabuf_fd);
-            fs->pending_dmabuf_fd = recv_fd;
-            recv_fd = -1;
+        if (fs && c->width > 0 && c->height > 0 && np >= 1u) {
+            for (int p = 0; p < 4; p++) {
+                if (fs->pending_dmabuf_fds[p] >= 0) {
+                    close(fs->pending_dmabuf_fds[p]);
+                    fs->pending_dmabuf_fds[p] = -1;
+                }
+            }
+            fs->pending_dmabuf_n_planes = np;
+            for (uint32_t p = 0; p < np; p++) {
+                fs->pending_dmabuf_fds[p] = recv_fds[p];
+                recv_fds[p] = -1;
+                fs->pending_dmabuf_strides[p] = has_ext ? c->strides[p] : c->stride;
+                fs->pending_dmabuf_offsets[p] = has_ext ? c->offsets[p] : c->offset;
+            }
             fs->pending_dmabuf_w = c->width;
             fs->pending_dmabuf_h = c->height;
             fs->pending_dmabuf_fmt = c->drm_format;
-            fs->pending_dmabuf_stride = c->stride;
-            fs->pending_dmabuf_offset = c->offset;
             fs->pending_dmabuf_mod = c->modifier;
             fs->buffer_is_dmabuf = true;
             fs->buffer_opaque = false;
             fs->has_buffer = true;
             fs->dirty = true;
-            if (fs->buf_w != c->width || fs->buf_h != c->height) {
-                fs->buf_w = c->width;
-                fs->buf_h = c->height;
+            fs->buf_w = c->width;
+            fs->buf_h = c->height;
+            if (fs->logical_w != lw || fs->logical_h != lh) {
+                fs->logical_w = lw;
+                fs->logical_h = lh;
                 emit_commit = !fs->is_popup;
             }
             handle = fs->handle;
@@ -537,15 +572,15 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
         }
         pthread_mutex_unlock(&ctx->foreign_lock);
 
-        if (recv_fd >= 0) close(recv_fd);
+        close_fd_list(recv_fds, recv_nfds);
         if (emit_commit && handle != HAL_HANDLE_NULL) {
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = HAL_EV_SURFACE_COMMIT;
             ev.time_ns = kms_monotonic_ns();
             ev.target = handle;
-            ev.u.surface_commit.buf_w = c->width;
-            ev.u.surface_commit.buf_h = c->height;
+            ev.u.surface_commit.buf_w = lw;
+            ev.u.surface_commit.buf_h = lh;
             ev.u.surface_commit.damage_x = c->damage_x;
             ev.u.surface_commit.damage_y = c->damage_y;
             ev.u.surface_commit.damage_w = c->damage_w;
@@ -556,11 +591,15 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
     }
 
     case KMS_B2K_SURFACE_COMMIT_SHM: {
-        if (hdr->payload_len < sizeof(kms_b2k_commit_shm_t)) {
+        const size_t min_len = offsetof(kms_b2k_commit_shm_t, logical_w);
+        if (hdr->payload_len < min_len) {
             if (recv_fd >= 0) close(recv_fd);
             break;
         }
         const kms_b2k_commit_shm_t *c = (const kms_b2k_commit_shm_t *)payload;
+        bool has_ext = (hdr->payload_len >= sizeof(kms_b2k_commit_shm_t));
+        uint32_t lw = (has_ext && c->logical_w > 0) ? c->logical_w : c->width;
+        uint32_t lh = (has_ext && c->logical_h > 0) ? c->logical_h : c->height;
         bool emit_commit = false;
         hal_handle_t handle = HAL_HANDLE_NULL;
 
@@ -594,9 +633,11 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                 fs->buffer_opaque = (c->format == KMS_BRIDGE_SHM_XRGB8888);
                 fs->has_buffer = true;
                 fs->dirty = true;
-                if (fs->buf_w != c->width || fs->buf_h != c->height) {
-                    fs->buf_w = c->width;
-                    fs->buf_h = c->height;
+                fs->buf_w = c->width;
+                fs->buf_h = c->height;
+                if (fs->logical_w != lw || fs->logical_h != lh) {
+                    fs->logical_w = lw;
+                    fs->logical_h = lh;
                     emit_commit = !fs->is_popup;
                 }
                 handle = fs->handle;
@@ -612,8 +653,8 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
             ev.kind = HAL_EV_SURFACE_COMMIT;
             ev.time_ns = kms_monotonic_ns();
             ev.target = handle;
-            ev.u.surface_commit.buf_w = c->width;
-            ev.u.surface_commit.buf_h = c->height;
+            ev.u.surface_commit.buf_w = lw;
+            ev.u.surface_commit.buf_h = lh;
             ev.u.surface_commit.damage_x = c->damage_x;
             ev.u.surface_commit.damage_y = c->damage_y;
             ev.u.surface_commit.damage_w = c->damage_w;
@@ -732,7 +773,7 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                     fs->gen = ++ctx->foreign_gen;
                     fs->handle = kms_make_handle(fs->gen, i);
                     fs->bridge_id = hdr->bridge_id;
-                    fs->pending_dmabuf_fd = -1;
+                    for (int p = 0; p < 4; p++) fs->pending_dmabuf_fds[p] = -1;
                     fs->shm_fd = -1;
                     break;
                 }
@@ -743,8 +784,8 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
             fs->parent_bridge_id = pm->parent_bridge_id;
             fs->popup_rel_x = pm->rel_x;
             fs->popup_rel_y = pm->rel_y;
-            if (pm->width > 0) fs->buf_w = pm->width;
-            if (pm->height > 0) fs->buf_h = pm->height;
+            if (pm->width > 0)  { fs->buf_w = pm->width;  fs->logical_w = pm->width; }
+            if (pm->height > 0) { fs->buf_h = pm->height; fs->logical_h = pm->height; }
             atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
         }
         pthread_mutex_unlock(&ctx->foreign_lock);
@@ -857,10 +898,12 @@ void kms_bridge_dispatch_peer(hal_ctx_t *ctx, int peer_idx) {
         if (fd < 0) return;
 
         kms_bridge_hdr_t hdr;
-        int recv_fd = -1;
-        int rc = kms_bridge_recv_msg(fd, &hdr, rx_buf, sizeof(rx_buf), &recv_fd);
+        int recv_fds[KMS_BRIDGE_MAX_FDS];
+        int recv_nfds = 0;
+        int rc = kms_bridge_recv_msg_fds(fd, &hdr, rx_buf, sizeof(rx_buf),
+                                         recv_fds, KMS_BRIDGE_MAX_FDS, &recv_nfds);
         if (rc == 1) {
-            handle_bridge_msg(ctx, peer_idx, &hdr, rx_buf, recv_fd);
+            handle_bridge_msg(ctx, peer_idx, &hdr, rx_buf, recv_fds, recv_nfds);
             continue;
         }
         if (rc == 0) {

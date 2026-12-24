@@ -641,28 +641,74 @@ void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx) {
         }
         if (!fs->dirty) continue;
 
-        if (fs->buffer_is_dmabuf && fs->pending_dmabuf_fd >= 0) {
-            int fd = fs->pending_dmabuf_fd;
-            fs->pending_dmabuf_fd = -1;
+        if (fs->buffer_is_dmabuf && fs->pending_dmabuf_n_planes >= 1u &&
+            fs->pending_dmabuf_fds[0] >= 0) {
+            static const EGLint k_fd_attr[4] = {
+                EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT,
+                EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT,
+            };
+            static const EGLint k_off_attr[4] = {
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+            };
+            static const EGLint k_pitch_attr[4] = {
+                EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
+                EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT,
+            };
+            static const EGLint k_mod_lo_attr[4] = {
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+            };
+            static const EGLint k_mod_hi_attr[4] = {
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+                EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+            };
+
+            uint32_t np = fs->pending_dmabuf_n_planes;
+            if (np > 4u) np = 4u;
+            int fds[4] = { -1, -1, -1, -1 };
+            for (uint32_t p = 0; p < np; p++) {
+                fds[p] = fs->pending_dmabuf_fds[p];
+                fs->pending_dmabuf_fds[p] = -1;
+            }
+            fs->pending_dmabuf_n_planes = 0;
+
             if (fn_eglCreateImageKHR && fn_glEGLImageTargetTexture2DOES) {
-                EGLint attrs[24];
+                bool has_mod = (fs->pending_dmabuf_mod != 0x00ffffffffffffffULL);
+                EGLint attrs[64];
                 int k = 0;
-                attrs[k++] = EGL_WIDTH;                     attrs[k++] = (EGLint)fs->pending_dmabuf_w;
-                attrs[k++] = EGL_HEIGHT;                    attrs[k++] = (EGLint)fs->pending_dmabuf_h;
-                attrs[k++] = EGL_LINUX_DRM_FOURCC_EXT;      attrs[k++] = (EGLint)fs->pending_dmabuf_fmt;
-                attrs[k++] = EGL_DMA_BUF_PLANE0_FD_EXT;     attrs[k++] = fd;
-                attrs[k++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[k++] = (EGLint)fs->pending_dmabuf_offset;
-                attrs[k++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;  attrs[k++] = (EGLint)fs->pending_dmabuf_stride;
-                if (fs->pending_dmabuf_mod != 0 && fs->pending_dmabuf_mod != 0x00ffffffffffffffULL) {
-                    attrs[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
-                    attrs[k++] = (EGLint)(fs->pending_dmabuf_mod & 0xFFFFFFFFu);
-                    attrs[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
-                    attrs[k++] = (EGLint)(fs->pending_dmabuf_mod >> 32);
+                attrs[k++] = EGL_WIDTH;                attrs[k++] = (EGLint)fs->pending_dmabuf_w;
+                attrs[k++] = EGL_HEIGHT;               attrs[k++] = (EGLint)fs->pending_dmabuf_h;
+                attrs[k++] = EGL_LINUX_DRM_FOURCC_EXT; attrs[k++] = (EGLint)fs->pending_dmabuf_fmt;
+                for (uint32_t p = 0; p < np; p++) {
+                    attrs[k++] = k_fd_attr[p];    attrs[k++] = fds[p];
+                    attrs[k++] = k_off_attr[p];   attrs[k++] = (EGLint)fs->pending_dmabuf_offsets[p];
+                    attrs[k++] = k_pitch_attr[p]; attrs[k++] = (EGLint)fs->pending_dmabuf_strides[p];
+                    if (has_mod) {
+                        attrs[k++] = k_mod_lo_attr[p];
+                        attrs[k++] = (EGLint)(fs->pending_dmabuf_mod & 0xFFFFFFFFu);
+                        attrs[k++] = k_mod_hi_attr[p];
+                        attrs[k++] = (EGLint)(fs->pending_dmabuf_mod >> 32);
+                    }
                 }
                 attrs[k++] = EGL_NONE;
 
                 EGLImageKHR img = fn_eglCreateImageKHR(
                     ctx->egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+                /* Fallback for legacy GLES drivers without explicit modifier ext on 1-plane linear */
+                if (img == EGL_NO_IMAGE_KHR && np == 1u && fs->pending_dmabuf_mod == 0u) {
+                    EGLint fallback_attrs[] = {
+                        EGL_WIDTH, (EGLint)fs->pending_dmabuf_w,
+                        EGL_HEIGHT, (EGLint)fs->pending_dmabuf_h,
+                        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fs->pending_dmabuf_fmt,
+                        EGL_DMA_BUF_PLANE0_FD_EXT, fds[0],
+                        EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)fs->pending_dmabuf_offsets[0],
+                        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)fs->pending_dmabuf_strides[0],
+                        EGL_NONE
+                    };
+                    img = fn_eglCreateImageKHR(
+                        ctx->egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, fallback_attrs);
+                }
                 if (img != EGL_NO_IMAGE_KHR) {
                     if (fs->egl_image && fn_eglDestroyImageKHR) {
                         fn_eglDestroyImageKHR(ctx->egl_dpy, fs->egl_image);
@@ -680,9 +726,21 @@ void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx) {
                     }
                     fn_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)img);
                     glBindTexture(GL_TEXTURE_2D, 0);
+                } else {
+                    static uint32_t s_dmabuf_err_count = 0;
+                    if (++s_dmabuf_err_count <= 5u) {
+                        fprintf(stderr, "[hal_kms] eglCreateImageKHR DMA-BUF import failed "
+                                "(%ux%u fmt=0x%x planes=%u mod=0x%llx eglErr=0x%x)\n",
+                                fs->pending_dmabuf_w, fs->pending_dmabuf_h,
+                                fs->pending_dmabuf_fmt, np,
+                                (unsigned long long)fs->pending_dmabuf_mod,
+                                (unsigned)eglGetError());
+                    }
                 }
             }
-            close(fd);
+            for (uint32_t p = 0; p < np; p++) {
+                if (fds[p] >= 0) close(fds[p]);
+            }
             fs->dirty = false;
         } else if (!fs->buffer_is_dmabuf && fs->shm_map && fs->shm_w > 0 && fs->shm_h > 0) {
             if (fs->egl_image && fn_eglDestroyImageKHR) {
@@ -775,14 +833,6 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     if (!kms_gl_ensure_programs(ctx)) return;
     kms_gl_sync_textures(ctx);
     kms_gl_sync_foreign_surfaces(ctx);
-
-    if (ctx->foreign_surfaces) {
-        pthread_mutex_lock(&ctx->foreign_lock);
-        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
-            ctx->foreign_surfaces[i].placed = false;
-        }
-        pthread_mutex_unlock(&ctx->foreign_lock);
-    }
 
     if (ctx->cfg.headless_p) {
         glBindFramebuffer(GL_FRAMEBUFFER, out->headless_fbo);
@@ -923,25 +973,22 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             float bgra_mode = 0.0f;
             float draw_w = op->w;
             float draw_h = op->h;
-            float out_sc = (out->scale > 0.1f) ? out->scale : 1.0f;
             pthread_mutex_lock(&ctx->foreign_lock);
             if (fidx < KMS_MAX_FOREIGN_SURFACES) {
                 struct kms_foreign_surface *fs = &ctx->foreign_surfaces[fidx];
                 if (fs->in_use && !fs->pending_destroy &&
                     fs->gen == kms_handle_gen(op->handle)) {
+                    /* Always use the exact logical dimensions reported by the bridge so
+                     * HiDPI/fractional-scale surfaces and small dialogs match Wayland's
+                     * logical input coordinates 1:1 on every monitor. */
                     float logical_w = op->w;
                     float logical_h = op->h;
-                    if (fs->buf_w > 0 && fs->buf_h > 0) {
-                        /* Respect HiDPI/fractional-scale buffers without blowing past the logical slot. */
-                        float bw = (float)fs->buf_w;
-                        float bh = (float)fs->buf_h;
-                        if (out_sc > 1.05f && (bw > op->w * 1.1f || bh > op->h * 1.1f)) {
-                            logical_w = bw / out_sc;
-                            logical_h = bh / out_sc;
-                        } else {
-                            logical_w = bw;
-                            logical_h = bh;
-                        }
+                    if (fs->logical_w > 0 && fs->logical_h > 0) {
+                        logical_w = (float)fs->logical_w;
+                        logical_h = (float)fs->logical_h;
+                    } else if (fs->buf_w > 0 && fs->buf_h > 0) {
+                        logical_w = (float)fs->buf_w;
+                        logical_h = (float)fs->buf_h;
                     }
                     fs->placed = true;
                     fs->place_x = op->x;
@@ -994,7 +1041,6 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             float bgra_mode;
         } draws[32];
         uint32_t ndraws = 0;
-        float out_sc = (out->scale > 0.1f) ? out->scale : 1.0f;
 
         pthread_mutex_lock(&ctx->foreign_lock);
         for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES && ndraws < 32u; i++) {
@@ -1020,13 +1066,10 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
             }
             if (!visible) continue;
 
-            float draw_w = (float)(fs->buf_w > 0 ? fs->buf_w : 1u);
-            float draw_h = (float)(fs->buf_h > 0 ? fs->buf_h : 1u);
-            if (out_sc > 1.05f && fs->buf_w > 0 && fs->buf_h > 0 &&
-                (draw_w > log_w * 0.9f || draw_h > log_h * 0.9f)) {
-                draw_w /= out_sc;
-                draw_h /= out_sc;
-            }
+            float draw_w = (float)(fs->logical_w > 0 ? fs->logical_w
+                                                     : (fs->buf_w > 0 ? fs->buf_w : 1u));
+            float draw_h = (float)(fs->logical_h > 0 ? fs->logical_h
+                                                     : (fs->buf_h > 0 ? fs->buf_h : 1u));
             fs->placed = true;
             fs->place_x = abs_x;
             fs->place_y = abs_y;

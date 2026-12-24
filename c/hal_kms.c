@@ -885,8 +885,14 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
         float lx = px - (float)o->x;
         float ly = py - (float)o->y;
         bool inside = (lx >= -64.0f && lx < (float)lw && ly >= -64.0f && ly < (float)lh);
-        int cx = (int)lroundf(lx * sc);
-        int cy = (int)lroundf(ly * sc);
+        int bmp_s = (sc >= 2.5f) ? 3 : ((sc >= 1.4f) ? 2 : 1);
+        int hs_x = 0, hs_y = 0;
+        if (want_shape == HAL_CURSOR_TEXT) { hs_x = 8 * bmp_s; hs_y = 10 * bmp_s; }
+        else if (want_shape == HAL_CURSOR_PROBE || want_shape == HAL_CURSOR_RESIZE) {
+            hs_x = 10 * bmp_s; hs_y = 10 * bmp_s;
+        }
+        int cx = (int)lroundf(lx * sc) - hs_x;
+        int cy = (int)lroundf(ly * sc) - hs_y;
         if (want_shape != HAL_CURSOR_HIDDEN && inside) {
             if (!o->cursor_visible) {
                 if (drmModeSetCursor(ctx->drm_fd, o->crtc_id,
@@ -912,6 +918,14 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
 static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb) {
     bool any_deferred = false;
     kms_gl_sync_textures(ctx);
+
+    if (ctx->foreign_surfaces && fb && fb->output_id == HAL_HANDLE_NULL) {
+        pthread_mutex_lock(&ctx->foreign_lock);
+        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+            ctx->foreign_surfaces[i].placed = false;
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+    }
 
     pthread_mutex_lock(&ctx->out_lock);
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
