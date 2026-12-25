@@ -455,12 +455,14 @@ streamed window carrying a [host] title prefix, or (VALUES NIL NIL) otherwise."
   (values nil nil))
 
 (defun %resolve-stream-binary ()
-  (let ((candidates
-          (list (merge-pathnames "build/generix-stream"
-                                 (or (ignore-errors (asdf:system-source-directory "generix/base"))
-                                     *default-pathname-defaults*))
-                #p"build/generix-stream"
-                #p"/usr/local/bin/generix-stream")))
+  (let* ((base (or (ignore-errors (asdf:system-source-directory "generix/base"))
+                   *default-pathname-defaults*))
+         (candidates
+           (list (merge-pathnames "bin/generix-stream" base)
+                 (merge-pathnames "build/generix-stream" base)
+                 #p"bin/generix-stream"
+                 #p"build/generix-stream"
+                 #p"/usr/local/bin/generix-stream")))
     (let ((found (find-if #'probe-file candidates)))
       (if found (namestring (truename found)) "generix-stream"))))
 

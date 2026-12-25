@@ -78,7 +78,12 @@ static void resolve_sibling_path(const char *argv0, const char *name,
         if (slash) {
             *slash = '\0';
             int w = snprintf(out, cap, "%s/%s", exe, name);
-            if (w > 0 && (size_t)w < cap && access(out, X_OK) == 0) return;
+            if (w > 0 && (size_t)w < cap && access(out, R_OK) == 0) return;
+            /* When invoked from <gen>/bin/generix-stream, check <gen>/build/<name>. */
+            if (strchr(name, '/') == NULL) {
+                w = snprintf(out, cap, "%s/../build/%s", exe, name);
+                if (w > 0 && (size_t)w < cap && access(out, X_OK) == 0) return;
+            }
         }
     }
     if (argv0 && strchr(argv0, '/')) {
@@ -87,7 +92,11 @@ static void resolve_sibling_path(const char *argv0, const char *name,
         if (slash) {
             *slash = '\0';
             int w = snprintf(out, cap, "%s/%s", exe, name);
-            if (w > 0 && (size_t)w < cap && access(out, X_OK) == 0) return;
+            if (w > 0 && (size_t)w < cap && access(out, R_OK) == 0) return;
+            if (strchr(name, '/') == NULL) {
+                w = snprintf(out, cap, "%s/../build/%s", exe, name);
+                if (w > 0 && (size_t)w < cap && access(out, X_OK) == 0) return;
+            }
         }
     }
     snprintf(out, cap, "%s", name);
@@ -1527,6 +1536,40 @@ static const char *codec_flag_name(uint32_t codec_id, bool auto_codec) {
     }
 }
 
+/* POSIX /bin/sh bootstrap snippet (contains zero single quotes so it passes
+ * cleanly through both POSIX login shells and glish via `ssh host "/bin/sh -c '...' _ ..."`).
+ * Resolves `generix-stream` on $PATH first, then falls back to the remote host's
+ * active per-user or system LILAC desktop generation (`bin/` or `build/`), and
+ * finally the newest installed `gen-*` generation. */
+static const char *REMOTE_BIN_RESOLVER_SH =
+    "BIN=$(command -v generix-stream 2>/dev/null || true); "
+    "if [ -z \"$BIN\" ]; then "
+      "U=$(id -u); "
+      "for sf in \"/var/lib/lilac/generations/desktop/~users/$U/state.sexp\" "
+                 "/var/lib/lilac/generations/desktop/state.sexp; do "
+        "[ -r \"$sf\" ] || continue; "
+        "L=$(cat \"$sf\"); "
+        "case \"$L\" in *:ACTIVE\\ \\\"*\\\"*) "
+          "A=${L#*:ACTIVE \\\"}; A=${A%%\\\"*}; D=${sf%/state.sexp}; "
+          "for p in \"$D/$A/bin/generix-stream\" \"$D/$A/build/generix-stream\"; do "
+            "if [ -x \"$p\" ]; then BIN=\"$p\"; break 2; fi; "
+          "done;; "
+        "esac; "
+      "done; "
+    "fi; "
+    "if [ -z \"$BIN\" ]; then "
+      "U=$(id -u); "
+      "for p in "
+        "/var/lib/lilac/generations/desktop/~users/\"$U\"/gen-*/bin/generix-stream "
+        "/var/lib/lilac/generations/desktop/~users/\"$U\"/gen-*/build/generix-stream "
+        "/var/lib/lilac/generations/desktop/gen-*/bin/generix-stream "
+        "/var/lib/lilac/generations/desktop/gen-*/build/generix-stream; do "
+        "[ -x \"$p\" ] && BIN=\"$p\"; "
+      "done; "
+    "fi; "
+    "[ -n \"$BIN\" ] || { echo \"[generix-stream] generix-stream not found on remote host\" >&2; exit 127; }; "
+    "exec \"$BIN\" \"$@\"";
+
 static int run_ssh_bootstrap(const char *host, const char *remote_bin,
                              uint32_t codec_id, bool auto_codec, uint32_t bitrate_kbps,
                              bool enable_audio, bool enable_gamepad,
@@ -1537,8 +1580,14 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
     char rcmd[4096];
     char br_flag[48] = {0};
     if (bitrate_kbps > 0) snprintf(br_flag, sizeof(br_flag), " --bitrate %u", bitrate_kbps);
-    snprintf(rcmd, sizeof(rcmd), "%s --serve --daemonize %s%s%s%s%s%s%s --",
-             (remote_bin && remote_bin[0]) ? remote_bin : "generix-stream",
+    if (remote_bin && remote_bin[0]) {
+        snprintf(rcmd, sizeof(rcmd), "/bin/sh -c 'exec \"$@\"' _ ");
+        append_shell_quoted(rcmd, sizeof(rcmd), remote_bin);
+    } else {
+        snprintf(rcmd, sizeof(rcmd), "/bin/sh -c '%s' _", REMOTE_BIN_RESOLVER_SH);
+    }
+    size_t cur = strlen(rcmd);
+    snprintf(rcmd + cur, sizeof(rcmd) - cur, " --serve --daemonize %s%s%s%s%s%s%s --",
              codec_flag_name(codec_id, auto_codec),
              br_flag,
              enable_audio ? " --audio" : "",
@@ -1641,7 +1690,7 @@ int main(int argc, char **argv) {
     const char *host_label = NULL;
     const char *sink_mode = "auto";
     const char *kms_sock_arg = NULL;
-    const char *remote_bin = "generix-stream";
+    const char *remote_bin = NULL;
     const char *target_host = NULL;
 
     char *inline_cmd_storage[2] = { NULL, NULL };

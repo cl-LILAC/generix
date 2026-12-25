@@ -237,7 +237,7 @@ $(STREAM_BIN): c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_wl
 	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
 	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
 	$(CC) $(CFLAGS) $(QUIC_CFLAGS) $(LZ4_CFLAGS) $(STREAM_MEDIA_CFLAGS) -I$(BUILD_DIR) -o $@.tmp c/generix_stream.c c/generix_stream_wl_sink.c c/generix_stream_video.c c/generix_stream_audio.c c/generix_stream_gamepad.c $(BUILD_DIR)/xdg-shell-protocol.c \
-		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) $(STREAM_WL_LIBS) && mv -f $@.tmp $@
+		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN/../build:$$ORIGIN' -lgenerix_quic $(LZ4_LIBS) $(STREAM_MEDIA_LIBS) $(STREAM_WL_LIBS) && mv -f $@.tmp $@
 
 $(BUILD_DIR)/test_generix_quic: tests/test_generix_quic.c c/generix_quic.h $(QUIC_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@.tmp tests/test_generix_quic.c -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' -lgenerix_quic && mv -f $@.tmp $@
