@@ -566,9 +566,13 @@ Pass ACTIONS to supply explicit menu items. VALIDATE runs before dispatch."
          (string-equal aid app-id))))
 
 (defun %minimal-cadrlet-solo-p (session eng)
-  "True when minimal mode should hide all Generix bars: either cadrlet is fullscreen,
-or cadrlet is the sole visible window on Activity 1 (0 B GC)."
+  "True when Wayland --minimal mode should hide Generix bars: either cadrlet is fullscreen,
+or cadrlet is the sole visible window on Activity 1 (0 B GC).
+In Pure KMS Minimal (no Wayland display), always returns NIL so the slim 24px monochrome
+top bar stays visible (true edge-to-edge fullscreen still covers it in Tier 1)."
   (declare (optimize (speed 3) (safety 1)))
+  (when (session-pure-kms-p session)
+    (return-from %minimal-cadrlet-solo-p nil))
   (let* ((app-id (session-cadrlet-app-id session))
          (fs-id (engine-fullscreen-surface-id eng))
          (act (engine-active-activity eng))
@@ -2474,7 +2478,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
   (let* ((eng (session-engine session))
          (changed nil)
          (active-n (loop for i below (engine-surface-count eng) for entry = (engine-surface-at eng i)
-                         count (and (surface-entry-active-p entry) (surface-entry-activity entry))))
+                         count (and (surface-entry-active-p entry)
+                                    (not (surface-entry-hidden-p entry))
+                                    (surface-entry-activity entry))))
          (tgen (theme-generation)))
     (let* ((activities-changed (not (eq (engine-activities eng) (session-last-activities session))))
            (activity-changed (not (eq (engine-active-activity eng) (session-last-activity session))))
@@ -2559,7 +2565,9 @@ unified foreign Wayland SSD frames, and native Lisp windows."
         (when (and fn (funcall fn session force))
           (setf changed t))))
     (dolist (nw (session-native-windows session))
-      (when (and (native-window-live-p nw) (not (surface-shaded-p (window-entry nw)))
+      (when (and (native-window-live-p nw)
+                 (not (surface-entry-hidden-p (window-entry nw)))
+                 (not (surface-shaded-p (window-entry nw)))
                  (eq (surface-entry-activity (window-entry nw))
                      (engine-active-activity eng)))
         (unless (or (and (not force) (native-window-render-faulted-p nw))

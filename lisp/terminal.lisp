@@ -140,6 +140,12 @@
   (canvas-w sb-alien:int) (canvas-h sb-alien:int)
   (cfg (* gx-term-paint-cfg)))
 
+(sb-alien:define-alien-routine ("generix_term_dirty_row_count" %term-dirty-row-count) sb-alien:int
+  (term sb-sys:system-area-pointer))
+
+(sb-alien:define-alien-routine ("generix_term_row_dirty" %term-row-dirty) sb-alien:int
+  (term sb-sys:system-area-pointer) (row sb-alien:int))
+
 (defconstant +term-poll-dirty+  1)
 (defconstant +term-poll-meta+   2)
 (defconstant +term-poll-exited+ 4)
@@ -389,10 +395,14 @@
 (defun terminal-juice-burst (view &optional (kind :key) x y)
   "Spawn a typing particle burst of KIND (:KEY, :ENTER, :TAB, :LAMBDA, :DELETE, :OK, :ERR) on VIEW.
 Optional X and Y override the caret anchor in VIEW-local logical coordinates.
-Respects :TERMINAL-TYPING-JUICE (:OFF disables spawning) and allocates 0 B."
+Respects :TERMINAL-TYPING-JUICE (:OFF disables spawning) and disables particles during --minimal
+or monochrome themes. Allocates 0 B."
   (let ((mode (terminal-typing-juice-mode))
         (j (%term-juice view)))
-    (when (or (null j) (eq mode :off))
+    (when (or (null j)
+              (eq mode :off)
+              generix.theme:*minimal-session-p*
+              (mono-theme-p (active-theme)))
       (return-from terminal-juice-burst nil))
     (let ((arcade-p (eq mode :arcade)))
       (multiple-value-bind (cx cy)
@@ -609,9 +619,74 @@ Returns T when any particle/pulse remains active or just finished (needing a rep
    (on-zoom      :initarg :on-zoom :initform nil :accessor terminal-on-zoom)
    (on-open-path :initarg :on-open-path :initform nil :accessor terminal-on-open-path)
    (on-resize    :initarg :on-resize :initform nil :accessor %term-on-resize)
-   (label-prefix :initarg :label-prefix :initform "Terminal" :accessor %term-label-prefix))
+   (label-prefix :initarg :label-prefix :initform "Terminal" :accessor %term-label-prefix)
+   (ansi-rgb-cache :initform (make-array 16 :element-type '(unsigned-byte 32) :initial-element 0)
+                   :reader %term-ansi-rgb-cache)
+   (ansi-cache-gen :initform -1 :accessor %term-ansi-cache-gen)
+   (last-cur-row   :initform -1 :accessor %term-last-cur-row)
+   (has-painted-p  :initform nil :accessor %term-has-painted-p))
   (:default-initargs :focusable-p t :weight 1 :min-w 120 :min-h 64)
   (:documentation "Native VT100/xterm/Kitty-keyboard PTY terminal emulator widget."))
+
+(defun terminal-dirty-row-count (view)
+  "Return the number of dirty rows currently pending repaint in VIEW's C terminal grid (0 B GC)."
+  (let ((h (terminal-handle view)))
+    (if h (%term-dirty-row-count h) 0)))
+
+(defun %invalidate-dirty-term-rows (view)
+  "Invalidate only the tight vertical pixel band covering VIEW's dirty terminal rows (0 B GC).
+Falls back to full widget invalidation before the first paint, on theme change, or when > half
+the screen is dirty."
+  (let ((h (terminal-handle view)))
+    (unless (and h
+                 (%term-has-painted-p view)
+                 (not (terminal-juice-active-p view))
+                 (= (%term-ansi-cache-gen view) (theme-generation))
+                 (> (ui-h view) 16))
+      (return-from %invalidate-dirty-term-rows (ui-invalidate view)))
+    (let* ((rows (%term-rows h))
+           (dirty-n (%term-dirty-row-count h))
+           (cur-r (%term-cursor-row h))
+           (prev-r (%term-last-cur-row view)))
+      (declare (type fixnum rows dirty-n cur-r prev-r))
+      (when (or (<= rows 0) (>= dirty-n (max 2 (ash rows -1))))
+        (return-from %invalidate-dirty-term-rows (ui-invalidate view)))
+      (let ((min-r rows)
+            (max-r -1))
+        (declare (type fixnum min-r max-r))
+        (dotimes (r rows)
+          (unless (zerop (%term-row-dirty h r))
+            (when (< r min-r) (setf min-r r))
+            (when (> r max-r) (setf max-r r))))
+        (when (and (>= prev-r 0) (< prev-r rows) (/= prev-r cur-r))
+          (when (< prev-r min-r) (setf min-r prev-r))
+          (when (> prev-r max-r) (setf max-r prev-r)))
+        (when (and (>= cur-r 0) (< cur-r rows) (or (< max-r 0) (/= prev-r cur-r)))
+          (when (< cur-r min-r) (setf min-r cur-r))
+          (when (> cur-r max-r) (setf max-r cur-r)))
+        (if (or (< max-r 0) (> min-r max-r))
+            (ui-invalidate view)
+            (let* ((sfp (%term-scale-fp view))
+                   (ch (max 1 (%term-cell-h view)))
+                   (top (if (> sfp +canvas-scale-fp-one+)
+                            (max 0 (+ 3 (floor (* min-r (%term-phys-cell-h view) +canvas-scale-fp-one+) sfp)))
+                            (max 0 (+ 4 (* min-r ch)))))
+                   (bot (if (> sfp +canvas-scale-fp-one+)
+                            (min (ui-h view)
+                                 (+ 6 (ceiling (* (1+ max-r) (%term-phys-cell-h view) +canvas-scale-fp-one+) sfp)))
+                            (min (ui-h view) (+ 5 (* (1+ max-r) ch))))))
+              (ui-invalidate view :top top :bottom (max (1+ top) bot))))))))
+
+(defun %term-theme-ansi-rgb (view theme)
+  "Return VIEW's cached 16-element 24-bit #xRRGGBB ANSI palette synced to THEME (0 B steady state)."
+  (let* ((tgen (theme-generation))
+         (cache (%term-ansi-rgb-cache view)))
+    (unless (= tgen (%term-ansi-cache-gen view))
+      (let ((src (theme-ansi-palette theme)))
+        (dotimes (i 16)
+          (setf (aref cache i) (logand (ash (the (unsigned-byte 32) (svref src i)) -8) #xFFFFFF))))
+      (setf (%term-ansi-cache-gen view) tgen))
+    cache))
 
 (setf (documentation 'terminal-handle 'function)
       "Return the foreign C gx_term_t handle backing a UI-TERMINAL-VIEW."
@@ -796,7 +871,7 @@ Returns child PID (> 0) or NIL on failure."
         (when (plusp (length octets))
           (sb-sys:with-pinned-objects (octets)
             (%term-feed h (sb-sys:vector-sap octets) (length octets)))
-          (ui-invalidate view))))))
+          (%invalidate-dirty-term-rows view))))))
 
 (defun terminal-write-string (view text)
   "Write UTF-8 TEXT to VIEW's PTY master fd."
@@ -822,7 +897,7 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
         (unless (zerop flags)
           (setf changed t)
           (when (logtest flags +term-poll-dirty+)
-            (ui-invalidate view))
+            (%invalidate-dirty-term-rows view))
           (when (logtest flags +term-poll-meta+)
             (let ((j (%term-juice view)))
               (when (and j (%tj-awaiting-exit-p j))
@@ -1109,17 +1184,26 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
 
 (defparameter *term-cube-levels* #(0 95 135 175 215 255))
 
-(defun %term-resolve-rgb (tagged fallback-rgb pal)
+(defun %term-resolve-rgb (tagged fallback-rgb pal &optional strict-mono-p)
   (declare (type (unsigned-byte 32) tagged fallback-rgb)
-           (type simple-vector pal)
+           (type (simple-array (unsigned-byte 32) (16)) pal)
            (optimize (speed 3) (safety 1)))
   (let ((tag (logand tagged #xFF000000)))
     (cond
-      ((= tag +term-col-rgb+) (logand tagged #xFFFFFF))
+      ((= tag +term-col-rgb+)
+       (if strict-mono-p
+           (let* ((r (ldb (byte 8 16) tagged))
+                  (g (ldb (byte 8 8) tagged))
+                  (b (ldb (byte 8 0) tagged))
+                  (luma (+ (* 77 r) (* 150 g) (* 29 b))))
+             (if (< luma 32768) (aref pal 0) (aref pal 8)))
+           (logand tagged #xFFFFFF)))
       ((= tag +term-col-palette+)
        (let ((idx (logand tagged #xFF)))
          (cond
-           ((< idx 16) (logand (the (unsigned-byte 32) (svref pal idx)) #xFFFFFF))
+           ((< idx 16) (logand (aref pal idx) #xFFFFFF))
+           (strict-mono-p
+            (aref pal (if (< idx 244) 8 0)))
            ((< idx 232)
             (let* ((k (- idx 16))
                    (lv *term-cube-levels*)
@@ -1150,12 +1234,13 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                             cw ch theme pal focused)
   "Record terminal cells directly into GPU-DISPLAY-LIST DL (1-draw-call instanced path, 0 B GC)."
   (declare (type fixnum ix0 iy0 iw ih cx0 cy0 cx1 cy1 cw ch)
-           (type simple-vector pal)
+           (type (simple-array (unsigned-byte 32) (16)) pal)
            (optimize (speed 3) (safety 1)))
   (let* ((vx0 (max cx0 ix0))
          (vy0 (max cy0 iy0))
          (vx1 (min cx1 (+ ix0 iw)))
          (vy1 (min cy1 (+ iy0 ih)))
+         (strict-mono-p (and (mono-theme-p theme) (not (mono-allow-content-color-p))))
          (rect-hook generix.canvas::*gpu-ui-fill-rect-hook*))
     (when (and (< vx0 vx1) (< vy0 vy1) rect-hook)
       (let* ((default-fg (the (unsigned-byte 32) (%rgba->rgb (theme-well-fg theme))))
@@ -1200,13 +1285,13 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                       (let* ((raw-fg (%term-cell-fg handle r c))
                              (raw-bg (%term-cell-bg handle r c))
                              (attrs (%term-cell-attrs handle r c))
-                             (fg (%term-resolve-rgb raw-fg default-fg pal))
-                             (bg (%term-resolve-rgb raw-bg default-bg pal)))
+                             (fg (%term-resolve-rgb raw-fg default-fg pal strict-mono-p))
+                             (bg (%term-resolve-rgb raw-bg default-bg pal strict-mono-p)))
                         (declare (type (unsigned-byte 32) raw-fg raw-bg attrs fg bg))
                         (when (and (not (zerop (logand attrs +term-attr-bold+)))
                                    (= (logand raw-fg #xFF000000) +term-col-palette+)
                                    (< (logand raw-fg #xFF) 8))
-                          (setf fg (logand (the (unsigned-byte 32) (svref pal (+ 8 (logand raw-fg 7)))) #xFFFFFF)))
+                          (setf fg (logand (aref pal (+ 8 (logand raw-fg 7))) #xFFFFFF)))
                         (when (not (zerop (logand attrs +term-attr-faint+)))
                           (setf fg (logior (ash (truncate (* (ldb (byte 8 16) fg) 2) 3) 16)
                                            (ash (truncate (* (ldb (byte 8 8) fg) 2) 3) 8)
@@ -1238,14 +1323,14 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                     (when (or has-glyph has-uline has-strike (and is-cursor (not focused)))
                       (let* ((raw-fg (%term-cell-fg handle r c))
                              (raw-bg (%term-cell-bg handle r c))
-                             (fg (%term-resolve-rgb raw-fg default-fg pal))
-                             (bg (%term-resolve-rgb raw-bg default-bg pal))
+                             (fg (%term-resolve-rgb raw-fg default-fg pal strict-mono-p))
+                             (bg (%term-resolve-rgb raw-bg default-bg pal strict-mono-p))
                              (px (the fixnum (+ ix0 (the fixnum (* c cw))))))
                         (declare (type (unsigned-byte 32) raw-fg raw-bg fg bg) (type fixnum px))
                         (when (and (not (zerop (logand attrs +term-attr-bold+)))
                                    (= (logand raw-fg #xFF000000) +term-col-palette+)
                                    (< (logand raw-fg #xFF) 8))
-                          (setf fg (logand (the (unsigned-byte 32) (svref pal (+ 8 (logand raw-fg 7)))) #xFFFFFF)))
+                          (setf fg (logand (aref pal (+ 8 (logand raw-fg 7))) #xFFFFFF)))
                         (when (not (zerop (logand attrs +term-attr-faint+)))
                           (setf fg (logior (ash (truncate (* (ldb (byte 8 16) fg) 2) 3) 16)
                                            (ash (truncate (* (ldb (byte 8 8) fg) 2) 3) 8)
@@ -1296,7 +1381,7 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
        (let* ((sfp (canvas-scale-fp canvas))
               (hi-p (> sfp +canvas-scale-fp-one+))
               (draw-addr (%font-draw-clipped-addr))
-              (pal (if (%theme-light-p theme) *ansi-16-light* *ansi-16-dark*))
+              (pal (%term-theme-ansi-rgb view theme))
               (focused (eq view (ui-focused-node root))))
          (multiple-value-bind (f-reg f-bld) (%resolve-term-fonts view sfp)
            (multiple-value-bind (cw ch) (%sync-term-metrics view sfp f-reg)
@@ -1350,6 +1435,8 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                              (setf (sb-alien:deref ansi i) (aref pal i))))
                          (%term-paint handle (canvas-sap canvas)
                                       (canvas-pixel-width canvas) (canvas-pixel-height canvas) pcfg))))
+                 (setf (%term-has-painted-p view) t
+                       (%term-last-cur-row view) (%term-cursor-row handle))
                  (%juice-render view canvas theme x y w h)))))))
       (t
        (canvas-fill-rect canvas x y w h ground)
@@ -1531,5 +1618,92 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
                     (terminal-juice-burst view :delete))
                    ((and (not ctrl) (not alt) (%keysym-unicode ks))
                     (terminal-juice-burst view :key)))
-                 (ui-invalidate view)
+                 (%invalidate-dirty-term-rows view)
                  t)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone Native Terminal Application (Pure KMS / Zero-Wayland First-Class)
+;;; ---------------------------------------------------------------------------
+
+(defclass native-terminal-app (ui-window-app)
+  ((view       :initform nil :accessor native-terminal-view)
+   (title      :initarg :title :initform "Terminal" :accessor %native-term-title)
+   (argv       :initarg :argv :initform nil :reader %native-term-argv)
+   (cwd        :initarg :cwd :initform nil :reader %native-term-cwd)
+   (extra-env  :initarg :extra-env :initform nil :reader %native-term-extra-env)
+   (spawn-p    :initarg :spawn-p :initform t :reader %native-term-spawn-p)
+   (auto-close-p :initarg :auto-close-p :initform t :reader %native-term-auto-close-p)
+   (owner-win  :initform nil :accessor %native-term-owner-win)
+   (exited-p   :initform nil :accessor %native-term-exited-p))
+  (:documentation "Standalone native VT100/xterm/Kitty-keyboard PTY terminal application (zero Wayland dependency)."))
+
+(setf (documentation 'native-terminal-view 'function)
+      "Return the UI-TERMINAL-VIEW widget owned by a NATIVE-TERMINAL-APP.")
+
+(defmethod app-title ((app native-terminal-app))
+  (let* ((v (native-terminal-view app))
+         (osc (and v (terminal-title v))))
+    (if (and (stringp osc) (plusp (length osc)))
+        osc
+        (%native-term-title app))))
+
+(defmethod initialize-instance :after ((app native-terminal-app) &key (font-size 13))
+  (let* ((view (make-instance 'ui-terminal-view
+                              :id :native-terminal-view
+                              :font-size font-size
+                              :label-prefix (%native-term-title app)))
+         (root (ui-app-root app)))
+    (setf (native-terminal-view app) view
+          (terminal-on-exit view)
+          (lambda (v code)
+            (declare (ignore v))
+            (setf (%native-term-exited-p app) t)
+            (unless (%native-term-auto-close-p app)
+              (terminal-feed view (format nil "~C~%[process exited with status ~D]~C~%"
+                                          #\Return code #\Return)))))
+    (ui-attach root view)
+    (ui-focus root view)
+    (when (%native-term-spawn-p app)
+      (let* ((glish (find-glish-executable))
+             (argv (or (%native-term-argv app)
+                       (if glish (list glish "-l") (list (default-system-shell)))))
+             (cwd (or (%native-term-cwd app)
+                      (namestring (user-homedir-pathname)))))
+        (terminal-spawn view argv :cwd cwd :extra-env (%native-term-extra-env app))))))
+
+(defun native-terminal-poll (app)
+  "Poll a NATIVE-TERMINAL-APP's PTY and handle clean auto-close on exit (0 B GC when idle)."
+  (let ((view (and (typep app 'native-terminal-app) (native-terminal-view app))))
+    (when view
+      (let ((changed (terminal-poll view)))
+        (when (and (%native-term-exited-p app)
+                   (%native-term-auto-close-p app)
+                   (%native-term-owner-win app)
+                   (native-window-live-p (%native-term-owner-win app)))
+          (invoke-command 'close-window (window-entry (%native-term-owner-win app)))
+          (return-from native-terminal-poll t))
+        changed))))
+
+(defmethod app-window-closing :before ((app native-terminal-app) win)
+  (declare (ignore win))
+  (let ((view (native-terminal-view app)))
+    (when view
+      (terminal-destroy view))))
+
+(defun launch-native-terminal (engine &key argv cwd extra-env (title "Terminal")
+                                           (app-id "generix-terminal")
+                                           (activity (engine-active-activity engine))
+                                           (spawn-p t) (auto-close-p t) (font-size 13))
+  "Create and register a standalone NATIVE-TERMINAL-APP window in ENGINE (zero Wayland dependency)."
+  (let* ((app (make-instance 'native-terminal-app
+                             :title title :argv argv :cwd cwd :extra-env extra-env
+                             :spawn-p spawn-p :auto-close-p auto-close-p :font-size font-size))
+         (win (make-native-lisp-window engine app
+                                       :title title :app-id app-id :activity activity)))
+    (setf (%native-term-owner-win app) win)
+    win))
+
+(define-application generix-terminal
+    (:title "Terminal" :default-activity :dev)
+  "Native VT100/xterm/Kitty-keyboard PTY terminal emulator (zero Wayland dependency)."
+  (make-instance 'native-terminal-app))

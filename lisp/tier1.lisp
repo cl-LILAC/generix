@@ -79,6 +79,7 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
   (float-width 0 :type (unsigned-byte 32))
   (float-height 0 :type (unsigned-byte 32))
   (active-p nil :type boolean)
+  (hidden-p nil :type boolean)           ;; T while pooled/hidden (excluded from scene/focus/lists)
   (app-id "" :type simple-string)
   (title "" :type simple-string)
   (gpu-quads nil :type list)             ;; Embedded Tier 0 GPU sub-quads (0 B when NIL)
@@ -101,6 +102,8 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
       "Return or set the list of GPU-SUB-QUAD entries embedded inside a native SURFACE-ENTRY.")
 (setf (documentation 'surface-entry-extra-bottom-inset 'function)
       "Return or set the per-surface extra bottom inset in logical pixels reserved for an attached compositor strip.")
+(setf (documentation 'surface-entry-hidden-p 'function)
+      "Return or set whether SURFACE-ENTRY is hidden/pooled (excluded from scene emission, focus, hit-testing, and window lists without entering the Shadow Realm).")
 
 (defun surface-entry-upsert-gpu-quad (entry owner texture-id x y w h &key (visible-p t))
   "Attach or update in place (0 B when already registered) an embedded Tier 0 GPU-SUB-QUAD
@@ -226,6 +229,7 @@ owned by OWNER on SURFACE-ENTRY ENTRY at window-local rect (X, Y, W, H). Returns
            (type surface-entry entry)
            (optimize (speed 3) (safety 0)))
   (and (surface-entry-active-p entry)
+       (not (surface-entry-hidden-p entry))
        (eq (surface-entry-activity entry) (engine-active-activity engine))))
 
 (defun %entry-tiled-visible-p (engine entry)
@@ -640,6 +644,18 @@ Returns T if at least one quad was emitted."
               (setf emitted t))))))
     emitted))
 
+(defvar *window-chrome-colors*
+  (make-array 5 :element-type '(unsigned-byte 32)
+                :initial-contents '(#x1A1F2CFF #xE0AF68FF #x7DCFFFFF #xBB9AF7FF #x64B5F6FF))
+  "Unboxed RGBA32 vector #(fill hover-border focus-border native-border foreign-border) for Tier 1 borders (0 B GC).")
+(declaim (type (simple-array (unsigned-byte 32) (5)) *window-chrome-colors*))
+
+(defvar *window-chrome-widths*
+  (make-array 3 :element-type 'single-float
+                :initial-contents '(4.0f0 3.0f0 2.0f0))
+  "Unboxed single-float vector #(hover-bw focus-bw inactive-bw) for Tier 1 borders (0 B GC).")
+(declaim (type (simple-array single-float (3)) *window-chrome-widths*))
+
 (defun %emit-window-chrome (engine fbuf-sap off-ops sid kind x y w h)
   (declare (type tier1-engine engine)
            (type sb-sys:system-area-pointer fbuf-sap)
@@ -650,14 +666,18 @@ Returns T if at least one quad was emitted."
            (optimize (speed 3) (safety 1)))
   (let* ((hl-p (= sid (engine-highlighted-surface-id engine)))
          (foc-p (= sid (engine-focused-surface-id engine)))
-         (bw (cond (hl-p 4.0f0) (foc-p 3.0f0) (t 2.0f0)))
-         (border-col (cond (hl-p #xE0AF68FF)                   ;; Amber hover highlight
-                           (foc-p #x7DCFFFFF)                  ;; Electric cyan focus
-                           ((eq kind :native) #xBB9AF7FF)      ;; Soft violet native Lisp pane
-                           (t #x64B5F6FF))))                   ;; Cool blue foreign surface
+         (widths *window-chrome-widths*)
+         (cols *window-chrome-colors*)
+         (bw (cond (hl-p (aref widths 0))
+                   (foc-p (aref widths 1))
+                   (t (aref widths 2))))
+         (border-col (cond (hl-p (aref cols 1))
+                           (foc-p (aref cols 2))
+                           ((eq kind :native) (aref cols 3))
+                           (t (aref cols 4)))))
     (frame-buffer-emit-rect fbuf-sap off-ops
                             (- x bw) (- y bw) (+ w (* 2.0f0 bw)) (+ h (* 2.0f0 bw))
-                            :fill-rgba #x1A1F2CFF
+                            :fill-rgba (aref cols 0)
                             :border-rgba border-col
                             :border-w bw)))
 
@@ -842,8 +862,10 @@ Returns T if at least one quad was emitted."
     (declare (type (simple-array single-float (4)) offs)
              (type (simple-array (unsigned-byte 32) (2)) cols)
              (type single-float x y w h))
-    (frame-buffer-emit-rect sap off (+ x (aref offs (if focused 0 2))) (+ y (aref offs (if focused 1 3))) w h
-                            :fill-rgba (aref cols (if focused 0 1)) :border-rgba 0 :border-w 0f0)
+    (let ((shadow-col (aref cols (if focused 0 1))))
+      (unless (zerop shadow-col)
+        (frame-buffer-emit-rect sap off (+ x (aref offs (if focused 0 2))) (+ y (aref offs (if focused 1 3))) w h
+                                :fill-rgba shadow-col :border-rgba 0 :border-w 0f0)))
     (%emit-one-window engine sap off entry x y w h)))
 
 (defun %emit-floating-windows (engine fbuf-sap off-ops &optional defer)
@@ -1187,7 +1209,9 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
   "Return residents of all Activities. INCLUDE-PARKED also lists live windows in the Shadow Realm."
   (loop for i below (engine-surface-count engine)
         for entry = (svref (engine-surfaces engine) i)
-        when (and (surface-entry-active-p entry) (or include-parked (surface-entry-activity entry)))
+        when (and (surface-entry-active-p entry)
+                  (not (surface-entry-hidden-p entry))
+                  (or include-parked (surface-entry-activity entry)))
           collect entry))
 
 (defvar *listing-output* nil "Optional monitor filter for output-local tab presentations.")
@@ -1198,6 +1222,7 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
     (loop for i below (engine-surface-count engine)
           for entry = (svref (engine-surfaces engine) i)
           when (and (surface-entry-active-p entry)
+                    (not (surface-entry-hidden-p entry))
                     (eq (surface-entry-activity entry) act)
                       (or (null *listing-output*) (= *listing-output* (surface-entry-output-id entry))))
             collect entry)))
@@ -1207,7 +1232,8 @@ Floating occlusion is ignored. Only the selected tab counts on tabbed outputs."
   (let* ((id (engine-fullscreen-surface-id engine))
          (entry (unless (= id +hal-handle-null+) (%find-surface-entry engine id))))
     (declare (type (unsigned-byte 64) id))
-    (when (and entry (eq (surface-entry-activity entry) (engine-active-activity engine))
+    (when (and entry (not (surface-entry-hidden-p entry))
+               (eq (surface-entry-activity entry) (engine-active-activity engine))
                (<= (surface-entry-x entry) x) (< x (+ (surface-entry-x entry) (surface-entry-width entry)))
                (<= (surface-entry-y entry) y) (< y (+ (surface-entry-y entry) (surface-entry-height entry))))
       entry)))
@@ -1239,6 +1265,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
     (loop for i fixnum below count
           for entry = (the surface-entry (svref surfaces i))
           when (and (surface-entry-active-p entry)
+                    (not (surface-entry-hidden-p entry))
                     (surface-entry-floating-p entry)
                     (eq (surface-entry-activity entry) act)
                     (>= ix (surface-entry-x entry))
@@ -1255,6 +1282,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
       (loop for i fixnum below count
             for entry = (the surface-entry (svref surfaces i))
             when (and (surface-entry-active-p entry)
+                      (not (surface-entry-hidden-p entry))
                       (not (surface-entry-floating-p entry))
                       (eq (surface-entry-activity entry) act)
                       (>= ix (surface-entry-x entry))
@@ -1739,6 +1767,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-float-width entry) 0
             (surface-entry-float-height entry) 0
             (surface-entry-active-p entry) t
+            (surface-entry-hidden-p entry) nil
             (surface-entry-app-id entry) app-id
             (surface-entry-title entry) title)
       (if (eq (engine-output-layout-mode engine (surface-entry-output-id entry)
@@ -1759,6 +1788,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (funcall (getf (surface-entry-ext entry) :free-canvas) (surface-entry-chrome-canvas entry)))
       (setf (surface-entry-ext entry) nil
             (surface-entry-active-p entry) nil
+            (surface-entry-hidden-p entry) nil
             (surface-entry-floating-p entry) nil
             (surface-entry-z-order entry) 0
             (surface-entry-id entry) +hal-handle-null+
@@ -1815,6 +1845,35 @@ Checks floating windows in descending Z-order first, then tiled windows."
         (engine-set-fullscreen engine target-id nil)
         (when (/= target-id +hal-handle-null+)
           (engine-set-fullscreen engine target-id t)))))
+
+(defun engine-set-surface-hidden (engine sid hidden-p &key (reconfigure nil))
+  "Hide or unhide active surface SID without tearing down its backing resources or placing it
+in the Shadow Realm. Hidden surfaces are excluded from scene emission, hit-testing, focus
+traversal, and active window lists. Returns the SURFACE-ENTRY, or NIL if not found."
+  (let ((entry (%find-surface-entry engine sid)))
+    (when entry
+      (let ((want (not (null hidden-p))))
+        (setf (surface-entry-hidden-p entry) want
+              (surface-entry-anim-active-p entry) nil)
+        (if want
+            (progn
+              (when (= (engine-highlighted-surface-id engine) sid)
+                (setf (engine-highlighted-surface-id engine) +hal-handle-null+))
+              (when (= (engine-fullscreen-surface-id engine) sid)
+                (setf (engine-fullscreen-surface-id engine) +hal-handle-null+))
+              (when (= (engine-focused-surface-id engine) sid)
+                (let ((rem (engine-list-active-surfaces engine)))
+                  (setf (engine-focused-surface-id engine)
+                        (if rem (surface-entry-id (first rem)) +hal-handle-null+)))))
+            (progn
+              (setf (surface-entry-activity entry) (engine-active-activity engine)
+                    (surface-entry-output-id entry) (new-window-output-id engine))
+              (when (surface-entry-floating-p entry)
+                (setf (surface-entry-z-order entry) (incf (engine-next-z-order engine))))))
+        (setf (engine-scene-dirty-p engine) t)
+        (when reconfigure
+          (engine-reconfigure-surfaces engine)))
+      entry)))
 
 (defun engine-park-window (engine sid)
   "Keep SID mapped without a workspace, output, keyboard focus or visible geometry.
@@ -2448,6 +2507,7 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-float-width entry) 0
               (surface-entry-float-height entry) 0
               (surface-entry-active-p entry) t
+              (surface-entry-hidden-p entry) nil
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
         (when transient-p (setf (getf (surface-entry-ext entry) :transient) t))

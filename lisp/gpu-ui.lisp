@@ -67,6 +67,7 @@ sheen, smooth ambient shadows, and subtle pointer catch-light.")
          (py (if pointer-y (float pointer-y 1.0f0) -10000.0f0))
          (mode (cond
                  ((or generix.theme:*minimal-session-p*
+                      (generix.theme:mono-theme-p (generix.theme:active-theme))
                       (eq *gpu-ui-materials-mode* :off))
                   0.0f0)
                  ((generix.theme:litho-theme-p (generix.theme:active-theme))

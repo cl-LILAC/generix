@@ -271,6 +271,63 @@ solid-ink title flags, stippled spines, and hard graphic offset shadows."))
   "Return T when THEME is a Chroma Lithograph LITHO-THEME instance."
   (typep theme 'litho-theme))
 
+(defclass mono-theme (motif-theme)
+  ((frame-border-w        :initform 1)
+   (titlebar-h            :initform 22)
+   (mono-ink              :initarg :mono-ink        :initform #x1A2116FF :accessor theme-mono-ink)
+   (mono-ground           :initarg :mono-ground     :initform #xC4CCB0FF :accessor theme-mono-ground)
+   (mono-surface          :initarg :mono-surface    :initform #xB8C2A4FF :accessor theme-mono-surface)
+   (mono-muted            :initarg :mono-muted      :initform #x56604BFF :accessor theme-mono-muted)
+   (rule-muted            :initarg :rule-muted      :initform #x8A947BFF :accessor theme-rule-muted)
+   (mono-ansi-palette     :initform nil             :accessor %mono-ansi-palette)
+   (mono-color-palette    :initform nil             :accessor %mono-color-palette))
+  (:documentation "Monochrome Casio LCD / E-Ink theme: strict 4-tone ink/ground ramp, 1px solid hairlines,
+inverted focus blocks, zero shadows, zero gradients, and zero backdrop shaders."))
+
+(dolist (pair '((theme-mono-ink     . "Primary high-contrast ink RGBA32 for a MONO-THEME.")
+                (theme-mono-ground  . "Primary bright LCD/e-paper ground RGBA32 for a MONO-THEME.")
+                (theme-mono-surface . "Secondary recessed/panel ground RGBA32 for a MONO-THEME.")
+                (theme-mono-muted   . "Contrast-checked muted/off-segment ink RGBA32 for a MONO-THEME.")))
+  (setf (documentation (car pair) 'function) (cdr pair)))
+
+(defun mono-theme-p (theme)
+  "Return T when THEME is a monochrome Casio LCD / E-Ink MONO-THEME instance."
+  (typep theme 'mono-theme))
+
+(defun mono-allow-content-color-p ()
+  "Return T when :MONO-ALLOW-CONTENT-COLOR permits subtle muted syntax/ANSI hues inside mono themes."
+  (let ((s (find-setting :mono-allow-content-color)))
+    (and s (not (null (setting-value :mono-allow-content-color))))))
+
+(defmethod theme-signal-accent ((theme mono-theme)) (theme-mono-ink theme))
+(defmethod theme-shadow-rgba ((theme mono-theme)) #x00000000)
+(defmethod theme-inactive-flag-bg ((theme mono-theme)) (theme-mono-surface theme))
+(defmethod theme-inactive-flag-fg ((theme mono-theme)) (theme-mono-muted theme))
+(defmethod theme-wholine-bg ((theme mono-theme)) (theme-mono-ink theme))
+(defmethod theme-wholine-fg ((theme mono-theme)) (theme-mono-ground theme))
+(defmethod theme-wholine-dim ((theme mono-theme))
+  (mix-rgba (theme-mono-ground theme) (theme-mono-ink theme) 0.35f0))
+(defmethod theme-disabled-fg ((theme mono-theme)) (theme-mono-muted theme))
+(defmethod theme-surface-0 ((theme mono-theme)) (theme-mono-surface theme))
+(defmethod theme-surface-2 ((theme mono-theme)) (theme-mono-ground theme))
+
+(defmethod theme-presentation-accent ((theme mono-theme) ptype)
+  (declare (ignore ptype))
+  (theme-mono-ink theme))
+
+(defmethod theme-bevel-ramp ((theme mono-theme) base)
+  (let* ((ink (theme-mono-ink theme))
+         (ground (theme-mono-ground theme))
+         (surface (theme-mono-surface theme))
+         (rule (theme-rule-muted theme))
+         (light-p (> (rgba-relative-luminance base) 0.42f0))
+         (fg (%ensure-contrast-on (if light-p ink ground) base 4.5f0)))
+    (make-bevel-ramp :base base
+                     :hi   (if light-p ground rule)
+                     :lo   (if light-p ink ground)
+                     :sel  (if light-p surface ink)
+                     :fg   fg)))
+
 (defun %ptype-accent-bucket (ptype)
   "Classify presentation type symbol/keyword PTYPE into :AMBER, :JADE, :LILAC, :SIGNAL, or :COBALT (0 B GC)."
   (case ptype
@@ -373,8 +430,14 @@ solid-ink title flags, stippled spines, and hard graphic offset shadows."))
   "16-color ANSI palette tuned for light well themes (e.g. Symbolics Parchment).")
 
 (defun theme-ansi-palette (theme)
-  "Return a 16-color RGBA vector matching THEME's well luminance (dark or light)."
-  (if (theme-well-light-p theme) *ansi-16-light-palette* *ansi-16-dark-palette*))
+  "Return a 16-color RGBA vector matching THEME's well luminance (or strict mono ramp for MONO-THEME)."
+  (cond
+    ((mono-theme-p theme)
+     (if (mono-allow-content-color-p)
+         (or (%mono-color-palette theme) *ansi-16-light-palette*)
+         (or (%mono-ansi-palette theme) *ansi-16-light-palette*)))
+    ((theme-well-light-p theme) *ansi-16-light-palette*)
+    (t *ansi-16-dark-palette*)))
 
 (defun theme-semantic-fg (theme role &key (surface :well))
   "Resolve semantic color ROLE (:fg :ok :warn :err :muted :kw :num :str :def :accent :well)
@@ -615,6 +678,89 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
   (declare (ignore val))
   (%recompute-theme-derived theme))
 
+(defmethod %recompute-theme-derived ((theme mono-theme))
+  (let* ((ink (theme-mono-ink theme))
+         (ground (theme-mono-ground theme))
+         (surface (theme-mono-surface theme))
+         (muted (%ensure-contrast-on (theme-mono-muted theme) ground 3.6f0))
+         (mid-ink (%ensure-contrast-on (mix-rgba ink ground 0.22f0) ground 4.5f0))
+         (dim-bg (mix-rgba ground ink 0.12f0))
+         (cur-bg (mix-rgba ground ink 0.08f0))
+         (search-bg (mix-rgba ground ink 0.20f0))
+         (well (theme-well-base theme))
+         (chrome (theme-chrome-base theme))
+         (light-p (> (rgba-relative-luminance well) 0.42f0))
+         (chrome-ramp (theme-bevel-ramp theme chrome))
+         (active-ramp (theme-bevel-ramp theme (theme-active-base theme)))
+         (chrome-light-p (< (rgba-relative-luminance (bevel-ramp-fg chrome-ramp)) 0.5f0))
+         (allow-color (mono-allow-content-color-p)))
+    (setf (theme-chrome-ramp theme) chrome-ramp
+          (theme-active-ramp theme) active-ramp
+          (theme-well-light-p theme) light-p
+          (theme-chrome-light-p theme) chrome-light-p
+          (theme-well-fg theme) ink
+          (theme-well-dim-bg theme) surface
+          (theme-gutter-bg theme) surface
+          (theme-cur-line-bg theme) cur-bg
+          (theme-muted-fg theme) muted
+          ;; Content syntax tokens: strict monochrome by default, optional subtle hues via setting
+          (theme-syn-def theme)  (if allow-color (%ensure-contrast-on #x5A2A48FF well 4.2f0) ink)
+          (theme-syn-kw theme)   (if allow-color (%ensure-contrast-on #x164B6BFF well 4.2f0) ink)
+          (theme-syn-str theme)  (if allow-color (%ensure-contrast-on #x1D5935FF well 4.2f0) mid-ink)
+          (theme-syn-com theme)  muted
+          (theme-syn-num theme)  (if allow-color (%ensure-contrast-on #x784414FF well 4.2f0) mid-ink)
+          (theme-search-bg theme)     search-bg
+          (theme-search-border theme) ink
+          (theme-ok-fg theme)   (if allow-color (%ensure-contrast-on #x1A5930FF well 4.2f0) ink)
+          (theme-warn-fg theme) (if allow-color (%ensure-contrast-on #x7A4808FF well 4.2f0) ink)
+          (theme-err-fg theme)  (if allow-color (%ensure-contrast-on #x8A1E2AFF well 4.2f0) ink)
+          ;; Chrome tokens: ALWAYS strictly monochrome (Casio LCD / E-Ink)
+          (theme-chrome-muted-fg theme)  muted
+          (theme-chrome-ok-fg theme)     ink
+          (theme-chrome-warn-fg theme)   ink
+          (theme-chrome-err-fg theme)    ink
+          (theme-chrome-accent-fg theme) ink
+          (theme-ok-bg theme)   surface
+          (theme-warn-bg theme) dim-bg
+          (theme-err-bg theme)  ink
+          (slot-value theme 'hairline) ink
+          (theme-diff-add-bg theme) cur-bg
+          (theme-diff-add-fg theme) ink
+          (theme-diff-add-word-bg theme) search-bg
+          (theme-diff-del-bg theme) dim-bg
+          (theme-diff-del-fg theme) ink
+          (theme-diff-del-word-bg theme) search-bg
+          (theme-diff-hunk-bg theme) surface
+          (theme-diff-hunk-fg theme) ink)
+    ;; Precompute 16-entry monochrome & muted-color ANSI palettes (0 B GC in terminal paint)
+    (let ((ink-hi ink)
+          (ink-md mid-ink)
+          (ink-mu muted))
+      (setf (%mono-ansi-palette theme)
+            (vector ink-hi ink-hi ink-md ink-md
+                    ink-hi ink-md ink-md ink-mu
+                    ink-mu ink-hi ink-hi ink-hi
+                    ink-hi ink-hi ink-hi ink-hi)
+            (%mono-color-palette theme)
+            (vector ink
+                    (%ensure-contrast-on #x8A202CFF well 4.2f0)
+                    (%ensure-contrast-on #x1D5C32FF well 4.2f0)
+                    (%ensure-contrast-on #x7A4C0AFF well 4.2f0)
+                    (%ensure-contrast-on #x1C4678FF well 4.2f0)
+                    (%ensure-contrast-on #x5B2E6EFF well 4.2f0)
+                    (%ensure-contrast-on #x145668FF well 4.2f0)
+                    muted
+                    muted
+                    (%ensure-contrast-on #x9E1E2EFF well 4.5f0)
+                    (%ensure-contrast-on #x166830FF well 4.5f0)
+                    (%ensure-contrast-on #x8A5200FF well 4.5f0)
+                    (%ensure-contrast-on #x164E94FF well 4.5f0)
+                    (%ensure-contrast-on #x6A2E84FF well 4.5f0)
+                    (%ensure-contrast-on #x0E5E76FF well 4.5f0)
+                    ink)))
+    (%bump-theme-generation)
+    theme))
+
 (defmethod initialize-instance :after ((theme motif-theme) &key)
   (%recompute-theme-derived theme))
 
@@ -657,6 +803,9 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
 ;;; 4. Unified 5px Motif Window Frame Decorator (Native Panes + Wayland SSD!)
 ;;; ---------------------------------------------------------------------------
 
+(defvar *minimal-session-p* nil
+  "When T, the active Generix session runs in minimal WM mode (flat chrome, zero hover full-repaints, zero shaders).")
+
 (defvar *show-window-titlebars* t
   "When NIL, hide window management/decorator titlebars globally across all windows.")
 
@@ -664,8 +813,10 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
   "Dynamically bound to T while painting or measuring a shaded window so its titlebar strip stays visible.")
 
 (defun show-window-titlebars-p ()
-  "Return non-NIL when window titlebars should be drawn (0 B GC)."
-  (or *force-draw-window-titlebar* *show-window-titlebars*))
+  "Return non-NIL when window titlebars should be drawn (0 B GC).
+Automatically suppressed during --minimal sessions unless forced for a shaded window."
+  (or *force-draw-window-titlebar*
+      (and *show-window-titlebars* (not *minimal-session-p*))))
 
 (defun set-show-window-titlebars (on-p)
   "Toggle global window titlebar visibility and bump theme generation when changed."
@@ -691,7 +842,78 @@ with guaranteed contrast on SURFACE (:well, :chrome, or :active)."
 
 (defun opaque-window-frame-p (theme)
   "Only the built-in painters guarantee coverage of the entire native window clip."
-  (member (class-name (class-of theme)) '(motif-theme genera-beos-theme amiga-wb3-theme litho-theme)))
+  (member (class-name (class-of theme)) '(motif-theme genera-beos-theme amiga-wb3-theme litho-theme mono-theme)))
+
+(defmethod frame-content-geometry ((theme mono-theme) width height)
+  "Crisp 1px monochrome window frame geometry: zero bevel padding, optional 22px titlebar."
+  (let ((inset (max 1 (theme-frame-border-w theme))))
+    (if (show-window-titlebars-p)
+        (let ((title (1+ (theme-titlebar-h theme))))
+          (values inset (+ inset title)
+                  (max 20 (- width (* 2 inset)))
+                  (max 16 (- (max 20 (- height (* 2 inset))) title))))
+        (values inset inset
+                (max 20 (- width (* 2 inset)))
+                (max 16 (- height (* 2 inset)))))))
+
+(defmethod draw-window-frame ((theme mono-theme) canvas w h title
+                              &key focused-p hovered-p badge floating-p)
+  "Render a crisp 1px monochrome frame (Casio LCD / E-Ink paper) with zero bevels or shadows.
+When titlebars are enabled, paints an inverted ink bar for focused windows and a ruled
+surface bar for inactive windows; when suppressed (--minimal), paints only the 1px border."
+  (let* ((bw (max 1 (theme-frame-border-w theme)))
+         (th (theme-titlebar-h theme))
+         (ink (theme-mono-ink theme))
+         (ground (theme-mono-ground theme))
+         (surface (theme-mono-surface theme))
+         (muted (theme-mono-muted theme))
+         (border-col (if (or focused-p hovered-p) ink muted))
+         (ix bw)
+         (iy bw)
+         (iw (max 20 (- w (* 2 bw)))))
+    (when (and (plusp w) (plusp h))
+      (canvas-fill-rect canvas 0 0 w h surface)
+      (canvas-stroke-rect canvas 0 0 w h bw border-col))
+    (unless (show-window-titlebars-p)
+      (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
+    (let* ((btn-w 22)
+           (menu-x ix)
+           (close-x (- (+ ix iw) btn-w))
+           (float-x (- close-x btn-w))
+           (title-x (+ menu-x btn-w))
+           (title-w (max 20 (- float-x title-x)))
+           (bar-bg (if focused-p ink surface))
+           (bar-fg (if focused-p ground ink)))
+      (canvas-fill-rect canvas ix iy iw th bar-bg)
+      (canvas-fill-rect canvas ix (+ iy th) iw 1 ink)
+      ;; Left menu indicator (3 crisp horizontal lines)
+      (canvas-fill-rect canvas (+ menu-x 5) (+ iy 6) 11 1 bar-fg)
+      (canvas-fill-rect canvas (+ menu-x 5) (+ iy 10) 11 1 bar-fg)
+      (canvas-fill-rect canvas (+ menu-x 5) (+ iy 14) 11 1 bar-fg)
+      (canvas-fill-rect canvas (+ menu-x btn-w -1) iy 1 th (if focused-p ground ink))
+      ;; Centered/left title text
+      (let ((label (if (and (stringp badge) (plusp (length badge)))
+                       (format nil "~A  [~A]" title badge)
+                       (or title ""))))
+        (with-canvas-clip (canvas (+ title-x 6) iy (max 0 (- title-w 12)) th)
+          (canvas-draw-text canvas label (+ title-x 6) (+ iy 4) bar-fg
+                            :font (if focused-p :ui-bold :ui))))
+      ;; Float / Tile toggle glyph
+      (canvas-fill-rect canvas float-x iy 1 th (if focused-p ground ink))
+      (if floating-p
+          (canvas-fill-rect canvas (+ float-x 7) (+ iy 7) 8 8 bar-fg)
+          (canvas-stroke-rect canvas (+ float-x 7) (+ iy 7) 8 8 1 bar-fg))
+      ;; Close gadget (`x`)
+      (canvas-fill-rect canvas close-x iy 1 th (if focused-p ground ink))
+      (canvas-draw-text canvas "x" (+ close-x 7) (+ iy 3) bar-fg :font :mono-bold)
+      (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+        (values cx cy cw ch
+                (list menu-x iy btn-w th)
+                (list title-x iy title-w th)
+                (list float-x iy btn-w th)
+                (list close-x iy btn-w th))))))
 
 (defmethod draw-window-frame ((theme motif-theme) canvas w h title
                               &key focused-p hovered-p badge floating-p)
@@ -945,6 +1167,86 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (canvas-fill-rect canvas (- w dx 1) (- h 4) 1 2 (if hovered-p white black)))
       (values cx cy cw ch depth caption zoom close))))
 
+(defmethod frame-content-geometry ((theme mono-theme) width height)
+  (let ((fw (theme-frame-border-w theme)))
+    (if (show-window-titlebars-p)
+        (let ((header-span (+ (theme-titlebar-h theme) 1)))
+          (values fw (+ fw header-span)
+                  (max 20 (- width (* 2 fw)))
+                  (max 16 (- (max 20 (- height (* 2 fw))) header-span))))
+        (values fw fw
+                (max 20 (- width (* 2 fw)))
+                (max 16 (- height (* 2 fw)))))))
+
+(defmethod draw-window-frame ((theme mono-theme) canvas w h title
+                              &key focused-p hovered-p badge floating-p)
+  "Render crisp 1px Casio LCD / E-Ink monochrome window chrome with inverted solid focus header."
+  (let* ((fw (theme-frame-border-w theme))
+         (th (theme-titlebar-h theme))
+         (ink (theme-mono-ink theme))
+         (ground (theme-mono-ground theme))
+         (surface (theme-mono-surface theme))
+         (muted (theme-mono-muted theme))
+         (rule (if (or focused-p hovered-p) ink (theme-rule-muted theme)))
+         (ix fw)
+         (iy fw)
+         (iw (max 20 (- w (* 2 fw))))
+         (ih (max 20 (- h (* 2 fw))))
+         (btn-w (min 22 (max 14 (truncate iw 5))))
+         (menu-x ix)
+         (close-x (- (+ ix iw) btn-w))
+         (float-x (- close-x btn-w))
+         (title-x (+ menu-x btn-w))
+         (title-w (max 20 (- float-x title-x))))
+    (canvas-fill-rect canvas ix iy iw ih ground)
+    (canvas-stroke-rect canvas 0 0 w h fw rule)
+
+    (unless (show-window-titlebars-p)
+      (when (or focused-p hovered-p)
+        (canvas-fill-rect canvas 0 0 w (max 2 fw) ink))
+      (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+        (return-from draw-window-frame
+          (values cx cy cw ch '(0 0 0 0) '(0 0 0 0) '(0 0 0 0) '(0 0 0 0)))))
+
+    ;; Solid inverted header bar when focused/hovered; flat surface + muted ink when unfocused
+    (let* ((hdr-bg (if (or focused-p hovered-p) ink surface))
+           (hdr-fg (if (or focused-p hovered-p) ground muted))
+           (sep-col (if (or focused-p hovered-p) ground (theme-rule-muted theme)))
+           (tag (or badge (when floating-p "FLT")))
+           (shown (truncate-text (or title "") (max 6 (truncate (max 16 (- title-w 16)) 8))))
+           (text-y (+ iy (max 1 (truncate (- th 14) 2)))))
+      (canvas-fill-rect canvas ix iy iw th hdr-bg)
+      ;; Left menu gadget
+      (generix.canvas:canvas-draw-window-glyph
+       canvas :menu (+ menu-x (truncate btn-w 2)) (+ iy (truncate th 2)) 9 hdr-fg)
+      (canvas-fill-rect canvas (+ menu-x btn-w -1) iy 1 th sep-col)
+      ;; Title + optional badge
+      (canvas-draw-text canvas shown (+ title-x 6) text-y hdr-fg :font :mono-bold)
+      (when (and tag (> title-w 120))
+        (let* ((tw (measure-text tag :font :mono-small))
+               (bx (- float-x tw 10)))
+          (when (> bx (+ title-x 40))
+            (canvas-stroke-rect canvas bx (+ iy 3) (+ tw 6) (max 12 (- th 6)) 1 hdr-fg)
+            (canvas-draw-text canvas tag (+ bx 3) (+ iy (max 1 (truncate (- th 12) 2)))
+                              hdr-fg :font :mono-small))))
+      ;; Float/tile + close gadgets
+      (canvas-fill-rect canvas float-x iy 1 th sep-col)
+      (generix.canvas:canvas-draw-window-glyph
+       canvas (if floating-p :float :tile)
+       (+ float-x (truncate btn-w 2)) (+ iy (truncate th 2)) 9 hdr-fg :bg-rgba hdr-bg)
+      (canvas-fill-rect canvas close-x iy 1 th sep-col)
+      (generix.canvas:canvas-draw-window-glyph
+       canvas :close (+ close-x (truncate btn-w 2)) (+ iy (truncate th 2)) 9 hdr-fg)
+      ;; Crisp 1px bottom rule
+      (canvas-fill-rect canvas ix (+ iy th) iw 1 rule))
+
+    (multiple-value-bind (cx cy cw ch) (frame-content-geometry theme w h)
+      (values cx cy cw ch
+              (list menu-x iy btn-w th)
+              (list title-x iy title-w th)
+              (list float-x iy btn-w th)
+              (list close-x iy btn-w th)))))
+
 (defmethod frame-content-geometry ((theme litho-theme) width height)
   (let ((fw (theme-frame-border-w theme)))
     (if (show-window-titlebars-p)
@@ -1167,6 +1469,28 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
         (values tile 4))
       (call-next-method)))
 
+(defmethod theme-backdrop-tile ((theme mono-theme))
+  (let* ((pat (theme-backdrop-pattern theme))
+         (base (theme-backdrop-base theme))
+         (p-base (%pack-premul-bgra32 base))
+         (c (max 0.02f0 (min 0.25f0 (float (theme-backdrop-contrast theme) 1.0f0))))
+         (p-dot (%pack-premul-bgra32 (adjust-rgba-luma base (- c)))))
+    (case pat
+      (:grid
+       ;; Subtle 8x8 Casio reflective LCD sub-grid
+       (let ((tile (make-array 64 :element-type '(unsigned-byte 32) :initial-element p-base)))
+         (dotimes (i 8)
+           (setf (aref tile i) p-dot
+                 (aref tile (* i 8)) p-dot))
+         (values tile 8)))
+      (:stipple
+       ;; Crisp 4x4 1-bit E-Ink paper dot grain
+       (let ((tile (make-array 16 :element-type '(unsigned-byte 32) :initial-element p-base)))
+         (setf (aref tile 0) p-dot
+               (aref tile 10) p-dot)
+         (values tile 4)))
+      (otherwise (call-next-method)))))
+
 (defmethod theme-backdrop-tile ((theme litho-theme))
   (if (eq (theme-backdrop-pattern theme) :stipple)
       ;; Clean 14x14 archival print dot-stipple tile (1px subtle dot per 14x14 cell).
@@ -1279,10 +1603,14 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
           (let ((args (append base-args
                               (list :frame-border-w (if frame-border-w-p
                                                         frame-border-w
-                                                        (if (typep old 'litho-theme) 2 5))
+                                                        (cond ((typep old 'mono-theme) 1)
+                                                              ((typep old 'litho-theme) 2)
+                                                              (t 5)))
                                     :titlebar-h (if titlebar-h-p
                                                     titlebar-h
-                                                    (if (typep old 'litho-theme) 28 24)))
+                                                    (cond ((typep old 'mono-theme) 22)
+                                                          ((typep old 'litho-theme) 28)
+                                                          (t 24))))
                               extra)))
             (apply #'reinitialize-instance old args))
           old)
@@ -1417,6 +1745,20 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   :cobalt #x6CA6F5FF :jade #x4CD48CFF :amber #xF0B643FF :lilac #xC496F5FF :err #xF56C6CFF
   :documentation "Chroma Lithograph Charcoal: dark mineral slate, warm ivory ink, and ember vermilion focus.")
 
+(define-theme :casio-lcd :class 'mono-theme
+  :backdrop-base #xB8C2A4FF :backdrop-pattern :grid :backdrop-contrast 0.06f0
+  :chrome-base #xB8C2A4FF :well-base #xC4CCB0FF :active-base #x1A2116FF
+  :mono-ink #x1A2116FF :mono-ground #xC4CCB0FF :mono-surface #xB8C2A4FF
+  :mono-muted #x4F5844FF :rule-muted #x848F74FF
+  :documentation "Casio PB-1000 / Pocket reflective sage-olive LCD: crisp 1px ink rules, zero shadows or gradients.")
+
+(define-theme :eink-mono :class 'mono-theme
+  :backdrop-base #xE8E5DCFF :backdrop-pattern :stipple :backdrop-contrast 0.08f0
+  :chrome-base #xEAE7DDFF :well-base #xF2F0E8FF :active-base #x141414FF
+  :mono-ink #x141414FF :mono-ground #xF2F0E8FF :mono-surface #xEAE7DDFF
+  :mono-muted #x52504AFF :rule-muted #xB0ACA0FF
+  :documentation "Archival E-Ink Paper: warm matte white ground, pure charcoal ink, 1-bit stipple fills, inverted focus.")
+
 (unless *active-theme* (setf *active-theme* (find-theme :motif-crimson)))
 ;; Source reload may follow a live backdrop override without a saved config.
 (when (and (find-setting :backdrop-pattern) (find-setting :active-theme)
@@ -1427,9 +1769,25 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
 (define-setting :active-theme
   (member :motif-crimson :motif-indigo :motif-obsidian :motif-broica :motif-parchment
           :genera-beos :amiga-wb3
-          :litho-stone :litho-botanical :litho-charcoal)
+          :litho-stone :litho-botanical :litho-charcoal
+          :casio-lcd :eink-mono)
   :motif-crimson
   "Active desktop frame, control palette, and backdrop (hot-swappable live).")
+
+(define-setting :mono-allow-content-color
+  boolean
+  nil
+  "When T, :casio-lcd and :eink-mono allow subtle muted syntax/ANSI hues in code & terminals while keeping chrome strictly monochrome.")
+
+(defun %mono-content-color-changed (name value)
+  (declare (ignore name value))
+  (maphash (lambda (k th)
+             (declare (ignore k))
+             (when (mono-theme-p th)
+               (%recompute-theme-derived th)))
+           *themes*)
+  (%bump-theme-generation))
+(register-setting-observer :mono-allow-content-color '%mono-content-color-changed)
 
 (define-command switch-theme ((target presentation-object)) ()
   "Select a theme by name or object. A NIL target cycles through Settings Studio's choices."
@@ -1492,21 +1850,29 @@ Returns (VALUES CONTENT-X CONTENT-Y CONTENT-W CONTENT-H MENU-RECT TITLE-RECT FLO
   (%bump-theme-generation))
 (register-setting-observer :ui-chrome-finish 'chrome-finish-changed)
 
-(defvar *minimal-session-p* nil
-  "When T, the active Generix session runs in minimal WM mode (flat chrome, zero hover full-repaints, zero shaders).")
-
 (defun theme-chrome-finish ()
-  "Return the active chrome finish keyword, forcing :FLAT-MOTIF during minimal sessions."
-  (if *minimal-session-p*
+  "Return the active chrome finish keyword, forcing :FLAT-MOTIF during minimal sessions or mono themes."
+  (if (or *minimal-session-p* (mono-theme-p (active-theme)))
       :flat-motif
       (setting-value :ui-chrome-finish)))
 
 (defun theme-paint-bevel (canvas x y w h base hi lo
                           &key (bevel 2) sunken-p (hairline-p t) (sheen-p t) accent-top-rgba)
   "Draw a beveled control honoring THEME-CHROME-FINISH (:jewel-hybrid, :sgi-machined, or :flat-motif),
-or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocation."
+flat 1px monochrome ink chrome for MONO-THEME, or print chrome for LITHO-THEME, with 0 B allocation."
   (let ((th (active-theme)))
     (cond
+      ((mono-theme-p th)
+       (when (and (plusp w) (plusp h))
+         (canvas-fill-rect canvas x y w h base)
+         (when hairline-p
+           (canvas-stroke-rect canvas x y w h 1
+                               (if sunken-p (theme-rule-muted th) (theme-hairline th))))
+         (when (and accent-top-rgba (not sunken-p) (> w 2) (> h 3))
+           (let ((inset (if hairline-p 1 0)))
+             (canvas-fill-rect canvas (+ x inset) (+ y inset)
+                               (max 1 (- w (* 2 inset))) (min 2 (max 1 (- h (* 2 inset))))
+                               (theme-hairline th))))))
       ((litho-theme-p th)
        (when (and (plusp w) (plusp h))
          (canvas-fill-rect canvas x y w h base)
@@ -1543,27 +1909,68 @@ or flat ink-bordered print chrome when a LITHO-THEME is active, with 0 B allocat
       (setf *last-synced-shadow-theme* th
             *last-synced-shadow-gen* gen)
       (%sync-tier1-litho-flags th)
-      (if (litho-theme-p th)
-          (setf (aref offsets 0) 4.0f0
-                (aref offsets 1) 4.0f0
-                (aref offsets 2) 2.0f0
-                (aref offsets 3) 2.0f0
-                (aref colors 0) (the (unsigned-byte 32) (theme-shadow-rgba th))
-                (aref colors 1) (the (unsigned-byte 32) (litho-shadow-inactive-rgba th)))
-          (setf (aref offsets 0) 8.0f0
-                (aref offsets 1) 8.0f0
-                (aref offsets 2) 8.0f0
-                (aref offsets 3) 8.0f0
-                (aref colors 0) #x030509B0
-                (aref colors 1) #x030509B0))))
+      (let ((wcols generix.tier1::*window-chrome-colors*)
+            (wwidths generix.tier1::*window-chrome-widths*))
+        (declare (type (simple-array (unsigned-byte 32) (5)) wcols)
+                 (type (simple-array single-float (3)) wwidths))
+        (cond
+          ((mono-theme-p th)
+           (let ((ink (the (unsigned-byte 32) (theme-mono-ink th)))
+                 (surf (the (unsigned-byte 32) (theme-mono-surface th)))
+                 (muted (the (unsigned-byte 32) (theme-rule-muted th))))
+             (setf (aref offsets 0) 0.0f0
+                   (aref offsets 1) 0.0f0
+                   (aref offsets 2) 0.0f0
+                   (aref offsets 3) 0.0f0
+                   (aref colors 0) #x00000000
+                   (aref colors 1) #x00000000
+                   (aref wcols 0) surf
+                   (aref wcols 1) ink
+                   (aref wcols 2) ink
+                   (aref wcols 3) muted
+                   (aref wcols 4) muted
+                   (aref wwidths 0) 2.0f0
+                   (aref wwidths 1) 1.0f0
+                   (aref wwidths 2) 1.0f0)))
+          ((litho-theme-p th)
+           (setf (aref offsets 0) 4.0f0
+                 (aref offsets 1) 4.0f0
+                 (aref offsets 2) 2.0f0
+                 (aref offsets 3) 2.0f0
+                 (aref colors 0) (the (unsigned-byte 32) (theme-shadow-rgba th))
+                 (aref colors 1) (the (unsigned-byte 32) (litho-shadow-inactive-rgba th))
+                 (aref wcols 0) #x1A1F2CFF
+                 (aref wcols 1) #xE0AF68FF
+                 (aref wcols 2) #x7DCFFFFF
+                 (aref wcols 3) #xBB9AF7FF
+                 (aref wcols 4) #x64B5F6FF
+                 (aref wwidths 0) 4.0f0
+                 (aref wwidths 1) 3.0f0
+                 (aref wwidths 2) 2.0f0))
+          (t
+           (setf (aref offsets 0) 8.0f0
+                 (aref offsets 1) 8.0f0
+                 (aref offsets 2) 8.0f0
+                 (aref offsets 3) 8.0f0
+                 (aref colors 0) #x030509B0
+                 (aref colors 1) #x030509B0
+                 (aref wcols 0) #x1A1F2CFF
+                 (aref wcols 1) #xE0AF68FF
+                 (aref wcols 2) #x7DCFFFFF
+                 (aref wcols 3) #xBB9AF7FF
+                 (aref wcols 4) #x64B5F6FF
+                 (aref wwidths 0) 4.0f0
+                 (aref wwidths 1) 3.0f0
+                 (aref wwidths 2) 2.0f0))))))
   nil)
 
 (setf generix.tier1:*floating-shadow-params-fn* #'%sync-tier1-floating-shadow)
 (%sync-tier1-litho-flags (active-theme))
 
 (defun theme-jewel-color (activity-name &optional (theme (active-theme)))
-  "Stable activity identity color, shared across chrome themes."
-  (declare (ignore theme))
+  "Stable activity identity color, shared across chrome themes (monochrome ink on MONO-THEME)."
+  (when (mono-theme-p theme)
+    (return-from theme-jewel-color (theme-hairline theme)))
   (case activity-name
     (:dev #xd94a64ff) (:web #x4b9cf5ff) (:kernel #xf5b942ff) (:docs #x52d17aff)
     (t (let ((name (string activity-name)) (hash 0)

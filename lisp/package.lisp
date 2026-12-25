@@ -430,6 +430,7 @@
    #:engine-list-active-surfaces
    #:engine-list-all-active-surfaces
    #:surface-parked-p #:surface-park-on-close-p
+   #:surface-entry-hidden-p #:engine-set-surface-hidden
    #:engine-park-window #:engine-unpark-window
    #:engine-surface-at-point
    #:engine-register-native-window
@@ -667,6 +668,14 @@
    #:theme-surface-0
    #:theme-surface-2
    #:theme-presentation-accent
+   ;; Monochrome LCD / E-Ink theme CLOS class & tokens
+   #:mono-theme
+   #:mono-theme-p
+   #:mono-allow-content-color-p
+   #:theme-mono-ink
+   #:theme-mono-ground
+   #:theme-mono-surface
+   #:theme-mono-muted
    ;; Registry & live active theme
    #:*themes*
    #:*active-theme*
@@ -1133,7 +1142,13 @@
    #:terminal-juice-particle-count
    #:terminal-juice-burst
    #:terminal-juice-clear
-   #:terminal-juice-step))
+   #:terminal-juice-step
+   #:terminal-dirty-row-count
+   #:native-terminal-app
+   #:native-terminal-view
+   #:native-terminal-poll
+   #:launch-native-terminal
+   #:generix-terminal))
 
 (defpackage #:generix.palette
   (:use #:cl #:generix.protocol #:generix.isolation #:generix.hal
@@ -1477,9 +1492,11 @@
    #:session-side2-win
    #:session-side2-detached-windows
    #:session-minimal-p
+   #:session-pure-kms-p
    #:session-cadrlet-app-id
    #:*cadrlet-launch-command*
    #:cadrlet-command-argv
+   #:cadrlet-native-argv
    #:focus-or-spawn-cadrlet
    #:session-incidents
    #:session-shell-win

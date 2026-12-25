@@ -633,7 +633,9 @@
       (setf (palette-item-action-fn chosen) (lambda () (incf ran)))
       (key s #xff0d)
       (check "Return runs the highlighted candidate once and closes the dialog"
-             (and (= ran 1) (null (meta-run-window)) (not (surface-entry-active-p entry)))))))
+             (and (= ran 1) (null (meta-run-window))
+                  (or (not (surface-entry-active-p entry))
+                      (surface-entry-hidden-p entry)))))))
 
 (defun check-meta-run-opening (s)
   (let ((eng (session-engine s)))

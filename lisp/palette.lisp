@@ -9,6 +9,8 @@
             meta-run-category meta-run-categories meta-run-set-category meta-run-cycle-category
             meta-run-parse-query meta-run-refresh-candidates meta-run-execute-selected
             meta-run-window meta-run-window-p meta-run-close-if-open open-meta-run meta-run-open-with-prefix
+            warm-meta-run-pool destroy-meta-run-pool meta-run-pooled-window
+            meta-run-minimal-strip-p *meta-run-deferred-providers* *meta-run-pool-enabled-p*
             meta-run-lit-target-count meta-run-target-ptype
             meta-run-context-object meta-run-context-ptype
             meta-run-update-target-lighting meta-run-clear-target-lighting
@@ -1407,20 +1409,32 @@ starting with ~/."
 
 (defmethod ui-measure ((n meta-run-prompt-label) w h)
   (declare (ignore w h))
-  (if (litho-theme-p (active-theme))
-      (values (+ 12 (measure-text "λ >" :font :mono-bold)) (ui-control-height))
-      (call-next-method)))
+  (cond
+    ((litho-theme-p (active-theme))
+     (values (+ 12 (measure-text "λ >" :font :mono-bold)) (ui-control-height)))
+    ((mono-theme-p (active-theme))
+     (values (+ 10 (measure-text ">" :font :mono-bold)) (ui-control-height)))
+    (t (call-next-method))))
 
 (defmethod ui-render ((n meta-run-prompt-label) canvas theme root)
-  (if (litho-theme-p theme)
-      (let* ((x (ui-draw-x n root))
-             (y (ui-draw-y n root))
-             (h (ui-h n)))
-        (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-bold)
-          (declare (ignore _cw _asc))
-          (canvas-draw-text canvas "λ >" (+ x 4) (+ y (max 1 (floor (- h ch) 2)))
-                            (theme-signal-accent theme) :font :mono-bold)))
-      (call-next-method)))
+  (cond
+    ((litho-theme-p theme)
+     (let* ((x (ui-draw-x n root))
+            (y (ui-draw-y n root))
+            (h (ui-h n)))
+       (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-bold)
+         (declare (ignore _cw _asc))
+         (canvas-draw-text canvas "λ >" (+ x 4) (+ y (max 1 (floor (- h ch) 2)))
+                           (theme-signal-accent theme) :font :mono-bold))))
+    ((mono-theme-p theme)
+     (let* ((x (ui-draw-x n root))
+            (y (ui-draw-y n root))
+            (h (ui-h n)))
+       (multiple-value-bind (_cw ch _asc) (generix.canvas:font-metrics :font :mono-bold)
+         (declare (ignore _cw _asc))
+         (canvas-draw-text canvas ">" (+ x 4) (+ y (max 1 (floor (- h ch) 2)))
+                           (theme-mono-ink theme) :font :mono-bold))))
+    (t (call-next-method))))
 
 (defclass meta-run-slot-badge (ui-label)
   ((app :initarg :app :reader badge-app)
@@ -1506,14 +1520,23 @@ starting with ~/."
       (call-next-method)))
 
 (defmethod ui-render ((strip meta-run-input-strip) canvas theme root)
-  (when (litho-theme-p theme)
-    (let ((x (ui-draw-x strip root))
-          (y (ui-draw-y strip root))
-          (w (ui-w strip))
-          (h (ui-h strip)))
-      (canvas-fill-rect canvas x y w h (theme-surface-0 theme))
-      (when (and (> w 0) (>= h 2))
-        (canvas-fill-rect canvas x (+ y h -2) w 2 (theme-hairline theme)))))
+  (cond
+    ((litho-theme-p theme)
+     (let ((x (ui-draw-x strip root))
+           (y (ui-draw-y strip root))
+           (w (ui-w strip))
+           (h (ui-h strip)))
+       (canvas-fill-rect canvas x y w h (theme-surface-0 theme))
+       (when (and (> w 0) (>= h 2))
+         (canvas-fill-rect canvas x (+ y h -2) w 2 (theme-hairline theme)))))
+    ((mono-theme-p theme)
+     (let ((x (ui-draw-x strip root))
+           (y (ui-draw-y strip root))
+           (w (ui-w strip))
+           (h (ui-h strip)))
+       (canvas-fill-rect canvas x y w h (theme-mono-surface theme))
+       (when (and (> w 0) (>= h 1))
+         (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-mono-ink theme))))))
   (call-next-method))
 
 (defclass meta-run-hint-label (ui-label)
@@ -1555,7 +1578,10 @@ starting with ~/."
    (context-ptype    :initform nil :reader meta-run-context-ptype)
    (context-badge    :initform nil :accessor %meta-run-context-badge)
    (slot-badge       :initform nil :accessor %meta-run-slot-badge)
-   (litho-hint-text  :initform *litho-default-hint* :accessor %meta-run-litho-hint-text))
+   (litho-hint-text  :initform *litho-default-hint* :accessor %meta-run-litho-hint-text)
+   (heavy-providers-loaded-p :initform t :accessor %meta-run-heavy-loaded-p)
+   (pending-editor-app :initform nil :accessor %meta-run-pending-editor-app)
+   (minimal-strip-p  :initform nil :accessor meta-run-minimal-strip-p))
   (:documentation "Meta-Run: the unified fuzzy dialog for applications and PATH
 executables, commands, open windows and buffers, files, Nyxt tabs and bookmarks,
 and Lisp documentation. The query's prefix character selects the category; the
@@ -1785,10 +1811,13 @@ presentation Target Lighting."))
   (when (and (atlas-split app) (not (eq :picker (meta-run-category app))))
     (let* ((expanded (not (atlas-expanded-p app)))
            (toggle (atlas-toggle app)))
+      (when expanded
+        (%ensure-meta-run-heavy-providers app))
       (setf (split-collapsed-p (atlas-split app)) (not expanded)
             (ui-label-text toggle) (if expanded "Compact F2" "Expand F2")
             (ui-button-hint toggle) (if expanded "Return to compact Meta-Run"
                                         "Preview the selected result in Atlas"))
+      (%sync-meta-run-strip-chrome app)
       ;; A collapsed preview must not retain a disconnected conversation.
       (unless expanded
         (ui-rebuild-children (ui-find-node (atlas-split app) :atlas-preview) nil))
@@ -1857,6 +1886,8 @@ presentation Target Lighting."))
            *vault-hint*))
       ((window-candidate-p sel)
        "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close")
+      ((meta-run-minimal-strip-p app)
+       "Enter  Run   Tab  Filter   F2  Atlas   Esc  Close")
       (t
        "! Apps   > Cmds   # Wins   @ Files   % Nyxt   ? Docs      Tab  Filter    Enter  Run    Shift+Enter  Run as typed    Esc  Close"))))
 
@@ -2392,7 +2423,14 @@ Active only under LITHO-THEME-P; returns the count of lit desktop targets."
                         :all))))
       (unless (eq category (meta-run-category app))
         (setf (slot-value app 'category) category)
-        (mapc #'ui-invalidate (%meta-run-chips app)))
+        (mapc #'ui-invalidate (%meta-run-chips app))
+        (%sync-meta-run-strip-chrome app))
+      ;; Lazily load deferred heavy providers on first non-empty query, prefix, or category switch.
+      (when (and (not (%meta-run-heavy-loaded-p app))
+                 (or (plusp (length term))
+                     (not (eq category :all))
+                     (atlas-expanded-p app)))
+        (%ensure-meta-run-heavy-providers app))
       (let ((ranked (%rank-candidates (atlas-results app category term) term
                                       :kinds (fourth (assoc category cats))
                                       :bonus :blend :strict-detail t :limit *meta-run-result-limit*
@@ -2500,13 +2538,21 @@ custom categories keep the bare search term and filter by CATEGORY."
 header bar casts its shadow, or a framed architectural Command Matrix under Litho."))
 
 (defmethod ui-render :after ((panel meta-run-panel) canvas theme root)
-  (when (litho-theme-p theme)
-    (let ((x (ui-draw-x panel root))
-          (y (ui-draw-y panel root))
-          (w (ui-w panel))
-          (h (ui-h panel)))
-      (when (and (> w 2) (> h 2))
-        (canvas-stroke-rect canvas x y w h 2 (theme-hairline theme))))))
+  (cond
+    ((litho-theme-p theme)
+     (let ((x (ui-draw-x panel root))
+           (y (ui-draw-y panel root))
+           (w (ui-w panel))
+           (h (ui-h panel)))
+       (when (and (> w 2) (> h 2))
+         (canvas-stroke-rect canvas x y w h 2 (theme-hairline theme)))))
+    ((mono-theme-p theme)
+     (let ((x (ui-draw-x panel root))
+           (y (ui-draw-y panel root))
+           (w (ui-w panel))
+           (h (ui-h panel)))
+       (when (and (> w 1) (> h 1))
+         (canvas-stroke-rect canvas x y w h 1 (theme-mono-ink theme)))))))
 
 (defmethod chooser-panel-class ((app meta-run-app)) 'meta-run-panel)
 
@@ -2751,39 +2797,217 @@ currently focused non-chooser desktop window."
                        (not (member (surface-entry-app-id surf) *chooser-app-ids* :test #'string=)))
               surf))))))
 
-(defun meta-run-refresh-candidates (app engine &key editor-app (query "") (context-object nil context-object-p))
-  "Collect Meta-Run's candidates from all registered META-RUN-PROVIDERs and show matches for QUERY.
-Each provider runs under error isolation; collectors must read cached in-memory state only."
+(defvar *meta-run-deferred-providers*
+  '(:project-files :home-files :docs :discovery :path-executables)
+  "Heavy Meta-Run provider IDs deferred on empty-query open and loaded lazily on first typed
+character, prefix, category filter, or F2 Atlas expansion.")
+
+(defparameter *meta-run-minimal-deferred-providers*
+  '(:desktop-apps :firefox :nyxt)
+  "Additional external Wayland/browser bridge providers deferred on empty-query open in --minimal mode.")
+
+(defvar *meta-run-pool-enabled-p* t
+  "When non-NIL, dismissing normal Meta-Run hides and retains its NATIVE-LISP-WINDOW and off-heap
+canvas in a warm pool so subsequent Super+Space opens reuse it with 0 window/texture allocations.")
+
+(setf (documentation 'meta-run-minimal-strip-p 'function)
+      "Return or set whether APP is currently presenting the compact dmenu-style Minimal Command Strip layout.")
+
+(defun %provider-deferred-p (provider-id)
+  "Return T if PROVIDER-ID belongs to the lazy-loaded heavy provider set."
+  (or (member provider-id *meta-run-deferred-providers* :test #'eq)
+      (and generix.theme:*minimal-session-p*
+           (member provider-id *meta-run-minimal-deferred-providers* :test #'eq))))
+
+(defun %ensure-meta-run-heavy-providers (app)
+  "Lazily collect and append any deferred heavy Meta-Run providers for APP (idempotent)."
+  (when (and (typep app 'meta-run-app) (not (%meta-run-heavy-loaded-p app)))
+    (setf (%meta-run-heavy-loaded-p app) t)
+    (let ((engine (chooser-engine app))
+          (editor-app (%meta-run-pending-editor-app app)))
+      (when engine
+        (let ((extra (loop for provider in (list-meta-run-providers)
+                           when (%provider-deferred-p (meta-run-provider-id provider))
+                             nconc (%invoke-meta-run-provider provider engine :editor-app editor-app))))
+          (when extra
+            (setf (%meta-run-all-items app)
+                  (nconc (%meta-run-all-items app) extra)))))))
+  t)
+
+(defun %sync-meta-run-strip-chrome (app)
+  "Show or hide the chip header and Atlas buttons to match compact Minimal Command Strip mode."
+  (when (typep app 'meta-run-app)
+    (let* ((picker-p (eq :picker (meta-run-category app)))
+           (strip-p (and (not picker-p)
+                         generix.theme:*minimal-session-p*
+                         (not (atlas-expanded-p app))))
+           (show-header-p (or picker-p (not strip-p) (not (eq (meta-run-category app) :all))))
+           (show-atlas-btn-p (and (not picker-p) (not strip-p)))
+           (header (%meta-run-header app))
+           (toggle (atlas-toggle app))
+           (actions (atlas-actions app))
+           (changed nil))
+      (setf (meta-run-minimal-strip-p app) strip-p)
+      (when (and header (not (eq (ui-visible-p header) show-header-p)))
+        (setf (ui-visible-p header) show-header-p changed t))
+      (when (and toggle (not (eq (ui-visible-p toggle) show-atlas-btn-p)))
+        (setf (ui-visible-p toggle) show-atlas-btn-p changed t))
+      (when actions
+        (let ((want-act (and show-atlas-btn-p (not (null *atlas-actions-function*)))))
+          (unless (eq (ui-visible-p actions) want-act)
+            (setf (ui-visible-p actions) want-act changed t))))
+      (when changed
+        (ui-invalidate (ui-app-root app) :layout t)))))
+
+(defun meta-run-refresh-candidates (app engine &key editor-app (query "")
+                                                    (context-object nil context-object-p)
+                                                    (defer-heavy-p :minimal))
+  "Collect Meta-Run's candidates from registered META-RUN-PROVIDERs and show matches for QUERY.
+When DEFER-HEAVY-P is T (or :MINIMAL while GENERIX.THEME:*MINIMAL-SESSION-P* is true) on an
+empty :ALL query, collects only fast in-memory providers and defers heavy filesystem/PATH/discovery
+providers until the first typed character, category switch, or F2 Atlas expansion."
   (%sync-meta-run-chips app)
   (multiple-value-bind (disp xdisp) (%engine-displays engine)
     (let* ((ctx-obj (if context-object-p context-object (%resolve-meta-run-context-object engine)))
-           (ctx-ptype (%object-presentation-type ctx-obj engine)))
+           (ctx-ptype (%object-presentation-type ctx-obj engine))
+           (trimmed (string-trim '(#\Space #\Tab) (or query "")))
+           (want-defer (if (eq defer-heavy-p :minimal)
+                           generix.theme:*minimal-session-p*
+                           (not (null defer-heavy-p))))
+           (defer-p (and want-defer
+                         (zerop (length trimmed))
+                         (not (atlas-expanded-p app))
+                         (eq (meta-run-category app) :all))))
       (setf (chooser-engine app) engine
             (slot-value app 'context-object) ctx-obj
             (slot-value app 'context-ptype) ctx-ptype
             (%meta-run-display-name app) (or disp "")
             (%meta-run-xdisplay-name app) (or xdisp "")
+            (%meta-run-pending-editor-app app) editor-app
+            (%meta-run-heavy-loaded-p app) (not defer-p)
             (%meta-run-all-items app)
             (loop for provider in (list-meta-run-providers)
-                  nconc (%invoke-meta-run-provider provider engine :editor-app editor-app)))))
+                  unless (and defer-p (%provider-deferred-p (meta-run-provider-id provider)))
+                    nconc (%invoke-meta-run-provider provider engine :editor-app editor-app)))))
+  (%sync-meta-run-strip-chrome app)
   (edit-query app query)
   (length (meta-run-results app)))
 
 (defvar *meta-run-window* nil)
+(defvar *meta-run-pooled-window* nil
+  "Warm pre-allocated Meta-Run NATIVE-LISP-WINDOW retained hidden across dismiss/reopen cycles.")
 
 (defun meta-run-window-p (win)
   "Return true when WIN is a live native Meta-Run dialog, even before its first paint."
   (and (native-window-live-p win) (typep (native-window-app win) 'meta-run-app)))
 
+(defun meta-run-pooled-window ()
+  "Return the currently pooled (hidden) warm Meta-Run window if live, or NIL."
+  (let ((w *meta-run-pooled-window*))
+    (when (and (meta-run-window-p w)
+               (surface-entry-hidden-p (window-entry w)))
+      w)))
+
+(defun %meta-run-pool-usable-p (win eng session)
+  "Return T when WIN is a live non-picker Meta-Run window bound to ENG and SESSION."
+  (and (meta-run-window-p win)
+       eng session
+       (let* ((entry (window-entry win))
+              (app (native-window-app win)))
+         (and entry
+              (not (eq :picker (meta-run-category app)))
+              (eq entry (generix.tier1::%find-surface-entry eng (surface-entry-id entry)))
+              (member win (generix.session:session-native-windows session) :test #'eq)))))
+
+(defun %meta-run-target-geometry (eng entry)
+  "Compute floating geometry (VALUES FX FY FW FH) for Meta-Run on ENTRY's output."
+  (let* ((out (engine-find-output eng (surface-entry-output-id entry)))
+         (ox (if out (output-entry-x out) 0))
+         (oy (if out (output-entry-y out) 0))
+         (out-w (if out (output-entry-width out) (engine-output-width eng)))
+         (out-h (if out (output-entry-height out) (engine-output-height eng)))
+         (minimal-p generix.theme:*minimal-session-p*)
+         (litho-p (litho-theme-p (active-theme))))
+    (cond
+      (minimal-p
+       (let* ((top-rect (generix.tier1::output-top-rect eng out))
+              (top-h (if top-rect (truncate (aref top-rect 3)) 0))
+              (fw (max 320 out-w))
+              (fh (min 220 (max 168 (truncate (* out-h 30) 100)))))
+         (values ox (+ oy top-h) fw (min fh (max 140 (- out-h top-h))))))
+      (t
+       (let* ((fp-rect (engine-front-panel-rect eng))
+              (fp-rect-h (if fp-rect (truncate (aref fp-rect 3)) 0))
+              (fp-h (if (plusp fp-rect-h) fp-rect-h 64))
+              (fw (if litho-p
+                      (max 560 (min 1080 (- out-w 28)))
+                      (min 820 (max 520 (truncate (* out-w 56) 100)))))
+              (fh (if litho-p
+                      (max 240 (min 310 (truncate (* out-h 36) 100)))
+                      (min 460 (max 300 (truncate (* out-h 58) 100)))))
+              (fx (if litho-p
+                      (max 0 (floor (- out-w fw) 2))
+                      (max 16 (truncate (- out-w fw) 2))))
+              (fy (if litho-p
+                      (max 40 (- out-h fh fp-h 10))
+                      (max 44 (truncate (- out-h fh) 5)))))
+         (values (+ ox fx) (+ oy fy) fw fh))))))
+
+(defun warm-meta-run-pool (&optional (session generix.session:*active-session*))
+  "Pre-allocate and hide a warm Meta-Run dialog window in SESSION so the very first
+Super+Space open reuses an already-initialized canvas, GPU texture, and widget tree."
+  (when (and *meta-run-pool-enabled-p*
+             session
+             (eq (generix.session:session-workspace-mode session) :workspace))
+    (let ((eng (generix.session:session-engine session)))
+      (when (and eng (not (%meta-run-pool-usable-p *meta-run-pooled-window* eng session)))
+        (let* ((prev-focus (engine-focused-surface-id eng))
+               (win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng)))
+               (entry (window-entry win))
+               (app (native-window-app win)))
+          (push win (generix.session:session-native-windows session))
+          (multiple-value-bind (fx fy fw fh) (%meta-run-target-geometry eng entry)
+            (engine-set-floating eng (surface-entry-id entry) t
+                                 :x fx :y fy :width fw :height fh :reconfigure t))
+          (setf (chooser-engine app) eng)
+          (%sync-meta-run-strip-chrome app)
+          ;; Pre-allocate off-heap canvas & texture backing once, then hide cleanly.
+          (ignore-errors (generix.windows::%ensure-native-backing win eng))
+          (setf (native-window-dirty-p win) nil)
+          (engine-set-surface-hidden eng (surface-entry-id entry) t :reconfigure nil)
+          (when (and (/= prev-focus +hal-handle-null+)
+                     (generix.tier1::%find-surface-entry eng prev-focus))
+            (setf (engine-focused-surface-id eng) prev-focus))
+          (setf *meta-run-pooled-window* win)))
+      *meta-run-pooled-window*)))
+
+(defun destroy-meta-run-pool (&optional engine)
+  "Destroy any warm pooled Meta-Run window (called cleanly during session teardown)."
+  (let ((win *meta-run-pooled-window*))
+    (setf *meta-run-pooled-window* nil)
+    (when (and win (eq win *meta-run-window*))
+      (setf *meta-run-window* nil))
+    (when (meta-run-window-p win)
+      (let* ((eng (or engine
+                      (chooser-engine (native-window-app win))
+                      (and generix.session:*active-session*
+                           (generix.session:session-engine generix.session:*active-session*)))))
+        (when eng
+          (ignore-errors (destroy-native-lisp-window win eng))))))
+  t)
+
 (defmethod app-window-closing :before ((app meta-run-app) win)
   (let* ((engine (chooser-engine app)) (entry (window-entry win))
          (sid (getf (surface-entry-ext entry) :meta-run-return-focus)))
     (meta-run-clear-target-lighting app engine)
+    (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
+    (when (eq win *meta-run-pooled-window*) (setf *meta-run-pooled-window* nil))
     ;; Restore the original seat before unregistering the dialog. Otherwise
     ;; Escape can leave the keyboard on the first tile on a different monitor.
     (when (and engine sid (= (surface-entry-id entry) (engine-focused-surface-id engine)))
       (let ((old (generix.tier1::%find-surface-entry engine sid)))
-        (when (and old (eq (surface-entry-activity old) (engine-active-activity engine)))
+        (when (and old (not (surface-entry-hidden-p old))
+                   (eq (surface-entry-activity old) (engine-active-activity engine)))
           (setf (engine-focused-surface-id engine) sid))))))
 
 (defmethod app-render :before ((app meta-run-app) pane)
@@ -2815,19 +3039,54 @@ Each provider runs under error isolation; collectors must read cached in-memory 
 (defun dismiss-meta-run (win eng)
   (when (and (meta-run-window-p win) generix.session:*active-session*
              (eq eng (generix.session:session-engine generix.session:*active-session*)))
-    (meta-run-clear-target-lighting (native-window-app win) eng)
-    (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
-    (invoke-command 'close-window (window-entry win))
-    (unless (native-window-live-p win)
-      (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
-      t)))
+    (let* ((session generix.session:*active-session*)
+           (app (native-window-app win))
+           (entry (window-entry win))
+           (picker-p (eq :picker (meta-run-category app))))
+      (meta-run-clear-target-lighting app eng)
+      (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
+      (cond
+        ((and *meta-run-pool-enabled-p*
+              (not picker-p)
+              (surface-entry-floating-p entry)
+              (%meta-run-pool-usable-p win eng session))
+         ;; Collapse Atlas preview cleanly so no stale conversation/nodes remain retained.
+         (when (atlas-expanded-p app)
+           (setf (split-collapsed-p (atlas-split app)) t)
+           (ui-rebuild-children (ui-find-node (atlas-split app) :atlas-preview) nil))
+         ;; Restore pre-open focus before hiding.
+         (let ((sid (getf (surface-entry-ext entry) :meta-run-return-focus)))
+           (when (and sid (= (surface-entry-id entry) (engine-focused-surface-id eng)))
+             (let ((old (generix.tier1::%find-surface-entry eng sid)))
+               (when (and old (not (surface-entry-hidden-p old))
+                          (eq (surface-entry-activity old) (engine-active-activity eng)))
+                 (setf (engine-focused-surface-id eng) sid)))))
+         (setf (slot-value app 'category) :all
+               (%meta-run-explicit-category app) nil
+               (atlas-pending-p app) nil
+               (atlas-navigated-p app) nil
+               (native-window-dirty-p win) nil)
+         (engine-set-surface-hidden eng (surface-entry-id entry) t :reconfigure nil)
+         (setf *meta-run-pooled-window* win)
+         (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
+         (when (fboundp 'generix.session::%sync-focus-to-backend)
+           (funcall 'generix.session::%sync-focus-to-backend session))
+         (engine-mark-dirty eng)
+         t)
+        (t
+         (invoke-command 'close-window entry)
+         (unless (native-window-live-p win)
+           (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
+           (when (eq win *meta-run-pooled-window*) (setf *meta-run-pooled-window* nil))
+           t))))))
 
 (defun meta-run-close-if-open (app)
   "Dismiss APP's live Meta-Run dialog and release its input grab. Return T only when closed."
   (when (and (typep app 'meta-run-app) generix.session:*active-session*)
     (let ((win (find app (generix.session:session-native-windows generix.session:*active-session*)
                      :key #'native-window-app)))
-      (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*)))))
+      (when (and win (not (surface-entry-hidden-p (window-entry win))))
+        (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*))))))
 
 (defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p selected-only-p)
   "Run the highlighted candidate and close the dialog. In Atlas, ordinary
@@ -2984,8 +3243,10 @@ nothing to run and the dialog stays open."
 ;;; Opening Meta-Run
 
 (defun meta-run-window ()
-  "The open Meta-Run window, or NIL."
-  (and (meta-run-window-p *meta-run-window*) *meta-run-window*))
+  "The currently visible Meta-Run window, or NIL."
+  (and (meta-run-window-p *meta-run-window*)
+       (not (surface-entry-hidden-p (window-entry *meta-run-window*)))
+       *meta-run-window*))
 
 (defun %prefix-query (prefix)
   (typecase prefix
@@ -3028,57 +3289,69 @@ session."
       (cond
         (win (edit-query (native-window-app win) query))
         (t
-         ;; Capture hovered presentation object or focused window BEFORE launching Meta-Run.
-         (let ((ctx-obj (%resolve-meta-run-context-object eng))
-               (previous (engine-focused-surface-id eng)))
-           (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
-                 (getf (surface-entry-ext (window-entry win)) :meta-run-return-focus) previous
-                 *meta-run-window* win)
-           (push win (generix.session:session-native-windows session))
-           (let* ((entry (window-entry win))
-                  (out (engine-find-output eng (surface-entry-output-id entry)))
-                  (out-w (if out (output-entry-width out) (engine-output-width eng)))
-                  (out-h (if out (output-entry-height out) (engine-output-height eng)))
-                  (litho-p (litho-theme-p (active-theme)))
-                  (fp-rect (engine-front-panel-rect eng))
-                  (fp-rect-h (if fp-rect (truncate (aref fp-rect 3)) 0))
-                  (fp-h (if (plusp fp-rect-h) fp-rect-h 64))
-                  (fw (if litho-p
-                          (max 560 (min 1080 (- out-w 28)))
-                          (min 820 (max 520 (truncate (* out-w 56) 100)))))
-                  (fh (if litho-p
-                          (max 240 (min 310 (truncate (* out-h 36) 100)))
-                          (min 460 (max 300 (truncate (* out-h 58) 100)))))
-                  (fx (if litho-p
-                          (max 0 (floor (- out-w fw) 2))
-                          (max 16 (truncate (- out-w fw) 2))))
-                  (fy (if litho-p
-                          (max 40 (- out-h fh fp-h 10))
-                          (max 44 (truncate (- out-h fh) 5))))
-                  (editor (generix.session:session-editor-win session)))
-             (engine-set-floating eng (surface-entry-id entry) t
-                                  :x (+ fx (if out (output-entry-x out) 0))
-                                  :y (+ fy (if out (output-entry-y out) 0)) :width fw :height fh)
-             ;; Modal placement is a launch default. Apply map policy once, after it.
-             (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
-             (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
-               (engine-set-activity eng (surface-entry-activity entry)))
-             (let ((app (native-window-app win)))
-               (if picker-title
-                   (progn
-                     (setf (chooser-engine app) eng
-                           (slot-value app 'category) :picker
-                           (ui-visible-p (atlas-toggle app)) nil
-                           (ui-visible-p (atlas-actions app)) nil
-                           (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
-                     (ui-rebuild-children (%meta-run-header app)
-                                          (list (make-instance 'ui-label :text picker-title :weight 1)))
-                     (update-meta-run-picker win items empty-text fallback-fn))
-                   (meta-run-refresh-candidates app eng
-                                                :editor-app (and (native-window-live-p editor)
-                                                                 (native-window-app editor))
-                                                :query query
-                                                :context-object ctx-obj)))))))
+         ;; Capture hovered presentation object or focused window BEFORE opening Meta-Run.
+         (let* ((ctx-obj (%resolve-meta-run-context-object eng))
+                (previous (engine-focused-surface-id eng))
+                (reuse-p (and (null picker-title)
+                              *meta-run-pool-enabled-p*
+                              (%meta-run-pool-usable-p *meta-run-pooled-window* eng session))))
+           (cond
+             (reuse-p
+              (setf win *meta-run-pooled-window*
+                    *meta-run-window* win)
+              (let ((entry (window-entry win))
+                    (app (native-window-app win)))
+                (setf (getf (surface-entry-ext entry) :meta-run-return-focus) previous)
+                (engine-set-surface-hidden eng (surface-entry-id entry) nil :reconfigure nil)
+                (multiple-value-bind (fx fy fw fh) (%meta-run-target-geometry eng entry)
+                  (if (and (= (surface-entry-x entry) fx)
+                           (= (surface-entry-y entry) fy)
+                           (= (surface-entry-width entry) fw)
+                           (= (surface-entry-height entry) fh)
+                           (surface-entry-floating-p entry))
+                      (engine-raise-window eng (surface-entry-id entry))
+                      (engine-set-floating eng (surface-entry-id entry) t
+                                           :x fx :y fy :width fw :height fh :reconfigure t)))
+                (let ((editor (generix.session:session-editor-win session)))
+                  (meta-run-refresh-candidates app eng
+                                               :editor-app (and (native-window-live-p editor)
+                                                                (native-window-app editor))
+                                               :query query
+                                               :context-object ctx-obj))
+                (ui-focus (ui-app-root app) (chooser-field app))
+                (setf (native-window-dirty-p win) t)))
+             (t
+              (setf win (let ((*window-mapped-hook* nil)) (launch-application 'meta-run eng))
+                    (getf (surface-entry-ext (window-entry win)) :meta-run-return-focus) previous
+                    *meta-run-window* win)
+              (push win (generix.session:session-native-windows session))
+              (let* ((entry (window-entry win))
+                     (editor (generix.session:session-editor-win session)))
+                (multiple-value-bind (fx fy fw fh) (%meta-run-target-geometry eng entry)
+                  (engine-set-floating eng (surface-entry-id entry) t
+                                       :x fx :y fy :width fw :height fh))
+                ;; Modal placement is a launch default. Apply map policy once, after it.
+                (when *window-mapped-hook* (funcall *window-mapped-hook* eng entry))
+                (unless (eq (surface-entry-activity entry) (engine-active-activity eng))
+                  (engine-set-activity eng (surface-entry-activity entry)))
+                (let ((app (native-window-app win)))
+                  (if picker-title
+                      (progn
+                        (setf (chooser-engine app) eng
+                              (slot-value app 'category) :picker
+                              (meta-run-minimal-strip-p app) nil
+                              (ui-visible-p (%meta-run-header app)) t
+                              (ui-visible-p (atlas-toggle app)) nil
+                              (ui-visible-p (atlas-actions app)) nil
+                              (ui-label-text (ui-find-node (ui-app-root app) :meta-run-prompt)) "Find")
+                        (ui-rebuild-children (%meta-run-header app)
+                                             (list (make-instance 'ui-label :text picker-title :weight 1)))
+                        (update-meta-run-picker win items empty-text fallback-fn))
+                      (meta-run-refresh-candidates app eng
+                                                   :editor-app (and (native-window-live-p editor)
+                                                                    (native-window-app editor))
+                                                   :query query
+                                                   :context-object ctx-obj)))))))))
       (invoke-command 'focus-window (window-entry win))
       win)))
 

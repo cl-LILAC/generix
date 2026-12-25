@@ -407,7 +407,8 @@ leaving unrelated windows across all Activities untouched."
   (when (session-front-panel session)
     (setf (front-panel-dirty-p (session-front-panel session)) t))
   (dolist (w (session-native-windows session))
-    (setf (native-window-dirty-p w) t))
+    (unless (surface-entry-hidden-p (window-entry w))
+      (setf (native-window-dirty-p w) t)))
   (when (session-engine session)
     (dolist (s (engine-list-all-active-surfaces (session-engine session)))
       (when (or (eq (surface-entry-kind s) :foreign) (surface-shaded-p s))
@@ -1860,19 +1861,65 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
       (t
        (list foot "-a" app-id "-F")))))
 
+(defun session-pure-kms-p (&optional (session *active-session*))
+  "Return T when SESSION is running without an active Wayland display (Pure KMS or mock backend, 0 B GC)."
+  (when session
+    (let ((disp (session-display-name session)))
+      (or (not (stringp disp))
+          (zerop (length disp))
+          (and (>= (length disp) 4)
+               (string= "kms-" disp :end2 4))
+          (string= disp "mock")
+          (string= disp "framebuffer")))))
+
+(defun cadrlet-native-argv ()
+  "Build the direct argv list (no external foot wrapper) used to run cadrlet inside
+Generix's native GENERIX.TERMINAL PTY window on Pure KMS."
+  (let* ((env-bin (uiop:getenvp "CADRLET_BIN"))
+         (cadrlet (%find-executable-in-paths
+                   (remove nil (list env-bin "/usr/local/bin/cadrlet" "/usr/bin/cadrlet"))))
+         (glish (or (generix.terminal:find-glish-executable)
+                    (%find-executable-in-paths '("/usr/local/bin/glish" "/usr/bin/glish")))))
+    (cond
+      ((and cadrlet glish)
+       (list "/bin/sh" "-c" (format nil "~A --no-intro; exec ~A -l" cadrlet glish)))
+      (cadrlet
+       (list cadrlet "--no-intro"))
+      (glish
+       (list glish "-l"))
+      (t
+       (list (generix.terminal:default-system-shell))))))
+
 (defun %spawn-cadrlet (session)
-  (let ((argv (cadrlet-command-argv :app-id (session-cadrlet-app-id session))))
-    (when argv
-      (if *cadrlet-spawn-fn*
-          (funcall *cadrlet-spawn-fn* session argv)
-          (ignore-errors
-            (sb-ext:run-program
-             "/usr/bin/env"
-             (build-desktop-env-args (session-display-name session)
-                                     (backend-xwayland-display (session-backend session))
-                                     argv
-                                     :unset-display-p t)
-             :wait nil :output nil :error nil))))))
+  (cond
+    (*cadrlet-spawn-fn*
+     (let ((argv (if (session-pure-kms-p session)
+                     (cadrlet-native-argv)
+                     (cadrlet-command-argv :app-id (session-cadrlet-app-id session)))))
+       (when argv (funcall *cadrlet-spawn-fn* session argv))))
+    ((session-pure-kms-p session)
+     (let* ((eng (session-engine session))
+            (win (generix.terminal:launch-native-terminal
+                  eng
+                  :argv (cadrlet-native-argv)
+                  :title "cadrlet"
+                  :app-id (session-cadrlet-app-id session)
+                  :activity (engine-active-activity eng))))
+       (push win (session-native-windows session))
+       (%mark-all-native-dirty session)
+       (reveal-window win)
+       win))
+    (t
+     (let ((argv (cadrlet-command-argv :app-id (session-cadrlet-app-id session))))
+       (when argv
+         (ignore-errors
+           (sb-ext:run-program
+            "/usr/bin/env"
+            (build-desktop-env-args (session-display-name session)
+                                    (backend-xwayland-display (session-backend session))
+                                    argv
+                                    :unset-display-p t)
+            :wait nil :output nil :error nil)))))))
 
 (defun %find-cadrlet-surface (eng app-id)
   "Find a live (active or parked) Wayland surface matching APP-ID in ENG (0 B GC)."
@@ -1904,16 +1951,30 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
            :spawned))))))
 
 (defun %spawn-terminal (session &optional cmd-str)
-  (let ((argv (terminal-command-argv cmd-str)))
-    (when argv
-      (ignore-errors
-        (sb-ext:run-program
-         "/usr/bin/env"
-         (build-desktop-env-args (session-display-name session)
-                                 (backend-xwayland-display (session-backend session))
-                                 argv
-                                 :unset-display-p t)
-         :wait nil :output nil :error nil)))))
+  (if (session-pure-kms-p session)
+      (let* ((eng (session-engine session))
+             (argv (when (and (stringp cmd-str) (plusp (length cmd-str)))
+                     (list "/bin/sh" "-c" cmd-str)))
+             (win (generix.terminal:launch-native-terminal
+                   eng
+                   :argv argv
+                   :title (if argv cmd-str "Terminal")
+                   :app-id "generix-terminal"
+                   :activity (engine-active-activity eng))))
+        (push win (session-native-windows session))
+        (%mark-all-native-dirty session)
+        (reveal-window win)
+        win)
+      (let ((argv (terminal-command-argv cmd-str)))
+        (when argv
+          (ignore-errors
+            (sb-ext:run-program
+             "/usr/bin/env"
+             (build-desktop-env-args (session-display-name session)
+                                     (backend-xwayland-display (session-backend session))
+                                     argv
+                                     :unset-display-p t)
+             :wait nil :output nil :error nil))))))
 
 ;; On live upgrade remove the two retired defaults while preserving user rebinds.
 (let ((km (find-keymap :global-wm)))
@@ -2189,7 +2250,7 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
 ;;; ---------------------------------------------------------------------------
 
 (defun %poll-editor-sandboxes (session)
-  "Poll active native Lisp Editor sandbox workers and Lisp Shell PTYs."
+  "Poll active native Lisp Editor sandbox workers, Lisp Shell PTYs, and native Terminal PTYs."
   (dolist (nw (session-native-windows session))
     (let ((app (native-window-app nw)))
       (cond
@@ -2198,6 +2259,9 @@ Pressing q inside cadrlet drops that tile cleanly into glish -l when glish is in
            (%mark-single-window-dirty session nw :preserve-damage-p t)))
         ((typep app 'lisp-shell-app)
          (when (shell-poll-output app)
+           (%mark-single-window-dirty session nw :preserve-damage-p t)))
+        ((typep app 'generix.terminal:native-terminal-app)
+         (when (generix.terminal:native-terminal-poll app)
            (%mark-single-window-dirty session nw :preserve-damage-p t)))))))
 
 (defun %poll-workers (session)
@@ -2915,6 +2979,13 @@ when LIBRARY is not passed explicitly."
              (backend-start backend)
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
+             ;; On Pure KMS Minimal (no Wayland), default cleanly to :casio-lcd when no explicit
+             ;; user theme override is set, and disable procedural GPU surface materials.
+             (when (and minimal-p (session-pure-kms-p session))
+               (setf generix.gpu-ui:*gpu-ui-materials-mode* :off)
+               (let ((tdesc (find-setting :active-theme)))
+                 (when (and tdesc (eq (setting-modified-by tdesc) :default))
+                   (set-active-theme :casio-lcd))))
              (attach-session-bars session)
              (backend-wait-events backend 500)
              (engine-tick engine)
@@ -3011,6 +3082,7 @@ when LIBRARY is not passed explicitly."
     (free-presentation-menu-canvas session)
     (free-keymap-overlay-canvas session)
     (generix.palette:meta-run-cancel-target-pick (session-engine session))
+    (ignore-errors (generix.palette:destroy-meta-run-pool (session-engine session)))
     (when (session-front-panel session) (%resize-extra-strips session nil))
     (detach-session-bars session)
     (setf (session-running-p session) nil)
@@ -3575,7 +3647,12 @@ background thread and hot-activate on the UI thread via %SESSION-ENQUEUE-EVAL."
   "Re-assert --minimal WM invariants after loading user config (zero shaders, zero gap, flat chrome)."
   (when (session-minimal-p session)
     (setf generix.theme:*minimal-session-p* t
+          generix.gpu-ui:*gpu-ui-materials-mode* :off
           (engine-window-gap (session-engine session)) 0.0f0)
+    (when (session-pure-kms-p session)
+      (let ((tdesc (find-setting :active-theme)))
+        (when (and tdesc (eq (setting-modified-by tdesc) :default))
+          (set-active-theme :casio-lcd))))
     (%sync-foreign-frame-insets session)
     (%sync-backdrop session :force t)
     (%sync-front-panel session :force t)
@@ -3695,10 +3772,15 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (format t "  Safety: Ctrl+Alt+F1..F12 (VT switch in Tier 0), Super+Esc (clean exit)~%")
              (format t "  Keys: Super+c (cadrlet), Super+Space/r (Meta-Run), Super+Return (term), Super+x/v/[/]/= (BSP split), Super+f (fullscreen)~%~%")
              (finish-output)
+             (when (and eff-minimal-p (session-pure-kms-p session))
+               (generix.palette:warm-meta-run-pool session))
              (when spawn-terminal-p
-               (if eff-minimal-p
-                   (%spawn-cadrlet session)
-                   (%spawn-terminal session)))
+               (cond
+                 ((and eff-minimal-p (session-pure-kms-p session))
+                  ;; Pure KMS Minimal lands on a clean monochrome desktop (apps on demand).
+                  nil)
+                 (eff-minimal-p (%spawn-cadrlet session))
+                 (t (%spawn-terminal session))))
              (loop with trial = (and (generix.world:packaged-p)
                                      (equal "1" (uiop:getenvp "LILAC_WORLD_TRIAL")))
                    for faults = (session-fault-count session)
