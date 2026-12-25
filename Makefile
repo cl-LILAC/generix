@@ -95,18 +95,26 @@ folio-tls:
 endif
 
 # Optional out-of-process WPE WebKit 2.54+ browser daemon (apps/voyager/c/voyager-wpe).
-# Built into build/voyager-wpe when wpe-webkit-2.0 + wpe-platform-2.0 dev headers are present;
-# Generix core and libhal_*.so remain 100% WebKit/GLib/GStreamer-free.
+# Built out-of-tree into build/voyager-*.o -> build/voyager-wpe so apps/voyager/c/ stays
+# clean during desktop generation packaging; Generix core and libhal_*.so remain 100%
+# WebKit/GLib/GStreamer-free.
 VOYAGER_BIN       := $(BUILD_DIR)/voyager-wpe
 VOYAGER_AVAILABLE := $(shell pkg-config --exists wpe-webkit-2.0 wpe-platform-2.0 2>/dev/null && echo yes)
-VOYAGER_SRC       := apps/voyager/c/voyager_wpe.h apps/voyager/c/main.c apps/voyager/c/ctrl_proto.c apps/voyager/c/engine_wpe.c apps/voyager/c/surface_wayland.c apps/voyager/c/surface_gxbr.c c/hal_kms_bridge_proto.h
+VOYAGER_C_SRCS    := apps/voyager/c/main.c apps/voyager/c/ctrl_proto.c apps/voyager/c/engine_wpe.c apps/voyager/c/surface_wayland.c apps/voyager/c/surface_gxbr.c
+VOYAGER_OBJS      := $(patsubst apps/voyager/c/%.c,$(BUILD_DIR)/voyager-%.o,$(VOYAGER_C_SRCS))
+VOYAGER_HDRS      := apps/voyager/c/voyager_wpe.h c/hal_kms_bridge_proto.h
+VOYAGER_PKGS      := wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 wpe-platform-wayland-2.0
+VOYAGER_CFLAGS    := -std=c11 -O2 -Wall -Wextra -Werror -Iapps/voyager/c $(shell pkg-config --cflags $(VOYAGER_PKGS) 2>/dev/null)
+VOYAGER_LIBS      := $(shell pkg-config --libs $(VOYAGER_PKGS) 2>/dev/null)
 
 .PHONY: voyager test-voyager
 ifeq ($(VOYAGER_AVAILABLE),yes)
 all: voyager
 voyager: $(VOYAGER_BIN)
-$(VOYAGER_BIN): $(VOYAGER_SRC) | $(BUILD_DIR)
-	$(MAKE) -C apps/voyager/c CC="$(CC)" voyager-wpe && cp -f apps/voyager/c/voyager-wpe $@.tmp && mv -f $@.tmp $@
+$(BUILD_DIR)/voyager-%.o: apps/voyager/c/%.c $(VOYAGER_HDRS) | $(BUILD_DIR)
+	$(CC) $(VOYAGER_CFLAGS) -c $< -o $@.tmp && mv -f $@.tmp $@
+$(VOYAGER_BIN): $(VOYAGER_OBJS) | $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(VOYAGER_OBJS) -o $@.tmp $(VOYAGER_LIBS) && mv -f $@.tmp $@
 else
 voyager:
 	@echo "Skipping optional Voyager WPE daemon (wpe-webkit-2.0 / wpe-platform-2.0 unavailable)"
