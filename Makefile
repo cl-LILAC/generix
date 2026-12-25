@@ -94,6 +94,27 @@ folio-tls:
 	@echo "Skipping optional Gemini transport (OpenSSL development files unavailable)"
 endif
 
+# Optional out-of-process WPE WebKit 2.54+ browser daemon (apps/voyager/c/voyager-wpe).
+# Built into build/voyager-wpe when wpe-webkit-2.0 + wpe-platform-2.0 dev headers are present;
+# Generix core and libhal_*.so remain 100% WebKit/GLib/GStreamer-free.
+VOYAGER_BIN       := $(BUILD_DIR)/voyager-wpe
+VOYAGER_AVAILABLE := $(shell pkg-config --exists wpe-webkit-2.0 wpe-platform-2.0 2>/dev/null && echo yes)
+VOYAGER_SRC       := apps/voyager/c/voyager_wpe.h apps/voyager/c/main.c apps/voyager/c/ctrl_proto.c apps/voyager/c/engine_wpe.c apps/voyager/c/surface_wayland.c apps/voyager/c/surface_gxbr.c c/hal_kms_bridge_proto.h
+
+.PHONY: voyager test-voyager
+ifeq ($(VOYAGER_AVAILABLE),yes)
+all: voyager
+voyager: $(VOYAGER_BIN)
+$(VOYAGER_BIN): $(VOYAGER_SRC) | $(BUILD_DIR)
+	$(MAKE) -C apps/voyager/c CC="$(CC)" voyager-wpe && cp -f apps/voyager/c/voyager-wpe $@.tmp && mv -f $@.tmp $@
+else
+voyager:
+	@echo "Skipping optional Voyager WPE daemon (wpe-webkit-2.0 / wpe-platform-2.0 unavailable)"
+endif
+
+test-voyager: kms font voyager
+	$(TEST_SBCL) --load tests/test-voyager.lisp
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 

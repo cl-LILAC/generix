@@ -25,19 +25,19 @@ Dependencies:
 - **Debian Unstable (`aarch64` / MNT Reform 2):** `libwpewebkit-2.0-dev` (2.54.6+), `pkgconf`, `libwayland-dev`, `libdrm-dev`, `gstreamer1.0-plugins-{base,good,bad}`
 
 ```sh
-make -C apps/voyager/c
+make voyager          # builds apps/voyager/c/voyager-wpe and copies to build/voyager-wpe
 ```
 
 ## Launching in Generix
 
-- Via **Meta-Run** or Front Panel: launch **Voyager** (`generix.voyager:launch-voyager`).
+- Via **Meta-Run** or Front Panel: launch **Voyager** (`open-voyager`).
 - From Super-Workbench REPL:
   ```lisp
-  (generix.voyager:launch-voyager)
-  ;; Or start with a URL and Reform minimal policy:
-  (generix.voyager:launch-voyager :url "https://old.reddit.com" :profile :reform)
+  (generix.voyager:voyager-open-window)
+  ;; Or open a URL directly:
+  (generix.voyager:web-open "https://old.reddit.com")
   ```
-- CLI / Reform auto-detection: Voyager selects the `:reform` policy automatically when `*minimal-mode*` is true or `GENERIX_VOYAGER_PROFILE=reform` is set.
+- CLI / Reform auto-detection: Voyager selects the `:reform` policy automatically when `*minimal-mode*` is true or `*voyager-profile-mode*` is set to `:reform`.
 
 ## Keybindings & Spacemacs Leader Tree
 

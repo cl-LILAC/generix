@@ -54,13 +54,25 @@
 (defun %resolve-daemon-binary ()
   (let* ((here (or *load-truename* *compile-file-truename*))
          (dir (and here (make-pathname :name nil :type nil :defaults here)))
+         (rt-dir (let ((rt (or sb-ext:*runtime-pathname*
+                               (and (first sb-ext:*posix-argv*)
+                                    (ignore-errors (pathname (first sb-ext:*posix-argv*)))))))
+                   (and rt (make-pathname :name nil :type nil :defaults rt))))
+         (base-dir (or (ignore-errors (asdf:system-source-directory "generix/base"))
+                       (uiop:getcwd)))
+         (cwd (uiop:getcwd))
          (candidates
            (remove nil
                    (list *voyager-daemon-binary*
                          (uiop:getenvp "VOYAGER_WPE_BIN")
+                         (and rt-dir (namestring (merge-pathnames "bin/voyager-wpe" rt-dir)))
+                         (and rt-dir (namestring (merge-pathnames "build/voyager-wpe" rt-dir)))
+                         (and base-dir (namestring (merge-pathnames "bin/voyager-wpe" base-dir)))
+                         (and base-dir (namestring (merge-pathnames "build/voyager-wpe" base-dir)))
+                         (namestring (merge-pathnames "bin/voyager-wpe" cwd))
+                         (namestring (merge-pathnames "build/voyager-wpe" cwd))
                          (and dir (namestring (merge-pathnames "c/voyager-wpe" dir)))
-                         (namestring (merge-pathnames "apps/voyager/c/voyager-wpe"
-                                                      (uiop:getcwd)))
+                         (namestring (merge-pathnames "apps/voyager/c/voyager-wpe" cwd))
                          "/usr/local/bin/voyager-wpe"
                          "/usr/bin/voyager-wpe"))))
     (find-if (lambda (p) (and (stringp p) (probe-file p))) candidates)))

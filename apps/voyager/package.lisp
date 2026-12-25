@@ -169,4 +169,6 @@
    #:web-fill-password
    #:voyager-palette-candidates
    #:voyager-register-integrations
-   #:voyager-sync-theme))
+   #:voyager-sync-theme
+   #:voyager-package-version
+   #:voyager-package-self-check))

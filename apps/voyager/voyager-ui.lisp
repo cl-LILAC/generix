@@ -1055,3 +1055,19 @@ and per-site Desktop/Reform policy + URL rewrites)."
 (define-command voyager-open-url ((url presentation-object)) ()
   "Open URL in Voyager."
   (web-open (if (stringp url) url (princ-to-string url))))
+
+(defun voyager-package-version ()
+  "Return the current Voyager live-package SemVer string."
+  "0.1.0")
+
+(defun voyager-package-self-check ()
+  "Headless self-check for Tier 2 worker verification of generix-pkg-voyager."
+  (let ((labels (voyager-generate-hint-labels 12))
+        (resolved (voyager-resolve-input-url "github.com/cl-LILAC")))
+    (multiple-value-bind (pol rewritten)
+        (resolve-site-policy "https://www.reddit.com/r/lisp" :reform-p t)
+      (assert (= 12 (length labels)))
+      (assert (web-policy-js-p pol))
+      (assert (string= "https://old.reddit.com/r/lisp" rewritten))
+      (assert (string= "https://github.com/cl-LILAC" resolved))
+      (list :ok t :app :voyager :version (voyager-package-version)))))
