@@ -399,6 +399,14 @@
    #:surface-entry-upsert-gpu-quad
    #:surface-entry-remove-gpu-quad
    #:surface-entry-clear-gpu-quads
+   #:surface-entry-embedded-foreign-id
+   #:surface-entry-embedded-foreign-rect
+   #:surface-entry-attach-foreign-surface
+   #:surface-entry-detach-foreign-surface
+   #:*embedded-surface-claimers*
+   #:register-embedded-surface-claimer
+   #:unregister-embedded-surface-claimer
+   #:report-desktop-event
    #:engine-ext
    #:tier1-engine
    #:make-tier1-engine

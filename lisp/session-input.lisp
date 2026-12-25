@@ -184,8 +184,16 @@
       (setf (listener-app-focused-p (native-window-app listener)) nil))
     (validate-input-owners session)
     (backend-focus-surface (engine-backend eng) 0
-                           (if (and entry (not (surface-shaded-p entry)) (not (engine-locked-p eng)) (eq (surface-entry-kind entry) :foreign))
-                               (surface-entry-id entry) +hal-handle-null+))
+                           (cond
+                             ((or (null entry) (surface-shaded-p entry) (engine-locked-p eng))
+                              +hal-handle-null+)
+                             ((eq (surface-entry-kind entry) :foreign)
+                              (surface-entry-id entry))
+                             ((and (/= (surface-entry-embedded-foreign-id entry) +hal-handle-null+)
+                                   (not (and (typep (surface-entry-peer entry) 'native-lisp-window)
+                                             (app-wants-keyboard-grab-p (native-window-app (surface-entry-peer entry))))))
+                              (surface-entry-embedded-foreign-id entry))
+                             (t +hal-handle-null+)))
     (sync-input-grab session)))
 
 (defun end-activity-rename (s fp)

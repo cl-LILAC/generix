@@ -83,6 +83,12 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
   (app-id "" :type simple-string)
   (title "" :type simple-string)
   (gpu-quads nil :type list)             ;; Embedded Tier 0 GPU sub-quads (0 B when NIL)
+  ;; Generic embedded foreign surface slot for native windows (0 B per frame)
+  (embedded-foreign-id 0 :type (unsigned-byte 64))
+  (embedded-foreign-x 0.0f0 :type single-float)
+  (embedded-foreign-y 0.0f0 :type single-float)
+  (embedded-foreign-w 0.0f0 :type single-float)
+  (embedded-foreign-h 0.0f0 :type single-float)
   ;; Phase A.2 120 Hz unboxed compositor window geometry springs (0 B GC)
   (anim-has-geom-p nil :type boolean)
   (anim-active-p nil :type boolean)
@@ -100,6 +106,60 @@ Coordinates (X, Y, W, H) are window-local logical pixels relative to (SURFACE-EN
 
 (setf (documentation 'surface-entry-gpu-quads 'function)
       "Return or set the list of GPU-SUB-QUAD entries embedded inside a native SURFACE-ENTRY.")
+(setf (documentation 'surface-entry-embedded-foreign-id 'function)
+      "Return or set the HAL handle of a foreign surface embedded inside a native SURFACE-ENTRY (0 when none).")
+
+(defvar *embedded-surface-claimers* nil
+  "Alist of (OWNER . FN) predicates consulted when a foreign surface maps or updates its app-id.
+Each FN is called as (FN ENGINE ENTRY); returning non-NIL claims ENTRY as an embedded child
+surface so Tier 1 keeps it hidden from BSP tiling, focus cycling, and top-level window lists.")
+
+(defun register-embedded-surface-claimer (owner fn)
+  "Register FN under OWNER in *EMBEDDED-SURFACE-CLAIMERS* to claim embedded foreign surfaces."
+  (setf *embedded-surface-claimers*
+        (acons owner fn (remove owner *embedded-surface-claimers* :key #'car :test #'eq)))
+  owner)
+
+(defun unregister-embedded-surface-claimer (owner)
+  "Remove OWNER from *EMBEDDED-SURFACE-CLAIMERS*."
+  (setf *embedded-surface-claimers*
+        (remove owner *embedded-surface-claimers* :key #'car :test #'eq))
+  (values))
+
+(defun %claim-embedded-surface-p (engine entry)
+  (dolist (pair *embedded-surface-claimers* nil)
+    (when (ignore-errors (funcall (cdr pair) engine entry))
+      (return t))))
+
+(defun surface-entry-embedded-foreign-rect (entry)
+  "Return (VALUES FOREIGN-ID X Y W H) for the embedded foreign surface on ENTRY."
+  (if entry
+      (values (surface-entry-embedded-foreign-id entry)
+              (surface-entry-embedded-foreign-x entry)
+              (surface-entry-embedded-foreign-y entry)
+              (surface-entry-embedded-foreign-w entry)
+              (surface-entry-embedded-foreign-h entry))
+      (values +hal-handle-null+ 0.0f0 0.0f0 0.0f0 0.0f0)))
+
+(defun surface-entry-attach-foreign-surface (entry foreign-id x y w h)
+  "Attach foreign surface FOREIGN-ID to native SURFACE-ENTRY ENTRY at window-local rect (X, Y, W, H) (0 B GC)."
+  (when entry
+    (setf (surface-entry-embedded-foreign-id entry) (or foreign-id +hal-handle-null+)
+          (surface-entry-embedded-foreign-x entry) (float x 1.0f0)
+          (surface-entry-embedded-foreign-y entry) (float y 1.0f0)
+          (surface-entry-embedded-foreign-w entry) (max 0.0f0 (float w 1.0f0))
+          (surface-entry-embedded-foreign-h entry) (max 0.0f0 (float h 1.0f0))))
+  entry)
+
+(defun surface-entry-detach-foreign-surface (entry)
+  "Detach any embedded foreign surface from native SURFACE-ENTRY ENTRY (0 B GC)."
+  (when entry
+    (setf (surface-entry-embedded-foreign-id entry) +hal-handle-null+
+          (surface-entry-embedded-foreign-x entry) 0.0f0
+          (surface-entry-embedded-foreign-y entry) 0.0f0
+          (surface-entry-embedded-foreign-w entry) 0.0f0
+          (surface-entry-embedded-foreign-h entry) 0.0f0))
+  (values))
 (setf (documentation 'surface-entry-extra-bottom-inset 'function)
       "Return or set the per-surface extra bottom inset in logical pixels reserved for an attached compositor strip.")
 (setf (documentation 'surface-entry-hidden-p 'function)
@@ -756,6 +816,16 @@ Returns T if at least one quad was emitted."
               (frame-buffer-emit-textured-quad fbuf-sap off-ops
                                                (surface-entry-texture-id entry)
                                                x y w rh))
+            (let ((efid (surface-entry-embedded-foreign-id entry)))
+              (when (and (/= efid +hal-handle-null+)
+                         (> (surface-entry-embedded-foreign-w entry) 0.0f0)
+                         (> (surface-entry-embedded-foreign-h entry) 0.0f0))
+                (frame-buffer-emit-foreign-surface
+                 fbuf-sap off-ops efid
+                 (+ x (surface-entry-embedded-foreign-x entry))
+                 (+ y (surface-entry-embedded-foreign-y entry))
+                 (surface-entry-embedded-foreign-w entry)
+                 (surface-entry-embedded-foreign-h entry))))
             (%emit-window-gpu-quads fbuf-sap off-ops entry x y w rh))))))
 
 (defun %emit-overlay (engine fbuf-sap off-ops)
@@ -1727,6 +1797,7 @@ Checks floating windows in descending Z-order first, then tiled windows."
   "Symbol-backed Tier 2 policy invoked once with ENGINE and a newly registered entry.")
 
 (defun report-desktop-event (engine kind subject detail)
+  "Report a structured desktop event (KIND SUBJECT DETAIL) to registered Conductor/session hooks."
   ;; Observers must never prevent registration, teardown or layout changes.
   (ignore-errors (desktop-event engine kind subject detail)))
 
@@ -1800,7 +1871,20 @@ Checks floating windows in descending Z-order first, then tiled windows."
             (surface-entry-chrome-dirty-p entry) t
             (surface-entry-extra-bottom-inset entry) 0
             (surface-entry-gpu-quads entry) nil
+            (surface-entry-embedded-foreign-id entry) +hal-handle-null+
+            (surface-entry-embedded-foreign-x entry) 0.0f0
+            (surface-entry-embedded-foreign-y entry) 0.0f0
+            (surface-entry-embedded-foreign-w entry) 0.0f0
+            (surface-entry-embedded-foreign-h entry) 0.0f0
             (surface-entry-peer entry) nil)
+      ;; If any native window was embedding SID as a child viewport, detach cleanly.
+      (let ((surfaces (engine-surfaces engine))
+            (n (engine-surface-count engine)))
+        (dotimes (i n)
+          (let ((e (the surface-entry (svref surfaces i))))
+            (when (and (surface-entry-active-p e)
+                       (= (surface-entry-embedded-foreign-id e) sid))
+              (surface-entry-detach-foreign-surface e)))))
       ;; Shrink the surface high-water mark over any trailing inactive slots
       ;; so per-frame loops don't scan empty tail slots forever after bursts.
       (let ((surfaces (engine-surfaces engine))
@@ -2511,6 +2595,12 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
               (surface-entry-app-id entry) app-id
               (surface-entry-title entry) title)
         (when transient-p (setf (getf (surface-entry-ext entry) :transient) t))
+        ;; Allow native host apps (e.g. embedded viewports) to claim this foreign surface
+        ;; before BSP insertion, focus, or top-level window events see it.
+        (when (%claim-embedded-surface-p engine entry)
+          (setf (surface-entry-hidden-p entry) t
+                (engine-scene-dirty-p engine) t)
+          (return-from %register-surface entry))
         (report-desktop-event engine :window-opened app-id :foreign)
         ;; Park before a first focus, BSP insertion or frame could reveal the client.
         (when (surface-park-on-close-p entry)
@@ -2618,6 +2708,8 @@ unless explicit X/Y/WIDTH/HEIGHT are supplied."
                (setf (surface-entry-chrome-dirty-p entry) t)
                (when (and (plusp (length app-id)) (not (string= app-id (surface-entry-app-id entry))))
                  (setf (surface-entry-app-id entry) app-id)
+                 (when (%claim-embedded-surface-p engine entry)
+                   (engine-set-surface-hidden engine (surface-entry-id entry) t :reconfigure t))
                  ;; Some clients supply their identity after the first commit.
                  ;; Title updates and activation requests must never undo a reveal.
                  (when (and (not (getf (surface-entry-ext entry) :unparked))
