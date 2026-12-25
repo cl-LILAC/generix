@@ -230,6 +230,21 @@
     :components ((:file "firefox-bridge")
                  (:file "firefox-modeline")))))
 
+(asdf:defsystem "generix/voyager"
+  :description "Voyager: native Lisp-driven WPE WebKit 2.54+ browser with vertical persistent tab groups, Reform resource diet, Spacemacs leader, and :gpu-ui link hints"
+  :version "0.1.0"
+  :depends-on ("generix/base" "sb-bsd-sockets" "sb-posix")
+  :components
+  ((:module "apps/voyager"
+    :serial t
+    :components ((:file "package")
+                 (:file "policy")
+                 (:file "session-store")
+                 (:file "protocol")
+                 (:file "hints-leader")
+                 (:file "integrations")
+                 (:file "voyager-ui")))))
+
 (asdf:defsystem "generix/displays"
   :description "EDID-fingerprinted display profiles, KEEP/REVERT timer, and Display Arranger"
   :version "0.1.0"
@@ -793,4 +808,5 @@
                "generix/service-manager"
                "generix/passwords"
                "generix/sheet"
-               "generix/akiba"))
+               "generix/akiba"
+               "generix/voyager"))
