@@ -960,71 +960,117 @@ so active '>' rows, embedded spaces in SSIDs, security modes, and signal bars/dB
                   :ssid name :wireless-p t :known-p t)
                 rows))))))
 
+(defun populate-link-ipv4 (b links)
+  "Populate IPv4 addresses for all connected LINKS using iproute2."
+  (dolist (link links links)
+    (when (and (connected-p link) (null (interface-ip link)))
+      (let ((ip (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" (interface-name link)))))
+        (when ip
+          (setf (interface-ip link) ip))))))
+
+(defun wifi-link-priority (link)
+  "Rank wireless links so an active IPv4 carrier beats an up link, which beats a down link."
+  (cond ((and (connected-p link) (interface-ip link)) 3)
+        ((connected-p link) 2)
+        (t 1)))
+
+(defun prioritize-wifi-links (links)
+  "Return wireless links from LINKS ordered with active/connected adapters first."
+  (stable-sort (copy-list (remove-if-not #'interface-wireless-p links))
+               #'> :key #'wifi-link-priority))
+
+(defun select-wifi-adapter (b links nm)
+  "Choose the active wireless adapter from LINKS.
+When multiple wireless adapters exist (e.g. internal wlan0 powered off and a
+hotplugged USB wlan2 connected), prefer an adapter that is up/has IPv4 and is
+powered on instead of blindly taking the first wireless interface."
+  (let ((wifi-links (prioritize-wifi-links links)))
+    (cond
+      (nm
+       (let ((wifi (first wifi-links)))
+         (values wifi (and wifi (interface-name wifi)) nil (radio-state nm))))
+      ((null wifi-links)
+       (values nil nil nil :unavailable))
+      (t
+       (let (fallback-wifi fallback-iw fallback-state)
+         (dolist (cand wifi-links)
+           (let* ((name (interface-name cand))
+                  (iw (run b "iwctl" "device" name "show"))
+                  (st (radio-state (property-value iw "Powered"))))
+             (when (and iw (null fallback-iw))
+               (setf fallback-wifi cand
+                     fallback-iw iw
+                     fallback-state st))
+             (when (eq t st)
+               (return-from select-wifi-adapter (values cand name iw t)))))
+         (let ((chosen (or fallback-wifi (first wifi-links))))
+           (values chosen
+                   (and chosen (interface-name chosen))
+                   fallback-iw
+                   (if fallback-iw fallback-state :unavailable))))))))
+
 (defun read-network (b)
-  (let* ((links (read-links b))
-         (wifi (find-if #'interface-wireless-p links))
-         (adapter (and wifi (interface-name wifi)))
+  (let* ((links (populate-link-ipv4 b (read-links b)))
          (nm (trim (run b "nmcli" "radio" "wifi")))
-         (iw (when (and adapter (not nm))
-               (run b "iwctl" "device" adapter "show")))
-         (wireless (radio-state (or nm (property-value iw "Powered"))))
          (scan (bt-read-scan-state b))
          (bt (or (bt-scan-scanning-p scan)
                  (radio-state (property-value (run b "bluetoothctl" "show") "Powered:"))))
          (networks nil)
          (known nil)
          (station nil))
-    (setf (wifi-driver b) (cond (nm :nmcli) (iw :iwctl)) (wifi-adapter b) adapter)
-    (when (eq t wireless)
-      (cond
-        (nm
-         (setf networks (parse-nmcli (run b "nmcli" "-t" "-f" "IN-USE,SSID,SIGNAL,DEVICE,SECURITY"
-                                          "device" "wifi" "list" "--rescan" "no"))
-               known (parse-nmcli-known (run b "nmcli" "-t" "-f" "NAME,TYPE" "connection" "show") adapter))
-         (let ((active (find-if #'connected-p networks)))
-           (when adapter
-             (setf station (make-wifi-station-info
-                            :adapter adapter
-                            :state (if active "connected" "disconnected")
-                            :network (when active (interface-ssid active))
-                            :security (when active (interface-security active)))))))
-        (adapter
-         (let ((dbm-raw (run b "iwctl" "station" adapter "get-networks" "rssi-dbms")))
-           (setf networks (or (and dbm-raw (parse-iwctl dbm-raw adapter))
-                              (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter))
-                 known (parse-iwctl-known-networks (run b "iwctl" "known-networks" "list") adapter)
-                 station (parse-iwctl-station-show (run b "iwctl" "station" adapter "show") adapter)))))
-      (dolist (n networks)
-        (when (find (interface-ssid n) known :key #'interface-ssid :test #'equal)
-          (setf (interface-known-p n) t))))
-    ;; Populate IPv4 for all connected links (wired and wireless), even when iwctl/nmcli is absent.
-    (when (and wifi station (wifi-station-ip station))
-      (setf (interface-ip wifi) (wifi-station-ip station)))
-    (dolist (link links)
-      (when (and (connected-p link) (null (interface-ip link)))
-        (let ((ip (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" (interface-name link)))))
+    (multiple-value-bind (wifi adapter iw wireless)
+        (select-wifi-adapter b links nm)
+      (setf (wifi-driver b) (cond (nm :nmcli) (iw :iwctl)) (wifi-adapter b) adapter)
+      (when (eq t wireless)
+        (cond
+          (nm
+           (setf networks (parse-nmcli (run b "nmcli" "-t" "-f" "IN-USE,SSID,SIGNAL,DEVICE,SECURITY"
+                                            "device" "wifi" "list" "--rescan" "no")))
+           (let ((active (find-if #'connected-p networks)))
+             (when (and active (interface-name active)
+                        (not (equal adapter (interface-name active))))
+               (setf adapter (interface-name active)
+                     (wifi-adapter b) adapter
+                     wifi (or (find adapter links :key #'interface-name :test #'equal) wifi)))
+             (setf known (parse-nmcli-known (run b "nmcli" "-t" "-f" "NAME,TYPE" "connection" "show") adapter))
+             (when adapter
+               (setf station (make-wifi-station-info
+                              :adapter adapter
+                              :state (if active "connected" "disconnected")
+                              :network (when active (interface-ssid active))
+                              :security (when active (interface-security active)))))))
+          (adapter
+           (let ((dbm-raw (run b "iwctl" "station" adapter "get-networks" "rssi-dbms")))
+             (setf networks (or (and dbm-raw (parse-iwctl dbm-raw adapter))
+                                (parse-iwctl (run b "iwctl" "station" adapter "get-networks") adapter))
+                   known (parse-iwctl-known-networks (run b "iwctl" "known-networks" "list") adapter)
+                   station (parse-iwctl-station-show (run b "iwctl" "station" adapter "show") adapter)))))
+        (dolist (n networks)
+          (when (find (interface-ssid n) known :key #'interface-ssid :test #'equal)
+            (setf (interface-known-p n) t))))
+      ;; Populate IPv4 for all connected links (wired and wireless), even when iwctl/nmcli is absent.
+      (when (and wifi station (wifi-station-ip station))
+        (setf (interface-ip wifi) (wifi-station-ip station)))
+      (when (and (eq t wireless) adapter (or (null station) (null (wifi-station-ip station))))
+        (let ((ip (or (and wifi (interface-ip wifi))
+                      (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" adapter)))))
           (when ip
-            (setf (interface-ip link) ip)))))
-    (when (and (eq t wireless) adapter (or (null station) (null (wifi-station-ip station))))
-      (let ((ip (or (and wifi (interface-ip wifi))
-                    (parse-ip-addr-ipv4 (run b "ip" "-4" "-o" "addr" "show" "dev" adapter)))))
-        (when ip
-          (if station
-              (setf (wifi-station-ip station) ip)
-              (setf station (make-wifi-station-info :adapter adapter :state "connected" :ip ip)))
-          (when wifi (setf (interface-ip wifi) ip)))))
-    (make-rack-state
-     :links links :wifi wireless :bluetooth bt
-     :networks networks
-     :known-networks known
-     :station station
-     :tailscale (read-tailscale-status b)
-     :paired (cond ((bt-scan-scanning-p scan) (bt-scan-paired scan))
-                   ((eq t bt)
-                    (parse-bluetoothctl (or (run b "bluetoothctl" "devices" "Paired")
-                                            (run b "bluetoothctl" "paired-devices"))
-                                        (run b "bluetoothctl" "devices" "Connected")
-                                        (run b "bluetoothctl" "devices" "Trusted")))))))
+            (if station
+                (setf (wifi-station-ip station) ip)
+                (setf station (make-wifi-station-info :adapter adapter :state "connected" :ip ip)))
+            (when wifi (setf (interface-ip wifi) ip)))))
+      (make-rack-state
+       :links links :wifi wireless :bluetooth bt
+       :networks networks
+       :known-networks known
+       :station station
+       :tailscale (read-tailscale-status b)
+       :paired (cond ((bt-scan-scanning-p scan) (bt-scan-paired scan))
+                     ((eq t bt)
+                      (parse-bluetoothctl (or (run b "bluetoothctl" "devices" "Paired")
+                                              (run b "bluetoothctl" "paired-devices"))
+                                          (run b "bluetoothctl" "devices" "Connected")
+                                          (run b "bluetoothctl" "devices" "Trusted"))))))))
 
 (defmethod read-tailscale-status ((b linux-hardware-backend))
   (parse-tailscale-status (run b "tailscale" "status" "--json")))

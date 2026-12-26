@@ -698,6 +698,16 @@
 
 (defun radio-panel (app radio state devices &optional full-state)
   (let* ((wifi (eq radio :wifi))
+         (wifi-links (when (and wifi full-state)
+                       (remove-if-not #'interface-wireless-p (rack-state-links full-state))))
+         (active-adapter (when (and wifi full-state)
+                           (or (and (rack-state-station full-state)
+                                    (wifi-station-adapter (rack-state-station full-state)))
+                               (and (first wifi-links) (interface-name (first wifi-links))))))
+         (wifi-subtitle (when (and wifi active-adapter)
+                          (if (> (length wifi-links) 1)
+                              (format nil "Active: ~A (~D adapters)" active-adapter (length wifi-links))
+                              (format nil "Adapter: ~A" active-adapter))))
          (any-wifi-conn (and wifi (or (some #'connected-p devices)
                                       (and full-state (rack-state-station full-state)
                                            (equalp (wifi-station-state (rack-state-station full-state))
@@ -717,6 +727,7 @@
                          :hint (if wifi "Toggle Wi-Fi radio" "Toggle Bluetooth radio"))))
     (make-instance 'ui-section-card
       :title (if wifi "Wi-Fi   /   Visible networks" "Bluetooth   /   Paired devices")
+      :subtitle wifi-subtitle
       :header-actions
       (append
        (if wifi
@@ -1010,11 +1021,16 @@
 
 (defun hardware-rack-package-version ()
   "Return the Hardware Rack package version."
-  "0.1.0")
+  "0.1.1")
 
 (defun hardware-rack-package-self-check ()
   "Check Hardware Rack invariants without contacting the system."
   (let ((sample (first (%supplies-from-hostd
                         '(:ac-online-p :unknown :batteries ((:name "BAT0" :capacity 42)))))))
     (assert (eql 42 (supply-charge sample))))
+  (let* ((down-wlan0 (make-instance 'net-interface :name "wlan0" :wireless-p t :connected-p nil))
+         (up-wlan2 (make-instance 'net-interface :name "wlan2" :wireless-p t :connected-p t
+                                  :ip-address "192.168.1.76"))
+         (ordered (prioritize-wifi-links (list down-wlan0 up-wlan2))))
+    (assert (equal "wlan2" (interface-name (first ordered)))))
   (list :ok t :app :hardware-rack :version (hardware-rack-package-version)))
