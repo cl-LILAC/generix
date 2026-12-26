@@ -385,6 +385,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 ;;; ---------------------------------------------------------------------------
 
 (defvar *hal-shader-lib-tag* :unprobed)
+(defvar *hal-shader-lib-generation* -1
+  "The GENERIX.HAL::*HAL-LIBRARY-GENERATION* the cached addresses below were looked up in.")
 (defvar *addr-hal-shader-supported* nil)
 (defvar *addr-hal-shader-gles-version* nil)
 (defvar *addr-hal-shader-create* nil)
@@ -405,8 +407,14 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
           (symbol-value sym))))))
 
 (defun %probe-hal-shader-syms ()
-  (let ((cur (%current-hal-lib-tag)))
-    (unless (and (equal cur *hal-shader-lib-tag*) *addr-hal-shader-supported*)
+  (let ((cur (%current-hal-lib-tag))
+        (gen generix.hal::*hal-library-generation*))
+    ;; The generation matters as much as the name: a second session in one process
+    ;; reloads the same library, which may map it at a new address and leave every
+    ;; address cached here pointing at unmapped memory.
+    (unless (and (equal cur *hal-shader-lib-tag*)
+                 (eql gen *hal-shader-lib-generation*)
+                 *addr-hal-shader-supported*)
       (let ((a-sup (%lookup-foreign-sym "hal_shader_supported"))
             (a-ver (%lookup-foreign-sym "hal_shader_gles_version"))
             (a-cre (%lookup-foreign-sym "hal_shader_create"))
@@ -418,7 +426,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
             (a-atl (%lookup-foreign-sym "hal_shader_upload_atlas"))
             (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch"))
             (a-env (%lookup-foreign-sym "hal_shader_set_ui_env")))
-        (setf *hal-shader-lib-tag* cur)
+        (setf *hal-shader-lib-tag* cur
+              *hal-shader-lib-generation* gen)
         (if (and a-sup a-cre a-des a-tgt a-ren)
             (setf *addr-hal-shader-supported* a-sup
                   *addr-hal-shader-gles-version* a-ver
@@ -440,7 +449,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-import-dmabuf* nil
                   *addr-hal-shader-create-pipeline* nil
                   *addr-hal-shader-upload-atlas* nil
-                  *addr-hal-shader-draw-ui-batch* nil)))))
+                  *addr-hal-shader-draw-ui-batch* nil
+                  *addr-hal-shader-set-ui-env* nil)))))
   (not (null *addr-hal-shader-supported*)))
 
 (defun %backend-ctx-sap (backend)
