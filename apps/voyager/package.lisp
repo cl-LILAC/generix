@@ -122,6 +122,7 @@
    #:voyager-enforce-live-tab-budget
    ;; Engine transport (VYGR v1)
    #:*voyager-engine*
+   #:*voyager-last-engine-error*
    #:voyager-start-engine
    #:voyager-stop-engine
    #:voyager-poll-engine

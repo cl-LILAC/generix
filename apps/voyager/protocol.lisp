@@ -34,6 +34,9 @@
 (defvar *voyager-engine* nil
   "Active global WEB-ENGINE instance (NIL when Voyager has not been started).")
 
+(defvar *voyager-last-engine-error* nil
+  "Last human-readable diagnostic captured when starting or connecting to voyager-wpe, or NIL.")
+
 (defun %random-surface-token ()
   (let ((bytes (make-array 12 :element-type '(unsigned-byte 8))))
     (handler-case
@@ -50,6 +53,20 @@
                          (format nil "/run/user/~D" (sb-posix:getuid))))))
     (ensure-directories-exist (format nil "~A/keep" dir))
     (format nil "~A/voyager-~D.sock" dir (sb-posix:getpid))))
+
+(defun %find-in-path (name)
+  (let ((path-env (uiop:getenvp "PATH")))
+    (when (and (stringp path-env) (plusp (length path-env)))
+      (loop with start = 0
+            with len = (length path-env)
+            while (<= start len)
+            for sep = (position #\: path-env :start start)
+            for dir = (subseq path-env start (or sep len))
+            do (when (plusp (length dir))
+                 (let ((cand (format nil "~A/~A" (string-right-trim "/" dir) name)))
+                   (when (probe-file cand)
+                     (return cand))))
+               (if sep (setf start (1+ sep)) (return nil))))))
 
 (defun %resolve-daemon-binary ()
   (let* ((here (or *load-truename* *compile-file-truename*))
@@ -73,6 +90,7 @@
                          (namestring (merge-pathnames "build/voyager-wpe" cwd))
                          (and dir (namestring (merge-pathnames "c/voyager-wpe" dir)))
                          (namestring (merge-pathnames "apps/voyager/c/voyager-wpe" cwd))
+                         (%find-in-path "voyager-wpe")
                          "/usr/local/bin/voyager-wpe"
                          "/usr/bin/voyager-wpe"))))
     (find-if (lambda (p) (and (stringp p) (probe-file p))) candidates)))
@@ -255,15 +273,29 @@ Returns the number of events processed."
         (when (and (stringp sock) (plusp (length sock)) (probe-file sock))
           sock)))))
 
+(defun %drain-proc-stderr (proc)
+  (let ((st (and proc (ignore-errors (sb-ext:process-error proc)))))
+    (when st
+      (let ((out (with-output-to-string (s)
+                   (loop repeat 4096
+                         while (ignore-errors (listen st))
+                         for ch = (ignore-errors (read-char-no-hang st nil nil))
+                         while ch do (write-char ch s)))))
+        (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
+
 (defun voyager-start-engine (&key (display-mode :auto) gxbr-sock (reform-p (voyager-reform-profile-p))
-                                  shm-p event-handler (connect-timeout-ms 4000))
+                                  shm-p event-handler (connect-timeout-ms 12000))
   "Launch (if needed) and connect to the standalone voyager-wpe companion daemon.
 Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed to connect."
   (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
     (when event-handler (setf (web-engine-event-handler *voyager-engine*) event-handler))
     (return-from voyager-start-engine *voyager-engine*))
+  (setf *voyager-last-engine-error* nil)
   (let ((bin (%resolve-daemon-binary)))
     (unless bin
+      (setf *voyager-last-engine-error*
+            "voyager-wpe binary not found (check <gen>/bin/voyager-wpe or PATH)")
+      (format *error-output* "~&[voyager] ~A~%" *voyager-last-engine-error*)
       (return-from voyager-start-engine nil))
     (let* ((sock-path (%runtime-voyager-sock))
            (token (%random-surface-token))
@@ -281,47 +313,74 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
                          (when detected-gxbr (list "--gxbr-sock" detected-gxbr))
                          (when shm-p (list "--shm"))
                          (when reform-p (list "--reform"))))
-           (proc (sb-ext:run-program bin args :wait nil :output nil :error :stream))
-           (eng (make-instance 'web-engine
-                               :sock-path sock-path
-                               :process proc
-                               :surface-token token
-                               :event-handler event-handler)))
-      ;; Wait briefly for daemon socket to appear and connect
-      (let ((deadline (+ (%monotonic-ms) connect-timeout-ms))
-            (sock nil))
-        (loop while (< (%monotonic-ms) deadline) do
-          (when (probe-file sock-path)
-            (handler-case
-                (let ((s (make-instance 'sock:local-socket :type :stream)))
-                  (sock:socket-connect s sock-path)
-                  (setf (sock:non-blocking-mode s) t
-                        sock s)
-                  (return))
-              (error () nil)))
-          (sleep 0.02))
-        (unless sock
-          (ignore-errors (sb-ext:process-kill proc 15))
-          (ignore-errors (sb-ext:process-wait proc))
-          (return-from voyager-start-engine nil))
-        (setf (web-engine-socket eng) sock
-              (web-engine-fd eng) (sock:socket-file-descriptor sock)
-              (web-engine-connected-p eng) t
-              *voyager-engine* eng)
-        ;; Handshake + install default profile + native DFA content filter
-        (voyager-send-command eng :hello :version 1 :surface-token token)
-        (voyager-send-command eng :profile-open :id "default" :ephemeral nil)
-        (voyager-send-command eng :profile-set-filters
-                              :profile "default"
-                              :filter-id "voyager-default"
-                              :rules-json (voyager-default-content-filter-json :reform-p reform-p))
-        ;; Pump brief initial ready reply
-        (let ((rdead (+ (%monotonic-ms) 1000)))
-          (loop while (and (< (%monotonic-ms) rdead)
-                           (zerop (length (web-engine-version eng))))
-                do (voyager-poll-engine eng)
-                   (sleep 0.01)))
-        eng))))
+           (proc (handler-case
+                     (sb-ext:run-program bin args :wait nil :output nil :error :stream)
+                   (error (e)
+                     (setf *voyager-last-engine-error*
+                           (format nil "failed to exec ~A: ~A" bin e))
+                     (format *error-output* "~&[voyager] ~A~%" *voyager-last-engine-error*)
+                     nil))))
+      (unless proc
+        (return-from voyager-start-engine nil))
+      (let ((eng (make-instance 'web-engine
+                                :sock-path sock-path
+                                :process proc
+                                :surface-token token
+                                :event-handler event-handler)))
+        ;; Wait for daemon socket to appear and connect (fail fast if daemon exits early)
+        (let ((deadline (+ (%monotonic-ms) connect-timeout-ms))
+              (sock nil))
+          (loop while (< (%monotonic-ms) deadline) do
+            (when (probe-file sock-path)
+              (handler-case
+                  (let ((s (make-instance 'sock:local-socket :type :stream)))
+                    (sock:socket-connect s sock-path)
+                    (setf (sock:non-blocking-mode s) t
+                          sock s)
+                    (return))
+                (error () nil)))
+            (unless (sb-ext:process-alive-p proc)
+              (return))
+            (sleep 0.02))
+          (unless sock
+            (let* ((alive-p (sb-ext:process-alive-p proc))
+                   (code (unless alive-p (ignore-errors (sb-ext:process-exit-code proc))))
+                   (stderr (%drain-proc-stderr proc)))
+              (when alive-p
+                (ignore-errors (sb-ext:process-kill proc 15))
+                (ignore-errors (sb-ext:process-wait proc)))
+              (let ((more (%drain-proc-stderr proc)))
+                (when (and more (plusp (length more)) (or (null stderr) (zerop (length stderr))))
+                  (setf stderr more)))
+              (setf *voyager-last-engine-error*
+                    (cond
+                      ((and stderr (plusp (length stderr)))
+                       (format nil "voyager-wpe (~A): ~A" (or code "timeout") stderr))
+                      (alive-p
+                       (format nil "voyager-wpe timed out after ~Dms (mode=~A)" connect-timeout-ms mode-arg))
+                      (t
+                       (format nil "voyager-wpe exited with code ~S (mode=~A)" code mode-arg))))
+              (format *error-output* "~&[voyager] ~A~%" *voyager-last-engine-error*))
+            (return-from voyager-start-engine nil))
+          (setf (web-engine-socket eng) sock
+                (web-engine-fd eng) (sock:socket-file-descriptor sock)
+                (web-engine-connected-p eng) t
+                *voyager-last-engine-error* nil
+                *voyager-engine* eng)
+          ;; Handshake + install default profile + native DFA content filter
+          (voyager-send-command eng :hello :version 1 :surface-token token)
+          (voyager-send-command eng :profile-open :id "default" :ephemeral nil)
+          (voyager-send-command eng :profile-set-filters
+                                :profile "default"
+                                :filter-id "voyager-default"
+                                :rules-json (voyager-default-content-filter-json :reform-p reform-p))
+          ;; Pump brief initial ready reply
+          (let ((rdead (+ (%monotonic-ms) 1500)))
+            (loop while (and (< (%monotonic-ms) rdead)
+                             (zerop (length (web-engine-version eng))))
+                  do (voyager-poll-engine eng)
+                     (sleep 0.01)))
+          eng)))))
 
 (defun voyager-stop-engine (&optional (engine *voyager-engine*))
   "Cleanly shut down WEB-ENGINE and its out-of-process voyager-wpe companion daemon."

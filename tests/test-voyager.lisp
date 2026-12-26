@@ -62,7 +62,8 @@
 ;;; 1. Zero HAL / Kernel Entanglement Checks
 ;;; ---------------------------------------------------------------------------
 (let* ((kms-ldd (run-shell-stdout "ldd" '("build/libhal_kms.so")))
-       (wpe-ldd (run-shell-stdout "ldd" '("apps/voyager/c/voyager-wpe"))))
+       (wpe-bin (if (probe-file "build/voyager-wpe") "build/voyager-wpe" "apps/voyager/c/voyager-wpe"))
+       (wpe-ldd (run-shell-stdout "ldd" (list wpe-bin))))
   (check (and (plusp (length kms-ldd))
               (not (search "wayland" kms-ldd :test #'char-equal))
               (not (search "webkit" kms-ldd :test #'char-equal)))
@@ -71,7 +72,7 @@
               (search "libWPEWebKit-2.0" wpe-ldd)
               (not (search "libgtk" wpe-ldd :test #'char-equal))
               (not (search "libhal_" wpe-ldd :test #'char-equal)))
-         "apps/voyager/c/voyager-wpe links WPEWebKit-2.0 with ZERO GTK and ZERO libhal_*"))
+         "~A links WPEWebKit-2.0 with ZERO GTK and ZERO libhal_*" wpe-bin))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Exported Docstring Audit
@@ -397,6 +398,15 @@
                  (pump session 6 10)
                  (check (= (length *voyager-windows*) win-before)
                         "web-absorb-window merged detached tile back cleanly"))
+
+               ;; Super+/ Contextual Keymap Cheat-Sheet integration
+               (multiple-value-bind (km-title km-rows)
+                   (generix.keymap-overlay:contextual-keymap-entries app)
+                 (check (and (stringp km-title) (search "Voyager" km-title)
+                             (find "Ctrl+W" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=)
+                             (find "C-Spc t d" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=))
+                        "Super+/ contextual-keymap-entries publishes Voyager chords & leader tree (~D rows)"
+                        (length km-rows)))
 
                ;; Object Shelf clip
                (web-clip-to-shelf tab1 :kind :url)

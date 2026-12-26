@@ -192,13 +192,18 @@
     ;; Paint informative native state card when no live foreign surface covers the well.
     (cond
       ((null tab)
-       (canvas-draw-text canvas "Voyager — Press Ctrl+T to open a tab" (+ x 24) (+ y 28) fg :font :mono))
+       (canvas-draw-text canvas "Voyager - Press Ctrl+T to open a tab | Super+/: keys" (+ x 24) (+ y 28) fg :font :mono))
       ((eq (web-tab-lifecycle tab) :hibernated)
        (canvas-draw-text canvas
                          (format nil "Tab Hibernated (0 MB WebKit RAM): ~A" (web-tab-title tab))
                          (+ x 24) (+ y 28) accent :font :mono)
        (canvas-draw-text canvas (web-tab-url tab) (+ x 24) (+ y 52) muted :font :mono-small)
-       (canvas-draw-text canvas "Click viewport or press Enter to wake." (+ x 24) (+ y 78) fg :font :mono-small))
+       (canvas-draw-text canvas "Click viewport, press Ctrl+R to wake, or Ctrl+L for URL." (+ x 24) (+ y 78) fg :font :mono-small)
+       (when *voyager-last-engine-error*
+         (canvas-draw-text canvas
+                           (%truncate-label (format nil "Last error: ~A" *voyager-last-engine-error*)
+                                            (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 104) err-fg :font :mono-small)))
       ((eq (web-tab-lifecycle tab) :crashed)
        (canvas-draw-text canvas
                          (format nil "Web Process Terminated (~A)" (or (web-tab-crash-reason tab) :crash))
@@ -212,7 +217,14 @@
                                  (if (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
                                      (web-engine-version *voyager-engine*) "offline")
                                  (if *voyager-engine* (web-engine-mode *voyager-engine*) :none))
-                         (+ x 24) (+ y 52) muted :font :mono-small)))
+                         (+ x 24) (+ y 52) muted :font :mono-small)
+       (when *voyager-last-engine-error*
+         (canvas-draw-text canvas
+                           (%truncate-label (format nil "Error: ~A" *voyager-last-engine-error*)
+                                            (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 78) err-fg :font :mono-small))
+       (canvas-draw-text canvas "Click or press Ctrl+R to retry | Ctrl+Space: leader | Super+/: keys"
+                         (+ x 24) (+ y 104) muted :font :mono-small)))
     ;; Bottom hover-URL status pill (when hovering a link)
     (when (and tab (plusp (length (web-tab-hover-url tab))))
       (let* ((hu (%truncate-label (web-tab-hover-url tab) (max 16 (truncate (- w 24) 7))))
@@ -233,9 +245,12 @@
             (slot-value app 'hints-active-p) nil)
       (ui-focus (ui-app-root app) nil)
       (when tab
-        (case (web-tab-lifecycle tab)
-          (:hibernated (web-wake-tab tab :window app))
-          (:crashed    (web-reload tab))))
+        (cond
+          ((or (eq (web-tab-lifecycle tab) :hibernated)
+               (not (and *voyager-engine* (web-engine-connected-p *voyager-engine*))))
+           (web-wake-tab tab :window app))
+          ((eq (web-tab-lifecycle tab) :crashed)
+           (web-reload tab))))
       (%voyager-sync-focus app)
       t)))
 
@@ -303,6 +318,7 @@
                                   (wm:surface-entry-height entry))
         (declare (ignore cw ch))
         (if (and tab (eq (web-tab-lifecycle tab) :live)
+                 *voyager-engine* (web-engine-connected-p *voyager-engine*)
                  (/= (web-tab-surface-id tab) hal:+hal-handle-null+))
             (wm:surface-entry-attach-foreign-surface
              entry (web-tab-surface-id tab)
@@ -468,28 +484,32 @@
   "Wake a :HIBERNATED or :CRASHED WEB-TAB by creating its remote WPEWebView and navigating."
   (when (null tab) (return-from web-wake-tab nil))
   (setf (web-tab-last-active-ms tab) (%monotonic-ms))
-  (unless (eq (web-tab-lifecycle tab) :live)
-    (let ((eng (%ensure-engine)))
-      (setf (web-tab-lifecycle tab) :live
-            (web-tab-crash-reason tab) nil)
-      (when eng
-        (let ((vw (if (and window (> (slot-value window 'vp-w) 32)) (slot-value window 'vp-w) 1280))
-              (vh (if (and window (> (slot-value window 'vp-h) 32)) (slot-value window 'vp-h) 720)))
-          (multiple-value-bind (pol rewritten) (resolve-site-policy (web-tab-url tab))
-            (voyager-send-command eng :tab-create
-                                  :tab (web-tab-id tab)
-                                  :profile (web-tab-profile tab)
-                                  :width vw :height vh :scale 1.0
-                                  :js (web-tab-js-enabled-p tab)
-                                  :images (web-policy-images-p pol)
-                                  :autoplay (web-policy-autoplay-p pol)
-                                  :ua (web-policy-user-agent pol))
-            (unless (string= rewritten "about:blank")
-              (voyager-send-command eng :tab-navigate :tab (web-tab-id tab) :url rewritten)))))
-      ;; Enforce Reform/Desktop LRU live-tab budget!
-      (voyager-enforce-live-tab-budget
-       :protect-tab tab
-       :hibernate-fn #'web-hibernate-tab)))
+  (let ((engine-up-p (and *voyager-engine* (web-engine-connected-p *voyager-engine*))))
+    (unless (and (eq (web-tab-lifecycle tab) :live) engine-up-p)
+      (let ((eng (%ensure-engine)))
+        (if eng
+            (let ((vw (if (and window (> (slot-value window 'vp-w) 32)) (slot-value window 'vp-w) 1280))
+                  (vh (if (and window (> (slot-value window 'vp-h) 32)) (slot-value window 'vp-h) 720)))
+              (setf (web-tab-lifecycle tab) :live
+                    (web-tab-crash-reason tab) nil)
+              (multiple-value-bind (pol rewritten) (resolve-site-policy (web-tab-url tab))
+                (voyager-send-command eng :tab-create
+                                      :tab (web-tab-id tab)
+                                      :profile (web-tab-profile tab)
+                                      :width vw :height vh :scale 1.0
+                                      :js (web-tab-js-enabled-p tab)
+                                      :images (web-policy-images-p pol)
+                                      :autoplay (web-policy-autoplay-p pol)
+                                      :ua (web-policy-user-agent pol))
+                (unless (string= rewritten "about:blank")
+                  (voyager-send-command eng :tab-navigate :tab (web-tab-id tab) :url rewritten)))
+              ;; Enforce Reform/Desktop LRU live-tab budget!
+              (voyager-enforce-live-tab-budget
+               :protect-tab tab
+               :hibernate-fn #'web-hibernate-tab))
+            ;; Engine unavailable: stay :hibernated so retry/reload can start it later.
+            (setf (web-tab-lifecycle tab) :hibernated
+                  (web-tab-surface-id tab) 0)))))
   (when window (%voyager-sync-chrome window))
   tab)
 
@@ -552,8 +572,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
       (setf (web-tab-url tab) rewritten
             (web-tab-js-enabled-p tab) (web-policy-js-p pol)
             (web-tab-keep-alive-p tab) (web-policy-keep-alive-p pol))
-      (if (eq (web-tab-lifecycle tab) :live)
-          (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
+      (if (and (eq (web-tab-lifecycle tab) :live)
+               *voyager-engine* (web-engine-connected-p *voyager-engine*))
+          (progn
             (voyager-send-command *voyager-engine* :tab-set-policy
                                   :tab (web-tab-id tab)
                                   :js (web-policy-js-p pol)
@@ -570,10 +591,10 @@ and per-site Desktop/Reform policy + URL rewrites)."
   "Reload WEB-TAB (waking it cleanly if crashed or hibernated)."
   (let ((tab (or tab (voyager-active-tab))))
     (when (null tab) (return-from web-reload nil))
-    (if (eq (web-tab-lifecycle tab) :live)
-        (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
-          (voyager-send-command *voyager-engine* :tab-reload
-                                :tab (web-tab-id tab) :bypass-cache bypass-cache-p))
+    (if (and (eq (web-tab-lifecycle tab) :live)
+             *voyager-engine* (web-engine-connected-p *voyager-engine*))
+        (voyager-send-command *voyager-engine* :tab-reload
+                              :tab (web-tab-id tab) :bypass-cache bypass-cache-p)
         (web-wake-tab tab))
     tab))
 
@@ -898,6 +919,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
          (web-find-clear (slot-value app 'active-tab))
          (%voyager-sync-focus app)
          (return-from win:app-handle-key t))
+        ((and ctrl-p (member ks '(#x62 #x42))) (web-toggle-rail app) (return-from win:app-handle-key t))
         ((and ctrl-p (member ks '(#x6C #x4C))) (%execute-leader-action app :focus-url) (return-from win:app-handle-key t))
         ((and ctrl-p (member ks '(#x74 #x54))) (%execute-leader-action app :new-tab) (return-from win:app-handle-key t))
         ((and ctrl-p (member ks '(#x77 #x57))) (%execute-leader-action app :close-tab) (return-from win:app-handle-key t))
@@ -1058,7 +1080,75 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.1.0")
+  "0.1.1")
+
+(defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
+  "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."
+  (declare (ignore target))
+  (let ((rows
+          (list
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+Space" :command "voyager-enter-leader"
+                          :doc "Open Spacemacs Which-Key leader HUD" :section "leader")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+L" :command "focus-url"
+                          :doc "Focus omnibox / enter URL or search" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+T" :command "web-open"
+                          :doc "Open a new tab in current group" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+W" :command "web-close-tab"
+                          :doc "Close (delete) active tab" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+Tab" :command "next-tab"
+                          :doc "Switch to next tab" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+Shift+Tab" :command "prev-tab"
+                          :doc "Switch to previous tab" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+R / Shift+R" :command "web-reload"
+                          :doc "Reload tab (Shift bypasses cache)" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+F" :command "web-find"
+                          :doc "Find text in current page" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+Shift+F" :command "voyager-enter-hints"
+                          :doc "Follow link with :gpu-ui home-row hints" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+Shift+J" :command "web-toggle-js"
+                          :doc "Toggle & persist JavaScript for host" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+B" :command "web-toggle-rail"
+                          :doc "Show/hide vertical tab rail" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Alt+Left / Right" :command "web-back / web-forward"
+                          :doc "Navigate backward / forward in history" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Esc" :command "return-to-page"
+                          :doc "Leave chrome / close find, hints, or leader" :section "chords"))))
+    ;; Append live Spacemacs leader bindings dynamically from *voyager-leader-tree*
+    (let ((leader-rows nil))
+      (dolist (entry *voyager-leader-tree*)
+        (let* ((k (first entry))
+               (lbl (second entry))
+               (sub (getf (cddr entry) :submenu))
+               (act (getf (cddr entry) :action)))
+          (if sub
+              (dolist (s sub)
+                (push (make-instance 'generix.keymap-overlay:keymap-binding-row
+                                     :chord (format nil "C-Spc ~A ~A" k (first s))
+                                     :command (string-downcase (symbol-name (or (getf (cddr s) :action) :leader)))
+                                     :doc (format nil "~A: ~A" lbl (second s))
+                                     :section "leader")
+                      leader-rows))
+              (push (make-instance 'generix.keymap-overlay:keymap-binding-row
+                                   :chord (format nil "C-Spc ~A" k)
+                                   :command (string-downcase (symbol-name (or act :leader)))
+                                   :doc lbl
+                                   :section "leader")
+                    leader-rows))))
+      (values "Voyager Browser (Chords & Ctrl+Space Leader)"
+              (append rows (nreverse leader-rows))))))
 
 (defun voyager-package-self-check ()
   "Headless self-check for Tier 2 worker verification of generix-pkg-voyager."
