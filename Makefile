@@ -563,6 +563,13 @@ test-workbench-juice: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-juice.lisp
 	$(TEST_PREP) && GENERIX_JUICE_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-juice.lisp
 
+# Remote-shell awareness: which host a terminal tab is on, and how the Workbench
+# glish tab marks it. GENERIX_REMOTE_CAPTURE=1 also writes one PNG per theme.
+.PHONY: test-terminal-remote
+test-all: test-terminal-remote
+test-terminal-remote: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-terminal-remote.lisp
+
 test-workbench-settings: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-settings.lisp
 	$(TEST_PREP) && GENERIX_SETTINGS_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-workbench-settings.lisp

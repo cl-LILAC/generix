@@ -35,9 +35,15 @@
   ((caption :initarg :caption :initform nil :accessor ui-badge-caption)
    (surface :initarg :surface :initform :sunken-well :accessor ui-badge-surface)
    (led-role :initarg :led-role :initform nil :accessor ui-badge-led-role)
-   (hint :initarg :hint :initform nil :accessor ui-badge-hint))
+   (hint :initarg :hint :initform nil :accessor ui-badge-hint)
+   (tint :initarg :tint :initform nil :accessor ui-badge-tint))
   (:default-initargs :font :mono-small :min-h 20)
-  (:documentation "Compact status badge with :SUNKEN-WELL, :CHROME, or :PILL surface and automatic WCAG contrast."))
+  (:documentation "Compact status badge with :SUNKEN-WELL, :CHROME, or :PILL surface and automatic WCAG contrast.
+A :PILL badge takes an optional :TINT, an RGBA background or a function of the theme returning one
+(NIL falls back to the role color); the text keeps automatic contrast against it."))
+
+(setf (documentation 'ui-badge-tint 'function)
+      "Return BADGE's :PILL background override: an RGBA integer, a function of the theme, or NIL.")
 
 (defun ui-badge-color-role (badge)
   "Return the semantic color role (:OK, :WARN, :ERR, :ACCENT, :MUTED, :WELL, or NIL) of BADGE."
@@ -48,7 +54,7 @@
   (setf (label-color-role badge) role))
 
 (invalidate-setters ui-badge t ui-badge-caption ui-badge-led-role)
-(invalidate-setters ui-badge nil ui-badge-surface ui-badge-hint)
+(invalidate-setters ui-badge nil ui-badge-surface ui-badge-hint ui-badge-tint)
 
 (defun %badge-display-text (badge)
   (or (ui-badge-caption badge) (ui-label-text badge)))
@@ -103,19 +109,22 @@
                                  (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1))
                 (theme-role-color theme role :chrome))
                (:pill
-                (let ((bg (case role
-                            (:ok (theme-ok-bg theme))
-                            (:warn (theme-warn-bg theme))
-                            (:err (theme-err-bg theme))
-                            (:accent (if litho-p (theme-active-base theme) (bevel-ramp-base ar)))
-                            (otherwise (if litho-p (theme-surface-0 theme) (bevel-ramp-sel r))))))
+                (let* ((tint-spec (ui-badge-tint n))
+                       (tint (if (functionp tint-spec) (funcall tint-spec theme) tint-spec))
+                       (bg (or tint
+                               (case role
+                                 (:ok (theme-ok-bg theme))
+                                 (:warn (theme-warn-bg theme))
+                                 (:err (theme-err-bg theme))
+                                 (:accent (if litho-p (theme-active-base theme) (bevel-ramp-base ar)))
+                                 (otherwise (if litho-p (theme-surface-0 theme) (bevel-ramp-sel r)))))))
                   (if litho-p
                       (progn
                         (canvas-fill-rect c x y w h bg)
                         (when (and (> w 1) (> h 1))
                           (canvas-stroke-rect c x y w h 1 (theme-hairline theme))))
                       (paint-bevel c x y w h bg (bevel-ramp-hi r) (bevel-ramp-lo r) :bevel 1))
-                  (if (eq role :accent)
+                  (if (and (eq role :accent) (null tint))
                       (bevel-ramp-fg ar)
                       (auto-contrast-fg bg))))))
          (tx (+ x (if led 16 6)))

@@ -98,6 +98,20 @@ const char *generix_term_title(const gx_term_t *t);
 const char *generix_term_cwd(const gx_term_t *t);
 const char *generix_term_osc7502(const gx_term_t *t);
 
+/* Remote-session awareness. A terminal is remote while its PTY's foreground job
+ * holds an interactive ssh/slogin/dbclient/telnet/mosh-client whose stdin is
+ * this PTY, or else while the shell last reported a non-local OSC 7 host.
+ * generix_term_poll() re-inspects the foreground job every 250 ms and raises
+ * GX_TERM_POLL_META when the answer changes. */
+const char *generix_term_remote_host(const gx_term_t *t); /* "" while local */
+int generix_term_remote_p(const gx_term_t *t);
+/* Inspect the foreground job now. Returns 1 when the remote host changed. */
+int generix_term_probe_remote(gx_term_t *t);
+/* Parse the NUL-separated /proc cmdline of a process named COMM. Returns 1 and
+ * writes the destination host to OUT when it opens a remote shell, else 0. */
+int generix_term_remote_from_cmdline(const char *comm, const char *cmdline, int len,
+                                     char *out, int out_cap);
+
 /* Read single view cell codepoint/attrs (row 0..rows-1, col 0..cols-1). */
 uint32_t generix_term_cell_cp(const gx_term_t *t, int row, int col);
 uint32_t generix_term_cell_fg(const gx_term_t *t, int row, int col);

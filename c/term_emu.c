@@ -17,9 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -32,8 +34,15 @@ enum {
     TERM_OSC_CAP  = 1024,
     TERM_KITTY_STACK = 16,
     TERM_READ_CHUNK = 8192,
-    TERM_MAX_POLL_BYTES = 65536
+    TERM_MAX_POLL_BYTES = 65536,
+    TERM_REMOTE_HOST_CAP = 96,
+    TERM_REMOTE_MAX_VISITS = 32,
+    TERM_REMOTE_MAX_DEPTH = 5,
+    TERM_REMOTE_MAX_ARGS = 64
 };
+
+/* How often the poll loop re-inspects the PTY's foreground job. */
+#define TERM_REMOTE_PROBE_NS 250000000ull
 
 enum {
     COL_DEFAULT = 0u,
@@ -144,6 +153,15 @@ struct gx_term {
     int child_alive;
     int exit_code;
     uint8_t read_buf[TERM_READ_CHUNK];
+
+    /* Remote-session awareness. fg_remote is the destination of an interactive
+     * remote-login client in the PTY's foreground job; osc7_host is a non-local
+     * host reported by OSC 7; remote_host is the published value. */
+    char pts_name[32];
+    char fg_remote[TERM_REMOTE_HOST_CAP];
+    char osc7_host[TERM_REMOTE_HOST_CAP];
+    char remote_host[TERM_REMOTE_HOST_CAP];
+    uint64_t remote_probe_ns;
 
     /* Per-row dirty tracking & retained viewport pixel cache */
     uint8_t *row_dirty;
@@ -767,6 +785,304 @@ static void dispatch_csi(gx_term_t *t, char final) {
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Remote-session awareness
+ *
+ * A terminal is "remote" while the PTY's foreground job contains an interactive
+ * remote-login client (ssh, slogin, dbclient, telnet, mosh-client) whose stdin
+ * is this PTY, or, failing that, while the shell last reported a non-local host
+ * through OSC 7. The locally observed client always wins, so terminal output
+ * can add a remote indication but can never clear or rename a detected one.
+ * ------------------------------------------------------------------------- */
+
+typedef struct remote_client {
+    const char *comm;     /* /proc/<pid>/comm */
+    const char *arg_opts; /* short options that take a value (NULL: mosh-client) */
+    const char *no_shell; /* short options that mean "no remote shell here" */
+} remote_client_t;
+
+static const remote_client_t REMOTE_CLIENTS[] = {
+    { "ssh",         "BbcDEeFIiJLlmOoPpQRSWw", "fGNOQVW" },
+    { "slogin",      "BbcDEeFIiJLlmOoPpQRSWw", "fGNOQVW" },
+    { "dbclient",    "BbcIiJKLlmopRW",         "fNVW" },
+    { "telnet",      "beklnSX",                "" },
+    { "mosh-client", NULL,                     NULL }
+};
+
+static const remote_client_t *remote_client_for(const char *comm) {
+    for (size_t i = 0; i < sizeof(REMOTE_CLIENTS) / sizeof(REMOTE_CLIENTS[0]); ++i) {
+        if (strcmp(comm, REMOTE_CLIENTS[i].comm) == 0) return &REMOTE_CLIENTS[i];
+    }
+    return NULL;
+}
+
+/* Copy up to N bytes of SRC into OUT as printable ASCII (it ends up in UI labels). */
+static void copy_host_label(const char *src, size_t n, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; i < n && src[i] && j + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        out[j++] = (c > 0x20 && c < 0x7f) ? (char)c : '?';
+    }
+    out[j] = '\0';
+}
+
+/* Copy the host of a [scheme://][user@]host[:port] destination into OUT. */
+static void copy_remote_host(const char *dest, char *out, size_t cap) {
+    const char *h = dest;
+    int url = 0;
+    const char *scheme = strstr(h, "://");
+    if (scheme) {
+        h = scheme + 3;
+        url = 1;
+    }
+    const char *at = strrchr(h, '@');
+    if (at) h = at + 1;
+    size_t n;
+    const char *rb = h[0] == '[' ? strchr(h, ']') : NULL;
+    if (rb) {
+        ++h;
+        n = (size_t)(rb - h);
+    } else {
+        /* A bare colon may belong to an IPv6 literal, so only URLs drop ":port". */
+        n = strcspn(h, url ? ":/," : "/,");
+    }
+    copy_host_label(h, n, out, cap);
+    if (out[0] == '\0') snprintf(out, cap, "remote");
+}
+
+/* Destination of an ssh-style ARGV. Returns 1 with the host in OUT, or 0 when
+ * the invocation opens no remote shell (tunnel, control command, no host). */
+static int parse_login_argv(const remote_client_t *rc, int argc, char *const *argv,
+                            char *out, size_t cap) {
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (a[0] != '-' || a[1] == '\0') {
+            copy_remote_host(a, out, cap);
+            return 1;
+        }
+        if (a[1] == '-') {
+            if (a[2] != '\0') continue; /* --long-option */
+            if (i + 1 >= argc) return 0;
+            copy_remote_host(argv[i + 1], out, cap);
+            return 1;
+        }
+        for (const char *p = a + 1; *p; ++p) {
+            if (strchr(rc->no_shell, *p)) return 0;
+            if (strchr(rc->arg_opts, *p)) {
+                if (p[1] == '\0') ++i; /* value is the next word */
+                break;                 /* otherwise the rest of the cluster is the value */
+            }
+        }
+    }
+    return 0;
+}
+
+/* mosh execs `mosh-client "-# <mosh arguments> |" ADDRESS PORT`. The user's
+ * destination is the first non-option word of that "-#" comment. */
+static int parse_mosh_argv(int argc, char *const *argv, char *out, size_t cap) {
+    char flat[512];
+    size_t off = 0;
+    flat[0] = '\0';
+    for (int i = 1; i < argc; ++i) {
+        int n = snprintf(flat + off, sizeof(flat) - off, "%s%s", i > 1 ? " " : "", argv[i]);
+        if (n < 0 || (size_t)n >= sizeof(flat) - off) break;
+        off += (size_t)n;
+    }
+    const char *dest = NULL, *addr = NULL;
+    int in_comment = 0, seen_bar = 0, take_next = 0, skip_next = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(flat, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+        if (!in_comment && !seen_bar && !addr && strcmp(tok, "-#") == 0) {
+            in_comment = 1;
+        } else if (in_comment) {
+            if (strcmp(tok, "|") == 0) {
+                in_comment = 0;
+                seen_bar = 1;
+            } else if (dest) {
+                /* remote command words */
+            } else if (take_next) {
+                dest = tok;
+            } else if (skip_next) {
+                skip_next = 0;
+            } else if (strcmp(tok, "--") == 0) {
+                take_next = 1;
+            } else if (tok[0] == '-') {
+                skip_next = strcmp(tok, "-p") == 0;
+            } else {
+                dest = tok;
+            }
+        } else if (!addr && tok[0] != '-') {
+            addr = tok;
+        }
+    }
+    if (!dest) dest = addr;
+    if (!dest) return 0;
+    copy_remote_host(dest, out, cap);
+    return 1;
+}
+
+int generix_term_remote_from_cmdline(const char *comm, const char *cmdline, int len,
+                                     char *out, int out_cap) {
+    if (!out || out_cap <= 1) return 0;
+    out[0] = '\0';
+    if (!comm || !cmdline || len <= 0) return 0;
+    const remote_client_t *rc = remote_client_for(comm);
+    if (!rc) return 0;
+
+    char buf[2048];
+    size_t n = (size_t)len < sizeof(buf) - 1 ? (size_t)len : sizeof(buf) - 1;
+    memcpy(buf, cmdline, n);
+    buf[n] = '\0';
+    char *argv[TERM_REMOTE_MAX_ARGS];
+    int argc = 0;
+    for (size_t i = 0; i < n && argc < TERM_REMOTE_MAX_ARGS; i += strlen(buf + i) + 1) {
+        argv[argc++] = buf + i;
+    }
+    int ok = rc->arg_opts ? parse_login_argv(rc, argc, argv, out, (size_t)out_cap)
+                          : parse_mosh_argv(argc, argv, out, (size_t)out_cap);
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+
+/* Read /proc/<pid>/<leaf> into BUF, always NUL-terminated. Returns bytes read or -1. */
+static ssize_t proc_read(pid_t pid, const char *leaf, char *buf, size_t cap) {
+    char path[80];
+    snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, leaf);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off + 1 < cap) {
+        ssize_t n = read(fd, buf + off, cap - 1 - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    buf[off] = '\0';
+    return (ssize_t)off;
+}
+
+/* 1 when PID reads its stdin from this terminal's PTY. A client that pipes its
+ * stdin (git, rsync, scp transports) is not an interactive session. */
+static int proc_stdin_on_pty(const gx_term_t *t, pid_t pid) {
+    char path[48], link[64];
+    snprintf(path, sizeof(path), "/proc/%d/fd/0", (int)pid);
+    ssize_t n = readlink(path, link, sizeof(link) - 1);
+    /* Another user's client (doas ssh) cannot be inspected; trust the job. */
+    if (n < 0) return errno == EACCES;
+    link[n] = '\0';
+    return t->pts_name[0] != '\0' && strcmp(link, t->pts_name) == 0;
+}
+
+/* Find an interactive remote-login client in the PTY's foreground job: the
+ * group leader or one of its descendants (wrappers such as autossh, sshpass or
+ * a lease runner). Writes its destination to OUT, or "" when the job is local. */
+static void probe_foreground_remote(const gx_term_t *t, char *out, size_t cap) {
+    out[0] = '\0';
+    if (t->master_fd < 0 || !t->child_alive || t->child_pid <= 0) return;
+    pid_t fg = tcgetpgrp(t->master_fd);
+    if (fg <= 0) return;
+    pid_t fg_sid = getsid(fg);
+
+    pid_t queue[TERM_REMOTE_MAX_VISITS];
+    unsigned char depth[TERM_REMOTE_MAX_VISITS];
+    int head = 0, tail = 0;
+    queue[tail] = fg;
+    depth[tail++] = 0;
+
+    char buf[2048];
+    char leaf[48];
+    while (head < tail) {
+        pid_t pid = queue[head];
+        int d = depth[head++];
+        ssize_t n = proc_read(pid, "comm", buf, 64);
+        if (n > 0) {
+            buf[strcspn(buf, "\n")] = '\0';
+            const remote_client_t *rc = remote_client_for(buf);
+            /* A descendant counts when it is in the foreground group, or left the
+             * session for a private controlling TTY (sshpass) yet kept our stdin. */
+            if (rc && (d == 0 || getpgid(pid) == fg || getsid(pid) != fg_sid)
+                && proc_stdin_on_pty(t, pid)) {
+                n = proc_read(pid, "cmdline", buf, sizeof(buf));
+                if (n > 0 && generix_term_remote_from_cmdline(rc->comm, buf, (int)n, out, (int)cap)) {
+                    return;
+                }
+            }
+        }
+        if (d >= TERM_REMOTE_MAX_DEPTH) continue;
+        snprintf(leaf, sizeof(leaf), "task/%d/children", (int)pid);
+        n = proc_read(pid, leaf, buf, sizeof(buf));
+        if (n <= 0) continue;
+        const char *p = buf;
+        while (tail < TERM_REMOTE_MAX_VISITS) {
+            char *end = NULL;
+            long child = strtol(p, &end, 10);
+            if (end == p || child <= 0) break;
+            queue[tail] = (pid_t)child;
+            depth[tail++] = (unsigned char)(d + 1);
+            p = end;
+        }
+    }
+}
+
+/* 1 when HOST names this machine: empty, localhost, the local hostname, or a
+ * container-style "<name>.<local hostname>" (distrobox). */
+static int host_is_local(const char *host) {
+    if (host[0] == '\0') return 1;
+    size_t hs = strcspn(host, ".");
+    if (hs == 9 && strncasecmp(host, "localhost", 9) == 0) return 1;
+
+    char local[256];
+    if (gethostname(local, sizeof(local)) != 0) return 0;
+    local[sizeof(local) - 1] = '\0';
+    size_t ls = strcspn(local, ".");
+    if (ls == 0) return 0;
+    size_t hl = strlen(host), ll = strlen(local);
+    if (host[hs] == '.' && local[ls] == '.') {
+        if (strcasecmp(host, local) == 0) return 1; /* both qualified */
+    } else if (hs == ls && strncasecmp(host, local, ls) == 0) {
+        return 1;
+    }
+    if (hl > ll + 1 && host[hl - ll - 1] == '.' && strcasecmp(host + hl - ll, local) == 0) return 1;
+    if (hl > ls + 1 && host[hl - ls - 1] == '.' && strncasecmp(host + hl - ls, local, ls) == 0) return 1;
+    return 0;
+}
+
+/* Publish the effective remote host; flags a metadata change when it moved. */
+static int remote_publish(gx_term_t *t) {
+    const char *eff = t->fg_remote[0] ? t->fg_remote : t->osc7_host;
+    if (strcmp(eff, t->remote_host) == 0) return 0;
+    snprintf(t->remote_host, sizeof(t->remote_host), "%s", eff);
+    t->meta_seq++;
+    t->meta_dirty = 1;
+    return 1;
+}
+
+static int remote_refresh(gx_term_t *t) {
+    char found[TERM_REMOTE_HOST_CAP];
+    probe_foreground_remote(t, found, sizeof(found));
+    if (strcmp(found, t->fg_remote) != 0) {
+        snprintf(t->fg_remote, sizeof(t->fg_remote), "%s", found);
+        /* A host reported before the foreground job changed is stale. */
+        t->osc7_host[0] = '\0';
+    }
+    return remote_publish(t);
+}
+
+static void remote_note_osc7_host(gx_term_t *t, const char *host, size_t len) {
+    char label[TERM_REMOTE_HOST_CAP];
+    copy_host_label(host, len, label, sizeof(label));
+    if (host_is_local(label)) label[0] = '\0';
+    snprintf(t->osc7_host, sizeof(t->osc7_host), "%s", label);
+    remote_publish(t);
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static void url_decode_path(const char *src, char *dst, size_t cap) {
     size_t j = 0;
     for (size_t i = 0; src[i] && j + 1 < cap; ++i) {
@@ -800,6 +1116,7 @@ static void dispatch_osc(gx_term_t *t) {
             const char *slash = strchr(p + 7, '/');
             if (slash) {
                 url_decode_path(slash, t->cwd, sizeof(t->cwd));
+                remote_note_osc7_host(t, p + 7, (size_t)(slash - (p + 7)));
                 t->meta_seq++;
                 t->meta_dirty = 1;
             }
@@ -1028,6 +1345,10 @@ void generix_term_close_pty(gx_term_t *t) {
         close(t->master_fd);
         t->master_fd = -1;
     }
+    t->pts_name[0] = '\0';
+    t->fg_remote[0] = '\0';
+    t->osc7_host[0] = '\0';
+    remote_publish(t);
     if (t->child_pid > 0) {
         int status = 0;
         pid_t rc = waitpid(t->child_pid, &status, WNOHANG);
@@ -1127,6 +1448,11 @@ int generix_term_spawn(gx_term_t *t, const char *const *argv,
     t->child_pid = pid;
     t->child_alive = 1;
     t->exit_code = 0;
+    unsigned int pty_number = 0;
+    if (ioctl(master_fd, TIOCGPTN, &pty_number) == 0) {
+        snprintf(t->pts_name, sizeof(t->pts_name), "/dev/pts/%u", pty_number);
+    }
+    t->remote_probe_ns = mono_ns();
     if (cwd && cwd[0] != '\0') {
         snprintf(t->cwd, sizeof(t->cwd), "%s", cwd);
     }
@@ -1172,6 +1498,16 @@ int generix_term_poll(gx_term_t *t) {
             else t->exit_code = 0;
             flags |= GX_TERM_POLL_EXITED;
             t->dirty = 1;
+            t->osc7_host[0] = '\0';
+            remote_refresh(t);
+        }
+    }
+
+    if (t->child_alive && t->master_fd >= 0) {
+        uint64_t now = mono_ns();
+        if (now - t->remote_probe_ns >= TERM_REMOTE_PROBE_NS) {
+            t->remote_probe_ns = now;
+            remote_refresh(t);
         }
     }
 
@@ -1331,6 +1667,9 @@ int generix_term_osc133_exit_code(const gx_term_t *t) { return t ? t->osc133_exi
 const char *generix_term_title(const gx_term_t *t) { return t ? t->title : ""; }
 const char *generix_term_cwd(const gx_term_t *t) { return t ? t->cwd : ""; }
 const char *generix_term_osc7502(const gx_term_t *t) { return t ? t->osc7502 : ""; }
+const char *generix_term_remote_host(const gx_term_t *t) { return t ? t->remote_host : ""; }
+int generix_term_remote_p(const gx_term_t *t) { return t && t->remote_host[0] != '\0'; }
+int generix_term_probe_remote(gx_term_t *t) { return t ? remote_refresh(t) : 0; }
 
 uint32_t generix_term_modes(const gx_term_t *t) {
     if (!t) return 0;
