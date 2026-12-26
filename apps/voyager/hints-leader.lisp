@@ -133,6 +133,7 @@
       ("h" "Hibernate tab" :action :hibernate-tab)
       ("p" "Detach -> BSP" :action :detach-tab)
       ("a" "Absorb tile"   :action :absorb-window)
+      ("c" "Trust TLS cert" :action :allow-tls)
       ("j" "Next tab"      :action :next-tab)
       ("k" "Prev tab"      :action :prev-tab)))
     ("g" "+Groups"     :submenu

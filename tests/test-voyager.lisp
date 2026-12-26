@@ -443,10 +443,74 @@
                (check (plusp (length (shelf:shelf-items (shelf:session-shelf session))))
                       "web-clip-to-shelf pinned Voyager tab URL onto Generix Object Shelf")
 
+               ;; Live self-signed HTTPS TLS certificate exception round-trip!
+               (let* ((cert-file (namestring (merge-pathnames "self-signed.crt" home)))
+                      (key-file  (namestring (merge-pathnames "self-signed.key" home)))
+                      (srv-py    (namestring (merge-pathnames "tls-srv.py" home)))
+                      (port-file (namestring (merge-pathnames "tls-port.txt" home))))
+                 (sb-ext:run-program "openssl"
+                                     (list "req" "-x509" "-newkey" "rsa:2048" "-nodes"
+                                           "-keyout" key-file "-out" cert-file
+                                           "-days" "1" "-subj" "/CN=127.0.0.1"
+                                           "-addext" "subjectAltName=IP:127.0.0.1")
+                                     :search t :output nil :error nil :wait t)
+                 (with-open-file (out srv-py :direction :output :if-exists :supersede)
+                   (write-string
+                    "import http.server, ssl, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'<!doctype html><html><head><title>VOYAGER-SELF-SIGNED-OK</title></head><body><h1>TLS OK</h1></body></html>'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+open(sys.argv[3], 'w').write(str(srv.server_address[1]))
+srv.serve_forever()
+" out))
+                 (let ((srv (sb-ext:run-program "python3" (list srv-py cert-file key-file port-file)
+                                                :search t :wait nil :output nil :error nil)))
+                   (unwind-protect
+                        (progn
+                          (loop repeat 40 until (probe-file port-file) do (sleep 0.05))
+                          (let* ((port (and (probe-file port-file)
+                                            (string-trim '(#\Space #\Newline #\Return)
+                                                         (uiop:read-file-string port-file))))
+                                 (tls-url (format nil "https://127.0.0.1:~A/" port))
+                                 (tls-tab (web-open tls-url :window app)))
+                            (loop repeat 120
+                                  do (session-step session :timeout-ms 25)
+                                  until (web-tab-tls-error tls-tab))
+                            (let ((te (web-tab-tls-error tls-tab)))
+                              (check (and te (string= "127.0.0.1" (getf te :host))
+                                          (stringp (getf te :errors))
+                                          (plusp (length (getf te :errors))))
+                                     "Self-signed HTTPS triggers :tab-tls-error with host & reason (got ~S)" te)
+                              (let ((nw (generix.voyager::%voyager-find-native-window app)))
+                                (check (and nw (zerop (surface-entry-embedded-foreign-id (window-entry nw))))
+                                       "Embedded surface detaches cleanly while native TLS warning card is shown")))
+                            ;; Click/invoke Trust Certificate & Continue
+                            (web-allow-tls tls-tab)
+                            (loop repeat 160
+                                  do (session-step session :timeout-ms 25)
+                                  until (string= "VOYAGER-SELF-SIGNED-OK" (web-tab-title tls-tab)))
+                            (check (and (null (web-tab-tls-error tls-tab))
+                                        (string= "VOYAGER-SELF-SIGNED-OK" (web-tab-title tls-tab)))
+                                   "web-allow-tls trusts exact cert+host and loads self-signed HTTPS page (title=~S)"
+                                   (web-tab-title tls-tab))
+                            (web-close-tab tls-tab)))
+                     (ignore-errors (sb-ext:process-kill srv 15))
+                     (ignore-errors (sb-ext:process-wait srv)))))
+
                ;; Strict 0 B steady-state idle gate across 4,096 steps!
                (web-select-tab tab1 :window app)
                (notify:dismiss-notification :all)
-               (pump session 20 8)
+               (pump session 40 12)
                (sb-ext:gc :full t)
                (let ((b0 (sb-ext:get-bytes-consed)))
                  (dotimes (i 4096)

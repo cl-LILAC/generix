@@ -85,6 +85,11 @@ struct VoyagerTab {
     /* Pending file chooser request */
     WebKitFileChooserRequest *pending_fc;
     uint32_t                  pending_fc_req;
+
+    /* Pending TLS certificate exception (scoped to exact cert + host) */
+    GTlsCertificate          *pending_tls_cert;
+    char                     *pending_tls_host;
+    char                     *pending_tls_url;
 };
 
 typedef struct {
@@ -181,5 +186,6 @@ void            voyager_engine_download_reply(VoyagerDaemon *d, uint32_t dl_id,
                                               gboolean accept, const char *dest_path);
 void            voyager_engine_file_chooser_reply(VoyagerDaemon *d, uint32_t tab_id,
                                                   uint32_t req_id, char **paths, int n_paths);
+void            voyager_engine_allow_tls(VoyagerDaemon *d, uint32_t tab_id);
 
 #endif /* VOYAGER_WPE_H */

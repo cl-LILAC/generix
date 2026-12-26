@@ -38,7 +38,8 @@
    (surface-id     :initarg :surface-id     :initform 0           :accessor web-tab-surface-id)
    (last-active-ms :initarg :last-active-ms :initform 0           :accessor web-tab-last-active-ms)
    (hover-url      :initarg :hover-url      :initform ""          :accessor web-tab-hover-url)
-   (crash-reason   :initarg :crash-reason   :initform nil         :accessor web-tab-crash-reason))
+   (crash-reason   :initarg :crash-reason   :initform nil         :accessor web-tab-crash-reason)
+   (tls-error      :initarg :tls-error      :initform nil         :accessor web-tab-tls-error))
   (:documentation "First-class CLOS representation of a Voyager web tab (survives hibernation and crashes)."))
 
 (defclass web-download ()
@@ -90,6 +91,7 @@
                 (web-tab-surface-id        . "Return or set the Tier 1 HAL surface handle bound to a WEB-TAB (0 when unbound).")
                 (web-tab-last-active-ms    . "Return or set the monotonic millisecond timestamp when a WEB-TAB was last active.")
                 (web-tab-hover-url         . "Return or set the currently hovered link URL string on a WEB-TAB.")
+                (web-tab-tls-error         . "Return or set the pending TLS error plist (:HOST :URL :ERRORS) on a WEB-TAB, or NIL.")
                 (web-download-id           . "Return or set the numeric download identifier.")
                 (web-download-url          . "Return or set the source URL of a WEB-DOWNLOAD.")
                 (web-download-filename     . "Return or set the suggested filename of a WEB-DOWNLOAD.")

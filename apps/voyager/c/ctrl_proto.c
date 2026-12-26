@@ -370,6 +370,8 @@ static void dispatch_command(VoyagerDaemon *d, const char *buf, size_t len) {
         voyager_engine_download_reply(d, dl_id, accept, dest);
     } else if (g_ascii_strcasecmp(op, ":tab-file-chooser-reply") == 0) {
         voyager_engine_file_chooser_reply(d, tab_id, req_id, paths, n_paths);
+    } else if (g_ascii_strcasecmp(op, ":tab-allow-tls") == 0) {
+        voyager_engine_allow_tls(d, tab_id);
     } else if (g_ascii_strcasecmp(op, ":shutdown") == 0) {
         voyager_ctrl_sendf(d, "(:bye)");
         if (d->loop) g_main_loop_quit(d->loop);

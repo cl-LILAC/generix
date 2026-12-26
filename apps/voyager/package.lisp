@@ -87,6 +87,7 @@
    #:web-tab-surface-id
    #:web-tab-last-active-ms
    #:web-tab-hover-url
+   #:web-tab-tls-error
    #:web-download
    #:web-download-id
    #:web-download-url
@@ -163,6 +164,7 @@
    #:web-eval-js
    #:web-find
    #:web-find-clear
+   #:web-allow-tls
    ;; GPU-UI Link Hints & Spacemacs Leader
    #:*voyager-hint-alphabet*
    #:voyager-generate-hint-labels

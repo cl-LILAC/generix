@@ -187,7 +187,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass voyager-viewport-node (ui-node)
-  ((app :initarg :app :accessor vp-app))
+  ((app          :initarg :app :accessor vp-app)
+   (tls-btn-rect :initform nil :accessor vp-tls-btn-rect))
   (:documentation "Native viewport well that attaches the active tab's HAL_OP_FOREIGN_SURFACE."))
 
 (defmethod ui-measure ((node voyager-viewport-node) avail-w avail-h)
@@ -227,10 +228,33 @@
         (setf (slot-value app 'overlay-dirty-p) t)))
     ;; Sync Tier 1 embedded foreign surface slot on the host native window!
     (%voyager-sync-embedded-surface app)
+    (setf (vp-tls-btn-rect node) nil)
     ;; Paint informative native state card when no live foreign surface covers the well.
     (cond
       ((null tab)
        (canvas-draw-text canvas "Voyager - Press Ctrl+T to open a tab | Super+/: keys" (+ x 24) (+ y 28) fg :font :mono))
+      ((web-tab-tls-error tab)
+       (let* ((te (web-tab-tls-error tab))
+              (host (or (getf te :host) ""))
+              (url  (or (getf te :url) (web-tab-url tab)))
+              (errs (or (getf te :errors) "untrusted-certificate"))
+              (ox (- x lx)) (oy (- y ly))
+              (bx (+ x 24)) (by (+ y 112)) (bw 250) (bh 28))
+         (canvas-draw-text canvas "TLS Certificate Warning" (+ x 24) (+ y 28) err-fg :font :mono)
+         (canvas-draw-text canvas
+                           (%truncate-label (format nil "Host: ~A (~A)" host errs)
+                                            (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 54) fg :font :mono-small)
+         (canvas-draw-text canvas
+                           (%truncate-label url (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 78) muted :font :mono-small)
+         (paint-bevel canvas bx by bw bh (bevel-ramp-base ramp)
+                      (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
+         (canvas-fill-rect canvas bx by 3 bh accent)
+         (canvas-draw-text canvas "Trust Certificate & Continue" (+ bx 14) (+ by 7) accent :font :mono-small)
+         (setf (vp-tls-btn-rect node) (list (- bx ox) (- by oy) bw bh))
+         (canvas-draw-text canvas "Or press Ctrl+Space t c (scoped to this host & certificate)."
+                           (+ x 24) (+ y 154) muted :font :mono-small)))
       ((eq (web-tab-lifecycle tab) :hibernated)
        (canvas-draw-text canvas
                          (format nil "Tab Hibernated (0 MB WebKit RAM): ~A" (web-tab-title tab))
@@ -273,10 +297,16 @@
   t)
 
 (defmethod ui-handle-pointer ((node voyager-viewport-node) kind x y button mods)
-  (declare (ignore x y button mods))
+  (declare (ignore button mods))
   (when (eq kind :press)
     (let* ((app (vp-app node))
-           (tab (slot-value app 'active-tab)))
+           (tab (slot-value app 'active-tab))
+           (trect (vp-tls-btn-rect node)))
+      (when (and tab (web-tab-tls-error tab) trect)
+        (destructuring-bind (bx by bw bh) trect
+          (when (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))
+            (web-allow-tls tab)
+            (return-from ui-handle-pointer t))))
       ;; Release chrome focus so keyboard goes to the webpage (or wake/reload if needed).
       (setf (slot-value app 'chrome-focus-p) nil
             (slot-value app 'leader-active-p) nil
@@ -356,6 +386,7 @@
                                   (wm:surface-entry-height entry))
         (declare (ignore cw ch))
         (if (and tab (eq (web-tab-lifecycle tab) :live)
+                 (null (web-tab-tls-error tab))
                  *voyager-engine* (web-engine-connected-p *voyager-engine*)
                  (/= (web-tab-surface-id tab) hal:+hal-handle-null+))
             (wm:surface-entry-attach-foreign-surface
@@ -438,11 +469,23 @@
        (let ((tab (voyager-find-tab (getf args :tab)))
              (u (getf args :url))
              (ti (getf args :title)))
-         (when tab
+         (when (and tab (stringp u) (plusp (length u)))
+           (setf (web-tab-tls-error tab) nil)
            (voyager-record-history u ti)
            (dolist (fn *after-load-hooks*) (ignore-errors (funcall fn tab u ti)))
            (%emit-conductor-event :voyager-page-loaded u ti)
-           (voyager-save-session :active-tab-id (web-tab-id tab)))))
+           (voyager-save-session :active-tab-id (web-tab-id tab))
+           (dolist (w *voyager-windows*) (%voyager-sync-embedded-surface w) (%voyager-sync-chrome w)))))
+      (:tab-tls-error
+       (let ((tab (voyager-find-tab (getf args :tab))))
+         (when tab
+           (setf (web-tab-loading-p tab) nil
+                 (web-tab-tls-error tab) (list :host (or (getf args :host) "")
+                                               :url (or (getf args :url) (web-tab-url tab))
+                                               :errors (or (getf args :errors) "untrusted-certificate")))
+           (dolist (w *voyager-windows*)
+             (%voyager-sync-embedded-surface w)
+             (%voyager-sync-chrome w)))))
       (:tab-hover
        (let ((tab (voyager-find-tab (getf args :tab))))
          (when tab
@@ -608,6 +651,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
         (when (stringp res) (setf url res))))
     (multiple-value-bind (pol rewritten) (resolve-site-policy url)
       (setf (web-tab-url tab) rewritten
+            (web-tab-tls-error tab) nil
             (web-tab-js-enabled-p tab) (web-policy-js-p pol)
             (web-tab-keep-alive-p tab) (web-policy-keep-alive-p pol))
       (if (and (eq (web-tab-lifecycle tab) :live)
@@ -731,6 +775,17 @@ and per-site Desktop/Reform policy + URL rewrites)."
   (when (and tab *voyager-engine* (web-engine-connected-p *voyager-engine*))
     (voyager-send-command *voyager-engine* :tab-find-clear :tab (web-tab-id tab))))
 
+(defun web-allow-tls (&optional (tab (voyager-active-tab)))
+  "Accept the pending untrusted TLS certificate for TAB's host (scoped to that exact cert+host) and reload."
+  (when (and tab (web-tab-tls-error tab)
+             *voyager-engine* (web-engine-connected-p *voyager-engine*))
+    (setf (web-tab-tls-error tab) nil)
+    (voyager-send-command *voyager-engine* :tab-allow-tls :tab (web-tab-id tab))
+    (dolist (w *voyager-windows*)
+      (%voyager-sync-embedded-surface w)
+      (%voyager-sync-chrome w))
+    t))
+
 (defun web-detach-tab (&optional (tab (voyager-active-tab)))
   "Detach WEB-TAB into its own dedicated BSP tiled Voyager window."
   (when (null tab) (return-from web-detach-tab nil))
@@ -838,6 +893,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
       (:hibernate-tab (web-hibernate-tab tab))
       (:detach-tab (web-detach-tab tab))
       (:absorb-window (web-absorb-window app))
+      (:allow-tls (web-allow-tls tab))
       (:next-tab (%cycle-tab app 1))
       (:prev-tab (%cycle-tab app -1))
       (:new-group
@@ -1164,7 +1220,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.1.3")
+  "0.1.4")
 
 (defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
   "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."
