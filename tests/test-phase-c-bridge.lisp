@@ -376,11 +376,14 @@
                      (setf (generix.front-panel::lambda-pulse-until fp) 0)
                      (generix.front-panel::update-lambda-led fp)))
                  (dotimes (i 2) (session-step session :timeout-ms 0))
-                 (let ((b0 (sb-ext:get-bytes-consed))
-                       (c0 (backend-commit-count be)))
+                 ;; Read the commit counter before the byte baseline: that call allocates
+                 ;; (784 B the first time), and it is the test's own cost, not the idle
+                 ;; loop's. SETTLED-HEAP-BYTES makes both readings exact.
+                 (let* ((c0 (backend-commit-count be))
+                        (b0 (settled-heap-bytes)))
                    (dotimes (i 4096) (session-step session :timeout-ms 0))
-                   (let ((consed (- (sb-ext:get-bytes-consed) b0))
-                         (commits (- (backend-commit-count be) c0)))
+                   (let* ((consed (- (settled-heap-bytes) b0))
+                          (commits (- (backend-commit-count be) c0)))
                      (check (zerop consed)
                             "Strict 0 B idle gate across 4,096 steps WITH live bridge (consed=~D B)" consed)
                      (check (zerop commits)
