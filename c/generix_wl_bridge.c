@@ -237,13 +237,8 @@ static uint32_t make_deco_flags(const struct bridge_surface *s) {
     return 4u | 2u;
 }
 
-static void surface_free_shm(struct bridge_surface *s) {
-    if (s->comp_buf) {
-        wlr_buffer_drop(s->comp_buf);
-        s->comp_buf = NULL;
-        s->comp_w = 0;
-        s->comp_h = 0;
-    }
+/* Release only the memfd the surface's pixels are sent through. */
+static void surface_free_shm_map(struct bridge_surface *s) {
     if (s->shm_map && s->shm_cap > 0) {
         munmap(s->shm_map, s->shm_cap);
         s->shm_map = NULL;
@@ -253,6 +248,17 @@ static void surface_free_shm(struct bridge_surface *s) {
         close(s->shm_fd);
         s->shm_fd = -1;
     }
+}
+
+/* Surface teardown: release the offscreen composite buffer and the memfd. */
+static void surface_free_shm(struct bridge_surface *s) {
+    if (s->comp_buf) {
+        wlr_buffer_drop(s->comp_buf);
+        s->comp_buf = NULL;
+        s->comp_w = 0;
+        s->comp_h = 0;
+    }
+    surface_free_shm_map(s);
 }
 
 static void push_surface_buffer(struct bridge_surface *s);
@@ -373,7 +379,12 @@ static bool surface_ensure_shm(struct bridge_surface *s, size_t need, bool *crea
     if (s->shm_fd >= 0 && s->shm_map && s->shm_cap >= need) {
         return true;
     }
-    surface_free_shm(s);
+    /* Replace the memfd only. The composite buffer has its own lifetime
+     * (surface_ensure_comp_buf), and send_wlr_buffer calls this while it holds that
+     * buffer's data pointer: with a software renderer the composite is not a DMA-BUF,
+     * so its pixels are copied through here. Dropping it at this point is a
+     * use-after-free, and wlroots aborts on it. */
+    surface_free_shm_map(s);
     size_t cap = (need + 4095u) & ~(size_t)4095u;
     int fd = memfd_create("gx-bridge-shm", MFD_CLOEXEC);
     if (fd < 0) return false;
