@@ -172,16 +172,24 @@
                            (ecase kind
                              (:send
                               (setf handoff-cli
+                                    ;; Exercise zero-flag KMS auto-discovery (--sink auto, NO --kms-socket,
+                                    ;; and GENERIX_KMS_BRIDGE_SOCK explicitly unset) just like running from
+                                    ;; a SIDE2 terminal or SSH shell on a KMS-only session!
                                     (sb-ext:run-program
-                                     stream-bin
-                                     (list "--connect" (format nil "127.0.0.1:~D" (getf info :port))
+                                     "/usr/bin/env"
+                                     (list "-u" "GENERIX_KMS_BRIDGE_SOCK"
+                                           "-u" "WAYLAND_DISPLAY"
+                                           stream-bin
+                                           "--connect" (format nil "127.0.0.1:~D" (getf info :port))
                                            "--pin" (getf info :pin)
-                                           "--host-label" "handoff-peer"
-                                           "--sink" "kms"
-                                           "--kms-socket" sock)
+                                           "--host-label" "handoff-peer")
                                      :output nil :error nil :wait nil)))
                              (:pull (setf captured-pull info))
                              (:run  (setf captured-run info))))))
+                   ;; Verify %sync-process-display-env exports GENERIX_KMS_BRIDGE_SOCK cleanly
+                   (generix.session::%sync-process-display-env "kms-headless" "" sock)
+                   (check (string= sock (or (sb-ext:posix-getenv "GENERIX_KMS_BRIDGE_SOCK") ""))
+                          "%sync-process-display-env exported GENERIX_KMS_BRIDGE_SOCK")
                    (let ((res (send-window-to-host "laptop.example" :codec :auto :session session)))
                      (check (and (string= (getf res :host) "laptop.example")
                                  (plusp (getf res :port))
@@ -197,7 +205,7 @@
                          (setf rx-fe (find-foreign-by-title-sub eng "[handoff-peer]"))
                          (when (and rx-fe (plusp (surface-entry-width rx-fe))) (return)))
                        (check (not (null rx-fe))
-                              "Handed-off window mapped cleanly on receiver peer")
+                              "Handed-off window auto-discovered KMS bridge socket with zero --sink/--kms-socket flags")
                        (let ((summary (list-active-streams :session session)))
                          (check (and (= 1 (length (getf summary :outbound)))
                                      (= 1 (length (getf summary :inbound))))

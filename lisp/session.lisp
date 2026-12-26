@@ -2717,9 +2717,9 @@ Preserves lazy XWayland under default :scaled mode (dpi=96) unless transitioning
 (sb-alien:define-alien-routine ("unsetenv" %posix-unsetenv) sb-alien:int
   (name sb-alien:c-string))
 
-(defun %sync-process-display-env (display-name &optional xdisplay-name)
-  "Update SBCL's own process environment (WAYLAND_DISPLAY / DISPLAY) so in-process
-subprocesses such as Workbench glish tabs inherit the active Wayland/XWayland sockets."
+(defun %sync-process-display-env (display-name &optional xdisplay-name bridge-socket)
+  "Update SBCL's own process environment (WAYLAND_DISPLAY / DISPLAY / GENERIX_KMS_BRIDGE_SOCK)
+so in-process subprocesses such as Workbench glish tabs and generix-stream inherit active sockets."
   (let ((real-wl-p (and (stringp display-name) (plusp (length display-name))
                         (not (and (>= (length display-name) 4)
                                   (string= "kms-" display-name :end2 4)))
@@ -2735,7 +2735,9 @@ subprocesses such as Workbench glish tabs inherit the active Wayland/XWayland so
             (ignore-errors (%posix-setenv "DISPLAY" xdisplay-name 1))))
         (progn
           (ignore-errors (%posix-unsetenv "WAYLAND_DISPLAY"))
-          (ignore-errors (%posix-unsetenv "DISPLAY"))))))
+          (ignore-errors (%posix-unsetenv "DISPLAY"))))
+    (when (and (stringp bridge-socket) (plusp (length bridge-socket)))
+      (ignore-errors (%posix-setenv "GENERIX_KMS_BRIDGE_SOCK" bridge-socket 1)))))
 
 (defun %resolve-wl-bridge-binary (binary)
   (or (and binary (probe-file binary) (namestring (probe-file binary)))
@@ -2766,9 +2768,10 @@ subprocesses such as Workbench glish tabs inherit the active Wayland/XWayland so
           (sb-ext:process-wait proc nil)
           (sb-ext:process-close proc))))
     (let* ((be (session-backend session))
-           (disp (if be (backend-display-name be) "")))
+           (disp (if be (backend-display-name be) ""))
+           (bsock (and be (ignore-errors (backend-bridge-socket be)))))
       (setf (session-display-name session) disp)
-      (%sync-process-display-env disp "")
+      (%sync-process-display-env disp "" bsock)
       (when (session-front-panel session)
         (setf (fp::front-panel-display-name (session-front-panel session)) disp
               (fp:front-panel-dirty-p (session-front-panel session)) t))))
@@ -2822,10 +2825,11 @@ or NIL if unavailable or not running on libhal_kms.so."
                         (when (and (stringp disp) (plusp (length disp))
                                    (not (and (>= (length disp) 4)
                                              (string= "kms-" disp :end2 4))))
-                          (let ((xdisp (backend-xwayland-display be)))
+                          (let ((xdisp (backend-xwayland-display be))
+                                (bsock (ignore-errors (backend-bridge-socket be))))
                             (setf (session-display-name session) disp)
-                            (%sync-process-display-env disp xdisp)
-                            (%export-dbus-wayland-env disp xdisp)
+                            (%sync-process-display-env disp xdisp bsock)
+                            (%export-dbus-wayland-env disp xdisp bsock)
                             (when (session-front-panel session)
                               (setf (fp::front-panel-display-name (session-front-panel session)) disp
                                     (fp:front-panel-dirty-p (session-front-panel session)) t))
@@ -3055,6 +3059,13 @@ when LIBRARY is not passed explicitly."
 
 (defun destroy-desktop-session (session)
   (when session
+    (ignore-errors
+      (let* ((be (session-backend session))
+             (bsock (and be (ignore-errors (backend-bridge-socket be))))
+             (cur (sb-ext:posix-getenv "GENERIX_KMS_BRIDGE_SOCK")))
+        (when (and (stringp bsock) (plusp (length bsock))
+                   (stringp cur) (string= cur bsock))
+          (%posix-unsetenv "GENERIX_KMS_BRIDGE_SOCK"))))
     (ignore-errors (stop-wl-bridge session))
     (clear-private-state session)
     (ignore-errors (generix.motion:motion-clear-all))
@@ -3694,27 +3705,34 @@ background thread and hot-activate on the UI thread via %SESSION-ENQUEUE-EVAL."
       (setf *auto-save-config-p* nil)
       (destroy-desktop-session session))))
 
-(defun %export-dbus-wayland-env (display-name &optional xdisplay-name)
-  "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), and XDG_CURRENT_DESKTOP to systemd/D-Bus.
-Skips Wayland-specific variables when running on the bare-metal KMS backend (kms-*)."
+(defun %export-dbus-wayland-env (display-name &optional xdisplay-name bridge-socket)
+  "Propagate WAYLAND_DISPLAY, DISPLAY (XWayland), GENERIX_KMS_BRIDGE_SOCK, and
+XDG_CURRENT_DESKTOP to systemd/D-Bus. Skips Wayland-specific variables when
+running on the bare-metal KMS backend (kms-*)."
   (when (and (stringp display-name) (> (length display-name) 0))
     (let* ((kms-p (and (>= (length display-name) 4)
                        (string= "kms-" display-name :end2 4)))
            (has-x (and (not kms-p) (stringp xdisplay-name) (> (length xdisplay-name) 0)))
            (has-scale (and (not kms-p) (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
-           (env-vars (if kms-p
-                         (list "XDG_CURRENT_DESKTOP=generix"
-                               "XDG_SESSION_TYPE=unspecified")
-                         (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
-                                       "XDG_CURRENT_DESKTOP=generix"
-                                       "XDG_SESSION_TYPE=wayland")
-                                 (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))
-                                 (when has-scale (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*))))))
-           (names (if kms-p
-                      '("XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
-                      (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
-                              (when has-x '("DISPLAY"))
-                              (when has-scale '("GENERIX_NYXT_SCALE"))))))
+           (has-bridge (and (stringp bridge-socket) (> (length bridge-socket) 0)))
+           (env-vars (append
+                      (if kms-p
+                          (list "XDG_CURRENT_DESKTOP=generix"
+                                "XDG_SESSION_TYPE=unspecified")
+                          (append (list (format nil "WAYLAND_DISPLAY=~A" display-name)
+                                        "XDG_CURRENT_DESKTOP=generix"
+                                        "XDG_SESSION_TYPE=wayland")
+                                  (when has-x (list (format nil "DISPLAY=~A" xdisplay-name)))
+                                  (when has-scale (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*)))))
+                      (when has-bridge
+                        (list (format nil "GENERIX_KMS_BRIDGE_SOCK=~A" bridge-socket)))))
+           (names (append
+                   (if kms-p
+                       '("XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+                       (append '("WAYLAND_DISPLAY" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE")
+                               (when has-x '("DISPLAY"))
+                               (when has-scale '("GENERIX_NYXT_SCALE"))))
+                   (when has-bridge '("GENERIX_KMS_BRIDGE_SOCK")))))
       (ignore-errors
         (sb-ext:run-program
          "/usr/bin/env"
@@ -3756,10 +3774,13 @@ Hardware VT switching (Ctrl+Alt+F1..F12) is handled directly in Tier 0 C for saf
              (start-wl-bridge :session session))
            (unless eff-minimal-p
              (generix.sound:play-ui-sound :boot))
-           (%sync-process-display-env (session-display-name session)
-                                      (backend-xwayland-display (session-backend session)))
-           (%export-dbus-wayland-env (session-display-name session)
-                                     (backend-xwayland-display (session-backend session)))
+           (let ((bsock (ignore-errors (backend-bridge-socket (session-backend session)))))
+             (%sync-process-display-env (session-display-name session)
+                                        (backend-xwayland-display (session-backend session))
+                                        bsock)
+             (%export-dbus-wayland-env (session-display-name session)
+                                       (backend-xwayland-display (session-backend session))
+                                       bsock))
            (start-dbus-notification-bridge)
            (let ((repl-kind (session-start-repl-server session :port repl-port)))
              (format t "~%=== generix standalone DRM/KMS ~Aworkspace running ===~%"

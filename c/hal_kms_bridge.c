@@ -139,8 +139,33 @@ bool kms_bridge_init(hal_ctx_t *ctx) {
         ctx->foreign_surfaces[i].shm_fd = -1;
     }
 
-    const char *env_path = getenv("GENERIX_KMS_BRIDGE_SOCK");
+    const char *bind_path = getenv("GENERIX_KMS_BRIDGE_BIND");
+    const char *env_path = (bind_path && bind_path[0] != '\0')
+        ? bind_path
+        : getenv("GENERIX_KMS_BRIDGE_SOCK");
+    bool use_env_path = false;
     if (env_path && env_path[0] != '\0') {
+        if (bind_path && bind_path[0] != '\0') {
+            use_env_path = true;
+        } else {
+            /* Never unlink an inherited GENERIX_KMS_BRIDGE_SOCK that belongs to
+             * an already-live parent Generix KMS compositor (e.g. child runs). */
+            struct sockaddr_un probe;
+            memset(&probe, 0, sizeof(probe));
+            probe.sun_family = AF_UNIX;
+            bool live = false;
+            if (strlen(env_path) < sizeof(probe.sun_path)) {
+                snprintf(probe.sun_path, sizeof(probe.sun_path), "%s", env_path);
+                int pfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                if (pfd >= 0) {
+                    live = (connect(pfd, (struct sockaddr *)&probe, sizeof(probe)) == 0);
+                    close(pfd);
+                }
+            }
+            use_env_path = !live;
+        }
+    }
+    if (use_env_path) {
         snprintf(ctx->bridge_sock_path, sizeof(ctx->bridge_sock_path), "%s", env_path);
     } else {
         const char *rt = getenv("XDG_RUNTIME_DIR");

@@ -27,6 +27,7 @@
 #include "generix_stream_wl_sink.h"
 #include "hal_kms_bridge_proto.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <lz4.h>
@@ -1332,6 +1333,146 @@ static void cli_on_quic_frame(void *user, int64_t stream_id,
     quic_send_gxbr_ctrl(cc->quic, KMS_K2B_FRAME_ACK, fh.bridge_id, &ack, sizeof(ack));
 }
 
+struct kms_sock_cand {
+    char   path[256];
+    time_t mtime_sec;
+    long   mtime_nsec;
+};
+
+static int cmp_kms_sock_cand_desc(const void *a, const void *b) {
+    const struct kms_sock_cand *ca = (const struct kms_sock_cand *)a;
+    const struct kms_sock_cand *cb = (const struct kms_sock_cand *)b;
+    if (ca->mtime_sec != cb->mtime_sec) return (cb->mtime_sec > ca->mtime_sec) ? 1 : -1;
+    if (ca->mtime_nsec != cb->mtime_nsec) return (cb->mtime_nsec > ca->mtime_nsec) ? 1 : -1;
+    return strcmp(cb->path, ca->path);
+}
+
+static int try_connect_kms_socket(const char *path) {
+    if (!path || !path[0]) return -1;
+    struct sockaddr_un uaddr;
+    memset(&uaddr, 0, sizeof(uaddr));
+    uaddr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(uaddr.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    snprintf(uaddr.sun_path, sizeof(uaddr.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&uaddr, sizeof(uaddr)) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static void collect_kms_sockets_in_dir(const char *dir_path, uid_t uid,
+                                       struct kms_sock_cand *cands,
+                                       size_t *count, size_t max_cands) {
+    if (!dir_path || !dir_path[0] || *count >= max_cands) return;
+    DIR *dp = opendir(dir_path);
+    if (!dp) return;
+    const char *prefix = "generix-kms-bridge-";
+    size_t plen = strlen(prefix);
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && *count < max_cands) {
+        const char *name = de->d_name;
+        size_t nlen = strlen(name);
+        if (nlen <= plen + 5u) continue;
+        if (strncmp(name, prefix, plen) != 0) continue;
+        if (strcmp(name + nlen - 5u, ".sock") != 0) continue;
+
+        /* Skip sockets clearly belonging to a dead PID (generix-kms-bridge-<pid>-<seq>.sock). */
+        char *endp = NULL;
+        long pid_val = strtol(name + plen, &endp, 10);
+        if (pid_val > 0 && endp && *endp == '-') {
+            if (kill((pid_t)pid_val, 0) != 0 && errno == ESRCH) continue;
+        }
+
+        char full[256];
+        int w = snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+        if (w <= 0 || (size_t)w >= sizeof(full)) continue;
+
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (!S_ISSOCK(st.st_mode)) continue;
+        if (st.st_uid != uid) continue;
+
+        snprintf(cands[*count].path, sizeof(cands[*count].path), "%s", full);
+        cands[*count].mtime_sec = st.st_mtim.tv_sec;
+        cands[*count].mtime_nsec = st.st_mtim.tv_nsec;
+        (*count)++;
+    }
+    closedir(dp);
+}
+
+static void copy_path_bounded(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1u;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Auto-discover and connect to the active Generix KMS GXBR socket.
+ * Priority:
+ *   1. Explicit --kms-socket argument (strict: no fallback if it fails).
+ *   2. GENERIX_KMS_BRIDGE_SOCK environment variable (falls through if stale).
+ *   3. Newest live `generix-kms-bridge-*.sock` in $XDG_RUNTIME_DIR,
+ *      /run/user/<uid>, or /tmp (handles SIDE2 terminals & SSH shells). */
+static int connect_kms_bridge_auto(const char *kms_sock_arg,
+                                   char *connected_out, size_t out_cap) {
+    if (connected_out && out_cap > 0) connected_out[0] = '\0';
+
+    if (kms_sock_arg && kms_sock_arg[0]) {
+        int fd = try_connect_kms_socket(kms_sock_arg);
+        if (fd >= 0) copy_path_bounded(connected_out, out_cap, kms_sock_arg);
+        return fd;
+    }
+
+    const char *env_sock = getenv("GENERIX_KMS_BRIDGE_SOCK");
+    if (env_sock && env_sock[0]) {
+        int fd = try_connect_kms_socket(env_sock);
+        if (fd >= 0) {
+            copy_path_bounded(connected_out, out_cap, env_sock);
+            return fd;
+        }
+    }
+
+    uid_t uid = geteuid();
+    char run_user[64];
+    snprintf(run_user, sizeof(run_user), "/run/user/%u", (unsigned)uid);
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    const char *dirs[3] = { xdg, run_user, "/tmp" };
+
+    struct kms_sock_cand cands[32];
+    size_t count = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!dirs[i] || !dirs[i][0]) continue;
+        bool dup = false;
+        for (int j = 0; j < i; j++) {
+            if (dirs[j] && strcmp(dirs[j], dirs[i]) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        collect_kms_sockets_in_dir(dirs[i], uid, cands, &count, 32);
+    }
+    if (count > 1) {
+        qsort(cands, count, sizeof(cands[0]), cmp_kms_sock_cand_desc);
+    }
+    for (size_t i = 0; i < count; i++) {
+        int fd = try_connect_kms_socket(cands[i].path);
+        if (fd >= 0) {
+            copy_path_bounded(connected_out, out_cap, cands[i].path);
+            return fd;
+        }
+    }
+    errno = ENOENT;
+    return -1;
+}
+
 static int run_client(const char *remote_host, uint16_t remote_port,
                       const char *pin_hex, const char *host_label,
                       const char *sink_mode, const char *kms_sock_arg,
@@ -1344,34 +1485,32 @@ static int run_client(const char *remote_host, uint16_t remote_port,
     snprintf(cc.host_label, sizeof(cc.host_label), "%s",
              (host_label && host_label[0]) ? host_label : remote_host);
 
-    const char *kms_sock = kms_sock_arg;
-    if (!kms_sock || !kms_sock[0]) kms_sock = getenv("GENERIX_KMS_BRIDGE_SOCK");
+    bool want_kms = (strcmp(sink_mode, "kms") == 0);
+    bool want_auto = (strcmp(sink_mode, "auto") == 0);
+    char connected_kms[256] = {0};
 
-    if (strcmp(sink_mode, "kms") == 0 ||
-        (strcmp(sink_mode, "auto") == 0 && kms_sock && kms_sock[0])) {
-        if (!kms_sock || !kms_sock[0]) {
-            fprintf(stderr, "[generix-stream] --sink kms requires --kms-socket or GENERIX_KMS_BRIDGE_SOCK\n");
+    if (want_kms || want_auto) {
+        int fd = connect_kms_bridge_auto(kms_sock_arg, connected_kms, sizeof(connected_kms));
+        if (fd >= 0) {
+            set_nonblock_cloexec(fd);
+            cc.use_kms_sink = true;
+            cc.kms_fd = fd;
+            if (!kms_sock_arg || !kms_sock_arg[0]) {
+                fprintf(stderr, "[generix-stream] auto-selected KMS bridge: %s\n", connected_kms);
+            }
+        } else if (want_kms || (kms_sock_arg && kms_sock_arg[0])) {
+            fprintf(stderr, "[generix-stream] KMS bridge connect failed (%s): %s\n",
+                    (kms_sock_arg && kms_sock_arg[0]) ? kms_sock_arg : "auto-discover",
+                    strerror(errno));
             return 1;
         }
-        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-        if (fd < 0) return 1;
-        struct sockaddr_un uaddr;
-        memset(&uaddr, 0, sizeof(uaddr));
-        uaddr.sun_family = AF_UNIX;
-        snprintf(uaddr.sun_path, sizeof(uaddr.sun_path), "%s", kms_sock);
-        if (connect(fd, (struct sockaddr *)&uaddr, sizeof(uaddr)) != 0) {
-            fprintf(stderr, "[generix-stream] connect(%s) failed: %s\n", kms_sock, strerror(errno));
-            close(fd);
-            return 1;
-        }
-        set_nonblock_cloexec(fd);
-        cc.use_kms_sink = true;
-        cc.kms_fd = fd;
-    } else {
+    }
+
+    if (!cc.use_kms_sink) {
         gx_wl_sink_cbs_t wcbs = { .on_k2b_msg = cli_on_wl_k2b };
         cc.wl_sink = gx_wl_sink_create(cc.host_label, wcbs, &cc);
         if (!cc.wl_sink) {
-            fprintf(stderr, "[generix-stream] failed to connect Wayland sink (WAYLAND_DISPLAY=%s)\n",
+            fprintf(stderr, "[generix-stream] failed to connect KMS bridge (auto) or Wayland sink (WAYLAND_DISPLAY=%s)\n",
                     getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "<unset>");
             return 1;
         }
