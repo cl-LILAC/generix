@@ -24,8 +24,8 @@
   "GLSL float/int precision qualifier for compiled shaders (:auto chooses :mediump on GLES 2.0 / ARM64 GPUs and :highp on GLES 3.x desktop GPUs).")
 (define-setting :gpu-ui boolean nil
   "Render native Generix windows and desktop chrome overlays via the experimental 1-draw-call glisp GPU shader UI pipeline (NIL = classic CPU RGBA-CANVAS).")
-(define-setting :gpu-ui-materials (member :rich :subtle :off) :rich
-  "Procedural GPU surface materials when :gpu-ui is enabled (:rich = archival Litho cotton paper / Motif brushed metal + pointer catch-light + smooth ambient shadows, :subtle = half strength, :off = pure flat parity).")
+(define-setting :gpu-ui-materials (member :insane :rich :subtle :off) :rich
+  "Procedural GPU surface materials when :gpu-ui is enabled (:off = flat CPU parity, :subtle = quiet archival texture, :rich = tactile Litho paper / Motif brushed metal + pointer catch-light, :insane = full demoscene liquid-metal / prismatic specular / CRT showcase).")
 (define-setting :terminal-typing-juice (member :off :subtle :arcade) :subtle
   "Terminal/glish typing particle & caret feedback level (:off, :subtle, or :arcade; 0 B idle when not typing).")
 (define-setting :workbench-show-repl-in-rail boolean nil
