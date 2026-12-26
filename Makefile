@@ -421,7 +421,9 @@ test-phase-c-bridge: kms wl-bridge $(BUILD_DIR)/wl-bridge-client font pty term
 $(BUILD_DIR)/wl-bridge-client: tests/wl-bridge-client.c | $(BUILD_DIR)
 	@test -f $(BUILD_DIR)/xdg-shell-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-client-protocol.h
 	@test -f $(BUILD_DIR)/xdg-shell-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(BUILD_DIR)/xdg-shell-protocol.c
-	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp tests/wl-bridge-client.c $(BUILD_DIR)/xdg-shell-protocol.c -lwayland-client && mv -f $@.tmp $@
+	@test -f $(BUILD_DIR)/xdg-decoration-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(BUILD_DIR)/xdg-decoration-client-protocol.h
+	@test -f $(BUILD_DIR)/xdg-decoration-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(BUILD_DIR)/xdg-decoration-protocol.c
+	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp tests/wl-bridge-client.c $(BUILD_DIR)/xdg-shell-protocol.c $(BUILD_DIR)/xdg-decoration-protocol.c -lwayland-client && mv -f $@.tmp $@
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \
@@ -452,16 +454,16 @@ test-side2: mock font side2
 test-side2-capture: wlroots font side2
 	$(TEST_PREP) && $(TEST_ENV) GENERIX_SIDE2_CAPTURE=1 sbcl --noinform --non-interactive --load tests/test-side2.lisp
 
-test-wlroots: wlroots font
+test-wlroots: wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-wlroots.lisp
 
-test-slice3: wlroots font
+test-slice3: wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-slice3.lisp
 
-test-m1: wlroots font
+test-m1: wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-m1.lisp
 
-test-m2: wlroots font
+test-m2: wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-m2.lisp
 
 test-hardening: wlroots font
@@ -471,7 +473,7 @@ test-hardening: wlroots font
 test-input-fault-guard: mock font
 	$(TEST_SBCL) --load tests/test-input-fault-guard.lisp
 
-test-floating: wlroots font
+test-floating: wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-floating.lisp
 
 test-editor: wlroots font
@@ -501,7 +503,7 @@ test-clipboard-selection: $(WLROOTS_OBJ)
 test-clipboard-editor: wlroots font pty term
 	$(TEST_SBCL) --load tests/test-clipboard-editor.lisp
 
-test-motif-theme: wlroots font pty
+test-motif-theme: wlroots font pty $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-motif-theme.lisp
 
 test-litho-theme: wlroots font pty term

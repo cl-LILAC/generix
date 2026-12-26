@@ -487,10 +487,18 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
 
 (defvar *loaded-hal-library* nil)
 
+(defvar *hal-library-generation* 0
+  "Counts LOAD-HAL-LIBRARY calls. Loading a library that is already loaded unmaps it and
+maps it again, possibly at another address. A cache of raw foreign addresses must
+therefore be keyed on this counter: the library's name does not change on a reload.")
+
 (defun load-hal-library (path)
-  "Load a C11 HAL shared library (e.g. build/libhal_mock.so or build/libhal_wlroots.so)."
+  "Load a C11 HAL shared library (e.g. build/libhal_mock.so or build/libhal_wlroots.so).
+Loading the same library again reloads it, so addresses taken from the earlier load are
+no longer valid afterwards."
   (let ((truename (namestring (truename path))))
     (sb-alien:load-shared-object truename :dont-save t)
+    (incf *hal-library-generation*)
     (setf *loaded-hal-library* truename)))
 
 ;;; ---------------------------------------------------------------------------

@@ -7,6 +7,12 @@
  * logs configure/pointer/key/close events to stdout, and flips its accent
  * palette to emerald green on pointer click so visual screenshots prove live
  * end-to-end input + surface round-trips.
+ *
+ * With --ssd it also asks for server-side decorations through
+ * xdg-decoration, the way a terminal emulator does, so a compositor that
+ * frames such windows frames this one. Without the flag it stays a plain
+ * xdg-shell client, which compositors treat as drawing its own decorations.
+ * Tests use it as a foreign window that needs no installed program and no GPU.
  */
 
 #ifndef _GNU_SOURCE
@@ -25,6 +31,7 @@
 #include <wayland-client.h>
 
 #include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-client-protocol.h"
 
 struct client_state {
     struct wl_display             *display;
@@ -43,6 +50,10 @@ struct client_state {
     struct wl_surface    *surface;
     struct xdg_surface   *xdg_surface;
     struct xdg_toplevel  *xdg_toplevel;
+
+    struct zxdg_decoration_manager_v1  *decor_mgr;
+    struct zxdg_toplevel_decoration_v1 *decoration;
+    bool                                ssd_mode;
 
     struct wl_surface    *sub_surface;
     struct wl_subsurface *subsurface;
@@ -500,6 +511,17 @@ static const struct wl_data_device_listener k_dd_listener = {
     .selection = on_dd_selection,
 };
 
+static void on_decoration_configure(void *data, struct zxdg_toplevel_decoration_v1 *decor,
+                                    uint32_t mode) {
+    (void)data; (void)decor;
+    printf("EVENT:DECORATION mode=%s\n",
+           mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE ? "server-side" : "client-side");
+    fflush(stdout);
+}
+static const struct zxdg_toplevel_decoration_v1_listener k_decoration_listener = {
+    .configure = on_decoration_configure,
+};
+
 static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
                           const char *iface, uint32_t ver) {
     (void)ver;
@@ -525,6 +547,8 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name,
         wl_seat_add_listener(st->seat, &k_seat_listener, st);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         st->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface, 3);
+    } else if (st->ssd_mode && strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
+        st->decor_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
     }
 }
 static void on_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
@@ -542,6 +566,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--csd-subsurface") == 0) {
             st.csd_subsurface_mode = true;
+        } else if (strcmp(argv[i], "--ssd") == 0) {
+            st.ssd_mode = true;
         } else if (argv[i][0] != '\0') {
             title = argv[i];
         }
@@ -582,6 +608,16 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(st.xdg_toplevel, &k_toplevel_listener, &st);
     xdg_toplevel_set_app_id(st.xdg_toplevel, "generix.phase-c-client");
     xdg_toplevel_set_title(st.xdg_toplevel, title);
+    if (st.ssd_mode) {
+        if (!st.decor_mgr) {
+            fprintf(stderr, "--ssd: the compositor does not offer xdg-decoration\n");
+            return 1;
+        }
+        /* Must precede the first commit, so the first configure already carries the mode. */
+        st.decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(st.decor_mgr, st.xdg_toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(st.decoration, &k_decoration_listener, &st);
+        zxdg_toplevel_decoration_v1_set_mode(st.decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
     wl_surface_commit(st.surface);
     wl_display_flush(st.display);
 
