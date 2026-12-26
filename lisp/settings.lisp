@@ -114,6 +114,43 @@ would briefly rearrange the current Activity and reset its floating windows.")
         (when fd (ignore-errors (sb-posix:close fd)))
         (when temp (ignore-errors (sb-posix:unlink temp)))))))
 
+(defun %core-keybind-symbol-p (sym)
+  "Return T when SYM is guaranteed accessible when settings.lisp is read in GENERIX.SESSION."
+  (and (symbolp sym)
+       (symbol-package sym)
+       (or (keywordp sym)
+           (eq (symbol-package sym) (find-package :common-lisp))
+           (let ((sess-pkg (find-package :generix.session)))
+             (and sess-pkg
+                  (eq sym (find-symbol (symbol-name sym) sess-pkg)))))))
+
+(defun %keybind-arg-safe-p (arg)
+  "Return T when ARG can be read back safely without depending on optional packages."
+  (cond
+    ((or (null arg) (eq arg t) (numberp arg) (stringp arg) (characterp arg) (keywordp arg)) t)
+    ((symbolp arg) (%core-keybind-symbol-p arg))
+    ((consp arg) (and (%keybind-arg-safe-p (car arg)) (%keybind-arg-safe-p (cdr arg))))
+    (t nil)))
+
+(defun %emit-keybind-override (out mods ks cmd arg chord)
+  "Emit one :GLOBAL-WM keybind override form to OUT.
+Core GENERIX.SESSION-accessible commands use a direct BIND-KEY form; commands
+from plugins or optional app packages use a runtime FIND-PACKAGE/FIND-SYMBOL
+guard so settings.lisp loads cleanly even before plugins load or under --minimal."
+  (let* ((mods-str (if (integerp mods) (format nil "#x~X" mods) (prin1-to-string mods)))
+         (*package* (find-package :generix.session)))
+    (when (%keybind-arg-safe-p arg)
+      (cond
+        ((%core-keybind-symbol-p cmd)
+         (format out "(bind-key :global-wm ~A #x~X '~S ~S) ; ~A~%"
+                 mods-str ks cmd arg chord))
+        ((and (symbolp cmd) (symbol-package cmd))
+         (format out "(let ((pkg (find-package ~S))) (when pkg (let ((sym (find-symbol ~S pkg))) (when sym (bind-key :global-wm ~A #x~X sym ~S))))) ; ~A~%"
+                 (package-name (symbol-package cmd))
+                 (symbol-name cmd)
+                 mods-str ks arg chord))
+        (t nil)))))
+
 (defun export-user-config (&optional (path (settings-default-config-path)))
   "Atomically write live settings and :GLOBAL-WM keybind overrides as clean Common Lisp to PATH.
 Writes ONLY keybind deltas (unbinds/adds/rebinds vs defaults) so future Generix updates that add
@@ -164,15 +201,9 @@ Refuse to overwrite a file that did not load completely."
                   (let* ((mods (car k))
                          (ks (cdr k))
                          (cmd (car v))
-                         (*package* (find-package :generix.session))
                          (arg (cdr v))
                          (chord (format-key-chord mods ks)))
-                    (format out "(bind-key :global-wm ~A #x~X '~S ~S) ; ~A~%"
-                            (if (integerp mods) (format nil "#x~X" mods) (prin1-to-string mods))
-                            ks
-                            cmd
-                            arg
-                            chord))))))))))
+                    (%emit-keybind-override out mods ks cmd arg chord))))))))))
   (pathname path))
 
 (defun auto-save-user-config (&optional (path (settings-default-config-path)))
