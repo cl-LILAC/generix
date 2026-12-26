@@ -61,14 +61,23 @@
            (and (find #\Newline pretty) (search "\"a\": 1" pretty)))
     (check "Base64 round-trip preserves exact octets" (equalp raw rt)))
 
-  ;; 3. Parameter registry, family guardrails, prompt chips, wire payload
+  ;; 3. Parameter registry, family guardrails, prompt chips, wire payload & reasoning_effort
   (let* ((zg (diffusion-family-guardrail "z_image_turbo-Q4_K"))
          (sg (diffusion-family-guardrail "sd_xl_base_1.0"))
          (chips (default-prompt-chips))
          (p1 (compile-prompt-chips chips))
-         (wire (build-llm-wire-payload "qwen4-35b-a3b-avalon"
-                                       (list (list (cons "role" "user") (cons "content" "hi")))
-                                       (default-llm-params) :prefill "Sure")))
+         (p-auto (default-llm-params))
+         (p-med (let ((pl (default-llm-params))) (setf (getf pl :reasoning-effort) "medium") pl))
+         (p-none (let ((pl (default-llm-params))) (setf (getf pl :reasoning-effort) "none") pl))
+         (wire-auto (build-llm-wire-payload "qwen4-auto"
+                                            (list (list (cons "role" "user") (cons "content" "hi")))
+                                            p-auto :prefill "Sure"))
+         (wire-med (build-llm-wire-payload "qwen4-auto"
+                                           (list (list (cons "role" "user") (cons "content" "hi")))
+                                           p-med))
+         (wire-none (build-llm-wire-payload "qwen4-auto"
+                                            (list (list (cons "role" "user") (cons "content" "hi")))
+                                            p-none)))
     (check "z-image-turbo guardrail recommends 8 steps & CFG 1.0"
            (and (= (getf zg :steps) 8) (= (getf zg :cfg-scale) 1.0f0) (not (getf zg :uses-negative-p))))
     (check "sdxl guardrail recommends 25 steps & CFG 6.5"
@@ -77,11 +86,20 @@
     (let ((p2 (compile-prompt-chips chips)))
       (check "muting a prompt chip removes it cleanly from compiled prompt"
              (and (plusp (length p1)) (< (length p2) (length p1)))))
-    (check "wire payload includes logprobs, min_p, and prefill"
-           (let ((js (ml-json-encode wire)))
-             (and (search "\"logprobs\":true" js)
+    (check "wire payload includes logprobs, min_p, prefill, and omits reasoning_effort when auto"
+           (let ((js (ml-json-encode wire-auto)))
+             (and (search "\"model\":\"qwen4-auto\"" js)
+                  (search "\"logprobs\":true" js)
                   (search "\"min_p\":0.05" js)
-                  (search "\"content\":\"Sure\"" js)))))
+                  (search "\"content\":\"Sure\"" js)
+                  (not (search "reasoning_effort" js)))))
+    (check "reasoning_effort emits medium cleanly and suppresses enable_thinking when none"
+           (let ((js-med (ml-json-encode wire-med))
+                 (js-none (ml-json-encode wire-none)))
+             (and (search "\"reasoning_effort\":\"medium\"" js-med)
+                  (search "\"enable_thinking\":true" js-med)
+                  (search "\"reasoning_effort\":\"none\"" js-none)
+                  (search "\"enable_thinking\":false" js-none)))))
 
   ;; 4. Self-check invariant
   (let ((sc (model-lab-package-self-check)))
@@ -96,13 +114,28 @@
          (app (make-instance 'model-lab-app :backend be)))
     (unwind-protect
          (progn
-           ;; Busy 409 guard test
+           ;; Busy 409 guard & Caldera/Avalon/Ollama switching tests
+           (check "initial fleet snapshot surfaces llm-router 2/2 and caldera:qwen4"
+                  (and (search "Router 2/2" (ui-badge-caption (slot-value app 'generix.model-lab::w-router-badge)))
+                       (search "caldera:qwen4" (ui-badge-caption (slot-value app 'generix.model-lab::w-ch-badge)))
+                       (member "caldera:qwen4" (slot-value app 'generix.model-lab::llm-choices) :test #'equal)
+                       (member "avalon:qwen125b" (slot-value app 'generix.model-lab::llm-choices) :test #'equal)))
+           ;; Simulate Switchyard flipping cachy to Gaming mode
+           (setf (slot-value be 'generix.model-lab::cachy-gaming-p) t)
+           (ml-app-refresh-fleet app :sync-p t)
+           (check "Switchyard Gaming mode on cachy updates Router badge to 1/2 with cachy:Gaming"
+                  (and (search "Router 1/2" (ui-badge-caption (slot-value app 'generix.model-lab::w-router-badge)))
+                       (search "cachy:Gaming" (ui-badge-caption (slot-value app 'generix.model-lab::w-router-badge)))))
+           (setf (slot-value be 'generix.model-lab::cachy-gaming-p) nil)
+           (ml-app-refresh-fleet app :sync-p t)
+
            (setf (slot-value be 'generix.model-lab::busy-p) t)
            (check "409 busy guard refuses unforced model switch"
-                  (not (ml-app-switch-model app "chungus2" "llm" "qwen125b" :sync-p t)))
+                  (not (ml-app-switch-model app "chungus2" "llm" "avalon:qwen125b" :sync-p t)))
            (check "forced switch overrides busy guard cleanly"
-                  (ml-app-switch-model app "chungus2" "llm" "qwen125b" :force t :sync-p t))
+                  (ml-app-switch-model app "chungus2" "llm" "avalon:qwen125b" :force t :sync-p t))
            (setf (slot-value be 'generix.model-lab::busy-p) nil)
+           (ml-app-switch-model app "chungus2" "llm" "caldera:qwen4" :sync-p t)
            (check "bc250-1 switch updates active diffusion model"
                   (and (ml-app-switch-model app "bc250-1" "diffusion" "sd_xl_base_1.0" :sync-p t)
                        (string= (slot-value app 'generix.model-lab::active-diff-model) "sd_xl_base_1.0")))
@@ -111,9 +144,33 @@
                   (and (= (getf (ml-app-image-params app) :steps) 25)
                        (= (getf (ml-app-image-params app) :cfg-scale) 6.5f0)))
 
-           ;; Text Lab + A/B + Image Lab + X/Y + Wipe + Director
+           ;; Route, reasoning_effort, and X-Session-Id stickiness tests
            (ml-app-set-mode app :text)
-           (ml-app-send-prompt app :sync-p t)
+           (ml-app-set-llm-route app :router)
+           (ml-app-set-reasoning-effort app "high")
+           (let ((sid1 (slot-value app 'generix.model-lab::session-id)))
+             (ml-app-send-prompt app :sync-p t)
+             (let ((req (slot-value be 'generix.model-lab::last-llm-request)))
+               (check "Router turn sends X-Session-Id, qwen4-auto, and reasoning_effort=high to :18180"
+                      (and (equal *default-llm-router-url* (getf req :url))
+                           (equal "qwen4-auto" (getf req :model))
+                           (equal sid1 (getf req :session-id))
+                           (equal "high" (getf req :reasoning-effort))
+                           (equal "chungus2" (slot-value app 'generix.model-lab::last-routed-backend))
+                           (search "Node: chungus2" (slot-value app 'generix.model-lab::last-timings-str)))))
+             (ml-app-set-llm-route app :cachy)
+             (ml-app-send-prompt app :sync-p t)
+             (let ((req (slot-value be 'generix.model-lab::last-llm-request)))
+               (check "Direct cachy route targets 192.168.1.143:18190 with qwen4-35b-a3b-caldera-stq"
+                      (and (equal *default-cachy-llm-url* (getf req :url))
+                           (equal "qwen4-35b-a3b-caldera-stq" (getf req :model)))))
+             (let ((sid2 (ml-app-reset-session app)))
+               (check "ml-app-reset-session rotates sticky session ID"
+                      (and (stringp sid2) (not (equal sid1 sid2)))))
+             (ml-app-set-llm-route app :router)
+             (ml-app-send-prompt app :sync-p t))
+
+           ;; A/B + Image Lab + X/Y + Wipe + Director
            (ml-app-run-ab-compare app :sync-p t)
            (ml-app-set-mode app :image)
            (ml-app-queue-render app :sync-p t)

@@ -200,17 +200,19 @@ Final answer is 42.")
         (check "Illustrate reports rejected and failed deliveries"
           (not (lc:llm-illustrate-turn "bridge"))))))
 
-  ;; 10. Icon resolution & Desktop Menu registration
+  ;; 10. Icon resolution & Desktop Menu deprecation in favor of Model Lab
   (let ((ic1 (icons:find-icon :llm-chat))
         (ic2 (icons:find-icon :llm-studio))
-        (menu-item (dm:find-desktop-menu-item :llm-chat)))
-    (check "Chroma Lithograph :llm-chat / :llm-studio 32x32 icon and Desktop Menu item resolve"
+        (legacy-item (dm:find-desktop-menu-item :llm-chat))
+        (model-lab-item (dm:find-desktop-menu-item :model-lab)))
+    (check "Chroma Lithograph :llm-chat / :llm-studio 32x32 icon resolves and Model Lab supersedes Desktop Menu entry"
       (and ic1 ic2
            (= 32 (icons:icon-width ic1) (icons:icon-height ic1))
            (= 32 (icons:icon-width ic2) (icons:icon-height ic2))
            (= 10 (length (icons:list-icons)))
-           menu-item
-           (string-equal "OPEN-LLM-CHAT" (dm:desktop-menu-item-command menu-item))))))
+           (null legacy-item)
+           model-lab-item
+           (string-equal "OPEN-MODEL-LAB" (dm:desktop-menu-item-command model-lab-item))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Headless wlroots Compositor UI, Streaming, Cancellation, Capture & 0 B Gate

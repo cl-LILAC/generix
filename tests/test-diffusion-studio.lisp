@@ -249,8 +249,9 @@
          (pk-img (ag:serialize-for-agent gi))
          (ic (icons:find-icon :diffusion-studio))
          (ic-alias (icons:find-icon :darkroom))
-         (menu-item (dm:find-desktop-menu-item :diffusion-studio)))
-    (check "Presentations, serialize-for-agent, 32x32 Chroma Lithograph icon (:diffusion-studio / :darkroom), 10-icon core invariant, and Desktop Menu all pass"
+         (legacy-item (dm:find-desktop-menu-item :diffusion-studio))
+         (model-lab-item (dm:find-desktop-menu-item :model-lab)))
+    (check "Presentations, serialize-for-agent, 32x32 Chroma Lithograph icon (:diffusion-studio / :darkroom), 10-icon core invariant, and Model Lab menu supersession all pass"
       (and (find-presentation-type 'ds:diffusion-endpoint)
            (find-presentation-type 'ds:diffusion-job)
            (find-presentation-type 'ds:generated-image)
@@ -266,7 +267,8 @@
            ic ic-alias
            (= 32 (icons:icon-width ic) (icons:icon-height ic))
            (= 10 (length (icons:list-icons)))
-           menu-item (string-equal "OPEN-DIFFUSION-STUDIO" (dm:desktop-menu-item-command menu-item))))))
+           (null legacy-item)
+           model-lab-item (string-equal "OPEN-MODEL-LAB" (dm:desktop-menu-item-command model-lab-item))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Headless wlroots Compositor UI, End-to-End Workflows, Screenshot & 0 B Gate

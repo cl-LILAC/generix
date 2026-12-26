@@ -582,8 +582,6 @@ Returns true when there was something to run."
                            (item :folio "Folio" :command "OPEN-SMALLWEB")
                            (item :irc "IRC" :command "OPEN-IRC")
                            (item :model-lab "Model Lab" :command "OPEN-MODEL-LAB")
-                           (item :llm-chat "LLM Studio" :command "OPEN-LLM-CHAT")
-                           (item :diffusion-studio "Diffusion Studio" :command "OPEN-DIFFUSION-STUDIO")
                            (item :side2 "Side2 Mission Control" :shortcut "Super+A"
                                  :command "OPEN-SIDE2-MISSION-CONTROL")
                            (item :browser-desk "Browser Desk" :command "OPEN-NYXT-BRIDGE")

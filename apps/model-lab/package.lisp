@@ -51,6 +51,10 @@
    #:build-image-wire-payload
    ;; Fleet model-ctl & inference backends
    #:*model-ctl-url*
+   #:*default-llm-router-url*
+   #:*default-chungus2-llm-url*
+   #:*default-cachy-llm-url*
+   #:*default-ollama-openai-url*
    #:*model-lab-notes-dir*
    #:*model-lab-cache-dir*
    #:model-lab-backend
@@ -89,6 +93,10 @@
    #:ml-app-set-mode
    #:ml-app-param-tier
    #:ml-app-set-param-tier
+   #:ml-app-set-llm-route
+   #:ml-app-set-llm-model
+   #:ml-app-set-reasoning-effort
+   #:ml-app-reset-session
    #:ml-app-llm-params
    #:ml-app-image-params
    #:ml-app-refresh-fleet

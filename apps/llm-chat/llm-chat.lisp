@@ -1796,14 +1796,14 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
 ;;; 8. Application Registration & Commands
 ;;; ---------------------------------------------------------------------------
 
-(define-application llm-chat (:title "LLM Studio" :default-activity :dev)
-  "Native Common Lisp LLM Studio with multi-backend streaming, telemetry, vision splicing, and branching chats."
+(define-application llm-chat (:title "LLM Studio (Legacy)" :default-activity :dev)
+  "[Deprecated -- use Model Lab (open-model-lab)] Legacy Common Lisp LLM chat studio."
   (make-instance 'llm-chat-app
     :backend (or *initial-llm-backend* *llm-backend*)
     :endpoints (or *initial-llm-endpoints* *llm-endpoints*)))
 
 (defun open-llm-chat (&key backend endpoints)
-  "Open or focus the native Generix LLM Studio window."
+  "[Deprecated -- use OPEN-MODEL-LAB] Open or focus the legacy Generix LLM Studio window."
   (let* ((*initial-llm-backend* backend)
          (*initial-llm-endpoints* endpoints)
          (win (session:open-session-tool 'llm-chat :existing *llm-chat-window*)))
@@ -1812,6 +1812,6 @@ code blocks and per-turn actions. Eval requests confirmation to run trusted Lisp
       win)))
 
 (define-command generix.front-panel::open-llm-chat ((object presentation-object)) ()
-  "Open or focus the native Generix LLM Studio."
+  "[Deprecated -- use open-model-lab] Open or focus the legacy Generix LLM Studio."
   (declare (ignore object))
   (open-llm-chat))
