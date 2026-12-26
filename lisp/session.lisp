@@ -2406,6 +2406,9 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
 
 (define-session-setting-handler :gpu-ui-materials (session new-val)
   (setf generix.gpu-ui:*gpu-ui-materials-mode* (or new-val :rich))
+  (when (session-front-panel session)
+    (setf (generix.front-panel::front-cache (session-front-panel session)) nil
+          (front-panel-dirty-p (session-front-panel session)) t))
   (%mark-all-native-dirty session))
 
 (define-session-setting-handler :chrome-mode (session new-val)
@@ -2983,10 +2986,12 @@ when LIBRARY is not passed explicitly."
              (backend-start backend)
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
-             ;; On Pure KMS Minimal (no Wayland), default cleanly to :casio-lcd when no explicit
-             ;; user theme override is set, and disable procedural GPU surface materials.
+             ;; On Pure KMS Minimal (no Wayland), default cleanly to :casio-lcd and :off GPU materials
+             ;; when no explicit user override is set.
              (when (and minimal-p (session-pure-kms-p session))
-               (setf generix.gpu-ui:*gpu-ui-materials-mode* :off)
+               (let ((mdesc (find-setting :gpu-ui-materials)))
+                 (when (and mdesc (eq (setting-modified-by mdesc) :default))
+                   (setf generix.gpu-ui:*gpu-ui-materials-mode* :off)))
                (let ((tdesc (find-setting :active-theme)))
                  (when (and tdesc (eq (setting-modified-by tdesc) :default))
                    (set-active-theme :casio-lcd))))
@@ -3655,11 +3660,13 @@ background thread and hot-activate on the UI thread via %SESSION-ENQUEUE-EVAL."
     paths))
 
 (defun %enforce-minimal-session-invariants (session)
-  "Re-assert --minimal WM invariants after loading user config (zero shaders, zero gap, flat chrome)."
+  "Re-assert --minimal WM invariants after loading user config (zero gap, flat chrome; GPU materials default :off unless explicitly overridden)."
   (when (session-minimal-p session)
     (setf generix.theme:*minimal-session-p* t
-          generix.gpu-ui:*gpu-ui-materials-mode* :off
           (engine-window-gap (session-engine session)) 0.0f0)
+    (let ((mdesc (find-setting :gpu-ui-materials)))
+      (when (and mdesc (eq (setting-modified-by mdesc) :default))
+        (setf generix.gpu-ui:*gpu-ui-materials-mode* :off)))
     (when (session-pure-kms-p session)
       (let ((tdesc (find-setting :active-theme)))
         (when (and tdesc (eq (setting-modified-by tdesc) :default))
