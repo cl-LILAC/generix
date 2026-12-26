@@ -473,11 +473,16 @@ ENDFONT" out)
 
 (defun cross-foreign-window (session win root slider)
   ;; Exercise event-ring routing with an actual mapped client on an isolated wl_display.
+  ;; The peer is the in-tree wl_shm client, so this needs no installed terminal or GPU.
   (let* ((eng (session-engine session)) (backend (session-backend session))
-         (client (sb-ext:run-program "/usr/bin/env"
-                   (list "-u" "DISPLAY" (format nil "WAYLAND_DISPLAY=~A" (backend-display-name backend))
-                         "WINIT_UNIX_BACKEND=wayland" "alacritty" "--title" "UI capture peer"
-                         "-e" "/bin/sleep" "15") :wait nil :output nil :error nil)))
+         (peer "build/wl-bridge-client")
+         (client (progn
+                   (assert (probe-file peer) ()
+                           "~A is missing. make test-ui-toolkit builds it." peer)
+                   (sb-ext:run-program "/usr/bin/env"
+                     (list "-u" "DISPLAY" (format nil "WAYLAND_DISPLAY=~A" (backend-display-name backend))
+                           peer "UI capture peer")
+                     :wait nil :output nil :error nil))))
     (unwind-protect
          (labels ((pump () (dotimes (i 3) (session-step session :timeout-ms 16)))
                   (point (x y) (hal-inject-pointer-motion backend (float x 1f0) (float y 1f0)) (pump))

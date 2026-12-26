@@ -527,7 +527,7 @@ test-dogfood-fixes: wlroots font pty
 test-ui-primitives: font
 	$(TEST_SBCL) --load tests/test-ui-primitives.lisp
 
-test-ui-toolkit: mock wlroots font
+test-ui-toolkit: mock wlroots font $(BUILD_DIR)/wl-bridge-client
 	$(TEST_SBCL) --load tests/test-ui-toolkit.lisp
 	$(TEST_PREP) && GENERIX_UI_CAPTURE=1 $(TEST_ENV) sbcl --noinform --non-interactive --load tests/test-ui-toolkit.lisp
 
@@ -569,6 +569,12 @@ test-workbench-juice: mock wlroots font pty term
 test-all: test-terminal-remote
 test-terminal-remote: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-terminal-remote.lisp
+
+# Typing particles and the terminal's idle and output poll allocation gates.
+.PHONY: test-terminal-juice
+test-all: test-terminal-juice
+test-terminal-juice: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-terminal-juice.lisp
 
 test-workbench-settings: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-workbench-settings.lisp

@@ -144,6 +144,12 @@
              (and (zerop (terminal-juice-particle-count view))
                   (not (terminal-juice-active-p view))))
 
+           ;; The demo text fed at setup has not been polled yet. The first poll
+           ;; reports it and takes the dirty-row path, and the first use of that
+           ;; path in a process builds a CLOS reader cache (864 B, once). Drain it
+           ;; so the gate below measures a terminal that really is idle.
+           (dotimes (i 4) (terminal-poll view))
+
            (sb-ext:gc :full t)
            (let ((before (settled-heap-bytes)))
              (dotimes (i 4096)
@@ -151,6 +157,16 @@
              (let ((bytes (- (settled-heap-bytes) before)))
                (check (format nil "4096 idle terminal-poll ticks: ~D B" bytes)
                  (zerop bytes))))
+
+           ;; New output takes the dirty-row path on the next poll. Feeding converts
+           ;; the string, so only the poll that delivers it is measured.
+           (terminal-feed view (format nil "~C~%next line" #\Return))
+           (sb-ext:gc :full t)
+           (let* ((before (settled-heap-bytes))
+                  (changed (terminal-poll view))
+                  (bytes (- (settled-heap-bytes) before)))
+             (check (format nil "A poll that delivers new output: ~D B" bytes)
+               (and changed (zerop bytes))))
 
            ;; 9. Restore default setting
            (setf (setting-value :terminal-typing-juice) :subtle))
