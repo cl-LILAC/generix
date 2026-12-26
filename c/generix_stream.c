@@ -686,14 +686,36 @@ static void srv_handle_sender_msg(struct server_ctx *sc, const kms_bridge_hdr_t 
     }
 }
 
+static const char *ensure_xdg_runtime_dir(char *buf, size_t cap) {
+    const char *cur = getenv("XDG_RUNTIME_DIR");
+    if (cur && cur[0] && access(cur, W_OK | X_OK) == 0) {
+        snprintf(buf, cap, "%s", cur);
+        return buf;
+    }
+    uid_t uid = geteuid();
+    snprintf(buf, cap, "/run/user/%u", (unsigned)uid);
+    if (access(buf, W_OK | X_OK) == 0) {
+        setenv("XDG_RUNTIME_DIR", buf, 1);
+        return buf;
+    }
+    snprintf(buf, cap, "/tmp/runtime-%u", (unsigned)uid);
+    mkdir(buf, 0700);
+    chmod(buf, 0700);
+    setenv("XDG_RUNTIME_DIR", buf, 1);
+    return buf;
+}
+
 static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint,
                       bool daemonize, uint32_t codec_id, bool auto_codec,
                       uint32_t bitrate_kbps, bool enable_audio, bool enable_gamepad,
                       bool generix_mode, bool attach_mode, bool no_xwayland,
                       int cmd_argc, char **cmd_argv) {
+    char rt_buf[128];
+    const char *rt = ensure_xdg_runtime_dir(rt_buf, sizeof(rt_buf));
+
     int ready_pipe[2] = { -1, -1 };
     if (daemonize) {
-        if (pipe(ready_pipe) != 0) return 1;
+        if (pipe2(ready_pipe, O_CLOEXEC) != 0) return 1;
         pid_t pid = fork();
         if (pid < 0) return 1;
         if (pid > 0) {
@@ -711,6 +733,26 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
         }
         close(ready_pipe[0]);
         setsid();
+        /* Immediately detach stdin/stdout/stderr from SSH BEFORE spawning any
+         * child (generix-wl-bridge, Xwayland, pactl, sbcl, or user apps), so
+         * SSH exits immediately once GXQUIC is emitted and never hangs on
+         * an inherited stderr pipe. */
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, 0);
+            dup2(dn, 1);
+            char log_path[256];
+            snprintf(log_path, sizeof(log_path), "%s/generix-stream-srv-%d.log",
+                     rt, (int)getpid());
+            int lfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (lfd >= 0) {
+                dup2(lfd, 2);
+                close(lfd);
+            } else {
+                dup2(dn, 2);
+            }
+            if (dn > 2) close(dn);
+        }
     }
 
     struct server_ctx sc;
@@ -736,8 +778,6 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
     char *dot = strchr(sc.host_label, '.');
     if (dot) *dot = '\0';
 
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (!rt || !rt[0]) rt = "/tmp";
     snprintf(sc.sock_path, sizeof(sc.sock_path), "%s/gx-stream-srv-%d.sock", rt, (int)getpid());
     unlink(sc.sock_path);
 
@@ -842,13 +882,6 @@ static int run_server(const char *argv0, const char *bind_ip, uint16_t port_hint
     if (daemonize) {
         if (write(ready_pipe[1], boot_line, (size_t)blen) < 0) {}
         close(ready_pipe[1]);
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) {
-            dup2(dn, 0);
-            dup2(dn, 1);
-            dup2(dn, 2);
-            close(dn);
-        }
     } else {
         fputs(boot_line, stdout);
         fflush(stdout);
@@ -1132,8 +1165,12 @@ static void cli_on_wl_k2b(void *user, uint16_t kind, uint32_t bridge_id,
 
 static void cli_on_quic_connected(void *user) {
     struct client_ctx *cc = (struct client_ctx *)user;
+    bool first = !cc->ever_connected;
     cc->ever_connected = true;
     cc->disconnected_at_ms = 0;
+    if (first) {
+        fprintf(stderr, "[generix-stream] QUIC connected (%s)\n", cc->host_label);
+    }
 
     if (cc->use_kms_sink && cc->kms_fd >= 0) {
         kms_b2k_hello_v2_t h;
@@ -1752,7 +1789,7 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
         dup2(pfd[1], 1);
         close(pfd[1]);
         const char *sargs[] = {
-            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             host, rcmd, NULL
         };
         execvp("ssh", (char *const *)sargs);
@@ -1772,7 +1809,21 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
     close(pfd[0]);
 
     int st = 0;
-    waitpid(pid, &st, 0);
+    bool reaped = false;
+    for (int i = 0; i < 50; i++) {
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            reaped = true;
+            break;
+        }
+        struct timespec ts = { 0, 10000000L }; /* 10ms */
+        nanosleep(&ts, NULL);
+    }
+    if (!reaped) {
+        /* Older remote daemons may keep SSH stderr open via child bridges;
+         * once GXQUIC is parsed, terminate SSH cleanly so QUIC starts now. */
+        kill(pid, SIGTERM);
+        waitpid(pid, &st, 0);
+    }
 
     unsigned port = 0;
     char pin[128] = {0};
@@ -1792,6 +1843,8 @@ static int run_ssh_bootstrap(const char *host, const char *remote_bin,
     char *dot = strchr(short_label, '.');
     if (dot) *dot = '\0';
 
+    fprintf(stderr, "[generix-stream] bootstrapped %s:%u, connecting QUIC...\n",
+            udp_host, port);
     return run_client(udp_host, (uint16_t)port, pin, short_label, sink_mode, kms_sock_arg,
                       enable_audio, enable_gamepad);
 }
