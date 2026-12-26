@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
 #include <math.h>
 #include <poll.h>
 #include <stdio.h>
@@ -1107,6 +1108,14 @@ static bool kms_setup_headless_output(hal_ctx_t *ctx) {
  * -------------------------------------------------------------------------- */
 static void *kms_render_thread_main(void *arg) {
     hal_ctx_t *ctx = (hal_ctx_t *)arg;
+
+    /* SBCL runs Lisp with FP exception traps unmasked (FE_DIVBYZERO / FE_INVALID /
+     * FE_OVERFLOW), and pthread_create copies the creating thread's FP environment.
+     * Mesa and the drivers under it expect standard IEEE-754 C semantics with every
+     * trap masked; a software rasterizer otherwise dies of SIGFPE on its first GPU-UI
+     * frame. Reset before EGL/GLES start so the worker threads they spawn inherit the
+     * masked state. hal_wlroots.c and hal_mock.c do the same on their threads. */
+    fesetenv(FE_DFL_ENV);
 
     if (!ctx->cfg.headless_p) {
         ctx->seat = libseat_open_seat(&k_seat_listener, ctx);
