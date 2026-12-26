@@ -281,7 +281,86 @@
                  (check (and (stringp (documentation 'generix.session:blank-displays 'function))
                              (stringp (documentation 'generix.session:wake-displays 'function)))
                         "blank-displays and wake-displays carry non-empty docstrings")
-                 (pump session 4))
+                 (pump session 4)
+
+                 ;; 6f. Tier 0 GPU-UI ping-pong double buffering (no mid-flush clear flicker)
+                 ;;     + AI Quota radial rings rendered visibly on GPU-UI target
+                 (let* ((rt (generix.gpu-ui::%ensure-hal-ui-runtime backend))
+                        (pipe (and rt (generix.gpu-ui::hur-pipe-full rt)))
+                        (t0-tex (generix.shader-hal:hal-shader-target-create backend 256 128)))
+                   (unwind-protect
+                        (when (and pipe (plusp pipe) (plusp t0-tex))
+                          (flet ((present-target ()
+                                   (let* ((fb (backend-begin-frame backend oid))
+                                          (off (generix.hal:backend-fbuf-off-ops backend)))
+                                     (generix.hal:frame-buffer-emit-clear fb off #x080808FF)
+                                     (generix.hal:frame-buffer-emit-textured-quad
+                                      fb off t0-tex 0.0f0 0.0f0 256.0f0 128.0f0)
+                                     (backend-commit-frame backend fb))
+                                   (sleep 0.05)
+                                   (backend-capture-rgba backend oid)))
+                            ;; Frame 1: clear to bright crimson & SWAP -> front texture becomes crimson
+                            (generix.shader-hal:hal-shader-draw-ui-batch
+                             backend pipe t0-tex 0 (sb-sys:int-sap 0) 0
+                             :clear-p t :swap-p t :cr 0.90f0 :cg 0.12f0 :cb 0.12f0 :ca 1.0f0)
+                            (multiple-value-bind (b1 w1 h1) (present-target)
+                              (declare (ignore h1))
+                              (let* ((p (* 4 (+ 64 (* 64 w1))))
+                                     (r (aref b1 p)) (g (aref b1 (+ p 1))) (bl (aref b1 (+ p 2))))
+                                (check (and (> r 200) (< g 60) (< bl 60))
+                                       "Ping-pong Frame 1 swapped crimson to scanout RGB=(~D,~D,~D)" r g bl)))
+                            ;; Frame 2 Batch 1: clear BACK buffer to black with swap-p NIL
+                            ;; Scanout MUST still show Frame 1's crimson (zero mid-flush black flicker!)
+                            (generix.shader-hal:hal-shader-draw-ui-batch
+                             backend pipe t0-tex 0 (sb-sys:int-sap 0) 0
+                             :clear-p t :swap-p nil :cr 0.0f0 :cg 0.0f0 :cb 0.0f0 :ca 1.0f0)
+                            (multiple-value-bind (b-mid w-mid h-mid) (present-target)
+                              (declare (ignore h-mid))
+                              (let* ((p (* 4 (+ 64 (* 64 w-mid))))
+                                     (r (aref b-mid p)) (g (aref b-mid (+ p 1))) (bl (aref b-mid (+ p 2))))
+                                (check (and (> r 200) (< g 60) (< bl 60))
+                                       "Ping-pong mid-flush scanout preserves Frame 1 crimson (no black flicker) RGB=(~D,~D,~D)"
+                                       r g bl)))
+                            ;; Frame 2 Batch 2: clear BACK buffer to bright emerald & SWAP -> now scanout turns emerald
+                            (generix.shader-hal:hal-shader-draw-ui-batch
+                             backend pipe t0-tex 0 (sb-sys:int-sap 0) 0
+                             :clear-p t :swap-p t :cr 0.12f0 :cg 0.88f0 :cb 0.24f0 :ca 1.0f0)
+                            (multiple-value-bind (b2 w2 h2) (present-target)
+                              (declare (ignore h2))
+                              (let* ((p (* 4 (+ 64 (* 64 w2))))
+                                     (r (aref b2 p)) (g (aref b2 (+ p 1))) (bl (aref b2 (+ p 2))))
+                                (check (and (< r 60) (> g 190) (< bl 90))
+                                       "Ping-pong Frame 2 swapped emerald to scanout RGB=(~D,~D,~D)" r g bl)))
+                            ;; AI Quota radial rings via GPU-UI display list flush to KMS target
+                            (let ((qcanv (make-rgba-canvas 256 128))
+                                  (qdl (gpu:make-gpu-display-list :capacity 256)))
+                              (unwind-protect
+                                   (progn
+                                     (generix.canvas::attach-canvas-gpu-dl qcanv qdl)
+                                     (canvas-fill-rect qcanv 0 0 256 128 #x101018FF)
+                                     (generix.ai-quota::render-quota-bar-rings qcanv 4 8 150 48 (active-theme))
+                                     (gpu:gpu-dl-flush-to-hal qdl backend t0-tex :clear-p t)
+                                     (multiple-value-bind (bq wq hq) (present-target)
+                                       (declare (ignore hq))
+                                       (let ((non-bg 0))
+                                         (loop for py from 10 below 54 do
+                                           (loop for px from 8 below 150 do
+                                             (let* ((p (* 4 (+ px (* py wq))))
+                                                    (r (aref bq p))
+                                                    (g (aref bq (+ p 1)))
+                                                    (bl (aref bq (+ p 2))))
+                                               (when (or (> (abs (- r #x10)) 25)
+                                                         (> (abs (- g #x10)) 25)
+                                                         (> (abs (- bl #x18)) 25))
+                                                 (incf non-bg)))))
+                                         (check (> non-bg 400)
+                                                "AI Quota radial rings visibly render on KMS GPU-UI target (non-bg px=~D)"
+                                                non-bg))))
+                                (generix.canvas::attach-canvas-gpu-dl qcanv nil)
+                                (gpu:gpu-dl-destroy qdl)
+                                (destroy-rgba-canvas qcanv)))))
+                     (when (plusp t0-tex)
+                       (backend-destroy-texture backend t0-tex)))))
 
                ;; 7. 100-frame repaint benchmark on libhal_kms.so (GPU-UI :litho-stone)
                (setf (setting-value :backdrop-shader) nil)

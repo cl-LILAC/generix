@@ -22,7 +22,8 @@
    (name :initarg :name :accessor quota-name)
    (state :initform :unseen :accessor quota-state)
    (remaining :initform nil :accessor remaining-percent)
-   (tenths :initform 0 :accessor meter-tenths)))
+   (tenths :initform 0 :accessor meter-tenths)
+   (ring-gpu-canvas :initform nil :accessor ring-gpu-canvas)))
 (defmethod (setf remaining-percent) :after (value (entry quota-entry))
   (setf (meter-tenths entry) (if value (round (* 10 value)) 0)))
 (defclass ai-quota-provider (quota-entry)
@@ -396,11 +397,11 @@
                (dy (- py cy)))
           (+ (* dx dx) (* dy dy))))))
 
-(defun paint-quota-ring (canvas entry cx-log cy-log r-log theme)
-  "Render a crisp HiDPI-native circular radial quota gauge with a centered provider emblem (0 B)."
+(defun %paint-quota-ring-raw (canvas entry cx-log cy-log r-log theme)
+  "Rasterize a HiDPI-native circular radial quota gauge directly into CANVAS's CPU SAP (0 B)."
   (declare (type fixnum cx-log cy-log r-log)
            (optimize (speed 3) (safety 1)))
-  (when (< r-log 5) (return-from paint-quota-ring nil))
+  (when (< r-log 5) (return-from %paint-quota-ring-raw nil))
   (let* ((sfp (generix.canvas:canvas-scale-fp canvas))
          (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
          (scale (if hi-p (/ (float sfp 1.0f0) (float generix.canvas:+canvas-scale-fp-one+ 1.0f0)) 1.0f0))
@@ -548,6 +549,30 @@
                                 (when (> cov 0.0f0)
                                   (%ring-blend-pixel sap off sr sg sb
                                                      (the fixnum (truncate (+ (* 255.0f0 cov) 0.5f0))))))))))))))
+
+(defun paint-quota-ring (canvas entry cx-log cy-log r-log theme)
+  "Render a crisp HiDPI-native circular radial quota gauge with a centered provider emblem (0 B).
+Supports both classic CPU canvases and GPU-UI display lists via a cached offscreen ring canvas."
+  (declare (type fixnum cx-log cy-log r-log))
+  (when (< r-log 5) (return-from paint-quota-ring nil))
+  (if (generix.canvas::%canvas-gpu-dl canvas)
+      (let* ((pad (+ r-log 3))
+             (box (* 2 pad))
+             (bx0 (- cx-log pad))
+             (by0 (- cy-log pad))
+             (sfp (generix.canvas:canvas-scale-fp canvas))
+             (off (ring-gpu-canvas entry)))
+        (when (or (null off)
+                  (/= (generix.canvas:canvas-width off) box)
+                  (/= (generix.canvas:canvas-height off) box)
+                  (/= (generix.canvas:canvas-scale-fp off) sfp))
+          (when off (ignore-errors (generix.canvas:destroy-rgba-canvas off)))
+          (setf off (generix.canvas:make-rgba-canvas box box :scale-fp sfp)
+                (ring-gpu-canvas entry) off))
+        (generix.canvas:canvas-clear off #x00000000)
+        (%paint-quota-ring-raw off entry pad pad r-log theme)
+        (generix.canvas:canvas-blit-bgra-canvas canvas off bx0 by0 box box))
+      (%paint-quota-ring-raw canvas entry cx-log cy-log r-log theme)))
 
 (defun render-quota-bar-rings (canvas x y w h theme)
   "Render *PROVIDERS* horizontally as crisp circular radial gauges with centered symbols (0 B)."
