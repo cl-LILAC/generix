@@ -3,14 +3,32 @@
 (defclass signal-app (ui-window-app)
   ((history :initform nil :accessor history)
    (baseline :initform nil :accessor baseline)
+   (rf-metrics :initform nil :accessor rf-metrics)
+   (peers :initform nil :accessor peers)
    (selected :initform nil :accessor selected)
    (destination :initform nil :accessor destination)
    (watch :initform nil :accessor watch)
    (scenario :initform nil :accessor scenario)
    (sample-index :initform 0 :accessor sample-index)
    (problem :initform nil :accessor problem)
-   (pending :initform nil :accessor pending))
+   (pending :initform nil :accessor pending)
+   (action-pending :initform nil :accessor action-pending)
+   (action-label :initform nil :accessor action-label)
+   (action-refresh-p :initform nil :accessor action-refresh-p)
+   (last-action :initform nil :accessor last-action)
+   (editing-peer-hash :initform nil :accessor editing-peer-hash)
+   (editing-peer-kind :initform :rnsh :accessor editing-peer-kind)
+   (service-available-p :initform nil :accessor service-available-p))
   (:default-initargs :title "Generix Signal"))
+
+(defvar *stations* nil)
+(defvar *station-reader* 'read-station)
+(defvar *route-requester* 'request-route)
+(defvar *probe-runner* 'probe-destination)
+(defvar *service-controller* 'control-rnsd-service)
+(defvar *service-available-p* 'rnsd-user-service-available-p)
+(defvar *identity-reader* 'read-local-rnsh-identity)
+(defvar *shell-launcher* 'default-shell-launcher)
 
 (defun node (app id) (ui-find-node (ui-app-root app) id))
 (defun latest (app) (first (history app)))
@@ -38,6 +56,9 @@
           (progn (ui-layout left x y cw h)
                  (ui-layout right (+ x cw 10) y (- w cw 10) h))))))
 
+(defun port-rf (app p)
+  (when p (cdr (assoc (port-id p) (rf-metrics app) :test #'equal))))
+
 (defun port-row (app p)
   (let ((old (port-by-id (baseline app) (port-id p))))
     (list p (port-label p)
@@ -55,16 +76,23 @@
           (t "Receive traffic increased. Background packets count too. Check the destination's path before drawing conclusions."))))
 
 (defun port-detail (app p)
-  (let ((details (radio-details p)))
+  (let* ((details (radio-details p))
+         (rf (port-rf app p))
+         (rf-line (rf-health-details rf))
+         (interf (rf-interference-badge-text rf)))
     (multiple-value-bind (rx tx) (traffic-series (port-id p) (history app))
       (ui-col :padding 0 :gap 6
-        (ui-row :padding 0
+        (ui-row :padding 0 :gap 6
           (badge (if (port-online p) "ONLINE" "OFFLINE") (if (port-online p) :ok :warn))
+          (when interf (badge interf :warn))
           (ui-lbl (port-type p) :weight 1 :shrink-p t :font :ui-bold)
           (when (port-bitrate p)
             (ui-lbl (format nil "~,1F kbps" (/ (port-bitrate p) 1000)) :font :mono)))
         (paragraph (port-name p) :accent)
         (when (plusp (length details)) (paragraph details))
+        (when (and rf-line (plusp (length rf-line)))
+          (ui-well :padding 6
+            (make-instance 'ui-wrapped-label :text rf-line :font :mono-small)))
         (ui-row :padding 0
           (ui-lbl "BYTES PER SAMPLE" :font :mono-small :color-role :muted :weight 1 :shrink-p t)
           (ui-lbl "Receive" :color-role :ok :font :ui-bold)
@@ -84,19 +112,41 @@
       (list (if p (port-detail app p)
                 (paragraph "No external interfaces reported by this station." :muted))))))
 
-(defun route-row (sample route)
+(defun entry-address (entry)
+  (etypecase entry
+    (null nil)
+    (route (route-address entry))
+    (peer-bookmark (peer-bookmark-hash entry))))
+
+(defun destination-display-cell (app hash)
+  (let ((label (peer-display-name (peers app) hash)))
+    (if label
+        (format nil "~A (~A)" label (short-hash hash))
+        hash)))
+
+(defun route-row (app sample route)
   (let ((p (route-port sample route)))
-    (list route (route-address route) (if p (port-label p) (route-interface route))
+    (list route
+          (destination-display-cell app (route-address route))
+          (if p (port-label p) (route-interface route))
           (if (expired-p sample route) "Expired" (princ-to-string (route-hops route))))))
 
+(defun bookmark-row (peer)
+  (list peer
+        (format nil "~A (~A)" (peer-bookmark-name peer) (short-hash (peer-bookmark-hash peer)))
+        (format nil "Saved (~A)" (peer-kind-label (peer-bookmark-kind peer)))
+        "No path"))
+
 (defun path-note (app route p)
-  (cond ((expired-p (latest app) route) "This entry had expired by the snapshot time. Refresh to check for a newer route.")
+  (cond ((null route)
+         "No cached route on this station yet. Use Find Route to query the network or Probe to check live reachability.")
+        ((expired-p (latest app) route) "This entry had expired by the snapshot time. Refresh or Find Route to check for a newer path.")
         ((null p) "The path names an interface missing from this snapshot. RNS reads the two tables separately.")
         ((not (port-online p)) "The recorded interface is offline. This cached path may be stale.")
-        ((radio-p p) "RNS lists the radio for this destination. That path alone cannot confirm a reply or identify the source of every byte.")
+        ((radio-p p) "RNS lists the radio for this destination. Use Probe for round-trip confirmation or Open Shell to connect.")
         ((search "AutoInterface" (port-type p))
          "This path uses local discovery. A message delivered on this path leaves the LoRa link untested.")
-        (t "RNS reports the next hop and distance. A cached route cannot confirm current delivery.")))
+        (t "RNS reports the next hop and distance. Use Probe to confirm live round-trip reachability.")))
 
 ;; The local path table can identify a next hop, never the entire mesh.
 (defclass path-trace (ui-node)
@@ -130,72 +180,305 @@
         (point right (trace-target trace))))))
 
 (defun path-diagram (r)
-  (when (plusp (route-hops r))
+  (when (and r (plusp (route-hops r)))
     (make-instance 'path-trace
       :role (if (> (route-hops r) 1) :accent :ok)
       :next-hop (when (> (route-hops r) 1)
-                  (if (route-via r) (subseq (route-via r) 0 8) "Next hop"))
-      :target (subseq (route-address r) 0 8)
+                  (if (route-via r) (short-hash (route-via r)) "Next hop"))
+      :target (short-hash (route-address r))
       :tooltip "Solid shows the first hop. Dashes cover the unknown route beyond it.")))
 
+(defun active-target-hash (app)
+  "Resolve the currently focused 32-hex destination hash (table selection or typed hash)."
+  (or (entry-address (ui-value (node app :paths)))
+      (normalize-hash (ui-value (node app :search)))))
+
+(defun submit-action (app label fn &key refresh-after-p)
+  (unless (action-pending app)
+    (let ((mailbox (async:make-async-channel)))
+      (setf (action-pending app) mailbox
+            (action-label app) label
+            (action-refresh-p app) refresh-after-p)
+      (async:submit-async-job fn :name (format nil "Signal ~A" label) :channel mailbox)
+      (show-status app)
+      (update-route app))))
+
+(defun trigger-find-route (app hash)
+  (let ((h (normalize-hash hash))
+        (fn *route-requester*))
+    (when (and h (not (scenario app)))
+      (submit-action app "Finding route"
+                     (lambda () (funcall fn h))
+                     :refresh-after-p t))))
+
+(defun trigger-probe (app hash)
+  (let* ((peer (find-peer (peers app) hash))
+         (target (peer-probe-target peer hash))
+         (fn *probe-runner*))
+    (when (and target (not (scenario app)))
+      (submit-action app "Probing"
+                     (lambda () (funcall fn target))
+                     :refresh-after-p t))))
+
+(defun trigger-radio-service (app action)
+  (let ((fn *service-controller*))
+    (submit-action app (if (eq action :start) "Starting radio" "Stopping radio")
+                   (lambda () (funcall fn action))
+                   :refresh-after-p t)))
+
+(defun trigger-read-identity (app)
+  (let ((fn *identity-reader*))
+    (submit-action app "Reading rnsh ID"
+                   (lambda () (funcall fn))
+                   :refresh-after-p nil)))
+
+(defun trigger-open-shell (app hash)
+  (let* ((h (normalize-hash hash))
+         (peer (and h (find-peer (peers app) h)))
+         (label (and peer (peer-bookmark-name peer))))
+    (when (and h (not (scenario app)))
+      (handler-case
+          (let ((argv (build-rnsh-argv h)))
+            (funcall *shell-launcher* h label argv)
+            (setf (last-action app)
+                  (make-action-report :kind :shell :target h :ok t
+                                      :summary (format nil "Opened rnsh terminal for ~A"
+                                                       (or label (short-hash h)))
+                                      :detail (format nil "Target ~A (window stays open on exit)." h))))
+        (error (err)
+          (setf (last-action app)
+                (make-action-report :kind :shell :target h :ok nil
+                                    :summary "Could not open rnsh terminal"
+                                    :detail (princ-to-string err)))))
+      (update-route app)
+      (show-status app))))
+
+(defun open-peer-editor (app hash)
+  (let* ((h (normalize-hash hash))
+         (existing (and h (find-peer (peers app) h))))
+    (when h
+      (setf (editing-peer-hash app) h
+            (editing-peer-kind app) (if existing (peer-bookmark-kind existing) :rnsh))
+      (update-route app))))
+
+(defun close-peer-editor (app)
+  (setf (editing-peer-hash app) nil)
+  (update-route app))
+
+(defun commit-peer-editor (app)
+  (let* ((h (editing-peer-hash app))
+         (name-node (node app :peer-name))
+         (probe-node (node app :peer-probe))
+         (name (sanitize-label (and name-node (ui-value name-node))))
+         (raw-probe (and probe-node (string-trim '(#\Space #\Tab) (ui-value probe-node))))
+         (probe (normalize-hash raw-probe)))
+    (cond ((not h) (close-peer-editor app))
+          ((zerop (length name))
+           (setf (last-action app)
+                 (make-action-report :kind :peer :target h :ok nil
+                                     :summary "Enter a peer name before saving."
+                                     :detail "Use a short label like 'higole-01 shell'."))
+           (update-route app))
+          ((and raw-probe (plusp (length raw-probe)) (null probe))
+           (setf (last-action app)
+                 (make-action-report :kind :peer :target h :ok nil
+                                     :summary "Invalid optional probe hash."
+                                     :detail "Leave Probe hash blank or enter a 32-character hex hash."))
+           (update-route app))
+          (t
+           (let ((peer (make-peer-bookmark :name name :hash h
+                                           :kind (editing-peer-kind app)
+                                           :probe-hash probe)))
+             (setf (peers app) (upsert-signal-peer (peers app) peer)
+                   (editing-peer-hash app) nil
+                   (last-action app)
+                   (make-action-report :kind :peer :target h :ok t
+                                       :summary (format nil "Saved peer '~A'" name)
+                                       :detail (format nil "~A (~A)" h (peer-kind-label (peer-bookmark-kind peer)))))
+             (handler-case (save-signal-peers (peers app))
+               (error (err)
+                 (setf (last-action app)
+                       (make-action-report :kind :peer :target h :ok nil
+                                           :summary "Saved in memory, disk write failed"
+                                           :detail (princ-to-string err)))))
+             (if (latest app) (update-paths app) (show-status app)))))))
+
+(defun delete-peer-bookmark (app hash)
+  (let ((h (normalize-hash hash)))
+    (when h
+      (setf (peers app) (remove-signal-peer (peers app) h)
+            (editing-peer-hash app) nil
+            (last-action app)
+            (make-action-report :kind :peer :target h :ok t
+                                :summary "Removed saved peer"
+                                :detail h))
+      (ignore-errors (save-signal-peers (peers app)))
+      (if (latest app) (update-paths app) (show-status app)))))
+
+(defun make-action-result-view (app)
+  (let ((rep (last-action app)))
+    (when rep
+      (ui-well :padding 6 :gap 4
+        (ui-row :padding 0 :gap 6
+          (badge (if (action-report-ok rep) "OK" "NOTE")
+                 (if (action-report-ok rep) :ok :warn))
+          (ui-lbl (action-report-summary rep) :font :ui-bold :weight 1 :shrink-p t)
+          (ui-lbl (clock-text (action-report-time rep)) :font :mono-small :color-role :muted)
+          (ui-btn "Dismiss" (lambda () (setf (last-action app) nil) (update-route app) (show-status app))
+                  :id :dismiss-action))
+        (when (and (action-report-detail rep) (plusp (length (action-report-detail rep))))
+          (paragraph (action-report-detail rep) :muted))))))
+
+(defun make-peer-editor-view (app hash existing)
+  (let ((kind-bar (make-instance 'ui-segmented-bar :id :peer-kind
+                    :options '((:rnsh "Shell") (:probe "Probe") (:lxmf "LXMF") (:peer "Peer"))
+                    :value (editing-peer-kind app)
+                    :on-change (lambda (n val) (declare (ignore n))
+                                 (setf (editing-peer-kind app) val)))))
+    (ui-well :padding 8 :gap 6
+      (ui-lbl (format nil "SAVE PEER  ~A" (short-hash hash)) :font :mono-small :color-role :accent)
+      (ui-row :padding 0 :gap 6
+        (ui-lbl "Name" :color-role :muted)
+        (make-instance 'ui-text-input :id :peer-name :weight 1
+          :value (if existing (peer-bookmark-name existing) "")
+          :tooltip "Friendly name shown instead of raw 32-hex hash."))
+      kind-bar
+      (ui-row :padding 0 :gap 6
+        (ui-lbl "Probe" :color-role :muted)
+        (make-instance 'ui-text-input :id :peer-probe :weight 1
+          :value (or (and existing (peer-bookmark-probe-hash existing)) "")
+          :tooltip "Optional 32-hex rnstransport.probe hash for this host."))
+      (ui-row :padding 0 :gap 6
+        (ui-btn "Save" (lambda () (commit-peer-editor app)) :id :save-peer :primary t)
+        (when existing
+          (ui-btn "Remove" (lambda () (delete-peer-bookmark app hash)) :id :remove-peer))
+        (ui-btn "Cancel" (lambda () (close-peer-editor app)) :id :cancel-peer)))))
+
 (defun update-route (app)
-  (let* ((r (ui-value (node app :paths)))
-         (p (and r (route-port (latest app) r)))
-         (id (and r (route-address r))))
+  (let* ((s (latest app))
+         (entry (ui-value (node app :paths)))
+         (r (if (typep entry 'route) entry nil))
+         (p (and s r (route-port s r)))
+         (id (active-target-hash app))
+         (peer (and id (find-peer (peers app) id)))
+         (live-p (and (not (scenario app)) (not (action-pending app))))
+         (probe-hash (and id (peer-probe-target peer id)))
+         (action-card (make-action-result-view app)))
     (setf (destination app) id)
     (ui-rebuild-children (node app :route-detail)
-      (list
-       (if r
-           (ui-col :padding 0 :gap 6
-             (ui-row :padding 0
-               (ui-lbl "SELECTED PATH" :font :mono-small :color-role :muted :weight 1 :shrink-p t)
-               (when p
-                 (ui-btn "Show interface"
-                         (lambda () (setf (ui-value (node app :ports)) p)
-                           (update-port app)
-                           (ui-scroll-to (node app :body) :y 0))
-                         :id :show-port))
-               (ui-btn (if (equal (watch app) id) "Unwatch" "Watch")
-                       (lambda () (setf (watch app) (unless (equal (watch app) id) id))
-                         (update-route app)) :id :watch))
-             (ui-well :gap 2
-               (ui-lbl id :font :mono :color-role :accent)
-               (when (and p (port-online p) (not (expired-p (latest app) r)))
-                 (path-diagram r))
-               (paragraph (route-interface r))
-               (paragraph (format nil "~D hop~:P~@[   |   Updated ~A~]~@[   |   Expires ~A~]"
-                                  (route-hops r)
-                                  (when (route-seen r) (clock-text (route-seen r)))
-                                  (when (route-expires r) (clock-text (route-expires r)))))
-               (when (route-via r)
-                 (paragraph (format nil "Next hop   ~A" (route-via r)) :muted)))
-             (paragraph (path-note app r p)))
-           (paragraph (if (sample-routes (latest app))
-                          "No matching destination. Try a shorter hash or interface name."
-                          "No cached paths. A missing entry alone cannot establish that a peer is offline.") :muted)))))
+      (remove nil
+        (list
+         action-card
+         (if id
+             (ui-col :padding 0 :gap 6
+               (ui-row :padding 0 :gap 4
+                 (ui-lbl (if peer
+                             (format nil "~A  [~A]" (peer-bookmark-name peer)
+                                     (peer-kind-label (peer-bookmark-kind peer)))
+                             "SELECTED TARGET")
+                         :font :mono-small :color-role (if peer :accent :muted)
+                         :weight 1 :shrink-p t)
+                 (when p
+                   (ui-btn "Show interface"
+                           (lambda () (setf (ui-value (node app :ports)) p)
+                             (update-port app)
+                             (ui-scroll-to (node app :body) :y 0))
+                           :id :show-port))
+                 (ui-btn (if (equal (watch app) id) "Unwatch" "Watch")
+                         (lambda () (setf (watch app) (unless (equal (watch app) id) id))
+                           (update-route app)) :id :watch))
+               ;; Active easymode row
+               (ui-row :padding 0 :gap 6
+                 (let ((b (ui-btn "Find Route" (lambda () (trigger-find-route app id))
+                                  :id :find-route
+                                  :tooltip (if (scenario app)
+                                               "Switch to Local station to send a path request."
+                                               "Request a Reticulum path to this destination via rnpath."))))
+                   (setf (ui-enabled-p b) live-p) b)
+                 (let ((b (ui-btn "Probe" (lambda () (trigger-probe app id))
+                                  :id :probe-target
+                                  :tooltip (if (scenario app)
+                                               "Switch to Local station to send a link probe."
+                                               (format nil "Send a 1-packet rnprobe check to ~A." (short-hash probe-hash))))))
+                   (setf (ui-enabled-p b) live-p) b)
+                 (let ((b (ui-btn "Open Shell" (lambda () (trigger-open-shell app id))
+                                  :id :open-shell :primary t
+                                  :tooltip (if (scenario app)
+                                               "Switch to Local station to open an rnsh terminal."
+                                               "Launch a native Generix terminal running rnsh to this destination."))))
+                   (setf (ui-enabled-p b) live-p) b)
+                 (ui-btn (if peer "Edit Peer" "Save Peer")
+                         (lambda () (open-peer-editor app id))
+                         :id :edit-peer
+                         :tooltip "Save or edit a friendly name and optional probe hash for this destination."))
+               (when (equal (editing-peer-hash app) id)
+                 (make-peer-editor-view app id peer))
+               (ui-well :gap 2
+                 (ui-lbl id :font :mono :color-role :accent)
+                 (when (and peer (peer-bookmark-probe-hash peer)
+                            (not (equal (peer-bookmark-probe-hash peer) id)))
+                   (ui-lbl (format nil "Probe target  ~A" (peer-bookmark-probe-hash peer))
+                           :font :mono-small :color-role :muted))
+                 (when (and s r p (port-online p) (not (expired-p s r)))
+                   (path-diagram r))
+                 (when r
+                   (paragraph (route-interface r)))
+                 (when r
+                   (paragraph (format nil "~D hop~:P~@[   |   Updated ~A~]~@[   |   Expires ~A~]"
+                                      (route-hops r)
+                                      (when (route-seen r) (clock-text (route-seen r)))
+                                      (when (route-expires r) (clock-text (route-expires r))))))
+                 (when (and r (route-via r))
+                   (paragraph (format nil "Next hop   ~A" (route-via r)) :muted)))
+               (paragraph (path-note app r p)))
+             (paragraph (if (and s (or (sample-routes s) (peers app)))
+                            "No matching destination. Enter a 32-hex hash above to discover a route, probe, or open a shell."
+                            "No cached paths yet. Paste a 32-hex destination hash above to Find Route, Probe, Save Peer, or Open Shell.")
+                        :muted))))))
   (let* ((id (watch app))
-         (r (when id (find id (sample-routes (latest app)) :key #'route-address :test #'equal))))
+         (s (latest app))
+         (r (when (and id s) (find id (sample-routes s) :key #'route-address :test #'equal)))
+         (label (and id (or (peer-display-name (peers app) id) (format nil "~A..." (subseq id 0 10))))))
     (ui-rebuild-children (node app :watched)
       (when id
         (list (ui-row :padding 0
-                (ui-lbl (format nil "Watch  ~A..." (subseq id 0 10)) :font :mono-small)
-                (ui-lbl (cond ((null r) "No path") ((expired-p (latest app) r) "Expired")
+                (ui-lbl (format nil "Watch  ~A" label) :font :mono-small)
+                (ui-lbl (cond ((null r) "No path") ((expired-p s r) "Expired")
                               (t (route-interface r)))
                         :weight 1 :shrink-p t :color-role :accent)
                 (ui-btn "Clear" (lambda () (setf (watch app) nil) (update-route app))
                         :id :clear-watch)))))))
 
+(defun destination-matches-filter-p (app filter hash &optional iface)
+  (or (zerop (length filter))
+      (search filter hash :test #'char-equal)
+      (and iface (search filter iface :test #'char-equal))
+      (let ((label (peer-display-name (peers app) hash)))
+        (and label (search filter label :test #'char-equal)))))
+
 (defun update-paths (app)
   (let* ((table (node app :paths))
-         (filter (ui-value (node app :search)))
+         (filter (or (ui-value (node app :search)) ""))
          (s (latest app))
-         (visible (loop for r in (sample-routes s)
-                        when (or (search filter (route-address r) :test #'char-equal)
-                                 (search filter (route-interface r) :test #'char-equal))
-                          collect r)))
-    (setf (ui-rows table) (mapcar (lambda (r) (route-row s r)) visible)
-          (ui-value table) (or (find (destination app) visible :key #'route-address :test #'equal)
-                               (first visible)))
+         (routes (if s (sample-routes s) nil))
+         (route-hashes (mapcar #'route-address routes))
+         (visible-routes
+           (loop for r in routes
+                 when (destination-matches-filter-p app filter (route-address r) (route-interface r))
+                   collect r))
+         (visible-bookmarks
+           (unless (scenario app)
+             (loop for peer in (peers app)
+                   unless (member (peer-bookmark-hash peer) route-hashes :test #'equal)
+                     when (destination-matches-filter-p app filter (peer-bookmark-hash peer)
+                                                        (peer-kind-label (peer-bookmark-kind peer)))
+                       collect peer)))
+         (rows (append (mapcar (lambda (r) (route-row app s r)) visible-routes)
+                       (mapcar #'bookmark-row visible-bookmarks)))
+         (entries (mapcar #'first rows)))
+    (setf (ui-rows table) rows
+          (ui-value table) (or (find (destination app) entries :key #'entry-address :test #'equal)
+                               (first entries)))
     (update-route app)))
 
 (defun dashboard (app)
@@ -210,41 +493,68 @@
     (update-paths app)))
 
 (defun show-status (app)
-  (let* ((s (latest app)) (err (problem app)) (busy (pending app)) (demo (scenario app)))
+  (let* ((s (latest app)) (err (problem app)) (busy (pending app))
+         (act (action-pending app)) (demo (scenario app))
+         (svc-avail (service-available-p app))
+         (radio-btn (node app :radio-svc))
+         (id-btn (node app :my-id)))
     (setf (ui-enabled-p (node app :refresh)) (not busy)
           (ui-label-text (node app :refresh)) (cond (busy "Reading...") (demo "Sample") (t "Refresh"))
           (ui-enabled-p (node app :mark)) (and s (not err) (not busy))
           (ui-label-text (node app :toggle)) (if demo "Use local" "Simulate")
           (ui-visible-p (node app :scenarios)) (not (null demo))
           (ui-visible-p (node app :panes)) (not (null s)))
+    (when radio-btn
+      (setf (ui-visible-p radio-btn) (and svc-avail (not demo))
+            (ui-enabled-p radio-btn) (not (or busy act))
+            (ui-label-text radio-btn) (if (and s (not err)) "Stop Radio" "Start Radio")))
+    (when id-btn
+      (setf (ui-visible-p id-btn) (not demo)
+            (ui-enabled-p id-btn) (not act)))
     (ui-rebuild-children (node app :status)
-      (list (badge (cond (demo "SIMULATION") (busy "READING") ((and err s) "STALE")
-                         (err "UNAVAILABLE") (t "LOCAL"))
-                   (cond ((or demo err) :warn) (busy :accent) (t :ok)))
-            (ui-lbl (if s (format nil "~A   |   ~D interfaces   ~D paths"
+      (remove nil
+        (list (badge (cond (demo "SIMULATION") (act (string-upcase (or (action-label app) "WORKING")))
+                           (busy "READING") ((and err s) "STALE")
+                           (err "UNAVAILABLE") (t "LOCAL"))
+                     (cond ((or demo err) :warn) ((or busy act) :accent) (t :ok)))
+              (ui-lbl (if s (format nil "~A   |   ~D interfaces   ~D paths~@[   |   ~D saved~]"
                                     (clock-text (sample-time s)) (length (sample-ports s))
-                                    (length (sample-routes s)))
-                        "Local Reticulum station")
-                    :font :mono-small :weight 1 :shrink-p t)))
+                                    (length (sample-routes s))
+                                    (when (and (not demo) (peers app)) (length (peers app))))
+                          "Local Reticulum station")
+                      :font :mono-small :weight 1 :shrink-p t))))
     (ui-rebuild-children (node app :notice)
       (cond ((and err s) (list (paragraph err :warn)
                                (paragraph "Showing the last successful sample." :muted)))
-            (err (list (make-instance 'ui-section-card :title "Local Reticulum station"
-                         :padding 12 :gap 10
-                         :children (list (paragraph err :warn)
-                                         (paragraph "Signal reads interface counters and cached paths from a shared instance on this computer. It never opens the radio port.")
-                                         (ui-well :padding 8
-                                           (ui-lbl "Offline comparison" :font :ui-bold)
-                                           (paragraph "Choose Simulate to compare radio traffic, LAN traffic and a quiet receiver. All sample readings are invented."))))))
+            (err
+             (remove nil
+               (list (make-instance 'ui-section-card :title "Local Reticulum station"
+                       :padding 12 :gap 10
+                       :children
+                       (remove nil
+                         (list (paragraph err :warn)
+                               (paragraph "Signal reads interface counters and cached paths from a shared instance on this computer. It never opens the radio port directly.")
+                               (when svc-avail
+                                 (ui-row :padding 0 :gap 8
+                                   (let ((b (ui-btn "Start Radio (rnsd)"
+                                                    (lambda () (trigger-radio-service app :start))
+                                                    :id :offline-start-radio :primary t)))
+                                     (setf (ui-enabled-p b) (not (or busy act))) b)
+                                   (ui-lbl "Starts your per-user cl-init :rnsd service." :color-role :muted)))
+                               (make-action-result-view app)
+                               (ui-well :padding 8
+                                 (ui-lbl "Offline comparison" :font :ui-bold)
+                                 (paragraph "Choose Simulate to compare radio traffic, LAN traffic and a quiet receiver. All sample readings are invented."))))))))
             ((not s) (list (paragraph "Reading the existing shared instance...")))))
     (ui-invalidate (ui-app-root app) :layout t)))
 
 (defun counter-snapshot (sample)
   (make-sample :time (sample-time sample) :ports (sample-ports sample)))
 
-(defun observe (app sample)
+(defun observe (app sample &optional rf-alist)
   (let ((previous (latest app)))
-    (setf (problem app) nil)
+    (setf (problem app) nil
+          (rf-metrics app) rf-alist)
     ;; Retire any marked interface as soon as it disappears or rolls back.
     (if previous
         (setf (sample-ports (baseline app))
@@ -263,19 +573,36 @@
     (setf (baseline app) (counter-snapshot (latest app)))
     (dashboard app)))
 
-(defvar *stations* nil)
-(defvar *station-reader* 'read-station)
-
 (defun poll-signal (session)
   (declare (ignore session))
   (dolist (app *stations*)
     (when (pending app)
       (dolist (reply (async:channel-drain (pending app)))
         (setf (pending app) nil)
-        (cond ((eq :error (car reply)) (setf (problem app) "Invalid station response. Check the local RNS installation."))
-              ((second reply) (observe app (second reply)) (dashboard app))
+        (cond ((eq :error (car reply))
+               (setf (problem app) "Invalid station response. Check the local RNS installation."))
+              ((second reply)
+               (observe app (second reply) (fourth reply))
+               (dashboard app))
               (t (setf (problem app) (third reply))))
-        (show-status app)))))
+        (show-status app)))
+    (when (action-pending app)
+      (dolist (reply (async:channel-drain (action-pending app)))
+        (let ((refresh-p (action-refresh-p app)))
+          (setf (action-pending app) nil
+                (action-label app) nil
+                (action-refresh-p app) nil)
+          (cond ((eq :error (car reply))
+                 (setf (last-action app)
+                       (make-action-report :kind :error :ok nil
+                                           :summary "Action failed"
+                                           :detail (princ-to-string (second reply)))))
+                ((typep (second reply) 'action-report)
+                 (setf (last-action app) (second reply))))
+          (when (latest app) (update-route app))
+          (show-status app)
+          (when (and refresh-p (not (scenario app)))
+            (refresh app)))))))
 
 (defun refresh (app)
   (unless (pending app)
@@ -283,7 +610,8 @@
         (progn
           (observe app (example-sample (scenario app)
                                        (incf (sample-index app))
-                                       (get-universal-time)))
+                                       (get-universal-time))
+                   (example-rf-metrics (scenario app)))
           (dashboard app))
         (let ((mailbox (async:make-async-channel)))
           (async:submit-async-job *station-reader* :name "Signal station snapshot" :channel mailbox)
@@ -291,15 +619,18 @@
     (show-status app)))
 
 (defun change-source (app mode)
-  ;; Retiring the mailbox also makes a late result from the old source harmless.
-  (setf (pending app) nil (history app) nil (baseline app) nil (problem app) nil
+  ;; Retiring the mailboxes makes any late result from the old source harmless.
+  (setf (pending app) nil (action-pending app) nil (action-label app) nil
+        (history app) nil (baseline app) nil (rf-metrics app) nil
+        (problem app) nil (last-action app) nil (editing-peer-hash app) nil
         (scenario app) mode (watch app) nil (selected app) nil (destination app) nil
         (ui-value (node app :search)) "")
   (ui-scroll-to (node app :body) :y 0)
   (if mode
-      (let ((now (get-universal-time)))
+      (let ((now (get-universal-time))
+            (rf (example-rf-metrics mode)))
         (setf (ui-value (node app :scenarios)) mode (sample-index app) 8)
-        (loop for i from 0 to 8 do (observe app (example-sample mode i (+ (- now 8) i))))
+        (loop for i from 0 to 8 do (observe app (example-sample mode i (+ (- now 8) i)) rf))
         (setf (destination app) (route-address (car (last (sample-routes (latest app))))))
         (dashboard app)
         (show-status app))
@@ -311,8 +642,10 @@
                  :column-weights '(4 2 2 2)
                  :action (lambda (n) (declare (ignore n)) (update-port app))))
         (paths (make-instance 'ui-table :id :paths :fit-viewport-p t :sticky-header-p t
-                 :headers '("Destination hash" "Interface" "Hops") :column-weights '(5 3 2)
-                 :action (lambda (n) (declare (ignore n)) (update-route app)))))
+                 :headers '("Destination" "Interface" "Hops") :column-weights '(5 3 2)
+                 :action (lambda (n) (declare (ignore n))
+                           (setf (editing-peer-hash app) nil)
+                           (update-route app)))))
     (make-instance 'inspectors :id :panes :weight 1 :children
       (list
        (make-instance 'ui-section-card :title "Station" :gap 8 :padding 10
@@ -321,9 +654,9 @@
                          (ui-col :id :port-detail :padding 0)))
        (make-instance 'ui-section-card :title "Destinations" :gap 8 :padding 10
          :children
-         (list (ui-row :padding 0 (ui-lbl "Find" :color-role :muted)
+         (list (ui-row :padding 0 (ui-lbl "Target" :color-role :muted)
                  (make-instance 'ui-text-input :id :search :weight 1
-                   :tooltip "Filter cached paths by destination hash or interface."
+                   :tooltip "Filter saved peers/paths, or paste any 32-hex hash to Find Route, Probe, or Open Shell."
                    :on-change (lambda (n value) (declare (ignore n value))
                                 (when (latest app)
                                   (ui-scroll-to (ui-parent paths) :y 0) (update-paths app)))))
@@ -332,6 +665,8 @@
                (ui-col :id :route-detail :padding 0)))))))
 
 (defmethod initialize-instance :after ((app signal-app) &key)
+  (setf (peers app) (load-signal-peers)
+        (service-available-p app) (and *service-available-p* (funcall *service-available-p*)))
   (ui-attach (ui-app-root app)
     (ui-col :padding 8 :gap 6
       (ui-toolbar :padding 0 :gap 6
@@ -339,6 +674,13 @@
                 :tooltip "Read counters and cached paths again. F5")
         (ui-btn "Mark baseline" (lambda () (mark app)) :id :mark
                 :tooltip "Compare the next refresh with the displayed receive counters.")
+        (ui-btn "Start Radio"
+                (lambda ()
+                  (trigger-radio-service app (if (and (latest app) (not (problem app))) :stop :start)))
+                :id :radio-svc
+                :tooltip "Start or stop the local per-user cl-init :rnsd radio service.")
+        (ui-btn "My ID" (lambda () (trigger-read-identity app)) :id :my-id
+                :tooltip "Display this machine's local rnsh client identity hash for remote allowlisting.")
         (ui-btn "Simulate" (lambda () (change-source app (unless (scenario app) :radio))) :id :toggle))
       (ui-status-bar :id :status)
       (make-instance 'ui-segmented-bar :id :scenarios :visible-p nil
@@ -357,7 +699,7 @@
 
 (defmethod win:app-window-closing :after ((app signal-app) win)
   (declare (ignore win))
-  (setf (pending app) nil *stations* (remove app *stations*))
+  (setf (pending app) nil (action-pending app) nil *stations* (remove app *stations*))
   (unless *stations* (session:unregister-session-poller :signal)))
 
 ;; Advertise rollback only on a desktop that actually bundles Signal.
@@ -366,11 +708,11 @@
            :key #'car :test #'equal))
 
 (define-application signal (:title "Generix Signal" :default-activity :dev)
-  "Inspect local Reticulum interfaces, traffic and known paths."
+  "Inspect Reticulum interfaces, discover routes, probe links and launch rnsh shells."
   (make-instance 'signal-app))
 
 (define-command open-signal ((ignored presentation-object)) ()
-  "Open Generix Signal to compare interface traffic and inspect Reticulum paths."
+  "Open Generix Signal to inspect Reticulum stations, discover routes and launch rnsh shells."
   (declare (ignore ignored))
   (when session:*active-session*
     (session:open-session-tool 'signal
