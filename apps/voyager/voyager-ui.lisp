@@ -64,7 +64,7 @@
       (canvas-fill-rect canvas (+ x 6) (+ y 27) (- w 12) 1 hair)
       (setf cy (+ y 33 (- (rail-scroll-y node))))
       (with-widget-clip (canvas x (+ y 28) w (max 0 (- h 28)))
-        (dolist (grp *voyager-groups*)
+        (dolist (grp (voyager-open-groups))
           (let ((gh 24)
                 (collapsed (web-tab-group-collapsed-p grp))
                 (gcount (length (web-tab-group-tabs grp))))
@@ -72,11 +72,16 @@
               (canvas-fill-rect canvas (+ x 4) cy (- w 8) gh well)
               (canvas-draw-text canvas (if collapsed ">" "v") (+ x 9) (+ cy 5) accent :font :mono-small)
               (canvas-draw-text canvas
-                                (%truncate-label (web-tab-group-name grp) (max 6 (- max-chars 2)))
+                                (%truncate-label (web-tab-group-name grp) (max 5 (- max-chars 6)))
                                 (+ x 22) (+ cy 5) fg :font :mono-small)
               (canvas-draw-text canvas (format nil "~D" gcount)
-                                (+ x w -28) (+ cy 5) muted :font :mono-small)
-              (push (list :group grp (- (+ x 4) ox) (- cy oy) (- w 8) gh) (rail-hit-rows node)))
+                                (+ x w -58) (+ cy 5) muted :font :mono-small)
+              ;; Group Close (_) = hide & unload tabs while keeping URLs; Delete (x) = purge records
+              (canvas-draw-text canvas "_" (+ x w -38) (+ cy 5) muted :font :mono-small)
+              (canvas-draw-text canvas "x" (+ x w -20) (+ cy 5) err-fg :font :mono-small)
+              (push (list :group-delete grp (- (+ x w -24) ox) (- cy oy) 18 gh) (rail-hit-rows node))
+              (push (list :group-close grp (- (+ x w -42) ox) (- cy oy) 18 gh) (rail-hit-rows node))
+              (push (list :group grp (- (+ x 4) ox) (- cy oy) (- w 48) gh) (rail-hit-rows node)))
             (incf cy (+ gh 3))
             (unless collapsed
               (dolist (tab (web-tab-group-tabs grp))
@@ -106,7 +111,31 @@
                     (push (list :tab-close tab (- (+ x w -24) ox) (- cy oy) 18 th) (rail-hit-rows node))
                     (push (list :tab tab (- (+ x 6) ox) (- cy oy) (- w 30) th) (rail-hit-rows node)))
                   (incf cy (+ th 2))))
-              (incf cy 4)))))))
+              (incf cy 4))))
+        ;; Closed (archived/unloaded) groups section — click to reopen, x to delete permanently
+        (let ((closed (voyager-closed-groups)))
+          (when closed
+            (incf cy 6)
+            (when (and (> (+ cy 20) (+ y 28)) (< cy (+ y h)))
+              (canvas-fill-rect canvas (+ x 6) cy (- w 12) 1 hair)
+              (canvas-draw-text canvas (format nil "CLOSED (~D)" (length closed))
+                                (+ x 8) (+ cy 5) muted :font :mono-small))
+            (incf cy 22)
+            (dolist (cg closed)
+              (let ((gh 22)
+                    (gcount (length (web-tab-group-tabs cg))))
+                (when (and (> (+ cy gh) (+ y 28)) (< cy (+ y h)))
+                  (canvas-fill-rect canvas (+ x 6) cy (- w 12) gh bg)
+                  (canvas-draw-text canvas "+" (+ x 10) (+ cy 4) accent :font :mono-small)
+                  (canvas-draw-text canvas
+                                    (%truncate-label (web-tab-group-name cg) (max 5 (- max-chars 6)))
+                                    (+ x 22) (+ cy 4) muted :font :mono-small)
+                  (canvas-draw-text canvas (format nil "(~D)" gcount)
+                                    (+ x w -46) (+ cy 4) muted :font :mono-small)
+                  (canvas-draw-text canvas "x" (+ x w -20) (+ cy 4) err-fg :font :mono-small)
+                  (push (list :group-delete cg (- (+ x w -24) ox) (- cy oy) 18 gh) (rail-hit-rows node))
+                  (push (list :group-reopen cg (- (+ x 6) ox) (- cy oy) (- w 32) gh) (rail-hit-rows node)))
+                (incf cy (+ gh 2)))))))))
   t)
 
 (defmethod ui-handle-pointer ((node voyager-tab-rail) kind x y button mods)
@@ -128,6 +157,15 @@
                (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
                                                          (web-tab-id (slot-value app 'active-tab))))
                (%voyager-mark-dirty app))
+              (:group-close
+               (%voyager-close-group-ui app obj))
+              (:group-reopen
+               (voyager-reopen-group obj)
+               (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
+                                                         (web-tab-id (slot-value app 'active-tab))))
+               (%voyager-mark-dirty app))
+              (:group-delete
+               (%voyager-delete-group-ui app obj))
               (:tab-close
                (web-close-tab obj))
               (:tab
@@ -812,17 +850,63 @@ and per-site Desktop/Reform policy + URL rewrites)."
          (voyager-save-session)
          (%voyager-mark-dirty app)))
       (:move-tab-next-group
-       (when (and tab (> (length *voyager-groups*) 1))
-         (let* ((pos (or (position (web-tab-group-ref tab) *voyager-groups* :test #'eq) 0))
-                (nxt (nth (mod (1+ pos) (length *voyager-groups*)) *voyager-groups*)))
-           (voyager-move-tab-to-group tab nxt)
-           (voyager-save-session)
+       (let ((open (voyager-open-groups)))
+         (when (and tab (> (length open) 1))
+           (let* ((pos (or (position (web-tab-group-ref tab) open :test #'eq) 0))
+                  (nxt (nth (mod (1+ pos) (length open)) open)))
+             (voyager-move-tab-to-group tab nxt)
+             (voyager-save-session)
+             (%voyager-mark-dirty app)))))
+      (:close-group
+       (when (and tab (web-tab-group-ref tab))
+         (%voyager-close-group-ui app (web-tab-group-ref tab))))
+      (:reopen-group
+       (let ((g (voyager-reopen-group)))
+         (when g
+           (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
+                                                     (web-tab-id (slot-value app 'active-tab))))
            (%voyager-mark-dirty app))))
+      (:delete-group
+       (when (and tab (web-tab-group-ref tab))
+         (%voyager-delete-group-ui app (web-tab-group-ref tab))))
       (:clip-url (web-clip-to-shelf tab :kind :url))
       (:clip-selection (web-clip-to-shelf tab :kind :selection)))))
 
+(defun %voyager-close-group-ui (app grp)
+  (when grp
+    (voyager-close-group grp :hibernate-fn #'web-hibernate-tab)
+    (let ((next (first (voyager-all-tabs :include-closed-p nil))))
+      (dolist (w *voyager-windows*)
+        (let ((at (slot-value w 'active-tab)))
+          (when (and at (eq (web-tab-group-ref at) grp))
+            (setf (slot-value w 'active-tab) next)))
+        (%voyager-sync-chrome w)
+        (%voyager-sync-embedded-surface w)))
+    (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
+                                              (web-tab-id (slot-value app 'active-tab))))))
+
+(defun %voyager-delete-group-ui (app grp)
+  (when grp
+    (voyager-delete-group
+     grp
+     :destroy-fn (lambda (tab)
+                   (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
+                     (voyager-send-command *voyager-engine* :tab-destroy :tab (web-tab-id tab)))
+                   (setf (web-tab-lifecycle tab) :hibernated
+                         (web-tab-surface-id tab) 0
+                         (web-tab-surface-tag tab) nil)))
+    (let ((next (first (voyager-all-tabs :include-closed-p nil))))
+      (dolist (w *voyager-windows*)
+        (let ((at (slot-value w 'active-tab)))
+          (when (and at (eq (web-tab-group-ref at) grp))
+            (setf (slot-value w 'active-tab) next)))
+        (%voyager-sync-chrome w)
+        (%voyager-sync-embedded-surface w)))
+    (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
+                                              (web-tab-id (slot-value app 'active-tab))))))
+
 (defun %cycle-tab (app delta)
-  (let* ((tabs (voyager-all-tabs))
+  (let* ((tabs (voyager-all-tabs :include-closed-p nil))
          (n (length tabs)))
     (when (> n 1)
       (let* ((cur (or (position (slot-value app 'active-tab) tabs :test #'eq) 0))
@@ -1080,7 +1164,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.1.2")
+  "0.1.3")
 
 (defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
   "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."

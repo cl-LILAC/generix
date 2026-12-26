@@ -64,6 +64,7 @@
    #:web-tab-group-name
    #:web-tab-group-color-role
    #:web-tab-group-collapsed-p
+   #:web-tab-group-closed-p
    #:web-tab-group-tabs
    #:web-tab
    #:web-tab-id
@@ -110,9 +111,14 @@
    #:voyager-all-tabs
    #:voyager-find-tab
    #:voyager-find-group
+   #:voyager-open-groups
+   #:voyager-closed-groups
    #:voyager-create-group
    #:voyager-rename-group
    #:voyager-toggle-group-collapsed
+   #:voyager-close-group
+   #:voyager-reopen-group
+   #:voyager-delete-group
    #:voyager-move-tab-to-group
    #:voyager-save-session
    #:voyager-load-session
@@ -124,6 +130,7 @@
    #:*voyager-engine*
    #:*voyager-last-engine-error*
    #:*voyager-force-shm-p*
+   #:*voyager-reform-fast-env*
    #:voyager-prefer-shm-p
    #:voyager-start-engine
    #:voyager-stop-engine

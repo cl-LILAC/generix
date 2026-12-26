@@ -79,7 +79,9 @@
      (let ((s session:*active-session*))
        (or (and s (fboundp 'session:session-minimal-p)
                 (ignore-errors (funcall 'session:session-minimal-p s)))
-           (equal (uiop:getenvp "VOYAGER_PROFILE") "reform"))))))
+           (equal (uiop:getenvp "VOYAGER_PROFILE") "reform")
+           (not (null (probe-file "/sys/module/etnaviv")))
+           (not (null (member :arm64 *features*))))))))
 
 (defun voyager-live-tab-budget ()
   "Return the maximum number of concurrently live WPEWebProcesses for the active profile."

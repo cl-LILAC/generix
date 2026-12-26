@@ -138,7 +138,10 @@
     ("g" "+Groups"     :submenu
      (("n" "New group"        :action :new-group)
       ("c" "Collapse active"  :action :toggle-group-collapse)
-      ("m" "Next group"       :action :move-tab-next-group)))
+      ("m" "Next group"       :action :move-tab-next-group)
+      ("x" "Close group"      :action :close-group)
+      ("u" "Reopen group"     :action :reopen-group)
+      ("d" "Delete group"     :action :delete-group)))
     ("s" "+Shelf"      :submenu
      (("u" "Clip URL"       :action :clip-url)
       ("t" "Clip Selection" :action :clip-selection))))

@@ -13,6 +13,7 @@
    (name        :initarg :name        :initform "Main"  :accessor web-tab-group-name)
    (color-role  :initarg :color-role  :initform :accent :accessor web-tab-group-color-role)
    (collapsed-p :initarg :collapsed-p :initform nil     :accessor web-tab-group-collapsed-p)
+   (closed-p    :initarg :closed-p    :initform nil     :accessor web-tab-group-closed-p)
    (tabs        :initarg :tabs        :initform nil     :accessor web-tab-group-tabs))
   (:documentation "Persistent collapsible group of vertical Voyager tabs surviving reboots."))
 
@@ -67,6 +68,7 @@
                 (web-tab-group-name        . "Return or set the display name of a WEB-TAB-GROUP.")
                 (web-tab-group-color-role  . "Return or set the semantic theme color role of a WEB-TAB-GROUP.")
                 (web-tab-group-collapsed-p . "Return or set whether a WEB-TAB-GROUP is collapsed in the vertical rail.")
+                (web-tab-group-closed-p    . "Return or set whether a WEB-TAB-GROUP is closed (hidden & unloaded with URLs kept).")
                 (web-tab-group-tabs        . "Return or set the ordered list of WEB-TAB instances in a WEB-TAB-GROUP.")
                 (web-tab-id                . "Return or set the unique numeric ID of a WEB-TAB.")
                 (web-tab-group-ref         . "Return or set the owning WEB-TAB-GROUP of a WEB-TAB.")
@@ -138,19 +140,31 @@
 (defun %monotonic-ms ()
   (truncate (* (get-internal-real-time) 1000) internal-time-units-per-second))
 
-(defun voyager-ensure-default-group ()
-  "Ensure at least one persistent WEB-TAB-GROUP exists and return the first group."
-  (unless *voyager-groups*
-    (setf *voyager-groups*
-          (list (make-instance 'web-tab-group
-                               :id (prog1 *voyager-next-group-id* (incf *voyager-next-group-id*))
-                               :name "Daily"
-                               :color-role :accent))))
-  (first *voyager-groups*))
+(defun voyager-open-groups ()
+  "Return the ordered list of active (non-closed) persistent WEB-TAB-GROUP instances."
+  (remove-if #'web-tab-group-closed-p *voyager-groups*))
 
-(defun voyager-all-tabs ()
-  "Return a flat list of all WEB-TAB instances across all persistent tab groups."
-  (loop for g in *voyager-groups* append (copy-list (web-tab-group-tabs g))))
+(defun voyager-closed-groups ()
+  "Return the ordered list of closed (hidden, unloaded, URLs preserved) WEB-TAB-GROUP instances."
+  (remove-if-not #'web-tab-group-closed-p *voyager-groups*))
+
+(defun voyager-ensure-default-group ()
+  "Ensure at least one open persistent WEB-TAB-GROUP exists and return the first open group."
+  (let ((open (voyager-open-groups)))
+    (unless open
+      (let ((grp (make-instance 'web-tab-group
+                                :id (prog1 *voyager-next-group-id* (incf *voyager-next-group-id*))
+                                :name "Daily"
+                                :color-role :accent)))
+        (setf *voyager-groups* (append *voyager-groups* (list grp))
+              open (list grp))))
+    (first open)))
+
+(defun voyager-all-tabs (&key (include-closed-p t))
+  "Return a flat list of WEB-TAB instances across persistent tab groups (all groups by default)."
+  (loop for g in *voyager-groups*
+        when (or include-closed-p (not (web-tab-group-closed-p g)))
+        append (copy-list (web-tab-group-tabs g))))
 
 (defun voyager-find-tab (tab-id)
   "Find a WEB-TAB by numeric TAB-ID across all groups, or NIL."
@@ -192,6 +206,49 @@
   (let ((g (voyager-find-group group)))
     (when g
       (setf (web-tab-group-collapsed-p g) (not (web-tab-group-collapsed-p g))))))
+
+(defun voyager-close-group (group &key hibernate-fn)
+  "Close WEB-TAB-GROUP GROUP: unload/hibernate all its tabs (0 MB WebKit RAM) and hide it
+from the active tab rail while keeping all saved tab URLs & titles in session.sexp."
+  (let ((g (voyager-find-group group)))
+    (when g
+      (dolist (tab (copy-list (web-tab-group-tabs g)))
+        (if (functionp hibernate-fn)
+            (funcall hibernate-fn tab)
+            (setf (web-tab-lifecycle tab) :hibernated
+                  (web-tab-surface-id tab) 0
+                  (web-tab-surface-tag tab) nil
+                  (web-tab-loading-p tab) nil)))
+      (setf (web-tab-group-closed-p g) t)
+      (voyager-ensure-default-group)
+      g)))
+
+(defun voyager-reopen-group (&optional group)
+  "Reopen a closed WEB-TAB-GROUP (or the most recently closed group when GROUP is NIL).
+Restored tabs remain :HIBERNATED at 0 MB WebKit RAM until selected."
+  (let ((g (if group
+               (voyager-find-group group)
+               (car (last (voyager-closed-groups))))))
+    (when g
+      (setf (web-tab-group-closed-p g) nil
+            (web-tab-group-collapsed-p g) nil)
+      g)))
+
+(defun voyager-delete-group (group &key destroy-fn)
+  "Permanently delete WEB-TAB-GROUP GROUP: unload/destroy all its tabs and remove the group
+and all of its tab records from *VOYAGER-GROUPS* and session.sexp."
+  (let ((g (voyager-find-group group)))
+    (when g
+      (dolist (tab (copy-list (web-tab-group-tabs g)))
+        (if (functionp destroy-fn)
+            (funcall destroy-fn tab)
+            (setf (web-tab-lifecycle tab) :hibernated
+                  (web-tab-surface-id tab) 0
+                  (web-tab-surface-tag tab) nil)))
+      (setf (web-tab-group-tabs g) nil
+            *voyager-groups* (delete g *voyager-groups* :test #'eq))
+      (voyager-ensure-default-group)
+      t)))
 
 (defun voyager-move-tab-to-group (tab target-group)
   "Move WEB-TAB TAB into TARGET-GROUP (removing it from its previous group)."
@@ -274,6 +331,7 @@
                              :name (web-tab-group-name g)
                              :color-role (web-tab-group-color-role g)
                              :collapsed-p (web-tab-group-collapsed-p g)
+                             :closed-p (web-tab-group-closed-p g)
                              :tabs
                              (loop for tab in (web-tab-group-tabs g)
                                    collect
@@ -309,7 +367,8 @@
                                            :id gid
                                            :name (or (getf gdata :name) "Main")
                                            :color-role (or (getf gdata :color-role) :accent)
-                                           :collapsed-p (not (null (getf gdata :collapsed-p))))))
+                                           :collapsed-p (not (null (getf gdata :collapsed-p)))
+                                           :closed-p (not (null (getf gdata :closed-p))))))
                   (when (>= gid *voyager-next-group-id*)
                     (setf *voyager-next-group-id* (1+ gid)))
                   (setf *voyager-groups* (append *voyager-groups* (list grp)))

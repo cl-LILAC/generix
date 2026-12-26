@@ -40,6 +40,11 @@
 (defvar *voyager-force-shm-p* :auto
   "Controls GXBR persistent memfd SHM fallback: :AUTO (enabled on etnaviv/ARM64/VOYAGER_GXBR_SHM), T, or NIL.")
 
+(defvar *voyager-reform-fast-env* t
+  "When T on Reform/ARM64, launches voyager-wpe with WEBKIT_DISABLE_DMABUF_RENDERER=1,
+WEBKIT_DISABLE_COMPOSITING_MODE=1, WEBKIT_USE_SINGLE_WEB_PROCESS=1, and G_SLICE=always-malloc
+to eliminate GPU->CPU tiled readback stalls and spare WebProcess RAM bloat.")
+
 (defun voyager-prefer-shm-p ()
   "Return T when Voyager should launch voyager-wpe with --shm for GXBR frame presentation.
 Defaults to T on etnaviv / ARM64 (e.g. MNT Reform 2 i.MX8MQ where Vivante tiled DMA-BUF
@@ -299,6 +304,28 @@ Returns the number of events processed."
                          while ch do (write-char ch s)))))
         (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
 
+(defun %build-daemon-env (shm-p reform-p)
+  "Build child environment list for voyager-wpe with Reform/SHM performance tuning."
+  (let ((env (copy-list (sb-ext:posix-environ)))
+        (overrides nil))
+    (when shm-p
+      ;; Skip GPU->CPU wpe_buffer_import_to_pixels readback: render directly to WPEBufferSHM.
+      (push (cons "WEBKIT_DISABLE_DMABUF_RENDERER" "1") overrides))
+    (when (and reform-p *voyager-reform-fast-env*)
+      ;; Avoid GPU layer-tree compositing stalls & 3-4 spare/PSON WebProcess forks on 4 GB ARM64.
+      (push (cons "WEBKIT_DISABLE_COMPOSITING_MODE" "1") overrides)
+      (push (cons "WEBKIT_USE_SINGLE_WEB_PROCESS" "1") overrides)
+      (push (cons "G_SLICE" "always-malloc") overrides))
+    (dolist (pair overrides)
+      (let* ((k (car pair))
+             (prefix (concatenate 'string k "=")))
+        (setf env (delete-if (lambda (s)
+                               (and (>= (length s) (length prefix))
+                                    (string= s prefix :end1 (length prefix))))
+                             env))
+        (push (concatenate 'string prefix (cdr pair)) env)))
+    env))
+
 (defun voyager-start-engine (&key (display-mode :auto) gxbr-sock (reform-p (voyager-reform-profile-p))
                                   (shm-p (voyager-prefer-shm-p)) event-handler (connect-timeout-ms 12000))
   "Launch (if needed) and connect to the standalone voyager-wpe companion daemon.
@@ -329,8 +356,10 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
                          (when detected-gxbr (list "--gxbr-sock" detected-gxbr))
                          (when shm-p (list "--shm"))
                          (when reform-p (list "--reform"))))
+           (child-env (%build-daemon-env shm-p reform-p))
            (proc (handler-case
-                     (sb-ext:run-program bin args :wait nil :output nil :error :stream)
+                     (sb-ext:run-program bin args :wait nil :output nil :error :stream
+                                         :environment child-env)
                    (error (e)
                      (setf *voyager-last-engine-error*
                            (format nil "failed to exec ~A: ~A" bin e))

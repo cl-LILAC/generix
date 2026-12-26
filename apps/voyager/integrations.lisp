@@ -23,9 +23,10 @@ persistent tab groups), bookmarks, and recent history."
                  :provider-id :voyager
                  :category :web
                  :badge "[VOY]"
-                 :label (format nil "~A  [~A]~A~A"
+                 :label (format nil "~A  [~A~A]~A~A"
                                 (web-tab-title tab)
                                 gname
+                                (if (web-tab-group-closed-p g) " closed" "")
                                 (case (web-tab-lifecycle tab)
                                   (:hibernated "  [sleep]")
                                   (:crashed    "  [crashed]")
@@ -33,7 +34,10 @@ persistent tab groups), bookmarks, and recent history."
                                 (if (web-tab-js-enabled-p tab) "" "  [no-js]"))
                  :detail (web-tab-url tab)
                  :object tab
-                 :action-fn (lambda () (web-select-tab target-tab :focus-window-p t))
+                 :action-fn (lambda ()
+                              (when (web-tab-group-closed-p g)
+                                (voyager-reopen-group g))
+                              (web-select-tab target-tab :focus-window-p t))
                  :shift-action-fn (lambda () (web-detach-tab target-tab))
                  :ctrl-action-fn (lambda () (web-close-tab target-tab)))
                 items))))

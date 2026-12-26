@@ -404,9 +404,39 @@
                    (generix.keymap-overlay:contextual-keymap-entries app)
                  (check (and (stringp km-title) (search "Voyager" km-title)
                              (find "Ctrl+W" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=)
-                             (find "C-Spc t d" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=))
-                        "Super+/ contextual-keymap-entries publishes Voyager chords & leader tree (~D rows)"
+                             (find "C-Spc t d" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=)
+                             (find "C-Spc g x" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=)
+                             (find "C-Spc g d" km-rows :key #'generix.keymap-overlay:keymap-row-chord :test #'string=))
+                        "Super+/ contextual-keymap-entries publishes Voyager chords & group close/delete (~D rows)"
                         (length km-rows)))
+
+               ;; Close group (hide + unload + keep URLs) & Reopen & Delete group (purge records)
+               (let* ((cg (voyager-create-group "ArchiveMe"))
+                      (ct (generix.voyager::%allocate-tab-record
+                           :url "https://example.org/kept" :title "Kept URL" :group cg :lifecycle :live)))
+                 (voyager-close-group cg :hibernate-fn #'web-hibernate-tab)
+                 (check (and (web-tab-group-closed-p cg)
+                             (eq (web-tab-lifecycle ct) :hibernated)
+                             (null (member cg (voyager-open-groups)))
+                             (member cg (voyager-closed-groups))
+                             (string= "https://example.org/kept" (web-tab-url (first (web-tab-group-tabs cg)))))
+                        "voyager-close-group hides group, unloads tabs to :HIBERNATED, and preserves URLs")
+                 (voyager-reopen-group cg)
+                 (check (and (not (web-tab-group-closed-p cg))
+                             (member cg (voyager-open-groups))
+                             (eq (web-tab-lifecycle ct) :hibernated))
+                        "voyager-reopen-group restores closed group with tabs kept :HIBERNATED")
+                 (voyager-delete-group cg)
+                 (check (and (null (voyager-find-group "ArchiveMe"))
+                             (null (voyager-find-tab (web-tab-id ct))))
+                        "voyager-delete-group unloads tabs and permanently removes group & tab records"))
+
+               ;; Reform fast env verification
+               (let ((env (generix.voyager::%build-daemon-env t t)))
+                 (check (and (member "WEBKIT_DISABLE_DMABUF_RENDERER=1" env :test #'string=)
+                             (member "WEBKIT_DISABLE_COMPOSITING_MODE=1" env :test #'string=)
+                             (member "WEBKIT_USE_SINGLE_WEB_PROCESS=1" env :test #'string=))
+                        "Reform fast daemon env sets DMABUF=0, COMPOSITING=0, SINGLE_WEB_PROCESS=1"))
 
                ;; Object Shelf clip
                (web-clip-to-shelf tab1 :kind :url)
