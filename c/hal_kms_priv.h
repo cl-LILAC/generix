@@ -143,8 +143,11 @@ struct kms_texture_slot {
     uint32_t             dirty_y1;
 
     /* GLES resources (owned exclusively by render thread) */
-    GLuint               gl_tex;
-    GLuint               gl_fbo;
+    GLuint               gl_tex;        /* active scanout texture (for GPU targets, == gpu_tex[gpu_active]) */
+    GLuint               gl_fbo;        /* active FBO (for GPU targets, == gpu_fbo[gpu_active]) */
+    GLuint               gpu_tex[2];    /* ping-pong RGBA textures for tear-free GPU-UI / shader targets */
+    GLuint               gpu_fbo[2];    /* ping-pong FBOs matching gpu_tex[0..1] */
+    uint8_t              gpu_active;    /* index (0 or 1) currently published to compositor */
     EGLImageKHR          egl_image;
     int                  dmabuf_fd;
 };

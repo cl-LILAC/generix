@@ -1392,14 +1392,24 @@ Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :NANOCOD
                (dy (- py cy)))
           (+ (* dx dx) (* dy dy))))))
 
-(defun paint-side2-harness-emblem (canvas cx-log cy-log r-log kind rgba)
-  "Render a crisp HiDPI-native vector harness emblem (:CLAUDE starburst, :CODEX >_, :AGY 4-point star,
-:NANOCODER letter N, or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RGBA ink. Allocates 0 B."
+(defstruct (side2-emblem-cache-entry (:conc-name sece-))
+  (kind nil)
+  (r-log 0 :type fixnum)
+  (sfp 0 :type (unsigned-byte 32))
+  (rgba 0 :type (unsigned-byte 32))
+  (canvas nil))
+
+(defvar *side2-emblem-gpu-cache* (make-array 64 :initial-element nil)
+  "Small flat cache of pre-rasterized transparent RGBA-CANVAS agent emblems for GPU-UI (0 B steady-state).")
+(defvar *side2-emblem-gpu-cache-count* 0)
+
+(defun %paint-side2-harness-emblem-raw (canvas cx-log cy-log r-log kind rgba)
+  "Rasterize a HiDPI-native vector harness emblem directly into CANVAS's CPU SAP (0 B)."
   (declare (type fixnum cx-log cy-log r-log)
            (type (unsigned-byte 32) rgba)
            (optimize (speed 3) (safety 1)))
   (when (or (null kind) (< r-log 3))
-    (return-from paint-side2-harness-emblem nil))
+    (return-from %paint-side2-harness-emblem-raw nil))
   (let* ((sfp (the fixnum (generix.canvas:canvas-scale-fp canvas)))
          (hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
          (scale (if hi-p
@@ -1512,6 +1522,72 @@ Maps :CLAUDE -> \"✳\"/\"*\", :CODEX -> \">_\", :AGY -> \"✦\"/\"+\", :NANOCOD
                                 (%emblem-blend-pixel sap (+ row-off (the fixnum (* px 4)))
                                                      sr sg sb alpha)))))))))
   nil)
+
+(defun %lookup-or-build-side2-emblem-canvas (kind r-log sfp rgba)
+  "Return a cached transparent RGBA-CANVAS containing the rasterized emblem (0 B steady-state)."
+  (declare (type fixnum r-log)
+           (type (unsigned-byte 32) sfp rgba))
+  (let ((cache *side2-emblem-gpu-cache*)
+        (n *side2-emblem-gpu-cache-count*))
+    (dotimes (i n)
+      (let ((e (svref cache i)))
+        (when (and e
+                   (eq (sece-kind e) kind)
+                   (= (sece-r-log e) r-log)
+                   (= (sece-sfp e) sfp)
+                   (= (sece-rgba e) rgba))
+          (return-from %lookup-or-build-side2-emblem-canvas (sece-canvas e)))))
+    (let* ((pad (+ r-log 3))
+           (box (* 2 pad))
+           (off (generix.canvas:make-rgba-canvas box box :scale-fp sfp)))
+      (generix.canvas:canvas-clear off #x00000000)
+      (%paint-side2-harness-emblem-raw off pad pad r-log kind rgba)
+      (if (< n (length cache))
+          (progn
+            (setf (svref cache n)
+                  (make-side2-emblem-cache-entry :kind kind :r-log r-log :sfp sfp
+                                                 :rgba rgba :canvas off))
+            (incf *side2-emblem-gpu-cache-count*))
+          (let ((old (svref cache 0)))
+            (when (and old (sece-canvas old))
+              (ignore-errors (generix.canvas:destroy-rgba-canvas (sece-canvas old))))
+            (replace cache cache :start1 0 :start2 1)
+            (setf (svref cache (1- (length cache)))
+                  (make-side2-emblem-cache-entry :kind kind :r-log r-log :sfp sfp
+                                                 :rgba rgba :canvas off))))
+      off)))
+
+(defun paint-side2-harness-emblem (canvas cx-log cy-log r-log kind rgba)
+  "Render a crisp HiDPI-native vector harness emblem (:CLAUDE starburst, :CODEX >_, :AGY 4-point star,
+:NANOCODER letter N, or :OTHER diamond) centered at (CX-LOG, CY-LOG) with logical radius R-LOG and RGBA ink.
+Supports both CPU canvases and GPU-UI display lists (packed into the unified GPU icon atlas, 0 B steady-state)."
+  (declare (type fixnum cx-log cy-log r-log)
+           (type (unsigned-byte 32) rgba))
+  (when (or (null kind) (< r-log 3))
+    (return-from paint-side2-harness-emblem nil))
+  (let ((dl (generix.canvas::%canvas-gpu-dl canvas)))
+    (if dl
+        (let* ((pad (+ r-log 3))
+               (box (* 2 pad))
+               (bx0 (- cx-log pad))
+               (by0 (- cy-log pad))
+               (sfp (generix.canvas:canvas-scale-fp canvas))
+               (off (%lookup-or-build-side2-emblem-canvas kind r-log sfp rgba)))
+          (if generix.icons::*gpu-ui-icon-hook*
+              (let* ((hi-p (> sfp generix.canvas:+canvas-scale-fp-one+))
+                     (dx (if hi-p (generix.canvas:canvas-scale-px bx0 sfp) bx0))
+                     (dy (if hi-p (generix.canvas:canvas-scale-px by0 sfp) by0))
+                     (dw (if hi-p (max 1 (- (generix.canvas:canvas-scale-px (+ bx0 box) sfp) dx)) box))
+                     (dh (if hi-p (max 1 (- (generix.canvas:canvas-scale-px (+ by0 box) sfp) dy)) box)))
+                (multiple-value-bind (left top right bottom)
+                    (if hi-p
+                        (generix.canvas::%physical-clip-bounds canvas)
+                        (generix.canvas::%clip-bounds canvas))
+                  (funcall (the function generix.icons::*gpu-ui-icon-hook*)
+                           dl off dx dy dw dh left top right bottom 255)))
+              (generix.canvas:canvas-blit-bgra-canvas canvas off bx0 by0 box box))
+          nil)
+        (%paint-side2-harness-emblem-raw canvas cx-log cy-log r-log kind rgba))))
 
 (defun side2-tick-status-spinner (app &optional now)
   "Advance the Braille spinner for :WORKING agents when *STATUS-SPINNER-INTERVAL-MS* elapses

@@ -505,6 +505,27 @@ void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out) {
     }
 }
 
+static void destroy_texture_slot_gl(hal_ctx_t *ctx, struct kms_texture_slot *ts) {
+    if (ts->gpu_fbo[0] || ts->gpu_fbo[1]) {
+        for (int b = 0; b < 2; b++) {
+            if (ts->gpu_fbo[b]) glDeleteFramebuffers(1, &ts->gpu_fbo[b]);
+            if (ts->gpu_tex[b]) glDeleteTextures(1, &ts->gpu_tex[b]);
+        }
+        ts->gl_fbo = 0;
+        ts->gl_tex = 0;
+    } else {
+        if (ts->gl_fbo) glDeleteFramebuffers(1, &ts->gl_fbo);
+        if (ts->gl_tex) glDeleteTextures(1, &ts->gl_tex);
+    }
+    if (ts->egl_image && fn_eglDestroyImageKHR) {
+        fn_eglDestroyImageKHR(ctx->egl_dpy, ts->egl_image);
+    }
+    if (ts->dmabuf_fd >= 0) close(ts->dmabuf_fd);
+    free(ts->cpu_pixels);
+    memset(ts, 0, sizeof(*ts));
+    ts->dmabuf_fd = -1;
+}
+
 void kms_gl_shutdown(hal_ctx_t *ctx) {
     if (ctx->egl_dpy == EGL_NO_DISPLAY) return;
     if (ctx->egl_ctx != EGL_NO_CONTEXT) {
@@ -512,15 +533,7 @@ void kms_gl_shutdown(hal_ctx_t *ctx) {
         for (uint32_t i = 0; i < KMS_MAX_TEXTURES; i++) {
             struct kms_texture_slot *ts = &ctx->textures[i];
             if (!ts->in_use) continue;
-            if (ts->gl_fbo) glDeleteFramebuffers(1, &ts->gl_fbo);
-            if (ts->gl_tex) glDeleteTextures(1, &ts->gl_tex);
-            if (ts->egl_image && fn_eglDestroyImageKHR) {
-                fn_eglDestroyImageKHR(ctx->egl_dpy, ts->egl_image);
-            }
-            if (ts->dmabuf_fd >= 0) close(ts->dmabuf_fd);
-            free(ts->cpu_pixels);
-            memset(ts, 0, sizeof(*ts));
-            ts->dmabuf_fd = -1;
+            destroy_texture_slot_gl(ctx, ts);
         }
         for (uint32_t i = 0; i < KMS_MAX_SHADERS; i++) {
             if (ctx->shaders[i].in_use && ctx->shaders[i].program) {
@@ -563,15 +576,7 @@ void kms_gl_sync_textures(hal_ctx_t *ctx) {
         struct kms_texture_slot *ts = &ctx->textures[i];
         if (!ts->in_use) continue;
         if (ts->pending_destroy) {
-            if (ts->gl_fbo) glDeleteFramebuffers(1, &ts->gl_fbo);
-            if (ts->gl_tex) glDeleteTextures(1, &ts->gl_tex);
-            if (ts->egl_image && fn_eglDestroyImageKHR) {
-                fn_eglDestroyImageKHR(ctx->egl_dpy, ts->egl_image);
-            }
-            if (ts->dmabuf_fd >= 0) close(ts->dmabuf_fd);
-            free(ts->cpu_pixels);
-            memset(ts, 0, sizeof(*ts));
-            ts->dmabuf_fd = -1;
+            destroy_texture_slot_gl(ctx, ts);
             continue;
         }
         if (!ts->is_gpu_target && !ts->is_dmabuf && ts->dirty && ts->cpu_pixels) {
@@ -1222,26 +1227,37 @@ static void exec_shader_destroy(hal_ctx_t *ctx, struct kms_gl_req *req) {
 static void exec_target_create(hal_ctx_t *ctx, struct kms_gl_req *req) {
     if (!kms_gl_ensure_programs(ctx) || req->width == 0 || req->height == 0) return;
 
-    GLuint tex = 0, fbo = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)req->width, (GLsizei)req->height,
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLuint tex[2] = { 0, 0 };
+    GLuint fbo[2] = { 0, 0 };
+    glGenTextures(2, tex);
+    glGenFramebuffers(2, fbo);
+    bool ok = true;
+    for (int b = 0; b < 2; b++) {
+        glBindTexture(GL_TEXTURE_2D, tex[b]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)req->width, (GLsizei)req->height,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[b]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[b], 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            ok = false;
+            break;
+        }
+        glViewport(0, 0, (GLsizei)req->width, (GLsizei)req->height);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    if (st != GL_FRAMEBUFFER_COMPLETE) {
-        glDeleteFramebuffers(1, &fbo);
-        glDeleteTextures(1, &tex);
+    if (!ok) {
+        glDeleteFramebuffers(2, fbo);
+        glDeleteTextures(2, tex);
         return;
     }
 
@@ -1258,8 +1274,13 @@ static void exec_target_create(hal_ctx_t *ctx, struct kms_gl_req *req) {
             ts->handle = kms_make_handle(ts->gen, i);
             ts->width = req->width;
             ts->height = req->height;
-            ts->gl_tex = tex;
-            ts->gl_fbo = fbo;
+            ts->gpu_tex[0] = tex[0];
+            ts->gpu_tex[1] = tex[1];
+            ts->gpu_fbo[0] = fbo[0];
+            ts->gpu_fbo[1] = fbo[1];
+            ts->gpu_active = 0;
+            ts->gl_tex = tex[0];
+            ts->gl_fbo = fbo[0];
             req->out_handle = ts->handle;
             req->out_rc = 0;
             pthread_mutex_unlock(&ctx->tex_lock);
@@ -1267,8 +1288,8 @@ static void exec_target_create(hal_ctx_t *ctx, struct kms_gl_req *req) {
         }
     }
     pthread_mutex_unlock(&ctx->tex_lock);
-    glDeleteFramebuffers(1, &fbo);
-    glDeleteTextures(1, &tex);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
 }
 
 static void exec_shader_render(hal_ctx_t *ctx, struct kms_gl_req *req) {
@@ -1280,10 +1301,18 @@ static void exec_shader_render(hal_ctx_t *ctx, struct kms_gl_req *req) {
 
     GLuint fbo = 0;
     uint32_t w = 0, h = 0;
+    uint8_t back_idx = 0;
+    bool ping_pong = false;
     pthread_mutex_lock(&ctx->tex_lock);
     struct kms_texture_slot *ts = &ctx->textures[tidx];
-    if (ts->in_use && !ts->pending_destroy && ts->gen == kms_handle_gen(req->target_tex_id) && ts->gl_fbo) {
-        fbo = ts->gl_fbo;
+    if (ts->in_use && !ts->pending_destroy && ts->gen == kms_handle_gen(req->target_tex_id)) {
+        if (ts->gpu_fbo[0] && ts->gpu_fbo[1]) {
+            back_idx = (uint8_t)(1u - (ts->gpu_active & 1u));
+            fbo = ts->gpu_fbo[back_idx];
+            ping_pong = true;
+        } else {
+            fbo = ts->gl_fbo;
+        }
         w = ts->width;
         h = ts->height;
     }
@@ -1348,6 +1377,18 @@ static void exec_shader_render(hal_ctx_t *ctx, struct kms_gl_req *req) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glFlush();
+    if (ping_pong) {
+        pthread_mutex_lock(&ctx->tex_lock);
+        struct kms_texture_slot *ts2 = &ctx->textures[tidx];
+        if (ts2->in_use && !ts2->pending_destroy &&
+            ts2->gen == kms_handle_gen(req->target_tex_id) &&
+            ts2->is_gpu_target) {
+            ts2->gpu_active = back_idx;
+            ts2->gl_tex = ts2->gpu_tex[back_idx];
+            ts2->gl_fbo = ts2->gpu_fbo[back_idx];
+        }
+        pthread_mutex_unlock(&ctx->tex_lock);
+    }
     req->out_rc = 0;
 }
 
@@ -1383,10 +1424,18 @@ static void exec_draw_ui_batch(hal_ctx_t *ctx, struct kms_gl_req *req) {
 
     GLuint fbo = 0;
     uint32_t width = 0, height = 0;
+    uint8_t back_idx = 0;
+    bool ping_pong = false;
     pthread_mutex_lock(&ctx->tex_lock);
     struct kms_texture_slot *ts = &ctx->textures[tidx];
-    if (ts->in_use && !ts->pending_destroy && ts->gen == kms_handle_gen(req->target_tex_id) && ts->gl_fbo) {
-        fbo = ts->gl_fbo;
+    if (ts->in_use && !ts->pending_destroy && ts->gen == kms_handle_gen(req->target_tex_id)) {
+        if (ts->gpu_fbo[0] && ts->gpu_fbo[1]) {
+            back_idx = (uint8_t)(1u - (ts->gpu_active & 1u));
+            fbo = ts->gpu_fbo[back_idx];
+            ping_pong = true;
+        } else {
+            fbo = ts->gl_fbo;
+        }
         width = ts->width;
         height = ts->height;
     }
@@ -1485,6 +1534,19 @@ static void exec_draw_ui_batch(hal_ctx_t *ctx, struct kms_gl_req *req) {
         glFlush();
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (ping_pong && (req->ui_flags & HAL_UI_FLAG_SWAP)) {
+        glFlush();
+        pthread_mutex_lock(&ctx->tex_lock);
+        struct kms_texture_slot *ts2 = &ctx->textures[tidx];
+        if (ts2->in_use && !ts2->pending_destroy &&
+            ts2->gen == kms_handle_gen(req->target_tex_id) &&
+            ts2->is_gpu_target) {
+            ts2->gpu_active = back_idx;
+            ts2->gl_tex = ts2->gpu_tex[back_idx];
+            ts2->gl_fbo = ts2->gpu_fbo[back_idx];
+        }
+        pthread_mutex_unlock(&ctx->tex_lock);
+    }
     req->out_rc = 0;
 }
 

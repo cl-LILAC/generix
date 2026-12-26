@@ -334,6 +334,39 @@
                             (destroy-rgba-canvas c))))
                    (ignore-errors (term:terminal-destroy term-view))))
 
+               ;; Verify AI Quota radial rings & SIDE2 harness emblems render cleanly on GPU-UI (0 B steady-state)
+               (let ((c (make-rgba-canvas 200 64))
+                     (dl (gpu:make-gpu-display-list :capacity 512)))
+                 (unwind-protect
+                      (progn
+                        (generix.canvas::attach-canvas-gpu-dl c dl)
+                        ;; Warm-up pass populates per-provider ring canvases & emblem icon-atlas cache
+                        (gpu:gpu-dl-reset dl)
+                        (generix.ai-quota::render-quota-bar-rings c 0 0 120 48 (active-theme))
+                        (check (= (length (generix.ai-quota::quota-providers))
+                                  (generix.gpu-ui::gdl-aux-count dl))
+                               "AI Quota rings record one distinct GPU aux blit per provider (got ~D)"
+                               (generix.gpu-ui::gdl-aux-count dl))
+                        (let ((prev-aux (generix.gpu-ui::gdl-aux-count dl))
+                              (prev-prims (gpu:gpu-dl-count dl)))
+                          (dolist (k '(:claude :codex :agy :nanocoder))
+                            (generix.side2-ui::paint-side2-harness-emblem c 150 24 8 k #xE0A040FF))
+                          (check (and (= prev-aux (generix.gpu-ui::gdl-aux-count dl))
+                                      (= (+ prev-prims 4) (gpu:gpu-dl-count dl)))
+                                 "SIDE2 harness emblems pack into unified GPU icon atlas (0 extra aux blits, +4 prims)"))
+                        ;; Steady-state 0 B allocation check
+                        (let ((b0 (sb-ext:get-bytes-consed)))
+                          (gpu:gpu-dl-reset dl)
+                          (generix.ai-quota::render-quota-bar-rings c 0 0 120 48 (active-theme))
+                          (generix.side2-ui::paint-side2-harness-emblem c 150 24 8 :claude #xE0A040FF)
+                          (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                            (check (zerop delta)
+                                   "AI Quota rings + SIDE2 emblem steady-state GPU-UI recording allocates 0 B (got ~D)"
+                                   delta))))
+                   (generix.canvas::attach-canvas-gpu-dl c nil)
+                   (gpu:gpu-dl-destroy dl)
+                   (destroy-rgba-canvas c)))
+
                ;; Verify --minimal mode compact 512px atlas + flat shader
                (let ((generix.theme:*minimal-session-p* t))
                  (setf (native-window-dirty-p win) t)
@@ -356,12 +389,14 @@
                (pump session 12)
                (generix.notifications:dismiss-notification :all)
                (setf (generix.session::next-widget-poll session) most-positive-fixnum)
+               (dotimes (i 60) (session-step session :timeout-ms 0))
+               (sb-ext:gc :full t)
+               ;; Clear any GC Lambda LED pulse triggered by our explicit test GC.
                (let ((fp (session-front-panel session)))
                  (when fp
                    (setf (generix.front-panel::lambda-pulse-until fp) 0)
                    (generix.front-panel::update-lambda-led fp)))
-               (dotimes (i 60) (session-step session :timeout-ms 0))
-               (sb-ext:gc :full t)
+               (dotimes (i 2) (session-step session :timeout-ms 0))
                (let ((b0 (sb-ext:get-bytes-consed)))
                  (dotimes (i 4096) (session-step session :timeout-ms 0))
                  (let ((delta (- (sb-ext:get-bytes-consed) b0)))
