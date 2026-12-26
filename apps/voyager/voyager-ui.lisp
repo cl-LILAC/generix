@@ -1080,7 +1080,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.1.1")
+  "0.1.2")
 
 (defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
   "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."

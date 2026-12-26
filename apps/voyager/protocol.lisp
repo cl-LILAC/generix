@@ -37,6 +37,22 @@
 (defvar *voyager-last-engine-error* nil
   "Last human-readable diagnostic captured when starting or connecting to voyager-wpe, or NIL.")
 
+(defvar *voyager-force-shm-p* :auto
+  "Controls GXBR persistent memfd SHM fallback: :AUTO (enabled on etnaviv/ARM64/VOYAGER_GXBR_SHM), T, or NIL.")
+
+(defun voyager-prefer-shm-p ()
+  "Return T when Voyager should launch voyager-wpe with --shm for GXBR frame presentation.
+Defaults to T on etnaviv / ARM64 (e.g. MNT Reform 2 i.MX8MQ where Vivante tiled DMA-BUF
+modifiers require pixel import) or when VOYAGER_GXBR_SHM is set; zero-copy DMA-BUF elsewhere."
+  (case *voyager-force-shm-p*
+    ((t) t)
+    ((nil) nil)
+    (otherwise
+     (or (let ((env (uiop:getenvp "VOYAGER_GXBR_SHM")))
+           (and env (plusp (length env)) (not (string= env "0"))))
+         (not (null (probe-file "/sys/module/etnaviv")))
+         (not (null (member :arm64 *features*)))))))
+
 (defun %random-surface-token ()
   (let ((bytes (make-array 12 :element-type '(unsigned-byte 8))))
     (handler-case
@@ -284,7 +300,7 @@ Returns the number of events processed."
         (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
 
 (defun voyager-start-engine (&key (display-mode :auto) gxbr-sock (reform-p (voyager-reform-profile-p))
-                                  shm-p event-handler (connect-timeout-ms 12000))
+                                  (shm-p (voyager-prefer-shm-p)) event-handler (connect-timeout-ms 12000))
   "Launch (if needed) and connect to the standalone voyager-wpe companion daemon.
 Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed to connect."
   (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
@@ -425,5 +441,11 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
         (when tab-id
           (let ((tab (voyager-find-tab tab-id)))
             (when tab
-              (setf (web-tab-surface-id tab) (wm:surface-entry-id entry))))
+              (setf (web-tab-surface-id tab) (wm:surface-entry-id entry))
+              (when (boundp '*voyager-windows*)
+                (dolist (w (symbol-value '*voyager-windows*))
+                  (when (fboundp '%voyager-sync-embedded-surface)
+                    (ignore-errors (funcall '%voyager-sync-embedded-surface w)))
+                  (when (fboundp '%voyager-mark-dirty)
+                    (ignore-errors (funcall '%voyager-mark-dirty w)))))))
           t)))))

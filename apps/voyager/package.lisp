@@ -123,6 +123,8 @@
    ;; Engine transport (VYGR v1)
    #:*voyager-engine*
    #:*voyager-last-engine-error*
+   #:*voyager-force-shm-p*
+   #:voyager-prefer-shm-p
    #:voyager-start-engine
    #:voyager-stop-engine
    #:voyager-poll-engine
