@@ -11,10 +11,78 @@
 
 #include "voyager_wpe.h"
 
+#include <execinfo.h>
 #include <glib-unix.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+static void write_str_fd(int fd, const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    while (n > 0) {
+        ssize_t w = write(fd, s, n);
+        if (w <= 0) break;
+        s += (size_t)w;
+        n -= (size_t)w;
+    }
+}
+
+static void write_hex_fd(int fd, uintptr_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[2 + sizeof(uintptr_t) * 2 + 1];
+    buf[0] = '0';
+    buf[1] = 'x';
+    int len = (int)(sizeof(uintptr_t) * 2);
+    for (int i = 0; i < len; i++) {
+        buf[2 + len - 1 - i] = hex[v & 0xFu];
+        v >>= 4;
+    }
+    buf[2 + len] = '\0';
+    write_str_fd(fd, buf);
+}
+
+static void write_dec_fd(int fd, int v) {
+    char buf[16];
+    int i = 15;
+    buf[i] = '\0';
+    unsigned int u = (v < 0) ? (unsigned int)(-v) : (unsigned int)v;
+    if (u == 0) buf[--i] = '0';
+    while (u > 0 && i > 0) {
+        buf[--i] = (char)('0' + (u % 10u));
+        u /= 10u;
+    }
+    if (v < 0 && i > 0) buf[--i] = '-';
+    write_str_fd(fd, &buf[i]);
+}
+
+static void on_crash_signal(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
+    write_str_fd(STDERR_FILENO, "\n=== voyager-wpe CRASH signal=");
+    write_dec_fd(STDERR_FILENO, sig);
+    write_str_fd(STDERR_FILENO, " addr=");
+    write_hex_fd(STDERR_FILENO, info ? (uintptr_t)info->si_addr : 0u);
+    write_str_fd(STDERR_FILENO, " ===\n");
+    void *frames[32];
+    int n = backtrace(frames, 32);
+    if (n > 0) backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    write_str_fd(STDERR_FILENO, "=== end voyager-wpe backtrace ===\n");
+    raise(sig);
+}
+
+static void install_crash_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_crash_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGFPE,  &sa, NULL);
+    sigaction(SIGILL,  &sa, NULL);
+}
 
 static gboolean on_term_signal(gpointer user_data) {
     VoyagerDaemon *d = (VoyagerDaemon *)user_data;
@@ -32,6 +100,7 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    install_crash_handlers();
 
     VoyagerDaemon d;
     memset(&d, 0, sizeof(d));

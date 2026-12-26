@@ -114,7 +114,7 @@ voyager: $(VOYAGER_BIN)
 $(BUILD_DIR)/voyager-%.o: apps/voyager/c/%.c $(VOYAGER_HDRS) | $(BUILD_DIR)
 	$(CC) $(VOYAGER_CFLAGS) -c $< -o $@.tmp && mv -f $@.tmp $@
 $(VOYAGER_BIN): $(VOYAGER_OBJS) | $(BUILD_DIR)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(VOYAGER_OBJS) -o $@.tmp $(VOYAGER_LIBS) && mv -f $@.tmp $@
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -rdynamic $(VOYAGER_OBJS) -o $@.tmp $(VOYAGER_LIBS) && mv -f $@.tmp $@
 else
 voyager:
 	@echo "Skipping optional Voyager WPE daemon (wpe-webkit-2.0 / wpe-platform-2.0 unavailable)"

@@ -212,6 +212,8 @@ document.getElementById('q').addEventListener('keydown', function(e){
         elif p == '/reform-feed':
             posts = ''.join(f'<div style=\"padding:6px;border-bottom:1px solid #ccc;background:#f8f6f0\">Post #{i}: Generix Lisp Desktop on MNT Reform</div>' for i in range(200))
             self.send_html(f'<!doctype html><html><head><title>REFORM-FEED</title></head><body style=\"margin:0;background:#c84b31\">{posts}</body></html>')
+        elif p == '/anim-shm':
+            self.send_html('<!doctype html><html><head><title>ANIM-SHM-START</title></head><body style=\"margin:0;background:#eef\"><div id=\"c\" style=\"font:48px monospace;padding:40px\">0</div><script>let n=0; const t=setInterval(()=>{ n++; document.body.style.background=(n%2?\"#c84b31\":\"#2a6f97\"); document.getElementById(\"c\").textContent=\"Frame \"+n; if(n>=15){ clearInterval(t); document.title=\"ANIM-SHM-DONE\"; } }, 30);</script></body></html>')
         else:
             self.send_html('<!doctype html><html><head><title>TLS-OK</title></head><body><h1>TLS OK</h1></body></html>')
 
@@ -679,7 +681,25 @@ threading.Event().wait()
                             (let ((delta (- (sb-ext:get-bytes-consed) b0)))
                               (check (zerop delta)
                                      "[UX-SPEC] Strict 0 B steady-state idle gate in Reform SHM mode across 4,096 steps (consed=~D B)"
-                                     delta))))))
+                                     delta))))
+                        ;; 19. --shm multi-frame WPEBufferDMABuf -> wpe_buffer_import_to_pixels recycle stress
+                        ;; Regression for UAF double-free when calling g_bytes_unref on (transfer none) GBytes.
+                        (voyager-stop-engine)
+                        (let ((*voyager-profile-mode* :desktop)
+                              (*voyager-force-shm-p* t))
+                          (setf (web-tab-lifecycle tab) :hibernated
+                                (web-tab-surface-id tab) 0)
+                          (web-navigate tab (format nil "~A/anim-shm" base-http))
+                          (loop repeat 200
+                                do (session-step session :timeout-ms 25)
+                                until (string= "ANIM-SHM-DONE" (web-tab-title tab)))
+                          (pump session 10 15)
+                          (check (and *voyager-engine*
+                                      (web-engine-connected-p *voyager-engine*)
+                                      (string= "ANIM-SHM-DONE" (web-tab-title tab))
+                                      (/= (web-tab-surface-id tab) +hal-handle-null+))
+                                 "[WPE-API] --shm multi-frame WPEBuffer import_to_pixels survived 15 animated commits without UAF (title=~S)"
+                                 (web-tab-title tab)))))
                  (voyager-stop-engine)
                  (destroy-desktop-session session))))
         (ignore-errors (sb-ext:process-kill srv 15))

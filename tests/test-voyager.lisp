@@ -520,17 +520,39 @@ srv.serve_forever()
                           "Strict 0 B idle gate with live voyager-wpe GXBR connected across 4,096 steps (consed=~D B)"
                           delta)))
 
-               ;; Fault-isolation crash test: SIGKILL (-9) voyager-wpe while live!
-               (let ((proc (generix.voyager::web-engine-process veng)))
+               ;; Fault-isolation & crash-recovery test: SIGKILL (-9) voyager-wpe while live!
+               (let ((proc (generix.voyager::web-engine-process veng))
+                     (log-path (generix.voyager::%daemon-log-path)))
+                 (check (not (null (probe-file log-path)))
+                        "voyager-wpe stderr log file created at ~A" log-path)
                  (when (and proc (sb-ext:process-alive-p proc))
                    (sb-ext:process-kill proc 9)
                    (sb-ext:process-wait proc))
                  (pump session 12 10)
                  (check (not (web-engine-connected-p veng))
                         "SIGKILL (-9) on voyager-wpe detected cleanly; Generix & libhal_kms.so 100%% alive")
+                 (check (and (eq (web-tab-lifecycle tab1) :crashed)
+                             (eq (generix.voyager::web-tab-crash-reason tab1) :engine-exit)
+                             (stringp *voyager-last-engine-error*)
+                             (search "9" *voyager-last-engine-error*))
+                        "SIGKILL transitions active tab to :CRASHED (:ENGINE-EXIT) with crash reason (~S)"
+                        *voyager-last-engine-error*)
                  (let ((nw (generix.voyager::%voyager-find-native-window app)))
                    (check (and nw (zerop (surface-entry-embedded-foreign-id (window-entry nw))))
-                          "Embedded foreign surface auto-detached after voyager-wpe SIGKILL"))))))
+                          "Embedded foreign surface auto-detached after voyager-wpe SIGKILL"))
+                 ;; Reloading the crashed tab must respawn voyager-wpe and re-bind the live surface!
+                 (web-reload tab1)
+                 (loop repeat 140
+                       do (session-step session :timeout-ms 25)
+                       until (and *voyager-engine*
+                                  (web-engine-connected-p *voyager-engine*)
+                                  (eq (web-tab-lifecycle tab1) :live)
+                                  (/= (web-tab-surface-id tab1) +hal-handle-null+)))
+                 (check (and *voyager-engine*
+                             (web-engine-connected-p *voyager-engine*)
+                             (eq (web-tab-lifecycle tab1) :live)
+                             (/= (web-tab-surface-id tab1) +hal-handle-null+))
+                        "web-reload after daemon crash cleanly respawned voyager-wpe & restored live tab")))))
       (voyager-stop-engine)
       (destroy-desktop-session session))))
 
