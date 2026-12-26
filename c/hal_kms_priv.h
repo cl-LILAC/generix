@@ -113,6 +113,7 @@ struct kms_output {
     /* Headless offscreen scanout FBO (headless mode) */
     GLuint               headless_fbo;
     GLuint               headless_tex;
+    uint64_t             last_presented_commit;
 
     /* Hardware DRM cursor BO (64x64 ARGB8888) */
     struct gbm_bo       *cursor_bo;

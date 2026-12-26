@@ -330,5 +330,50 @@
         (destroy-desktop-session session)
         (gpu:gpu-ui-shutdown)))))
 
+;; 9. Multi-monitor rendering test (2 headless KMS outputs, single shared frame buffer)
+(sb-posix:setenv "GENERIX_KMS_HEADLESS_OUTPUTS" "2" 1)
+(let ((mm-session nil))
+  (unwind-protect
+       (progn
+         (setf mm-session (make-workspace-session :backend :kms
+                                                  :nested-p nil
+                                                  :headless-p t
+                                                  :width 640 :height 400
+                                                  :launch-listener-p nil
+                                                  :launch-inspector-p nil))
+         (pump mm-session 8)
+         (let* ((be (session-backend mm-session))
+                (heads (backend-probe-outputs be)))
+           (check (= 2 (length heads))
+                  "Dual-output headless KMS exposes 2 outputs (got ~D)" (length heads))
+           (when (= 2 (length heads))
+             (let* ((oid0 (getf (first heads) :id))
+                    (oid1 (getf (second heads) :id))
+                    (fb (backend-begin-frame be oid0)))
+               ;; Commit ONE frame tagged with oid0 (matching tier1.lisp) painting distinct rects
+               ;; on output 0 (x=40..240: bright blue) and output 1 (x=680..880: bright gold).
+               (let ((off (generix.hal:backend-fbuf-off-ops be)))
+                 (generix.hal:frame-buffer-emit-clear fb off #x101010FF)
+                 (generix.hal:frame-buffer-emit-rect fb off 40.0f0 40.0f0 200.0f0 200.0f0
+                                                     :fill-rgba #x2080FFFF :border-rgba 0 :border-w 0.0f0)
+                 (generix.hal:frame-buffer-emit-rect fb off 680.0f0 40.0f0 200.0f0 200.0f0
+                                                     :fill-rgba #xF0C020FF :border-rgba 0 :border-w 0.0f0))
+               (backend-commit-frame be fb)
+               (sleep 0.06)
+               (multiple-value-bind (b0 w0 h0) (backend-capture-rgba be oid0)
+                 (let* ((p0 (* 4 (+ 120 (* 120 w0))))
+                        (r0 (aref b0 p0)) (g0 (aref b0 (+ p0 1))) (bl0 (aref b0 (+ p0 2))))
+                   (check (and b0 (= w0 640) (= h0 400) (< r0 60) (> g0 100) (> bl0 220))
+                          "Output 0 rendered bright blue rect RGB=(~D,~D,~D)" r0 g0 bl0)))
+               (multiple-value-bind (b1 w1 h1) (backend-capture-rgba be oid1)
+                 (let* ((p1 (* 4 (+ 120 (* 120 w1))))
+                        (r1 (aref b1 p1)) (g1 (aref b1 (+ p1 1))) (bl1 (aref b1 (+ p1 2))))
+                   (check (and b1 (= w1 640) (= h1 400) (> r1 210) (> g1 160) (< bl1 60))
+                          "Output 1 rendered bright gold rect from shared frame RGB=(~D,~D,~D)"
+                          r1 g1 bl1)))))))
+    (sb-posix:unsetenv "GENERIX_KMS_HEADLESS_OUTPUTS")
+    (when mm-session (destroy-desktop-session mm-session))
+    (gpu:gpu-ui-shutdown)))
+
 (format t "~&=== Phase B KMS Results: ~D passed, ~D failed ===~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

@@ -798,6 +798,11 @@ static void kms_rescan_outputs(hal_ctx_t *ctx) {
     drmModeFreeResources(res);
 
     if (changed) {
+        pthread_mutex_lock(&ctx->out_lock);
+        for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use) ctx->outputs[i].last_presented_commit = 0;
+        }
+        pthread_mutex_unlock(&ctx->out_lock);
         kms_gl_activate_first_output(ctx);
         kms_bridge_send_output_info(ctx);
         ctx->last_applied_commit = 0;
@@ -915,11 +920,15 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
     atomic_store_explicit(&ctx->sw_cursor_active, any_sw, memory_order_release);
 }
 
-static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb) {
+static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb,
+                                    uint64_t target_commit, bool force_all) {
     bool any_deferred = false;
     kms_gl_sync_textures(ctx);
 
-    if (ctx->foreign_surfaces && fb && fb->output_id == HAL_HANDLE_NULL) {
+    /* Generix emits the complete multi-monitor desktop in global coordinates into
+     * one shared hal_frame_buffer_t (tagged with the primary output handle), so
+     * every enabled output renders its own viewport from fb (matching hal_wlroots). */
+    if (ctx->foreign_surfaces && fb && (force_all || target_commit > ctx->last_applied_commit)) {
         pthread_mutex_lock(&ctx->foreign_lock);
         for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
             ctx->foreign_surfaces[i].placed = false;
@@ -931,14 +940,16 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
         if (!o->in_use || !o->enabled || !o->dpms_on) continue;
-        if (fb->output_id != HAL_HANDLE_NULL && fb->output_id != o->handle) continue;
 
         if (ctx->cfg.headless_p) {
+            if (!force_all && o->last_presented_commit == target_commit) continue;
             kms_gl_render_output(ctx, o, fb);
+            o->last_presented_commit = target_commit;
             continue;
         }
 
         if (!atomic_load(&ctx->seat_active)) continue;
+        if (!force_all && o->modeset_done && o->last_presented_commit == target_commit) continue;
         if (o->flip_pending) {
             any_deferred = true;
             continue;
@@ -963,6 +974,7 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
             if (drmModeSetCrtc(ctx->drm_fd, o->crtc_id, kfb->fb_id, 0, 0,
                                &o->conn_id, 1, &o->mode) == 0) {
                 o->modeset_done = true;
+                o->last_presented_commit = target_commit;
                 if (o->vrr_supported && o->vrr_prop_id) {
                     drmModeObjectSetProperty(ctx->drm_fd, o->crtc_id,
                                              DRM_MODE_OBJECT_CRTC, o->vrr_prop_id, 1);
@@ -971,6 +983,8 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
                 o->cur_bo = bo;
                 atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
             } else {
+                fprintf(stderr, "[hal_kms] drmModeSetCrtc(%s, crtc=%u, %ux%u) failed: %s\n",
+                        o->name, o->crtc_id, o->width, o->height, strerror(errno));
                 gbm_surface_release_buffer(o->gbm_surf, bo);
             }
         } else {
@@ -979,10 +993,12 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
             if (rc == 0) {
                 o->next_bo = bo;
                 o->flip_pending = true;
+                o->last_presented_commit = target_commit;
             } else {
                 /* Fallback direct CRTC scanout if page flip fails (e.g. after VT resume) */
                 if (drmModeSetCrtc(ctx->drm_fd, o->crtc_id, kfb->fb_id, 0, 0,
                                    &o->conn_id, 1, &o->mode) == 0) {
+                    o->last_presented_commit = target_commit;
                     if (o->cur_bo) gbm_surface_release_buffer(o->gbm_surf, o->cur_bo);
                     o->cur_bo = bo;
                 } else {
@@ -1010,6 +1026,7 @@ static void on_seat_enable(struct libseat *seat, void *data) {
         if (ctx->outputs[i].in_use) {
             ctx->outputs[i].modeset_done = false;
             ctx->outputs[i].flip_pending = false;
+            ctx->outputs[i].last_presented_commit = 0;
         }
     }
     pthread_mutex_unlock(&ctx->out_lock);
@@ -1037,39 +1054,49 @@ static bool kms_setup_headless_output(hal_ctx_t *ctx) {
     uint32_t w = ctx->cfg.init_width  ? ctx->cfg.init_width  : 1280u;
     uint32_t h = ctx->cfg.init_height ? ctx->cfg.init_height : 720u;
     uint32_t hz = ctx->cfg.refresh_hz ? ctx->cfg.refresh_hz  : 60u;
+    uint32_t n_out = 1u;
+    const char *env_n = getenv("GENERIX_KMS_HEADLESS_OUTPUTS");
+    if (env_n && env_n[0] != '\0') {
+        int parsed = atoi(env_n);
+        if (parsed >= 2 && parsed <= (int)KMS_MAX_OUTPUTS) n_out = (uint32_t)parsed;
+    }
 
+    bool ok = true;
     pthread_mutex_lock(&ctx->out_lock);
-    struct kms_output *out = &ctx->outputs[0];
-    memset(out, 0, sizeof(*out));
-    out->in_use = true;
-    out->enabled = true;
-    out->dpms_on = true;
-    out->use_sw_cursor = ctx->sw_cursor_forced;
-    out->gen = ++ctx->output_gen;
-    out->handle = kms_make_handle(out->gen, 0u);
-    out->x = 0;
-    out->y = 0;
-    out->width = w;
-    out->height = h;
-    out->refresh_mhz = hz * 1000u;
-    out->scale = 1.0f;
-    out->transform = 0u;
-    out->egl_surf = EGL_NO_SURFACE;
-    snprintf(out->name, sizeof(out->name), "KMS-HEADLESS-1");
-    snprintf(out->make, sizeof(out->make), "Generix");
-    snprintf(out->model, sizeof(out->model), "Surfaceless EGL FBO");
-    snprintf(out->serial, sizeof(out->serial), "headless-0");
+    for (uint32_t i = 0; i < n_out; i++) {
+        struct kms_output *out = &ctx->outputs[i];
+        memset(out, 0, sizeof(*out));
+        out->in_use = true;
+        out->enabled = true;
+        out->dpms_on = true;
+        out->use_sw_cursor = ctx->sw_cursor_forced;
+        out->gen = ++ctx->output_gen;
+        out->handle = kms_make_handle(out->gen, i);
+        out->x = (int32_t)(i * w);
+        out->y = 0;
+        out->width = w;
+        out->height = h;
+        out->refresh_mhz = hz * 1000u;
+        out->scale = 1.0f;
+        out->transform = 0u;
+        out->egl_surf = EGL_NO_SURFACE;
+        snprintf(out->name, sizeof(out->name), "KMS-HEADLESS-%u", i + 1u);
+        snprintf(out->make, sizeof(out->make), "Generix");
+        snprintf(out->model, sizeof(out->model), "Surfaceless EGL FBO");
+        snprintf(out->serial, sizeof(out->serial), "headless-%u", i);
 
-    out->modes[0] = (hal_output_mode_t){ (int32_t)w, (int32_t)h, (int32_t)(hz * 1000u), 1 };
-    out->modes[1] = (hal_output_mode_t){ 1920, 1080, 60000, 0 };
-    out->modes[2] = (hal_output_mode_t){ 2560, 1600, 120000, 0 };
-    out->mode_count = 3u;
+        out->modes[0] = (hal_output_mode_t){ (int32_t)w, (int32_t)h, (int32_t)(hz * 1000u), 1 };
+        out->modes[1] = (hal_output_mode_t){ 1920, 1080, 60000, 0 };
+        out->modes[2] = (hal_output_mode_t){ 2560, 1600, 120000, 0 };
+        out->mode_count = 3u;
 
-    bool ok = kms_gl_create_headless_output(ctx, out, w, h);
-    if (ok) {
-        emit_output_event(ctx, HAL_EV_OUTPUT_ADDED, out);
-    } else {
-        out->in_use = false;
+        if (kms_gl_create_headless_output(ctx, out, w, h)) {
+            emit_output_event(ctx, HAL_EV_OUTPUT_ADDED, out);
+        } else {
+            out->in_use = false;
+            if (i == 0) ok = false;
+            break;
+        }
     }
     pthread_mutex_unlock(&ctx->out_lock);
     return ok;
@@ -1232,10 +1259,11 @@ static void *kms_render_thread_main(void *arg) {
         /* Render & present ONLY when Lisp committed a frame or a bridged client pushed a new buffer */
         uint64_t commits = atomic_load_explicit(&ctx->swap.commit_count, memory_order_acquire);
         bool foreign_dirty = atomic_exchange_explicit(&ctx->foreign_repaint_pending, false, memory_order_acq_rel);
-        if (commits > ctx->last_applied_commit || frame_pending || (foreign_dirty && commits > 0)) {
+        bool force_all = (foreign_dirty && commits > 0);
+        if (commits > ctx->last_applied_commit || frame_pending || force_all) {
             uint32_t idx = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire) & 1u;
             const hal_frame_buffer_t *fb = &ctx->swap.buffers[idx];
-            if (kms_present_all_outputs(ctx, fb)) {
+            if (kms_present_all_outputs(ctx, fb, commits, force_all)) {
                 ctx->last_applied_commit = commits;
                 frame_pending = false;
                 atomic_fetch_add_explicit(&ctx->swap.scanout_count, 1, memory_order_release);
@@ -1652,6 +1680,11 @@ int kms_apply_output_config_on_render_thread(hal_ctx_t *ctx,
     if (!ctx->cfg.headless_p) {
         kms_gl_activate_first_output(ctx);
     }
+    pthread_mutex_lock(&ctx->out_lock);
+    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use) ctx->outputs[i].last_presented_commit = 0;
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
     kms_bridge_send_output_info(ctx);
     ctx->last_applied_commit = 0;
     atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
@@ -1700,6 +1733,11 @@ int kms_set_output_power_on_render_thread(hal_ctx_t *ctx, hal_handle_t output_id
     }
     pthread_mutex_unlock(&ctx->out_lock);
     if (want_on && matched > 0) {
+        pthread_mutex_lock(&ctx->out_lock);
+        for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+            if (ctx->outputs[i].in_use) ctx->outputs[i].last_presented_commit = 0;
+        }
+        pthread_mutex_unlock(&ctx->out_lock);
         ctx->last_applied_commit = 0;
         atomic_store_explicit(&ctx->cursor_dirty, true, memory_order_release);
         atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
