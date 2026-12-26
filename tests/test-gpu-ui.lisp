@@ -262,6 +262,7 @@
                                      "Motif bevel catch-light scales Off (~D) < Rich (~D) < Insane (~D)"
                                      r-off r-rich r-ins))
                             ;; Test 3: Monochrome stays strictly flat in :rich, activates CRT/LCD bloom in :insane
+                            ;; (including when explicitly opted in under --minimal!)
                             (switch-theme :casio-lcd)
                             (gpu:gpu-dl-reset dl)
                             (canvas-fill-rect c-off 0 0 128 96 #x8EA078FF)
@@ -278,6 +279,14 @@
                                 (check (and (> d-mono-ins 4000) (>= m-mono-ins 16))
                                        "Monochrome :casio-lcd activates CRT/LCD bloom in :insane (~D px, max delta ~D)"
                                        d-mono-ins m-mono-ins)))
+                            (let ((generix.theme:*minimal-session-p* t)
+                                  (gpu:*gpu-ui-materials-mode* :insane))
+                              (gpu:gpu-dl-flush-to-target dl tid :pointer-x 64.0f0 :pointer-y 48.0f0)
+                              (shal:egl-shader-readback-to-canvas tid c-ins)
+                              (multiple-value-bind (d-min-ins m-min-ins) (max-diff-vs-off c-ins)
+                                (check (and (> d-min-ins 4000) (>= m-min-ins 16))
+                                       "--minimal honors explicit :insane opt-in on :casio-lcd (~D px, max delta ~D)"
+                                       d-min-ins m-min-ins)))
                             (switch-theme :motif-crimson)))
                      (generix.canvas::attach-canvas-gpu-dl c-off nil)
                      (when (and tid (plusp tid)) (shal:egl-shader-target-destroy tid))

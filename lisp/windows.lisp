@@ -1001,7 +1001,6 @@ in ACTIVITY (defaulting to ENGINE's currently active Activity)."
 (defmethod window-handle-pointer-motion ((win native-lisp-window) engine x y)
   (let ((mat generix.gpu-ui:*gpu-ui-materials-mode*))
     (when (and (%native-window-gpu-mode win)
-               (not generix.theme:*minimal-session-p*)
                (not (eq mat :off)))
       (let* ((c (native-window-canvas win))
              (sfp (if c (canvas-scale-fp c) +canvas-scale-fp-one+))
