@@ -187,8 +187,10 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass voyager-viewport-node (ui-node)
-  ((app          :initarg :app :accessor vp-app)
-   (tls-btn-rect :initform nil :accessor vp-tls-btn-rect))
+  ((app              :initarg :app :accessor vp-app)
+   (tls-btn-rect     :initform nil :accessor vp-tls-btn-rect)
+   (tls-rem-btn-rect :initform nil :accessor vp-tls-rem-btn-rect)
+   (retry-btn-rect   :initform nil :accessor vp-retry-btn-rect))
   (:documentation "Native viewport well that attaches the active tab's HAL_OP_FOREIGN_SURFACE."))
 
 (defmethod ui-measure ((node voyager-viewport-node) avail-w avail-h)
@@ -228,7 +230,13 @@
         (setf (slot-value app 'overlay-dirty-p) t)))
     ;; Sync Tier 1 embedded foreign surface slot on the host native window!
     (%voyager-sync-embedded-surface app)
-    (setf (vp-tls-btn-rect node) nil)
+    (setf (vp-tls-btn-rect node) nil
+          (vp-tls-rem-btn-rect node) nil
+          (vp-retry-btn-rect node) nil)
+    ;; Thin loading progress bar along top edge of viewport when loading
+    (when (and tab (web-tab-loading-p tab) (< 0.0 (web-tab-progress tab) 1.0))
+      (let ((pw (max 8 (truncate (* w (web-tab-progress tab))))))
+        (canvas-fill-rect canvas x y pw 2 accent)))
     ;; Paint informative native state card when no live foreign surface covers the well.
     (cond
       ((null tab)
@@ -238,8 +246,10 @@
               (host (or (getf te :host) ""))
               (url  (or (getf te :url) (web-tab-url tab)))
               (errs (or (getf te :errors) "untrusted-certificate"))
+              (fp   (or (getf te :fingerprint) ""))
               (ox (- x lx)) (oy (- y ly))
-              (bx (+ x 24)) (by (+ y 112)) (bw 250) (bh 28))
+              (bx (+ x 24)) (by (+ y 126)) (bw 140) (bh 28)
+              (rx (+ bx bw 12)) (rw 180))
          (canvas-draw-text canvas "TLS Certificate Warning" (+ x 24) (+ y 28) err-fg :font :mono)
          (canvas-draw-text canvas
                            (%truncate-label (format nil "Host: ~A (~A)" host errs)
@@ -247,14 +257,42 @@
                            (+ x 24) (+ y 54) fg :font :mono-small)
          (canvas-draw-text canvas
                            (%truncate-label url (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 76) muted :font :mono-small)
+         (when (plusp (length fp))
+           (canvas-draw-text canvas
+                             (%truncate-label (format nil "SHA-256: ~A" fp)
+                                              (max 24 (truncate (- w 48) 7)))
+                             (+ x 24) (+ y 98) muted :font :mono-small))
+         (paint-bevel canvas bx by bw bh (bevel-ramp-base ramp)
+                      (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
+         (canvas-fill-rect canvas bx by 3 bh accent)
+         (canvas-draw-text canvas "Trust Once" (+ bx 14) (+ by 7) accent :font :mono-small)
+         (setf (vp-tls-btn-rect node) (list (- bx ox) (- by oy) bw bh))
+         (paint-bevel canvas rx by rw bh (bevel-ramp-base ramp)
+                      (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
+         (canvas-fill-rect canvas rx by 3 bh accent)
+         (canvas-draw-text canvas "Trust & Remember" (+ rx 14) (+ by 7) fg :font :mono-small)
+         (setf (vp-tls-rem-btn-rect node) (list (- rx ox) (- by oy) rw bh))
+         (canvas-draw-text canvas "Keys: Ctrl+Space t c (once) | Ctrl+Space t C (pin cert SHA-256 across restarts)."
+                           (+ x 24) (+ y 168) muted :font :mono-small)))
+      ((web-tab-load-error tab)
+       (let* ((le (web-tab-load-error tab))
+              (url (or (getf le :url) (web-tab-url tab)))
+              (msg (or (getf le :error) "Failed to load page"))
+              (ox (- x lx)) (oy (- y ly))
+              (bx (+ x 24)) (by (+ y 108)) (bw 140) (bh 28))
+         (canvas-draw-text canvas "Page Failed to Load" (+ x 24) (+ y 28) err-fg :font :mono)
+         (canvas-draw-text canvas
+                           (%truncate-label url (max 24 (truncate (- w 48) 7)))
+                           (+ x 24) (+ y 54) fg :font :mono-small)
+         (canvas-draw-text canvas
+                           (%truncate-label msg (max 24 (truncate (- w 48) 7)))
                            (+ x 24) (+ y 78) muted :font :mono-small)
          (paint-bevel canvas bx by bw bh (bevel-ramp-base ramp)
                       (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
          (canvas-fill-rect canvas bx by 3 bh accent)
-         (canvas-draw-text canvas "Trust Certificate & Continue" (+ bx 14) (+ by 7) accent :font :mono-small)
-         (setf (vp-tls-btn-rect node) (list (- bx ox) (- by oy) bw bh))
-         (canvas-draw-text canvas "Or press Ctrl+Space t c (scoped to this host & certificate)."
-                           (+ x 24) (+ y 154) muted :font :mono-small)))
+         (canvas-draw-text canvas "Retry Page" (+ bx 14) (+ by 7) accent :font :mono-small)
+         (setf (vp-retry-btn-rect node) (list (- bx ox) (- by oy) bw bh))))
       ((eq (web-tab-lifecycle tab) :hibernated)
        (canvas-draw-text canvas
                          (format nil "Tab Hibernated (0 MB WebKit RAM): ~A" (web-tab-title tab))
@@ -267,11 +305,18 @@
                                             (max 24 (truncate (- w 48) 7)))
                            (+ x 24) (+ y 104) err-fg :font :mono-small)))
       ((eq (web-tab-lifecycle tab) :crashed)
-       (canvas-draw-text canvas
-                         (format nil "Web Process Terminated (~A)" (or (web-tab-crash-reason tab) :crash))
-                         (+ x 24) (+ y 28) err-fg :font :mono)
-       (canvas-draw-text canvas (web-tab-url tab) (+ x 24) (+ y 52) muted :font :mono-small)
-       (canvas-draw-text canvas "Click viewport or press Ctrl+R to reload." (+ x 24) (+ y 78) fg :font :mono-small))
+       (let* ((ox (- x lx)) (oy (- y ly))
+              (bx (+ x 24)) (by (+ y 104)) (bw 140) (bh 28))
+         (canvas-draw-text canvas
+                           (format nil "Web Process Terminated (~A)" (or (web-tab-crash-reason tab) :crash))
+                           (+ x 24) (+ y 28) err-fg :font :mono)
+         (canvas-draw-text canvas (web-tab-url tab) (+ x 24) (+ y 52) muted :font :mono-small)
+         (canvas-draw-text canvas "Click Reload Tab or press Ctrl+R to recover cleanly." (+ x 24) (+ y 76) fg :font :mono-small)
+         (paint-bevel canvas bx by bw bh (bevel-ramp-base ramp)
+                      (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
+         (canvas-fill-rect canvas bx by 3 bh accent)
+         (canvas-draw-text canvas "Reload Tab" (+ bx 14) (+ by 7) accent :font :mono-small)
+         (setf (vp-retry-btn-rect node) (list (- bx ox) (- by oy) bw bh))))
       ((zerop (web-tab-surface-id tab))
        (canvas-draw-text canvas (format nil "Loading ~A..." (web-tab-url tab)) (+ x 24) (+ y 28) accent :font :mono)
        (canvas-draw-text canvas
@@ -301,11 +346,24 @@
   (when (eq kind :press)
     (let* ((app (vp-app node))
            (tab (slot-value app 'active-tab))
-           (trect (vp-tls-btn-rect node)))
+           (trect (vp-tls-btn-rect node))
+           (rrect (vp-tls-rem-btn-rect node))
+           (retry (vp-retry-btn-rect node)))
       (when (and tab (web-tab-tls-error tab) trect)
         (destructuring-bind (bx by bw bh) trect
           (when (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))
-            (web-allow-tls tab)
+            (web-allow-tls tab nil)
+            (return-from ui-handle-pointer t))))
+      (when (and tab (web-tab-tls-error tab) rrect)
+        (destructuring-bind (bx by bw bh) rrect
+          (when (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))
+            (web-allow-tls tab t)
+            (return-from ui-handle-pointer t))))
+      (when (and tab (or (web-tab-load-error tab) (eq (web-tab-lifecycle tab) :crashed)) retry)
+        (destructuring-bind (bx by bw bh) retry
+          (when (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))
+            (setf (web-tab-load-error tab) nil)
+            (web-reload tab)
             (return-from ui-handle-pointer t))))
       ;; Release chrome focus so keyboard goes to the webpage (or wake/reload if needed).
       (setf (slot-value app 'chrome-focus-p) nil
@@ -317,7 +375,8 @@
           ((or (eq (web-tab-lifecycle tab) :hibernated)
                (not (and *voyager-engine* (web-engine-connected-p *voyager-engine*))))
            (web-wake-tab tab :window app))
-          ((eq (web-tab-lifecycle tab) :crashed)
+          ((or (eq (web-tab-lifecycle tab) :crashed) (web-tab-load-error tab))
+           (setf (web-tab-load-error tab) nil)
            (web-reload tab))))
       (%voyager-sync-focus app)
       t)))
@@ -353,6 +412,12 @@
    ;; Retained UI widget refs
    (url-input        :initform nil :accessor voyager-url-input)
    (find-input       :initform nil :accessor voyager-find-input)
+   (find-count-lbl   :initform nil :accessor voyager-find-count-lbl)
+   (prompt-mode      :initform nil :accessor voyager-prompt-mode)
+   (prompt-target    :initform nil :accessor voyager-prompt-target)
+   (prompt-bar       :initform nil :accessor voyager-prompt-bar)
+   (prompt-lbl       :initform nil :accessor voyager-prompt-lbl)
+   (prompt-input     :initform nil :accessor voyager-prompt-input)
    (top-bar          :initform nil :accessor voyager-top-bar)
    (find-bar         :initform nil :accessor voyager-find-bar)
    (rail-node        :initform nil :accessor voyager-rail-node)
@@ -387,6 +452,7 @@
         (declare (ignore cw ch))
         (if (and tab (eq (web-tab-lifecycle tab) :live)
                  (null (web-tab-tls-error tab))
+                 (null (web-tab-load-error tab))
                  *voyager-engine* (web-engine-connected-p *voyager-engine*)
                  (/= (web-tab-surface-id tab) hal:+hal-handle-null+))
             (wm:surface-entry-attach-foreign-surface
@@ -423,15 +489,26 @@
     (when (and jsb tab)
       (setf (ui-button-latched-p jsb) (web-tab-js-enabled-p tab)))
     (when st
-      (setf (ui-label-text st)
-            (if tab
-                (format nil "~A | ~A | JS:~A | ~D tabs (~D live)"
-                        (if (voyager-reform-profile-p) "REFORM" "DESKTOP")
-                        (web-tab-lifecycle tab)
-                        (if (web-tab-js-enabled-p tab) "ON" "OFF")
-                        (length (voyager-all-tabs))
-                        (count :live (voyager-all-tabs) :key #'web-tab-lifecycle))
-                "Voyager ready")))
+      (let* ((hover (and tab (web-tab-hover-url tab)))
+             (active-dl (find :running *voyager-downloads* :key #'web-download-state))
+             (zoom-pct (if tab (round (* 100.0 (or (web-tab-zoom tab) 1.0))) 100)))
+        (setf (ui-label-text st)
+              (cond
+                ((and hover (plusp (length hover)))
+                 (format nil "Link: ~A" (%truncate-label hover 96)))
+                (active-dl
+                 (format nil "Downloading ~A (~D%)"
+                         (web-download-filename active-dl)
+                         (round (* 100.0 (web-download-progress active-dl)))))
+                (tab
+                 (format nil "~A | ~A | JS:~A~A | ~D tabs (~D live)"
+                         (if (voyager-reform-profile-p) "REFORM" "DESKTOP")
+                         (web-tab-lifecycle tab)
+                         (if (web-tab-js-enabled-p tab) "ON" "OFF")
+                         (if (/= zoom-pct 100) (format nil " | ~D%" zoom-pct) "")
+                         (length (voyager-all-tabs :include-closed-p nil))
+                         (count :live (voyager-all-tabs) :key #'web-tab-lifecycle)))
+                (t "Voyager ready")))))
     (let ((nw (%voyager-find-native-window app)))
       (when (and nw tab)
         (setf (wm:surface-entry-title (win:window-entry nw))
@@ -442,6 +519,26 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Engine Event Dispatch (VYGR v1 Daemon -> CLOS Tabs & Windows)
 ;;; ---------------------------------------------------------------------------
+
+(defun %unique-download-path (dir name)
+  "Return a non-colliding pathname string under DIR for suggested filename NAME."
+  (let* ((safe (if (and (stringp name) (plusp (length name))) name "download"))
+         (base (namestring (merge-pathnames safe dir))))
+    (unless (probe-file base)
+      (return-from %unique-download-path base))
+    (let* ((dot (position #\. safe :from-end t))
+           (stem (if (and dot (plusp dot)) (subseq safe 0 dot) safe))
+           (ext  (if (and dot (plusp dot)) (subseq safe dot) "")))
+      (loop for n from 1 to 999
+            for cand = (namestring (merge-pathnames (format nil "~A (~D)~A" stem n ext) dir))
+            unless (probe-file cand) return cand
+            finally (return base)))))
+
+(defun %load-error-ignorable-p (err)
+  (and (stringp err)
+       (or (search "cancelled" err :test #'char-equal)
+           (search "canceled" err :test #'char-equal)
+           (search "Frame load interrupted" err :test #'char-equal))))
 
 (defun %voyager-on-engine-event (engine ev)
   (declare (ignore engine))
@@ -470,7 +567,11 @@
              (u (getf args :url))
              (ti (getf args :title)))
          (when (and tab (stringp u) (plusp (length u)))
-           (setf (web-tab-tls-error tab) nil)
+           (setf (web-tab-tls-error tab) nil
+                 (web-tab-load-error tab) nil)
+           (when (plusp (or (web-tab-scroll-y tab) 0))
+             (let ((sy (web-tab-scroll-y tab)))
+               (web-eval-js tab (format nil "window.scrollTo(0, ~D); window.scrollY" sy))))
            (voyager-record-history u ti)
            (dolist (fn *after-load-hooks*) (ignore-errors (funcall fn tab u ti)))
            (%emit-conductor-event :voyager-page-loaded u ti)
@@ -480,9 +581,21 @@
        (let ((tab (voyager-find-tab (getf args :tab))))
          (when tab
            (setf (web-tab-loading-p tab) nil
+                 (web-tab-load-error tab) nil
                  (web-tab-tls-error tab) (list :host (or (getf args :host) "")
                                                :url (or (getf args :url) (web-tab-url tab))
-                                               :errors (or (getf args :errors) "untrusted-certificate")))
+                                               :errors (or (getf args :errors) "untrusted-certificate")
+                                               :fingerprint (or (getf args :fingerprint) "")))
+           (dolist (w *voyager-windows*)
+             (%voyager-sync-embedded-surface w)
+             (%voyager-sync-chrome w)))))
+      (:tab-load-failed
+       (let ((tab (voyager-find-tab (getf args :tab)))
+             (err (or (getf args :error) "Failed to load page")))
+         (when (and tab (null (web-tab-tls-error tab)) (not (%load-error-ignorable-p err)))
+           (setf (web-tab-loading-p tab) nil
+                 (web-tab-load-error tab) (list :url (or (getf args :url) (web-tab-url tab))
+                                                :error err))
            (dolist (w *voyager-windows*)
              (%voyager-sync-embedded-surface w)
              (%voyager-sync-chrome w)))))
@@ -490,7 +603,63 @@
        (let ((tab (voyager-find-tab (getf args :tab))))
          (when tab
            (setf (web-tab-hover-url tab) (or (getf args :url) ""))
-           (dolist (w *voyager-windows*) (%voyager-mark-dirty w)))))
+           (dolist (w *voyager-windows*) (%voyager-sync-chrome w)))))
+      (:tab-find-count
+       (let ((tab (voyager-find-tab (getf args :tab)))
+             (cnt (or (getf args :count) 0)))
+         (when tab
+           (setf (web-tab-find-count tab) cnt)
+           (dolist (w *voyager-windows*)
+             (when (and (eq (slot-value w 'active-tab) tab) (voyager-find-count-lbl w))
+               (setf (ui-label-text (voyager-find-count-lbl w))
+                     (cond ((zerop cnt) "0 matches")
+                           ((= cnt 1) "1 match")
+                           (t (format nil "~D matches" cnt))))
+               (%voyager-mark-dirty w))))))
+      (:tab-open-background
+       (let* ((parent (voyager-find-tab (getf args :parent)))
+              (url (or (getf args :url) "about:blank"))
+              (w (voyager-active-window)))
+         (when (plusp (length url))
+           (web-open url :window w
+                         :group (and parent (web-tab-group-ref parent))
+                         :background-p t))))
+      (:tab-script-dialog
+       (let* ((tab (voyager-find-tab (getf args :tab)))
+              (req (or (getf args :req) 0))
+              (dtype (or (getf args :type) :alert))
+              (msg (or (getf args :message) ""))
+              (def (or (getf args :default) "")))
+         (when tab
+           (setf (web-tab-pending-dialog tab)
+                 (list :req req :type dtype :message msg :default def))
+           (if (functionp *script-dialog-handler*)
+               (multiple-value-bind (accept text)
+                   (ignore-errors (funcall *script-dialog-handler* tab dtype msg def))
+                 (web-reply-script-dialog tab :accept-p accept :text (or text "")))
+               (let ((w (or (find tab *voyager-windows* :key (lambda (x) (slot-value x 'active-tab)))
+                            (voyager-active-window))))
+                 (when w
+                   (%voyager-open-prompt
+                    w :script-dialog tab
+                    (format nil "~A: ~A" (string-upcase (symbol-name dtype)) (%truncate-label msg 64))
+                    def)))))))
+      (:tab-file-chooser
+       (let* ((tab (voyager-find-tab (getf args :tab)))
+              (req (or (getf args :req) 0))
+              (mult (not (null (getf args :multiple)))))
+         (when tab
+           (setf (web-tab-pending-file-chooser tab) (list :req req :multiple mult))
+           (if (functionp *file-chooser-handler*)
+               (let ((paths (ignore-errors (funcall *file-chooser-handler* tab mult))))
+                 (web-reply-file-chooser tab paths))
+               (let ((w (or (find tab *voyager-windows* :key (lambda (x) (slot-value x 'active-tab)))
+                            (voyager-active-window))))
+                 (when w
+                   (%voyager-open-prompt
+                    w :file-chooser tab
+                    (if mult "Upload files (comma-separated paths):" "Upload file path:")
+                    "")))))))
       (:tab-popup-created
        (let* ((parent (voyager-find-tab (getf args :parent)))
               (child-id (getf args :tab))
@@ -520,22 +689,24 @@
                                  :url (or (getf args :url) "")
                                  :filename name
                                  :state :running))
-              (default-dest (namestring (merge-pathnames (format nil "Downloads/~A" name)
-                                                         (user-homedir-pathname)))))
+              (dl-dir (merge-pathnames "Downloads/" (user-homedir-pathname)))
+              (default-dest (%unique-download-path dl-dir name)))
          (push dl *voyager-downloads*)
          (multiple-value-bind (accept dest)
              (if (functionp *download-policy-fn*)
                  (funcall *download-policy-fn* dl)
                  (values t default-dest))
-           (ensure-directories-exist dest)
-           (setf (web-download-dest dl) dest)
+           (when (and accept dest)
+             (ensure-directories-exist dest)
+             (setf (web-download-dest dl) dest))
            (voyager-send-command *voyager-engine* :tab-download-reply
-                                 :dl dl-id :accept accept :dest dest))))
+                                 :dl dl-id :accept accept :dest (or dest "")))))
       (:tab-download-progress
        (let ((dl (find (getf args :dl) *voyager-downloads* :key #'web-download-id)))
          (when dl
            (setf (web-download-progress dl) (float (or (getf args :progress) 0.0) 1.0f0)
                  (web-download-state dl) (or (getf args :state) :running))
+           (dolist (w *voyager-windows*) (%voyager-sync-chrome w))
            (when (eq (web-download-state dl) :done)
              (%emit-conductor-event :voyager-download-finished (web-download-dest dl))
              (when session:*active-session*
@@ -551,7 +722,9 @@
                  (web-tab-surface-id tab) 0
                  (web-tab-loading-p tab) nil)
            (%emit-conductor-event :voyager-tab-crashed (web-tab-url tab))
-           (dolist (w *voyager-windows*) (%voyager-sync-chrome w))))))))
+           (dolist (w *voyager-windows*)
+             (%voyager-sync-embedded-surface w)
+             (%voyager-sync-chrome w))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Browser Actions & REPL API
@@ -582,6 +755,10 @@
                                       :images (web-policy-images-p pol)
                                       :autoplay (web-policy-autoplay-p pol)
                                       :ua (web-policy-user-agent pol))
+                (when (and (numberp (web-tab-zoom tab)) (/= (web-tab-zoom tab) 1.0))
+                  (voyager-send-command eng :tab-set-zoom
+                                        :tab (web-tab-id tab)
+                                        :zoom (float (web-tab-zoom tab) 1.0d0)))
                 (unless (string= rewritten "about:blank")
                   (voyager-send-command eng :tab-navigate :tab (web-tab-id tab) :url rewritten)))
               ;; Enforce Reform/Desktop LRU live-tab budget!
@@ -652,6 +829,8 @@ and per-site Desktop/Reform policy + URL rewrites)."
     (multiple-value-bind (pol rewritten) (resolve-site-policy url)
       (setf (web-tab-url tab) rewritten
             (web-tab-tls-error tab) nil
+            (web-tab-load-error tab) nil
+            (web-tab-scroll-y tab) 0
             (web-tab-js-enabled-p tab) (web-policy-js-p pol)
             (web-tab-keep-alive-p tab) (web-policy-keep-alive-p pol))
       (if (and (eq (web-tab-lifecycle tab) :live)
@@ -743,6 +922,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
     (setf (slot-value window 'zen-p) (not (slot-value window 'zen-p)))
     (when (voyager-top-bar window)
       (setf (ui-visible-p (voyager-top-bar window)) (not (slot-value window 'zen-p))))
+    (when (voyager-rail-node window)
+      (setf (ui-visible-p (voyager-rail-node window))
+            (and (not (slot-value window 'zen-p)) (slot-value window 'rail-visible-p))))
     (%voyager-mark-dirty window)
     (slot-value window 'zen-p)))
 
@@ -750,6 +932,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
   "Toggle visibility of the vertical tab group rail on WINDOW."
   (when window
     (setf (slot-value window 'rail-visible-p) (not (slot-value window 'rail-visible-p)))
+    (when (voyager-rail-node window)
+      (setf (ui-visible-p (voyager-rail-node window))
+            (and (not (slot-value window 'zen-p)) (slot-value window 'rail-visible-p))))
     (%voyager-mark-dirty window)
     (slot-value window 'rail-visible-p)))
 
@@ -772,19 +957,91 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun web-find-clear (&optional (tab (voyager-active-tab)))
   "Clear active find-in-page highlights on WEB-TAB."
-  (when (and tab *voyager-engine* (web-engine-connected-p *voyager-engine*))
-    (voyager-send-command *voyager-engine* :tab-find-clear :tab (web-tab-id tab))))
+  (when tab
+    (setf (web-tab-find-count tab) 0)
+    (dolist (w *voyager-windows*)
+      (when (and (eq (slot-value w 'active-tab) tab) (voyager-find-count-lbl w))
+        (setf (ui-label-text (voyager-find-count-lbl w)) "")))
+    (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*))
+      (voyager-send-command *voyager-engine* :tab-find-clear :tab (web-tab-id tab)))))
 
-(defun web-allow-tls (&optional (tab (voyager-active-tab)))
-  "Accept the pending untrusted TLS certificate for TAB's host (scoped to that exact cert+host) and reload."
+(defun web-set-zoom (zoom &optional (tab (voyager-active-tab)))
+  "Set page zoom factor (clamped to 0.25..4.0) on WEB-TAB."
+  (when tab
+    (let ((z (max 0.25 (min 4.0 (float zoom 1.0d0)))))
+      (setf (web-tab-zoom tab) z)
+      (when (and *voyager-engine* (web-engine-connected-p *voyager-engine*)
+                 (eq (web-tab-lifecycle tab) :live))
+        (voyager-send-command *voyager-engine* :tab-set-zoom :tab (web-tab-id tab) :zoom z))
+      (dolist (w *voyager-windows*) (%voyager-sync-chrome w))
+      z)))
+
+(defun web-zoom-in (&optional (tab (voyager-active-tab)))
+  "Increase page zoom by 10% on WEB-TAB."
+  (when tab (web-set-zoom (+ (or (web-tab-zoom tab) 1.0) 0.1) tab)))
+
+(defun web-zoom-out (&optional (tab (voyager-active-tab)))
+  "Decrease page zoom by 10% on WEB-TAB."
+  (when tab (web-set-zoom (- (or (web-tab-zoom tab) 1.0) 0.1) tab)))
+
+(defun web-zoom-reset (&optional (tab (voyager-active-tab)))
+  "Reset page zoom to 100% (1.0) on WEB-TAB."
+  (when tab (web-set-zoom 1.0 tab)))
+
+(defun web-allow-tls (&optional (tab (voyager-active-tab)) remember-p)
+  "Accept the pending untrusted TLS certificate for TAB's host (scoped to that exact cert+host) and reload.
+When REMEMBER-P is non-NIL, also pin (HOST . SHA256-FINGERPRINT) persistently to tls-pins.sexp."
   (when (and tab (web-tab-tls-error tab)
              *voyager-engine* (web-engine-connected-p *voyager-engine*))
-    (setf (web-tab-tls-error tab) nil)
-    (voyager-send-command *voyager-engine* :tab-allow-tls :tab (web-tab-id tab))
-    (dolist (w *voyager-windows*)
-      (%voyager-sync-embedded-surface w)
-      (%voyager-sync-chrome w))
-    t))
+    (let* ((te (web-tab-tls-error tab))
+           (host (getf te :host))
+           (fp (getf te :fingerprint)))
+      (when (and remember-p (stringp host) (plusp (length host))
+                 (stringp fp) (plusp (length fp)))
+        (voyager-trust-tls-pin host fp :persist-p t)
+        (voyager-send-command *voyager-engine* :tls-pin-add :host host :fingerprint fp))
+      (setf (web-tab-tls-error tab) nil)
+      (voyager-send-command *voyager-engine* :tab-allow-tls :tab (web-tab-id tab))
+      (dolist (w *voyager-windows*)
+        (%voyager-sync-embedded-surface w)
+        (%voyager-sync-chrome w))
+      t)))
+
+(defun web-reply-script-dialog (tab &key (accept-p t) (text ""))
+  "Respond to a pending JS alert/confirm/prompt script dialog on TAB."
+  (let ((dlg (and tab (web-tab-pending-dialog tab))))
+    (when (and dlg *voyager-engine* (web-engine-connected-p *voyager-engine*))
+      (setf (web-tab-pending-dialog tab) nil)
+      (voyager-send-command *voyager-engine* :tab-script-dialog-reply
+                            :tab (web-tab-id tab)
+                            :req (or (getf dlg :req) 0)
+                            :accept accept-p
+                            :text (or text ""))
+      t)))
+
+(defun web-reply-file-chooser (tab paths)
+  "Respond to a pending <input type=file> file chooser request on TAB with PATHS (list of strings, or NIL to cancel)."
+  (let ((fc (and tab (web-tab-pending-file-chooser tab))))
+    (when (and fc *voyager-engine* (web-engine-connected-p *voyager-engine*))
+      (setf (web-tab-pending-file-chooser tab) nil)
+      (voyager-send-command *voyager-engine* :tab-file-chooser-reply
+                            :tab (web-tab-id tab)
+                            :req (or (getf fc :req) 0)
+                            :paths (remove-if-not (lambda (p) (and (stringp p) (plusp (length p)))) paths))
+      t)))
+
+(defun web-sync-scroll (&optional (tab (voyager-active-tab)) callback)
+  "Snapshot TAB's current vertical window.scrollY into WEB-TAB-SCROLL-Y so it survives hibernation/reboot."
+  (when (and tab (eq (web-tab-lifecycle tab) :live))
+    (web-eval-js tab "String(Math.round(window.scrollY || 0))"
+                 :callback (lambda (ok val err)
+                             (declare (ignore err))
+                             (when ok
+                               (let ((n (ignore-errors (parse-integer (string-trim '(#\Space #\Newline #\") (or val "")) :junk-allowed t))))
+                                 (when (and n (>= n 0))
+                                   (setf (web-tab-scroll-y tab) n))
+                                 (when (functionp callback)
+                                   (funcall callback (web-tab-scroll-y tab)))))))))
 
 (defun web-detach-tab (&optional (tab (voyager-active-tab)))
   "Detach WEB-TAB into its own dedicated BSP tiled Voyager window."
@@ -893,13 +1150,18 @@ and per-site Desktop/Reform policy + URL rewrites)."
       (:hibernate-tab (web-hibernate-tab tab))
       (:detach-tab (web-detach-tab tab))
       (:absorb-window (web-absorb-window app))
-      (:allow-tls (web-allow-tls tab))
+      (:allow-tls (web-allow-tls tab nil))
+      (:allow-tls-remember (web-allow-tls tab t))
       (:next-tab (%cycle-tab app 1))
       (:prev-tab (%cycle-tab app -1))
       (:new-group
        (voyager-create-group (format nil "Group ~D" (1+ (length *voyager-groups*))))
        (voyager-save-session)
        (%voyager-mark-dirty app))
+      (:rename-group
+       (when (and tab (web-tab-group-ref tab))
+         (%voyager-open-prompt app :rename-group (web-tab-group-ref tab)
+                               "Rename group:" (web-tab-group-name (web-tab-group-ref tab)))))
       (:toggle-group-collapse
        (when (and tab (web-tab-group-ref tab))
          (voyager-toggle-group-collapsed (web-tab-group-ref tab))
@@ -961,6 +1223,48 @@ and per-site Desktop/Reform policy + URL rewrites)."
     (voyager-save-session :active-tab-id (and (slot-value app 'active-tab)
                                               (web-tab-id (slot-value app 'active-tab))))))
 
+(defun %voyager-open-prompt (app mode target label initial-value)
+  (setf (voyager-prompt-mode app) mode
+        (voyager-prompt-target app) target
+        (slot-value app 'chrome-focus-p) t)
+  (when (voyager-prompt-lbl app) (setf (ui-label-text (voyager-prompt-lbl app)) label))
+  (when (voyager-prompt-input app) (setf (ui-value (voyager-prompt-input app)) (or initial-value "")))
+  (when (voyager-prompt-bar app) (setf (ui-visible-p (voyager-prompt-bar app)) t))
+  (when (voyager-prompt-input app) (ui-focus (ui-app-root app) (voyager-prompt-input app)))
+  (%voyager-sync-focus app))
+
+(defun %voyager-close-prompt (app)
+  (setf (voyager-prompt-mode app) nil
+        (voyager-prompt-target app) nil
+        (slot-value app 'chrome-focus-p) nil)
+  (when (voyager-prompt-bar app) (setf (ui-visible-p (voyager-prompt-bar app)) nil))
+  (ui-focus (ui-app-root app) nil)
+  (%voyager-sync-focus app))
+
+(defun %voyager-submit-prompt (app accept-p)
+  (let ((mode (voyager-prompt-mode app))
+        (target (voyager-prompt-target app))
+        (val (if (voyager-prompt-input app) (ui-value (voyager-prompt-input app)) "")))
+    (%voyager-close-prompt app)
+    (case mode
+      (:rename-group
+       (when (and accept-p target (plusp (length (string-trim '(#\Space #\Tab) val))))
+         (voyager-rename-group target (string-trim '(#\Space #\Tab) val))
+         (voyager-save-session)
+         (%voyager-mark-dirty app)))
+      (:script-dialog
+       (when target
+         (web-reply-script-dialog target :accept-p accept-p :text val)))
+      (:file-chooser
+       (when target
+         (let ((paths (when (and accept-p (plusp (length (string-trim '(#\Space) val))))
+                        (loop with start = 0
+                              for pos = (position #\, val :start start)
+                              for part = (string-trim '(#\Space #\Tab) (subseq val start pos))
+                              when (plusp (length part)) collect part
+                              while pos do (setf start (1+ pos))))))
+           (web-reply-file-chooser target paths)))))))
+
 (defun %cycle-tab (app delta)
   (let* ((tabs (voyager-all-tabs :include-closed-p nil))
          (n (length tabs)))
@@ -976,6 +1280,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
 (defmethod win:app-wants-keyboard-grab-p ((app voyager-app))
   (let ((tab (slot-value app 'active-tab)))
     (or (slot-value app 'chrome-focus-p)
+        (voyager-prompt-mode app)
         (slot-value app 'leader-active-p)
         (slot-value app 'hints-active-p)
         (null tab)
@@ -1051,6 +1356,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
           (alt-p  (logtest mods #x08))
           (shift-p (logtest mods #x01)))
       (cond
+        ((and (= ks #xFF1B) (voyager-prompt-mode app))
+         (%voyager-submit-prompt app nil)
+         (return-from win:app-handle-key t))
         ((and (= ks #xFF1B) (slot-value app 'chrome-focus-p))
          (setf (slot-value app 'chrome-focus-p) nil
                (slot-value app 'find-open-p) nil)
@@ -1068,6 +1376,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
          (if shift-p (voyager-enter-hints app) (%execute-leader-action app :focus-find))
          (return-from win:app-handle-key t))
         ((and ctrl-p shift-p (member ks '(#x6A #x4A))) (web-toggle-js (slot-value app 'active-tab) :persist-p t) (return-from win:app-handle-key t))
+        ((and ctrl-p (member ks '(#x3D #x2B #xFFAB))) (web-zoom-in (slot-value app 'active-tab)) (return-from win:app-handle-key t))
+        ((and ctrl-p (member ks '(#x2D #x5F #xFFAD))) (web-zoom-out (slot-value app 'active-tab)) (return-from win:app-handle-key t))
+        ((and ctrl-p (member ks '(#x30 #xFFB0))) (web-zoom-reset (slot-value app 'active-tab)) (return-from win:app-handle-key t))
         ((and ctrl-p (= ks #xFF09)) (%cycle-tab app (if shift-p -1 1)) (return-from win:app-handle-key t))
         ((and alt-p (= ks #xFF51)) (web-back (slot-value app 'active-tab)) (return-from win:app-handle-key t))
         ((and alt-p (= ks #xFF53)) (web-forward (slot-value app 'active-tab)) (return-from win:app-handle-key t)))))
@@ -1121,10 +1432,12 @@ and per-site Desktop/Reform policy + URL rewrites)."
                          (make-instance 'ui-button :label "Tile" :font :mono-small
                                         :hint "Detach tab to BSP tile"
                                         :on-click (lambda () (web-detach-tab (slot-value app 'active-tab)))))))
+         (find-count-lbl (make-instance 'ui-label :text "" :font :mono-small))
          (find-bar (make-instance
                     'ui-hstack :id :voyager-findbar :padding 4 :gap 4 :visible-p nil :children
                     (list (make-instance 'ui-label :text "Find:" :font :mono-small)
                           finput
+                          find-count-lbl
                           (make-instance 'ui-button :label "Prev" :font :mono-small
                                          :on-click (lambda () (web-find (slot-value app 'active-tab)
                                                                         (ui-value finput) :direction :prev)))
@@ -1137,19 +1450,39 @@ and per-site Desktop/Reform policy + URL rewrites)."
                                                            (ui-visible-p (voyager-find-bar app)) nil)
                                                      (web-find-clear (slot-value app 'active-tab))
                                                      (%voyager-mark-dirty app))))))
+         (prompt-lbl (make-instance 'ui-label :text "" :font :mono-small))
+         (prompt-input (make-instance 'ui-text-input
+                                      :id :voyager-prompt
+                                      :value ""
+                                      :weight 1
+                                      :action (lambda (node)
+                                                (declare (ignore node))
+                                                (%voyager-submit-prompt app t))))
+         (prompt-bar (make-instance
+                      'ui-hstack :id :voyager-promptbar :padding 4 :gap 4 :visible-p nil :children
+                      (list prompt-lbl
+                            prompt-input
+                            (make-instance 'ui-button :label "OK" :font :mono-small
+                                           :on-click (lambda () (%voyager-submit-prompt app t)))
+                            (make-instance 'ui-button :label "Cancel" :font :mono-small
+                                           :on-click (lambda () (%voyager-submit-prompt app nil))))))
          (rail (make-instance 'voyager-tab-rail :id :voyager-rail :app app))
          (vp   (make-instance 'voyager-viewport-node :id :voyager-viewport :app app :weight 1))
          (status-lbl (make-instance 'ui-label :text "Voyager" :color-role :well :font :mono-small :weight 1))
          (body (make-instance 'ui-hstack :padding 0 :gap 0 :weight 1
                               :children (list rail
                                               (make-instance 'ui-vstack :padding 0 :gap 0 :weight 1
-                                                             :children (list top-bar vp find-bar)))))
+                                                             :children (list top-bar prompt-bar vp find-bar)))))
          (root-stack (make-instance 'ui-vstack :padding 0 :gap 0
                                     :children (list body
                                                     (make-instance 'ui-readout-strip :padding 2 :gap 4
                                                                    :children (list status-lbl))))))
     (setf (voyager-url-input app) uinput
           (voyager-find-input app) finput
+          (voyager-find-count-lbl app) find-count-lbl
+          (voyager-prompt-bar app) prompt-bar
+          (voyager-prompt-lbl app) prompt-lbl
+          (voyager-prompt-input app) prompt-input
           (voyager-top-bar app) top-bar
           (voyager-find-bar app) find-bar
           (voyager-rail-node app) rail
@@ -1161,6 +1494,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
     (unless *voyager-groups*
       (voyager-load-policy-overrides)
       (voyager-load-bookmarks)
+      (voyager-load-tls-pins)
       (multiple-value-bind (loaded-p saved-active-id) (voyager-load-session)
         (unless loaded-p (voyager-ensure-default-group))
         (unless (voyager-all-tabs)
@@ -1220,7 +1554,7 @@ and per-site Desktop/Reform policy + URL rewrites)."
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.1.4")
+  "0.2.0")
 
 (defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
   "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."
@@ -1263,6 +1597,9 @@ and per-site Desktop/Reform policy + URL rewrites)."
            (make-instance 'generix.keymap-overlay:keymap-binding-row
                           :chord "Alt+Left / Right" :command "web-back / web-forward"
                           :doc "Navigate backward / forward in history" :section "chords")
+           (make-instance 'generix.keymap-overlay:keymap-binding-row
+                          :chord "Ctrl+= / Ctrl+- / Ctrl+0" :command "web-zoom"
+                          :doc "Zoom page in / out / reset 100%" :section "chords")
            (make-instance 'generix.keymap-overlay:keymap-binding-row
                           :chord "Esc" :command "return-to-page"
                           :doc "Leave chrome / close find, hints, or leader" :section "chords"))))

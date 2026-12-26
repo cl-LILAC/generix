@@ -37,9 +37,13 @@
    (surface-tag    :initarg :surface-tag    :initform nil         :accessor web-tab-surface-tag)
    (surface-id     :initarg :surface-id     :initform 0           :accessor web-tab-surface-id)
    (last-active-ms :initarg :last-active-ms :initform 0           :accessor web-tab-last-active-ms)
-   (hover-url      :initarg :hover-url      :initform ""          :accessor web-tab-hover-url)
-   (crash-reason   :initarg :crash-reason   :initform nil         :accessor web-tab-crash-reason)
-   (tls-error      :initarg :tls-error      :initform nil         :accessor web-tab-tls-error))
+   (hover-url            :initarg :hover-url            :initform ""          :accessor web-tab-hover-url)
+   (crash-reason         :initarg :crash-reason         :initform nil         :accessor web-tab-crash-reason)
+   (tls-error            :initarg :tls-error            :initform nil         :accessor web-tab-tls-error)
+   (load-error           :initarg :load-error           :initform nil         :accessor web-tab-load-error)
+   (find-count           :initarg :find-count           :initform 0           :accessor web-tab-find-count)
+   (pending-dialog       :initarg :pending-dialog       :initform nil         :accessor web-tab-pending-dialog)
+   (pending-file-chooser :initarg :pending-file-chooser :initform nil         :accessor web-tab-pending-file-chooser))
   (:documentation "First-class CLOS representation of a Voyager web tab (survives hibernation and crashes)."))
 
 (defclass web-download ()
@@ -91,7 +95,11 @@
                 (web-tab-surface-id        . "Return or set the Tier 1 HAL surface handle bound to a WEB-TAB (0 when unbound).")
                 (web-tab-last-active-ms    . "Return or set the monotonic millisecond timestamp when a WEB-TAB was last active.")
                 (web-tab-hover-url         . "Return or set the currently hovered link URL string on a WEB-TAB.")
-                (web-tab-tls-error         . "Return or set the pending TLS error plist (:HOST :URL :ERRORS) on a WEB-TAB, or NIL.")
+                (web-tab-tls-error         . "Return or set the pending TLS error plist (:HOST :URL :ERRORS :FINGERPRINT) on a WEB-TAB, or NIL.")
+                (web-tab-load-error        . "Return or set the pending load failure plist (:URL :ERROR) on a WEB-TAB, or NIL.")
+                (web-tab-find-count        . "Return or set the active find-in-page match count on a WEB-TAB.")
+                (web-tab-pending-dialog    . "Return or set the pending JS script dialog plist (:REQ :TYPE :MESSAGE :DEFAULT) on a WEB-TAB, or NIL.")
+                (web-tab-pending-file-chooser . "Return or set the pending file chooser plist (:REQ :MULTIPLE) on a WEB-TAB, or NIL.")
                 (web-download-id           . "Return or set the numeric download identifier.")
                 (web-download-url          . "Return or set the source URL of a WEB-DOWNLOAD.")
                 (web-download-filename     . "Return or set the suggested filename of a WEB-DOWNLOAD.")
@@ -134,6 +142,9 @@
 
 (defvar *voyager-windows* nil
   "List of currently open VOYAGER-APP native windows.")
+
+(defvar *voyager-tls-pins* nil
+  "Persisted alist of (LOWERCASED-HOST . SHA256-HEX-FINGERPRINT) trusted TLS certificate pins.")
 
 (defvar *voyager-next-group-id* 1)
 (defvar *voyager-next-tab-id* 1)
@@ -421,6 +432,66 @@ and all of its tab records from *VOYAGER-GROUPS* and session.sexp."
                                                  :title (or (getf b :title) "")
                                                  :group (or (getf b :group) "Main"))))
               t)))))))
+
+(defun %tls-pins-file-path ()
+  (merge-pathnames "tls-pins.sexp" (voyager-state-dir)))
+
+(defun voyager-save-tls-pins ()
+  "Atomically save *VOYAGER-TLS-PINS* (host + cert SHA-256 pins) to tls-pins.sexp."
+  (let* ((dest (%tls-pins-file-path))
+         (tmp (merge-pathnames "tls-pins.sexp.tmp" (voyager-state-dir))))
+    (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :utf-8)
+      (let ((*print-readably* nil) (*print-pretty* t) (*package* (find-package :keyword)))
+        (prin1 (list :version 1
+                     :pins (loop for (h . fp) in *voyager-tls-pins*
+                                 collect (list :host h :fingerprint fp)))
+               out)
+        (terpri out)))
+    (rename-file tmp dest)
+    dest))
+
+(defun voyager-load-tls-pins ()
+  "Load remembered (HOST . SHA256-FINGERPRINT) TLS certificate pins from tls-pins.sexp."
+  (let ((path (%tls-pins-file-path)))
+    (when (probe-file path)
+      (ignore-errors
+        (with-open-file (in path :direction :input :external-format :utf-8)
+          (let* ((*read-eval* nil)
+                 (data (read in nil nil)))
+            (when (and (listp data) (eql (getf data :version) 1))
+              (setf *voyager-tls-pins*
+                    (loop for p in (getf data :pins)
+                          for h = (getf p :host)
+                          for fp = (getf p :fingerprint)
+                          when (and (stringp h) (plusp (length h))
+                                    (stringp fp) (plusp (length fp)))
+                            collect (cons (string-downcase h) (string-downcase fp))))
+              t)))))))
+
+(defun voyager-trust-tls-pin (host fingerprint &key (persist-p t))
+  "Remember a trusted TLS certificate SHA-256 FINGERPRINT for HOST (and sync to disk/daemon)."
+  (when (and (stringp host) (plusp (length host))
+             (stringp fingerprint) (plusp (length fingerprint)))
+    (let ((lh (string-downcase host))
+          (lf (string-downcase fingerprint)))
+      (unless (find-if (lambda (p) (and (string= (car p) lh) (string= (cdr p) lf)))
+                       *voyager-tls-pins*)
+        (push (cons lh lf) *voyager-tls-pins*))
+      (when persist-p (voyager-save-tls-pins))
+      (cons lh lf))))
+
+(defun voyager-revoke-tls-pin (host &key fingerprint (persist-p t))
+  "Revoke remembered TLS certificate pin(s) for HOST (all pins for HOST if FINGERPRINT is NIL)."
+  (when (and (stringp host) (plusp (length host)))
+    (let ((lh (string-downcase host))
+          (lf (and (stringp fingerprint) (string-downcase fingerprint))))
+      (setf *voyager-tls-pins*
+            (remove-if (lambda (p)
+                         (and (string= (car p) lh)
+                              (or (null lf) (string= (cdr p) lf))))
+                       *voyager-tls-pins*))
+      (when persist-p (voyager-save-tls-pins))
+      t)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; LRU Live-Tab Budget Enforcement (Reform 4 GB Guard)

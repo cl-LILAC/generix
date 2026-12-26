@@ -107,7 +107,7 @@ VOYAGER_PKGS      := wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 w
 VOYAGER_CFLAGS    := -std=c11 -O2 -Wall -Wextra -Werror -Iapps/voyager/c $(shell pkg-config --cflags $(VOYAGER_PKGS) 2>/dev/null)
 VOYAGER_LIBS      := $(shell pkg-config --libs $(VOYAGER_PKGS) 2>/dev/null)
 
-.PHONY: voyager test-voyager
+.PHONY: voyager test-voyager test-voyager-conformance
 ifeq ($(VOYAGER_AVAILABLE),yes)
 all: voyager
 voyager: $(VOYAGER_BIN)
@@ -122,6 +122,9 @@ endif
 
 test-voyager: kms font voyager
 	$(TEST_SBCL) --load tests/test-voyager.lisp
+
+test-voyager-conformance: kms font voyager
+	$(TEST_SBCL) --load tests/test-voyager-conformance.lisp
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

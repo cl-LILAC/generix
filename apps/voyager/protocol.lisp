@@ -419,6 +419,10 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
                                 :profile "default"
                                 :filter-id "voyager-default"
                                 :rules-json (voyager-default-content-filter-json :reform-p reform-p))
+          ;; Push persisted host+cert SHA-256 TLS pins so internal LAN services load across reboots
+          (dolist (pin *voyager-tls-pins*)
+            (when (and (consp pin) (stringp (car pin)) (stringp (cdr pin)))
+              (voyager-send-command eng :tls-pin-add :host (car pin) :fingerprint (cdr pin))))
           ;; Pump brief initial ready reply
           (let ((rdead (+ (%monotonic-ms) 1500)))
             (loop while (and (< (%monotonic-ms) rdead)

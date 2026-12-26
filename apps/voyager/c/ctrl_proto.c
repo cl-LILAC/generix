@@ -230,7 +230,7 @@ static void dispatch_command(VoyagerDaemon *d, const char *buf, size_t len) {
     char *profile = NULL, *url = NULL, *code = NULL, *query = NULL;
     char *ua = NULL, *data_dir = NULL, *cache_dir = NULL, *dest = NULL;
     char *filter_id = NULL, *json_str = NULL, *json_path = NULL;
-    char *token = NULL, *clip_text = NULL;
+    char *token = NULL, *clip_text = NULL, *host = NULL, *fingerprint = NULL;
     char **paths = NULL;
     int n_paths = 0;
 
@@ -302,6 +302,10 @@ static void dispatch_command(VoyagerDaemon *d, const char *buf, size_t len) {
             g_free(token); token = g_strdup(val);
         } else if (g_ascii_strcasecmp(key, ":text") == 0) {
             g_free(clip_text); clip_text = g_strdup(val);
+        } else if (g_ascii_strcasecmp(key, ":host") == 0) {
+            g_free(host); host = g_strdup(val);
+        } else if (g_ascii_strcasecmp(key, ":fingerprint") == 0 || g_ascii_strcasecmp(key, ":fp") == 0) {
+            g_free(fingerprint); fingerprint = g_strdup(val);
         }
 
         g_free(key);
@@ -370,8 +374,14 @@ static void dispatch_command(VoyagerDaemon *d, const char *buf, size_t len) {
         voyager_engine_download_reply(d, dl_id, accept, dest);
     } else if (g_ascii_strcasecmp(op, ":tab-file-chooser-reply") == 0) {
         voyager_engine_file_chooser_reply(d, tab_id, req_id, paths, n_paths);
+    } else if (g_ascii_strcasecmp(op, ":tab-script-dialog-reply") == 0) {
+        voyager_engine_script_dialog_reply(d, tab_id, req_id, accept, clip_text);
     } else if (g_ascii_strcasecmp(op, ":tab-allow-tls") == 0) {
         voyager_engine_allow_tls(d, tab_id);
+    } else if (g_ascii_strcasecmp(op, ":tls-pin-add") == 0) {
+        voyager_engine_tls_pin_add(d, host, fingerprint);
+    } else if (g_ascii_strcasecmp(op, ":tls-pin-remove") == 0) {
+        voyager_engine_tls_pin_remove(d, host, fingerprint);
     } else if (g_ascii_strcasecmp(op, ":shutdown") == 0) {
         voyager_ctrl_sendf(d, "(:bye)");
         if (d->loop) g_main_loop_quit(d->loop);
@@ -391,6 +401,8 @@ static void dispatch_command(VoyagerDaemon *d, const char *buf, size_t len) {
     g_free(json_path);
     g_free(token);
     g_free(clip_text);
+    g_free(host);
+    g_free(fingerprint);
     if (paths) g_strfreev(paths);
 }
 

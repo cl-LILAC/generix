@@ -51,6 +51,15 @@ static void clear_pending_tls(VoyagerTab *tab) {
     g_clear_object(&tab->pending_tls_cert);
     g_clear_pointer(&tab->pending_tls_host, g_free);
     g_clear_pointer(&tab->pending_tls_url, g_free);
+    g_clear_pointer(&tab->pending_tls_fp, g_free);
+}
+
+static void clear_pending_dialog(VoyagerTab *tab) {
+    if (!tab || !tab->pending_dialog) return;
+    webkit_script_dialog_close(tab->pending_dialog);
+    webkit_script_dialog_unref(tab->pending_dialog);
+    tab->pending_dialog = NULL;
+    tab->pending_dialog_req = 0;
 }
 
 static void free_tab(gpointer p) {
@@ -63,6 +72,7 @@ static void free_tab(gpointer p) {
         webkit_file_chooser_request_cancel(tab->pending_fc);
         g_clear_object(&tab->pending_fc);
     }
+    clear_pending_dialog(tab);
     clear_pending_tls(tab);
     g_clear_object(&tab->web_view);
     g_clear_object(&tab->settings);
@@ -74,9 +84,11 @@ gboolean voyager_engine_init(VoyagerDaemon *d) {
     d->profiles = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, free_profile);
     d->tabs = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, free_tab);
     d->downloads = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, free_download);
+    d->tls_pins = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     d->next_popup_tab_id = 100000u;
     d->next_download_id = 1u;
     d->next_fc_req_id = 1u;
+    d->next_dialog_req_id = 1u;
 
     /* Apply WebKitMemoryPressureSettings to BOTH WebKitWebContext & WebKitNetworkSession.
      * Note: strict MUST be set before conservative (WebKit asserts conservative < strict). */
@@ -117,6 +129,10 @@ void voyager_engine_shutdown(VoyagerDaemon *d) {
     if (d->profiles) {
         g_hash_table_destroy(d->profiles);
         d->profiles = NULL;
+    }
+    if (d->tls_pins) {
+        g_hash_table_destroy(d->tls_pins);
+        d->tls_pins = NULL;
     }
     g_clear_object(&d->web_context);
 }
@@ -237,6 +253,13 @@ VoyagerProfile *voyager_engine_open_profile(VoyagerDaemon *d, const char *id,
         ensure_dir_p(prof->data_dir);
         ensure_dir_p(prof->cache_dir);
         prof->session = webkit_network_session_new(prof->data_dir, prof->cache_dir);
+        WebKitCookieManager *cm = webkit_network_session_get_cookie_manager(prof->session);
+        if (cm) {
+            char *cookie_db = g_strdup_printf("%s/cookies.sqlite", prof->data_dir);
+            webkit_cookie_manager_set_persistent_storage(
+                cm, cookie_db, WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+            g_free(cookie_db);
+        }
     }
     ensure_dir_p(prof->filter_dir);
 
@@ -345,11 +368,14 @@ static void emit_tab_state(VoyagerTab *tab) {
 static void on_load_changed(WebKitWebView *v, WebKitLoadEvent ev, gpointer user_data) {
     (void)v;
     VoyagerTab *tab = (VoyagerTab *)user_data;
+    if (ev == WEBKIT_LOAD_STARTED || ev == WEBKIT_LOAD_COMMITTED) {
+        tab->load_failed = FALSE;
+    }
     if (ev == WEBKIT_LOAD_COMMITTED) {
         clear_pending_tls(tab);
     }
     emit_tab_state(tab);
-    if (ev == WEBKIT_LOAD_FINISHED && !tab->pending_tls_cert) {
+    if (ev == WEBKIT_LOAD_FINISHED && !tab->pending_tls_cert && !tab->load_failed) {
         const char *uri = webkit_web_view_get_uri(tab->web_view);
         const char *title = webkit_web_view_get_title(tab->web_view);
         char *q_uri = voyager_sexp_quote(uri ? uri : "");
@@ -388,6 +414,70 @@ static void format_tls_errors(GTlsCertificateFlags flags, char *buf, size_t cap)
     if (!buf[0]) g_strlcpy(buf, "untrusted-certificate", cap);
 }
 
+static char *cert_sha256_hex(GTlsCertificate *cert) {
+    if (!cert) return g_strdup("");
+    GByteArray *der = NULL;
+    g_object_get(cert, "certificate", &der, NULL);
+    if (!der || !der->data || der->len == 0) {
+        if (der) g_byte_array_unref(der);
+        return g_strdup("");
+    }
+    char *hex = g_compute_checksum_for_data(G_CHECKSUM_SHA256, der->data, der->len);
+    g_byte_array_unref(der);
+    return hex ? hex : g_strdup("");
+}
+
+static char *tls_pin_key(const char *host, const char *fp) {
+    char *lh = g_ascii_strdown(host ? host : "", -1);
+    char *lf = g_ascii_strdown(fp ? fp : "", -1);
+    char *key = g_strdup_printf("%s\n%s", lh, lf);
+    g_free(lh);
+    g_free(lf);
+    return key;
+}
+
+void voyager_engine_tls_pin_add(VoyagerDaemon *d, const char *host, const char *fingerprint) {
+    if (!d || !d->tls_pins || !host || !host[0] || !fingerprint || !fingerprint[0]) return;
+    g_hash_table_replace(d->tls_pins, tls_pin_key(host, fingerprint), GINT_TO_POINTER(1));
+}
+
+void voyager_engine_tls_pin_remove(VoyagerDaemon *d, const char *host, const char *fingerprint) {
+    if (!d || !d->tls_pins || !host || !host[0]) return;
+    if (fingerprint && fingerprint[0]) {
+        char *key = tls_pin_key(host, fingerprint);
+        g_hash_table_remove(d->tls_pins, key);
+        g_free(key);
+        return;
+    }
+    char *prefix = g_strdup_printf("%s\n", host);
+    GHashTableIter iter;
+    gpointer k, v;
+    g_hash_table_iter_init(&iter, d->tls_pins);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        if (g_ascii_strncasecmp((const char *)k, prefix, strlen(prefix)) == 0) {
+            g_hash_table_iter_remove(&iter);
+        }
+    }
+    g_free(prefix);
+}
+
+typedef struct {
+    VoyagerDaemon *daemon;
+    uint32_t       tab_id;
+    char          *url;
+} DeferredReloadCtx;
+
+static gboolean on_deferred_tls_reload(gpointer user_data) {
+    DeferredReloadCtx *ctx = (DeferredReloadCtx *)user_data;
+    VoyagerTab *tab = voyager_engine_find_tab(ctx->daemon, ctx->tab_id);
+    if (tab && tab->web_view && ctx->url && ctx->url[0]) {
+        webkit_web_view_load_uri(tab->web_view, ctx->url);
+    }
+    g_free(ctx->url);
+    g_free(ctx);
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean on_load_failed_with_tls_errors(WebKitWebView *v,
                                                const char *failing_uri,
                                                GTlsCertificate *certificate,
@@ -406,10 +496,30 @@ static gboolean on_load_failed_with_tls_errors(WebKitWebView *v,
     }
     if (!host) host = g_strdup("");
 
+    char *fp = cert_sha256_hex(certificate);
+    if (tab->daemon && tab->daemon->tls_pins && host[0] && fp[0]) {
+        char *pkey = tls_pin_key(host, fp);
+        gboolean pinned = g_hash_table_contains(tab->daemon->tls_pins, pkey);
+        g_free(pkey);
+        if (pinned && tab->profile && tab->profile->session) {
+            webkit_network_session_allow_tls_certificate_for_host(
+                tab->profile->session, certificate, host);
+            DeferredReloadCtx *rctx = g_new0(DeferredReloadCtx, 1);
+            rctx->daemon = tab->daemon;
+            rctx->tab_id = tab->id;
+            rctx->url = g_strdup(failing_uri);
+            g_idle_add(on_deferred_tls_reload, rctx);
+            g_free(host);
+            g_free(fp);
+            return TRUE;
+        }
+    }
+
     clear_pending_tls(tab);
     tab->pending_tls_cert = g_object_ref(certificate);
     tab->pending_tls_host = host;
     tab->pending_tls_url = g_strdup(failing_uri);
+    tab->pending_tls_fp = fp;
 
     char err_str[160];
     format_tls_errors(errors, err_str, sizeof(err_str));
@@ -417,12 +527,14 @@ static gboolean on_load_failed_with_tls_errors(WebKitWebView *v,
     char *q_host = voyager_sexp_quote(tab->pending_tls_host);
     char *q_uri  = voyager_sexp_quote(tab->pending_tls_url);
     char *q_err  = voyager_sexp_quote(err_str);
+    char *q_fp   = voyager_sexp_quote(tab->pending_tls_fp);
     voyager_ctrl_sendf(tab->daemon,
-                       "(:tab-tls-error :tab %u :host %s :url %s :errors %s)",
-                       tab->id, q_host, q_uri, q_err);
+                       "(:tab-tls-error :tab %u :host %s :url %s :errors %s :fingerprint %s)",
+                       tab->id, q_host, q_uri, q_err, q_fp);
     g_free(q_host);
     g_free(q_uri);
     g_free(q_err);
+    g_free(q_fp);
     return TRUE;
 }
 
@@ -442,19 +554,36 @@ void voyager_engine_allow_tls(VoyagerDaemon *d, uint32_t tab_id) {
     g_free(reload_url);
 }
 
+void voyager_engine_open_background(VoyagerDaemon *d, uint32_t parent_tab_id,
+                                    const char *url) {
+    if (!d || !url || !url[0]) return;
+    if (!g_str_has_prefix(url, "http://") && !g_str_has_prefix(url, "https://")) return;
+    char *q_uri = voyager_sexp_quote(url);
+    voyager_ctrl_sendf(d, "(:tab-open-background :parent %u :url %s)", parent_tab_id, q_uri);
+    g_free(q_uri);
+}
+
 static gboolean on_load_failed(WebKitWebView *v, WebKitLoadEvent ev,
                                const char *failing_uri, GError *err,
                                gpointer user_data) {
     (void)v;
     (void)ev;
     VoyagerTab *tab = (VoyagerTab *)user_data;
+    if (!tab) return FALSE;
+    if (err && g_error_matches(err, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) {
+        return FALSE;
+    }
+    if (err && g_error_matches(err, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)) {
+        return FALSE;
+    }
+    tab->load_failed = TRUE;
     char *q_uri = voyager_sexp_quote(failing_uri ? failing_uri : "");
     char *q_err = voyager_sexp_quote(err ? err->message : "load failed");
     voyager_ctrl_sendf(tab->daemon, "(:tab-load-failed :tab %u :url %s :error %s)",
                        tab->id, q_uri, q_err);
     g_free(q_uri);
     g_free(q_err);
-    return FALSE;
+    return TRUE;
 }
 
 static void on_mouse_target_changed(WebKitWebView *v, WebKitHitTestResult *hit,
@@ -507,6 +636,21 @@ static gboolean on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *decisio
             g_free(q_sch);
             webkit_policy_decision_ignore(decision);
             return TRUE;
+        }
+        if (uri && act &&
+            webkit_navigation_action_get_navigation_type(act) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) {
+            guint btn = webkit_navigation_action_get_mouse_button(act);
+            guint mods = webkit_navigation_action_get_modifiers(act);
+            gboolean open_bg = (btn == 2u) ||
+                               (btn == 1u && (mods & WPE_MODIFIER_KEYBOARD_CONTROL));
+            if (open_bg && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
+                char *q_uri = voyager_sexp_quote(uri);
+                voyager_ctrl_sendf(tab->daemon, "(:tab-open-background :parent %u :url %s)",
+                                   tab->id, q_uri);
+                g_free(q_uri);
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
         }
     } else if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         WebKitResponsePolicyDecision *rd = WEBKIT_RESPONSE_POLICY_DECISION(decision);
@@ -572,6 +716,51 @@ void voyager_engine_file_chooser_reply(VoyagerDaemon *d, uint32_t tab_id,
         webkit_file_chooser_request_cancel(tab->pending_fc);
     }
     g_clear_object(&tab->pending_fc);
+}
+
+static gboolean on_script_dialog(WebKitWebView *v, WebKitScriptDialog *dialog,
+                                 gpointer user_data) {
+    (void)v;
+    VoyagerTab *tab = (VoyagerTab *)user_data;
+    if (!tab || !dialog) return FALSE;
+    clear_pending_dialog(tab);
+    tab->pending_dialog = webkit_script_dialog_ref(dialog);
+    tab->pending_dialog_req = tab->daemon->next_dialog_req_id++;
+
+    const char *dtype = ":alert";
+    switch (webkit_script_dialog_get_dialog_type(dialog)) {
+        case WEBKIT_SCRIPT_DIALOG_ALERT:                dtype = ":alert"; break;
+        case WEBKIT_SCRIPT_DIALOG_CONFIRM:              dtype = ":confirm"; break;
+        case WEBKIT_SCRIPT_DIALOG_PROMPT:               dtype = ":prompt"; break;
+        case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM: dtype = ":before-unload"; break;
+    }
+    const char *msg = webkit_script_dialog_get_message(dialog);
+    const char *def = (webkit_script_dialog_get_dialog_type(dialog) == WEBKIT_SCRIPT_DIALOG_PROMPT)
+        ? webkit_script_dialog_prompt_get_default_text(dialog) : "";
+    char *q_msg = voyager_sexp_quote(msg ? msg : "");
+    char *q_def = voyager_sexp_quote(def ? def : "");
+    voyager_ctrl_sendf(tab->daemon,
+                       "(:tab-script-dialog :tab %u :req %u :type %s :message %s :default %s)",
+                       tab->id, tab->pending_dialog_req, dtype, q_msg, q_def);
+    g_free(q_msg);
+    g_free(q_def);
+    return TRUE;
+}
+
+void voyager_engine_script_dialog_reply(VoyagerDaemon *d, uint32_t tab_id,
+                                        uint32_t req_id, gboolean accept,
+                                        const char *text) {
+    VoyagerTab *tab = voyager_engine_find_tab(d, tab_id);
+    if (!tab || !tab->pending_dialog) return;
+    if (req_id != 0 && tab->pending_dialog_req != req_id) return;
+    WebKitScriptDialogType dt = webkit_script_dialog_get_dialog_type(tab->pending_dialog);
+    if (dt == WEBKIT_SCRIPT_DIALOG_CONFIRM || dt == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM) {
+        webkit_script_dialog_confirm_set_confirmed(tab->pending_dialog, accept);
+    } else if (dt == WEBKIT_SCRIPT_DIALOG_PROMPT) {
+        if (accept) webkit_script_dialog_prompt_set_text(tab->pending_dialog, text ? text : "");
+        else webkit_script_dialog_prompt_set_text(tab->pending_dialog, NULL);
+    }
+    clear_pending_dialog(tab);
 }
 
 static void on_web_process_terminated(WebKitWebView *v,
@@ -664,6 +853,7 @@ VoyagerTab *voyager_engine_create_tab(VoyagerDaemon *d, uint32_t tab_id,
     g_signal_connect(tab->web_view, "decide-policy", G_CALLBACK(on_decide_policy), tab);
     g_signal_connect(tab->web_view, "create", G_CALLBACK(on_create_popup), tab);
     g_signal_connect(tab->web_view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), tab);
+    g_signal_connect(tab->web_view, "script-dialog", G_CALLBACK(on_script_dialog), tab);
     g_signal_connect(tab->web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), tab);
 
     WebKitFindController *fc = webkit_web_view_get_find_controller(tab->web_view);
@@ -696,6 +886,7 @@ VoyagerTab *voyager_engine_find_tab(VoyagerDaemon *d, uint32_t tab_id) {
 void voyager_engine_navigate(VoyagerDaemon *d, uint32_t tab_id, const char *url) {
     VoyagerTab *tab = voyager_engine_find_tab(d, tab_id);
     if (tab && tab->web_view && url && url[0]) {
+        tab->load_failed = FALSE;
         clear_pending_tls(tab);
         webkit_web_view_load_uri(tab->web_view, url);
     }
@@ -704,6 +895,7 @@ void voyager_engine_navigate(VoyagerDaemon *d, uint32_t tab_id, const char *url)
 void voyager_engine_reload(VoyagerDaemon *d, uint32_t tab_id, gboolean bypass_cache) {
     VoyagerTab *tab = voyager_engine_find_tab(d, tab_id);
     if (!tab || !tab->web_view) return;
+    tab->load_failed = FALSE;
     if (bypass_cache) webkit_web_view_reload_bypass_cache(tab->web_view);
     else webkit_web_view_reload(tab->web_view);
 }

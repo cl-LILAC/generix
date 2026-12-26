@@ -27,6 +27,12 @@
 (defvar *popup-policy-fn* nil
   "Optional function (PARENT-TAB URL USER-GESTURE-P) -> :TAB | :WINDOW | :BLOCK.")
 
+(defvar *script-dialog-handler* nil
+  "Optional function (TAB TYPE MESSAGE DEFAULT-TEXT) -> (VALUES ACCEPT-P TEXT) overriding interactive JS alert/confirm/prompt dialogs.")
+
+(defvar *file-chooser-handler* nil
+  "Optional function (TAB MULTIPLE-P) -> LIST-OF-PATHS-OR-NIL overriding interactive <input type=file> dialogs.")
+
 (defstruct (web-policy (:constructor %make-web-policy))
   "Effective per-navigation capability and performance policy for a Voyager tab."
   (js-p t :type boolean)

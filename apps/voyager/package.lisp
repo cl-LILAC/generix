@@ -30,6 +30,9 @@
    #:*after-load-hooks*
    #:*download-policy-fn*
    #:*popup-policy-fn*
+   #:*script-dialog-handler*
+   #:*file-chooser-handler*
+   #:*voyager-tls-pins*
    #:voyager-reform-profile-p
    ;; Policy & URL handling
    #:web-policy
@@ -88,6 +91,10 @@
    #:web-tab-last-active-ms
    #:web-tab-hover-url
    #:web-tab-tls-error
+   #:web-tab-load-error
+   #:web-tab-find-count
+   #:web-tab-pending-dialog
+   #:web-tab-pending-file-chooser
    #:web-download
    #:web-download-id
    #:web-download-url
@@ -126,6 +133,10 @@
    #:voyager-save-bookmarks
    #:voyager-load-bookmarks
    #:voyager-add-bookmark
+   #:voyager-load-tls-pins
+   #:voyager-save-tls-pins
+   #:voyager-trust-tls-pin
+   #:voyager-revoke-tls-pin
    #:voyager-enforce-live-tab-budget
    ;; Engine transport (VYGR v1)
    #:*voyager-engine*
@@ -164,7 +175,14 @@
    #:web-eval-js
    #:web-find
    #:web-find-clear
+   #:web-set-zoom
+   #:web-zoom-in
+   #:web-zoom-out
+   #:web-zoom-reset
    #:web-allow-tls
+   #:web-reply-script-dialog
+   #:web-reply-file-chooser
+   #:web-sync-scroll
    ;; GPU-UI Link Hints & Spacemacs Leader
    #:*voyager-hint-alphabet*
    #:voyager-generate-hint-labels

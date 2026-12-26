@@ -78,18 +78,26 @@ struct VoyagerTab {
     uint32_t             shm_w;
     uint32_t             shm_h;
     uint32_t             shm_stride;
+    gboolean             shm_has_frame;
     gboolean             gxbr_mapped;
     double               last_px;
     double               last_py;
+    WPEModifiers         last_mods;
 
     /* Pending file chooser request */
     WebKitFileChooserRequest *pending_fc;
     uint32_t                  pending_fc_req;
 
+    /* Pending JS alert/confirm/prompt dialog */
+    WebKitScriptDialog       *pending_dialog;
+    uint32_t                  pending_dialog_req;
+
     /* Pending TLS certificate exception (scoped to exact cert + host) */
     GTlsCertificate          *pending_tls_cert;
     char                     *pending_tls_host;
     char                     *pending_tls_url;
+    char                     *pending_tls_fp;
+    gboolean                  load_failed;
 };
 
 typedef struct {
@@ -128,10 +136,13 @@ struct VoyagerDaemon {
     GHashTable              *profiles;  /* char* id -> VoyagerProfile* */
     GHashTable              *tabs;      /* GUINT_TO_POINTER(tab_id) -> VoyagerTab* */
     GHashTable              *downloads; /* GUINT_TO_POINTER(dl_id) -> VoyagerDownload* */
+    GHashTable              *tls_pins;  /* char* "host\nsha256" -> GINT_TO_POINTER(1) */
     uint32_t                 next_popup_tab_id;
     uint32_t                 next_download_id;
     uint32_t                 next_fc_req_id;
+    uint32_t                 next_dialog_req_id;
     gboolean                 dark_mode;
+    gboolean                 syncing_clipboard_from_host;
 };
 
 /* Surface backends */
@@ -186,6 +197,15 @@ void            voyager_engine_download_reply(VoyagerDaemon *d, uint32_t dl_id,
                                               gboolean accept, const char *dest_path);
 void            voyager_engine_file_chooser_reply(VoyagerDaemon *d, uint32_t tab_id,
                                                   uint32_t req_id, char **paths, int n_paths);
+void            voyager_engine_script_dialog_reply(VoyagerDaemon *d, uint32_t tab_id,
+                                                   uint32_t req_id, gboolean accept,
+                                                   const char *text);
 void            voyager_engine_allow_tls(VoyagerDaemon *d, uint32_t tab_id);
+void            voyager_engine_tls_pin_add(VoyagerDaemon *d, const char *host,
+                                           const char *fingerprint);
+void            voyager_engine_tls_pin_remove(VoyagerDaemon *d, const char *host,
+                                              const char *fingerprint);
+void            voyager_engine_open_background(VoyagerDaemon *d, uint32_t parent_tab_id,
+                                               const char *url);
 
 #endif /* VOYAGER_WPE_H */

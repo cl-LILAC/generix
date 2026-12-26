@@ -62,6 +62,7 @@ static void tab_release_shm(VoyagerTab *tab) {
     tab->shm_w = 0;
     tab->shm_h = 0;
     tab->shm_stride = 0;
+    tab->shm_has_frame = FALSE;
 }
 
 static gboolean tab_ensure_shm(VoyagerTab *tab, uint32_t w, uint32_t h, uint32_t stride,
@@ -97,11 +98,46 @@ static gboolean tab_ensure_shm(VoyagerTab *tab, uint32_t w, uint32_t h, uint32_t
 
 static void gxbr_commit_pixels(VoyagerTab *tab, int w, int h,
                                const uint8_t *src, size_t data_len, uint32_t stride) {
-    if (!src || data_len == 0 || stride == 0) return;
+    if (!src || data_len == 0 || stride == 0 || w <= 0 || h <= 0) return;
     gboolean fresh_fd = FALSE;
     if (!tab_ensure_shm(tab, (uint32_t)w, (uint32_t)h, stride, &fresh_fd)) return;
-    size_t copy_len = (data_len < tab->shm_size) ? data_len : tab->shm_size;
-    memcpy(tab->shm_map, src, copy_len);
+
+    uint32_t rows = (uint32_t)h;
+    size_t avail_rows = data_len / (size_t)stride;
+    if (avail_rows < rows) rows = (uint32_t)avail_rows;
+    if (rows == 0) return;
+
+    uint32_t y_min = 0;
+    uint32_t y_max = rows - 1u;
+
+    if (!fresh_fd && tab->shm_has_frame) {
+        /* Scan top & bottom for dirty rows so static/cursor-blink repaints avoid
+         * full 8.3 MB memcpys and full-screen GPU uploads on MNT Reform etnaviv. */
+        uint32_t top = 0;
+        while (top < rows &&
+               memcmp(tab->shm_map + (size_t)top * stride,
+                      src + (size_t)top * stride, stride) == 0) {
+            top++;
+        }
+        if (top == rows) {
+            /* Byte-identical frame: skip copy and skip compositor upload! */
+            return;
+        }
+        uint32_t bot = rows - 1u;
+        while (bot > top &&
+               memcmp(tab->shm_map + (size_t)bot * stride,
+                      src + (size_t)bot * stride, stride) == 0) {
+            bot--;
+        }
+        y_min = top;
+        y_max = bot;
+    }
+
+    size_t copy_off = (size_t)y_min * (size_t)stride;
+    size_t copy_len = (size_t)(y_max - y_min + 1u) * (size_t)stride;
+    if (copy_off + copy_len > tab->shm_size) copy_len = tab->shm_size - copy_off;
+    memcpy(tab->shm_map + copy_off, src + copy_off, copy_len);
+    tab->shm_has_frame = TRUE;
 
     kms_b2k_commit_shm_t msg;
     memset(&msg, 0, sizeof(msg));
@@ -112,9 +148,9 @@ static void gxbr_commit_pixels(VoyagerTab *tab, int w, int h,
     msg.shm_size = (uint32_t)tab->shm_size;
     msg.has_fd = fresh_fd ? 1u : 0u;
     msg.damage_x = 0;
-    msg.damage_y = 0;
+    msg.damage_y = y_min;
     msg.damage_w = (uint32_t)w;
-    msg.damage_h = (uint32_t)h;
+    msg.damage_h = y_max - y_min + 1u;
     msg.logical_w = (uint32_t)tab->width;
     msg.logical_h = (uint32_t)tab->height;
     kms_bridge_send_msg(tab->daemon->gxbr_fd, KMS_B2K_SURFACE_COMMIT_SHM,
@@ -204,6 +240,20 @@ static void gxbr_apply_size(VoyagerTab *tab) {
     wpe_view_resized(tab->wpe_view, lw, lh);
 }
 
+static void on_wpe_clipboard_changed(WPEClipboard *cb, GParamSpec *pspec, gpointer user_data) {
+    (void)pspec;
+    VoyagerDaemon *d = (VoyagerDaemon *)user_data;
+    if (!d || d->gxbr_fd < 0 || d->syncing_clipboard_from_host || !cb) return;
+    gsize sz = 0;
+    char *txt = wpe_clipboard_read_text(cb, "text/plain;charset=utf-8", &sz);
+    if (!txt) txt = wpe_clipboard_read_text(cb, "text/plain", &sz);
+    if (txt && sz > 0) {
+        if (sz > KMS_BRIDGE_MAX_CLIP) sz = KMS_BRIDGE_MAX_CLIP;
+        kms_bridge_send_msg(d->gxbr_fd, KMS_B2K_CLIPBOARD_TEXT, 0, txt, (uint32_t)sz, -1);
+    }
+    g_free(txt);
+}
+
 static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
                             const uint8_t *payload, uint32_t len) {
     if (hdr->kind == KMS_K2B_CLIPBOARD_TEXT) {
@@ -211,10 +261,12 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
             char *txt = g_strndup((const char *)payload, len);
             WPEClipboard *cb = wpe_display_get_clipboard(d->display);
             if (cb) {
+                d->syncing_clipboard_from_host = TRUE;
                 WPEClipboardContent *c = wpe_clipboard_content_new();
                 wpe_clipboard_content_set_text(c, txt);
                 wpe_clipboard_set_content(cb, c);
                 wpe_clipboard_content_unref(c);
+                d->syncing_clipboard_from_host = FALSE;
             }
             g_free(txt);
         }
@@ -246,7 +298,7 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
                 tab->last_py = (double)pm->sy;
                 WPEEvent *ev = wpe_event_pointer_move_new(
                     WPE_EVENT_POINTER_MOVE, tab->wpe_view, WPE_INPUT_SOURCE_MOUSE,
-                    monotonic_ms(), 0, tab->last_px, tab->last_py, dx, dy);
+                    monotonic_ms(), tab->last_mods, tab->last_px, tab->last_py, dx, dy);
                 if (ev) {
                     wpe_view_event(tab->wpe_view, ev);
                     wpe_event_unref(ev);
@@ -256,15 +308,24 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
         case KMS_K2B_INPUT_POINTER_BUTTON:
             if (len >= sizeof(kms_k2b_pointer_button_t)) {
                 const kms_k2b_pointer_button_t *pb = (const kms_k2b_pointer_button_t *)payload;
+                if (pb->state) wpe_view_focus_in(tab->wpe_view);
+                /* Middle-click on a hovered http(s) link opens it in a single background tab. */
+                if (pb->button == 274u && pb->state == 0u &&
+                    tab->last_hover_url && tab->last_hover_url[0]) {
+                    voyager_engine_open_background(d, tab->id, tab->last_hover_url);
+                    break;
+                }
                 WPEEventType et = pb->state ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP;
                 guint btn = evdev_button_to_wpe(pb->button);
+                WPEModifiers wmods = hal_mods_to_wpe(pb->modifiers);
+                tab->last_mods = wmods;
                 uint32_t ts = monotonic_ms();
                 guint count = pb->state
                     ? wpe_view_compute_press_count(tab->wpe_view, tab->last_px, tab->last_py, btn, ts)
                     : 0;
                 WPEEvent *ev = wpe_event_pointer_button_new(
                     et, tab->wpe_view, WPE_INPUT_SOURCE_MOUSE,
-                    ts, hal_mods_to_wpe(pb->modifiers), btn,
+                    ts, wmods, btn,
                     tab->last_px, tab->last_py, count);
                 if (ev) {
                     wpe_view_event(tab->wpe_view, ev);
@@ -275,12 +336,12 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
         case KMS_K2B_INPUT_POINTER_AXIS:
             if (len >= sizeof(kms_k2b_pointer_axis_t)) {
                 const kms_k2b_pointer_axis_t *pa = (const kms_k2b_pointer_axis_t *)payload;
-                double sdx = (double)pa->dx;
-                double sdy = (double)pa->dy;
-                if (pa->discrete != 0 && sdy == 0.0) sdy = (double)pa->discrete * 15.0;
+                gboolean precise = (pa->discrete == 0);
+                double sdx = precise ? -(double)pa->dx : 0.0;
+                double sdy = precise ? -(double)pa->dy : -(double)pa->discrete;
                 WPEEvent *ev = wpe_event_scroll_new(
-                    tab->wpe_view, WPE_INPUT_SOURCE_MOUSE, monotonic_ms(), 0,
-                    -sdx, -sdy, pa->discrete == 0, FALSE,
+                    tab->wpe_view, WPE_INPUT_SOURCE_MOUSE, monotonic_ms(), tab->last_mods,
+                    sdx, sdy, precise, FALSE,
                     tab->last_px, tab->last_py);
                 if (ev) {
                     wpe_view_event(tab->wpe_view, ev);
@@ -293,9 +354,11 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
                 const kms_k2b_input_key_t *ik = (const kms_k2b_input_key_t *)payload;
                 WPEEventType et = (ik->state != 0)
                     ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP;
+                WPEModifiers wmods = hal_mods_to_wpe(ik->modifiers);
+                tab->last_mods = wmods;
                 WPEEvent *ev = wpe_event_keyboard_new(
                     et, tab->wpe_view, WPE_INPUT_SOURCE_KEYBOARD,
-                    monotonic_ms(), hal_mods_to_wpe(ik->modifiers),
+                    monotonic_ms(), wmods,
                     ik->keycode + 8u, ik->keysym);
                 if (ev) {
                     wpe_view_event(tab->wpe_view, ev);
@@ -385,6 +448,11 @@ static gboolean gxbr_init(VoyagerDaemon *d, const char *sock_path, GError **err)
     d->gxbr_src = g_unix_fd_source_new(d->gxbr_fd, G_IO_IN | G_IO_HUP | G_IO_ERR);
     g_source_set_callback(d->gxbr_src, G_SOURCE_FUNC(on_gxbr_io), d, NULL);
     g_source_attach(d->gxbr_src, NULL);
+
+    WPEClipboard *cb = wpe_display_get_clipboard(d->display);
+    if (cb) {
+        g_signal_connect(cb, "notify::change-count", G_CALLBACK(on_wpe_clipboard_changed), d);
+    }
     return TRUE;
 }
 
