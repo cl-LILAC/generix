@@ -1294,7 +1294,7 @@ Return true on delivery. Do not create a window, probe an endpoint or queue work
         (and (equal prompt (ui-value input)) (equal prompt (diff-app-prompt app)))))))
 
 (defun open-diffusion-studio (&key backend endpoint)
-  "Open or focus the native Generix Diffusion Studio window."
+  "[Deprecated -- use OPEN-MODEL-LAB-IMAGE] Open or focus the legacy Generix Diffusion Studio window."
   (let* ((*initial-diffusion-backend* backend)
          (*initial-diffusion-endpoint* endpoint)
          (win (session:open-session-tool 'diffusion-studio :existing *diffusion-window*)))
@@ -1306,7 +1306,7 @@ Return true on delivery. Do not create a window, probe an endpoint or queue work
       win)))
 
 (defun send-image-to-diffusion-img2img (path-or-image &key backend endpoint)
-  "Open or focus Diffusion Studio and load PATH-OR-IMAGE as the active img2img source."
+  "[Deprecated] Open or focus legacy Diffusion Studio and load PATH-OR-IMAGE as the active img2img source."
   (let ((win (open-diffusion-studio :backend backend :endpoint endpoint)))
     (when (and win (win:native-window-live-p win))
       (let ((app (win:native-window-app win)))
@@ -1314,7 +1314,7 @@ Return true on delivery. Do not create a window, probe an endpoint or queue work
         (values win app)))))
 
 (define-command generix.front-panel::open-diffusion-studio ((object presentation-object)) ()
-  "Open or focus the native Generix Diffusion Studio darkroom."
+  "[Deprecated -- use open-model-lab-image] Open or focus the legacy Generix Diffusion Studio darkroom."
   (declare (ignore object))
   (open-diffusion-studio))
 

@@ -10,10 +10,14 @@
 
 (defvar *active-model-lab-apps* nil)
 (defvar *model-lab-window* nil)
+(defvar *model-lab-session-seq* 0)
+
+(defun %next-session-id ()
+  (format nil "model-lab-~D-~D" (sb-posix:getpid) (incf *model-lab-session-seq*)))
 
 (defun model-lab-package-version ()
   "Return the SemVer string for Generix Model Lab."
-  "0.1.0")
+  "0.2.0")
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Cross-App Generix Helpers (Shelf, Workbench, Inspector, Afterimage)
@@ -78,11 +82,21 @@
    (switcher-open-p :initform nil :accessor %ml-switcher-open-p)
    (force-switch-p :initform nil :accessor %ml-force-switch-p)
    ;; Fleet live snapshot
-   (active-llm-profile :initform "qwen4" :accessor %ml-active-llm-profile)
-   (active-llm-alias :initform "qwen4-35b-a3b-avalon" :accessor %ml-active-llm-alias)
+   (llm-route :initform :router :accessor %ml-llm-route)
+   (active-llm-model :initform "qwen4-auto" :accessor %ml-active-llm-model)
+   (router-models :initform '("qwen4-auto" "qwen4-35b-a3b-caldera" "qwen4-35b-a3b-caldera-stq")
+                  :accessor %ml-router-models)
+   (cachy-alias :initform "qwen4-35b-a3b-caldera-stq" :accessor %ml-cachy-alias)
+   (cachy-url :initform *default-cachy-llm-url* :accessor %ml-cachy-url)
+   (session-id :initform (%next-session-id) :accessor %ml-session-id)
+   (last-routed-backend :initform nil :accessor %ml-last-routed-backend)
+   (last-router-sticky :initform nil :accessor %ml-last-router-sticky)
+   (active-llm-profile :initform "caldera:qwen4" :accessor %ml-active-llm-profile)
+   (active-llm-alias :initform "qwen4-35b-a3b-caldera" :accessor %ml-active-llm-alias)
    (active-diff-model :initform "z_image_turbo-Q4_K" :accessor %ml-active-diff-model)
    (active-comfy-wf :initform "01-z-image-turbo" :accessor %ml-active-comfy-wf)
-   (llm-choices :initform '("qwen4" "qwen125b" "muse-glimmer" "ollama") :accessor %ml-llm-choices)
+   (llm-choices :initform '("caldera:qwen4" "avalon:qwen4" "avalon:qwen125b" "avalon:muse-glimmer" "ollama")
+                :accessor %ml-llm-choices)
    (diff-choices :initform '("z_image_turbo-Q4_K" "sd_xl_base_1.0" "NoobAI-XL-Vpred-v1.0") :accessor %ml-diff-choices)
    (comfy-choices :initform '("01-z-image-turbo" "02-z-image-gguf" "03-sdxl-lora" "04-qwen-image-lora") :accessor %ml-comfy-choices)
    (active-switch-host :initform nil :accessor %ml-active-switch-host)
@@ -91,13 +105,13 @@
    ;; Parameter plists
    (llm-params :initform (default-llm-params) :accessor ml-app-llm-params)
    (image-params :initform (default-image-params) :accessor ml-app-image-params)
-   (focused-param :initform :min-p :accessor %ml-focused-param)
+   (focused-param :initform :reasoning-effort :accessor %ml-focused-param)
    ;; Text Lab state
    (system-prompt :initform "You are a concise, precise local AI lab assistant." :accessor %ml-system-prompt)
    (last-user-prompt :initform "Write one vivid sentence describing a forgotten lunar observatory built of brass and basalt." :accessor %ml-last-user-prompt)
    (last-assistant-text :initform "" :accessor %ml-last-assistant-text)
    (last-thinking-text :initform "" :accessor %ml-last-thinking-text)
-   (last-timings-str :initform "Ready | Avalon :18190 | Turn knobs in Parameter Lab to inspect wire JSON" :accessor %ml-last-timings-str)
+   (last-timings-str :initform "Ready | llm-router :18180 (qwen4-auto) | Turn knobs in Parameter Lab to inspect wire JSON" :accessor %ml-last-timings-str)
    (attached-context :initform nil :accessor %ml-attached-context)
    (ab-text-a :initform "Run A/B Compare to see tight (temp 0.25) vs exploratory (temp 1.05 + DRY 0.8) side by side." :accessor %ml-ab-text-a)
    (ab-text-b :initform "" :accessor %ml-ab-text-b)
@@ -115,6 +129,8 @@
    (busy-p :initform nil :accessor %ml-busy-p)
    (closed-p :initform nil :accessor %ml-closed-p)
    ;; Widget references
+   (w-router-led :accessor %w-router-led)
+   (w-router-badge :accessor %w-router-badge)
    (w-ch-led :accessor %w-ch-led)
    (w-ch-badge :accessor %w-ch-badge)
    (w-ch-vram :accessor %w-ch-vram)
@@ -131,6 +147,9 @@
    (w-mode-bar :accessor %w-mode-bar)
    (w-mode-deck :accessor %w-mode-deck)
    ;; Text Lab widgets
+   (w-route-cycle :accessor %w-route-cycle)
+   (w-model-cycle :accessor %w-model-cycle)
+   (w-effort-cycle :accessor %w-effort-cycle)
    (w-text-subbar :accessor %w-text-subbar)
    (w-text-deck :accessor %w-text-deck)
    (w-xray-view :accessor %w-xray-view)
@@ -238,6 +257,30 @@
 ;;; 5. Self-Teaching 3-Tier Parameter Lab Drawer (Simple / Lab / Raw JSON)
 ;;; ---------------------------------------------------------------------------
 
+(defun %active-llm-base-url (app)
+  (ecase (%ml-llm-route app)
+    (:router *default-llm-router-url*)
+    (:chungus2 *default-chungus2-llm-url*)
+    (:cachy (or (%ml-cachy-url app) *default-cachy-llm-url*))
+    (:ollama *default-ollama-openai-url*)))
+
+(defun %route-model-choices (app)
+  (ecase (%ml-llm-route app)
+    (:router (or (%ml-router-models app)
+                 (list "qwen4-auto" (%ml-active-llm-alias app) (%ml-cachy-alias app))))
+    (:chungus2 (list (or (%ml-active-llm-alias app) "qwen4-35b-a3b-caldera")))
+    (:cachy (list (or (%ml-cachy-alias app) "qwen4-35b-a3b-caldera-stq")))
+    (:ollama (list (or (%ml-active-llm-model app) "qwen3.8:27b-unsloth")))))
+
+(defun %sync-model-cycle (app)
+  (let* ((choices (%route-model-choices app))
+         (cur (%ml-active-llm-model app))
+         (picked (if (member cur choices :test #'equal) cur (first choices))))
+    (setf (%ml-active-llm-model app) (or picked "qwen4-auto"))
+    (when (and (slot-boundp app 'w-model-cycle) (%w-model-cycle app))
+      (setf (cycle-options (%w-model-cycle app)) (mapcar (lambda (s) (cons s s)) choices)
+            (ui-value (%w-model-cycle app)) (%ml-active-llm-model app)))))
+
 (defun %build-wire-json-preview (app)
   (if (eq (%current-param-domain app) :image)
       (ml-pretty-json
@@ -251,7 +294,7 @@
                           (ui-value (%w-text-prefill-in app))
                           "")))
         (ml-pretty-json
-         (build-llm-wire-payload (%ml-active-llm-alias app)
+         (build-llm-wire-payload (%ml-active-llm-model app)
                                  (list (list (cons "role" "user") (cons "content" (or prompt ""))))
                                  (ml-app-llm-params app)
                                  :system-prompt (%ml-system-prompt app)
@@ -266,7 +309,11 @@
     (flet ((set-val (new-v)
              (if (eq domain :image)
                  (setf (getf (ml-app-image-params app) key) new-v)
-                 (setf (getf (ml-app-llm-params app) key) new-v))
+                 (progn
+                   (setf (getf (ml-app-llm-params app) key) new-v)
+                   (when (and (eq key :reasoning-effort)
+                              (slot-boundp app 'w-effort-cycle) (%w-effort-cycle app))
+                     (setf (ui-value (%w-effort-cycle app)) new-v))))
              (setf (ui-label-text val-lbl) (%format-param-value spec new-v))
              (%set-edu app spec)))
       (let ((ctrl
@@ -317,7 +364,11 @@
            (%w-param-box app)
            (list (ui-lbl (if (eq domain :image)
                              "POST http://192.168.1.67:8190/api/jobs"
-                             "POST http://192.168.1.104:18190/v1/chat/completions")
+                             (format nil "POST ~A/chat/completions" (%active-llm-base-url app)))
+                         :font :mono-small :color-role :muted)
+                 (ui-lbl (if (eq domain :image)
+                             "Content-Type: application/json"
+                             (format nil "X-Session-Id: ~A" (%ml-session-id app)))
                          :font :mono-small :color-role :muted)
                  (make-instance 'ui-wrapped-label
                                 :text (%build-wire-json-preview app)
@@ -358,6 +409,57 @@
     (%rebuild-param-drawer app)
     ti))
 
+(defun ml-app-set-llm-route (app route)
+  "Select the active LLM inference route on APP (:ROUTER, :CHUNGUS2, :CACHY, or :OLLAMA)."
+  (let ((r (case route
+             ((:router :chungus2 :cachy :ollama) route)
+             (otherwise :router))))
+    (setf (%ml-llm-route app) r)
+    (when (and (eq r :router) (member "qwen4-auto" (%ml-router-models app) :test #'equal))
+      (setf (%ml-active-llm-model app) "qwen4-auto"))
+    (when (and (slot-boundp app 'w-route-cycle) (%w-route-cycle app))
+      (setf (ui-value (%w-route-cycle app)) r))
+    (%sync-model-cycle app)
+    (when (eq (ml-app-param-tier app) :json)
+      (%rebuild-param-drawer app))
+    (%set-status app (format nil "LLM route -> ~A (~A)" (%active-llm-base-url app) (%ml-active-llm-model app)))
+    r))
+
+(defun ml-app-set-llm-model (app model)
+  "Select the target model ID sent to the active LLM route on APP."
+  (when (and (stringp model) (plusp (length model)))
+    (setf (%ml-active-llm-model app) model)
+    (when (and (slot-boundp app 'w-model-cycle) (%w-model-cycle app))
+      (setf (ui-value (%w-model-cycle app)) model))
+    (when (eq (ml-app-param-tier app) :json)
+      (%rebuild-param-drawer app))
+    (%set-status app (format nil "LLM model -> ~A" model))
+    model))
+
+(defun ml-app-set-reasoning-effort (app effort)
+  "Set Caldera/Basalt reasoning_effort on APP ('auto', 'none', 'low', 'medium', 'high', 'xhigh', or 'max')."
+  (let ((eff (if (member effort '("auto" "none" "low" "medium" "high" "xhigh" "max") :test #'string-equal)
+                 (string-downcase effort)
+                 "auto")))
+    (setf (getf (ml-app-llm-params app) :reasoning-effort) eff)
+    (when (and (slot-boundp app 'w-effort-cycle) (%w-effort-cycle app))
+      (setf (ui-value (%w-effort-cycle app)) eff))
+    (%rebuild-param-drawer app)
+    (%set-edu app (find-param-spec :reasoning-effort :llm))
+    (%set-status app (format nil "Reasoning effort -> ~A" eff))
+    eff))
+
+(defun ml-app-reset-session (app)
+  "Rotate the X-Session-Id stickiness key on APP to start a fresh llm-router KV cache lane."
+  (let ((sid (%next-session-id)))
+    (setf (%ml-session-id app) sid
+          (%ml-last-routed-backend app) nil
+          (%ml-last-router-sticky app) nil)
+    (when (eq (ml-app-param-tier app) :json)
+      (%rebuild-param-drawer app))
+    (%set-status app (format nil "New sticky session: ~A" sid))
+    sid))
+
 (defun ml-app-apply-recommended-defaults (app)
   "Apply the active diffusion model family's recommended steps/CFG/sampler/scheduler to APP."
   (let ((g (diffusion-family-guardrail (%ml-active-diff-model app))))
@@ -394,9 +496,15 @@
       (let* ((gpu (json:json-field (json:json-field ch "telemetry") "gpu"))
              (svcs (json:json-field ch "services"))
              (llm (and (hash-table-p svcs) (json:json-field svcs "llm")))
+             (caldera (and (hash-table-p llm) (json:json-field llm "caldera")))
              (avalon (and (hash-table-p llm) (json:json-field llm "avalon")))
-             (prof (or (and (hash-table-p llm) (json:json-field llm "active_model")) "qwen4"))
-             (alias (or (and (hash-table-p avalon) (json:json-field avalon "loaded_alias")) prof))
+             (router (and (hash-table-p llm) (json:json-field llm "router")))
+             (rt (or (and (hash-table-p llm) (json:json-field llm "active_runtime")) "caldera"))
+             (prof (or (and (hash-table-p llm) (json:json-field llm "active_model")) "caldera:qwen4"))
+             (alias (or (and (string-equal rt "caldera") (hash-table-p caldera)
+                             (json:json-field caldera "loaded_alias"))
+                        (and (hash-table-p avalon) (json:json-field avalon "loaded_alias"))
+                        prof))
              (vu (float (or (and (hash-table-p gpu) (json:json-field gpu "vram_used_gib")) 0.0f0) 1.0f0))
              (vt (float (or (and (hash-table-p gpu) (json:json-field gpu "vram_total_gib")) 24.0f0) 1.0f0))
              (tc (and (hash-table-p gpu) (json:json-field gpu "temp_c")))
@@ -410,7 +518,43 @@
               (vram-gauge-ratio (%w-ch-vram app)) (if (plusp vt) (/ vu vt) 0.0f0)
               (vram-gauge-caption (%w-ch-vram app)) (if tc
                                                         (format nil "~,1F/~,0FG ~,0FC" vu vt (float tc 1.0f0))
-                                                        (format nil "~,1F/~,0FG" vu vt)))))
+                                                        (format nil "~,1F/~,0FG" vu vt)))
+        ;; Update llm-router multi-node badge & discovered models/backends (chungus2 + cachy)
+        (when (hash-table-p router)
+          (let* ((r-on (not (null (json:json-field router "online"))))
+                 (avail (or (json:json-field router "available_backends") 0))
+                 (tot (or (json:json-field router "total_backends") 0))
+                 (rmods (json:json-field router "models"))
+                 (rbes (json:json-field router "backends"))
+                 (node-parts nil))
+            (when (vectorp rmods)
+              (let ((ms (loop for m across rmods when (stringp m) collect m)))
+                (when ms (setf (%ml-router-models app) ms))))
+            (when (vectorp rbes)
+              (loop for rb across rbes
+                    when (hash-table-p rb) do
+                      (let ((bname (or (json:json-field rb "name") "?"))
+                            (burl (json:json-field rb "url"))
+                            (bavail (json:json-field rb "available"))
+                            (blbl (or (json:json-field rb "switchyard_label") ""))
+                            (bmods (json:json-field rb "models")))
+                        (when (string-equal bname "cachy")
+                          (when (and (stringp burl) (plusp (length burl)))
+                            (setf (%ml-cachy-url app) (format nil "~A/v1" (%strip-slash burl))))
+                          (when (and (vectorp bmods) (plusp (length bmods)) (stringp (aref bmods 0)))
+                            (setf (%ml-cachy-alias app) (aref bmods 0))))
+                        (push (if bavail
+                                  bname
+                                  (format nil "~A:~A" bname (if (plusp (length blbl)) blbl "OFF")))
+                              node-parts))))
+            (let ((caption (if r-on
+                               (format nil "Router ~D/~D (~{~A~^,~})" avail tot (nreverse node-parts))
+                               "Router: OFF")))
+              (setf (led-state (%w-router-led app)) (cond ((not r-on) :err)
+                                                          ((< avail tot) :warn)
+                                                          (t :ok))
+                    (ui-badge-caption (%w-router-badge app)) caption))))
+        (%sync-model-cycle app)))
     (when (hash-table-p bc)
       (let* ((gpu (json:json-field (json:json-field bc "telemetry") "gpu"))
              (svcs (json:json-field bc "services"))
@@ -532,24 +676,35 @@
          (tps (getf tm :tok-per-sec))
          (cn (getf tm :cache-n))
          (pt (getf tm :prompt-tokens))
-         (ct (getf tm :completion-tokens)))
+         (ct (getf tm :completion-tokens))
+         (rnode (getf res :routed-backend))
+         (rsticky (getf res :router-sticky))
+         (effort (or (getf (ml-app-llm-params app) :reasoning-effort) "auto"))
+         (route-part (if rnode
+                         (format nil "Node: ~A (~A) | " rnode (or rsticky "ok"))
+                         "")))
     (setf (%ml-last-assistant-text app) txt
           (%ml-last-thinking-text app) think
+          (%ml-last-routed-backend app) rnode
+          (%ml-last-router-sticky app) rsticky
           (%ml-last-timings-str app)
-          (format nil "Model: ~A | Decode: ~A tok/s | Prompt: ~A (KV cache: ~A) | Out: ~A tok"
-                  (or (getf res :model) (%ml-active-llm-alias app))
+          (format nil "~AModel: ~A | Effort: ~A | Decode: ~A tok/s | Prompt: ~A (KV: ~A) | Out: ~A"
+                  route-part
+                  (or (getf res :model) (%ml-active-llm-model app))
+                  effort
                   (if (numberp tps) (format nil "~,1F" (float tps 1.0f0)) "-")
                   (or pt "-") (or cn "-") (or ct "-")))
     (setf (ui-label-text (%w-text-timings-lbl app)) (%ml-last-timings-str app)
           (ui-label-text (%w-text-ctx-lbl app))
-          (format nil "System: ~D chars | Prompt: ~A tok | KV Cache Reused: ~A tok | Thinking: ~D chars | Reply: ~D chars"
-                  (length (%ml-system-prompt app)) (or pt 0) (or cn 0) (length think) (length txt)))
+          (format nil "Session: ~A | Route: ~A | Effort: ~A | Prompt: ~A tok | KV Reused: ~A tok | Thinking: ~D chars"
+                  (%ml-session-id app) (or rnode (string-downcase (symbol-name (%ml-llm-route app))))
+                  effort (or pt 0) (or cn 0) (length think)))
     (xray-set-tokens (%w-xray-view app)
                      (or toks (list (make-ml-token-entry txt 1.0f0))))
-    (%set-status app (format nil "LLM reply complete (~D chars)" (length txt)))))
+    (%set-status app (format nil "LLM reply complete (~D chars~@[, via ~A~])" (length txt) rnode))))
 
 (defun ml-app-send-prompt (app &key prompt prefill sync-p)
-  "Send PROMPT (or the composer text) to the active LLM using the current Parameter Lab settings."
+  "Send PROMPT (or the composer text) to the active LLM route using the current Parameter Lab settings."
   (let* ((be (%ml-backend app))
          (p (or prompt
                 (and (slot-boundp app 'w-text-prompt-in) (ui-value (%w-text-prompt-in app)))
@@ -561,21 +716,26 @@
                      (format nil "~A~%~%Attached Context:~%~A" p (%ml-attached-context app))
                      p))
          (msgs (list (list (cons "role" "user") (cons "content" full-p))))
-         (model (%ml-active-llm-alias app))
+         (model (%ml-active-llm-model app))
+         (url (%active-llm-base-url app))
+         (sid (%ml-session-id app))
          (params (copy-list (ml-app-llm-params app)))
          (sys (%ml-system-prompt app)))
     (setf (%ml-last-user-prompt app) p)
     (if (or sync-p (typep be 'mock-model-lab-backend))
-        (let ((res (ml-run-llm-completion be model msgs params :system-prompt sys :prefill pf)))
+        (let ((res (ml-run-llm-completion be model msgs params
+                                          :system-prompt sys :prefill pf :session-id sid :llm-url url)))
           (%apply-llm-result app res)
           res)
         (progn
-          (%set-status app (format nil "Running ~A (temp ~,2F, min_p ~,2F)..."
-                                   model (float (or (getf params :temperature) 0.8f0) 1.0f0)
-                                   (float (or (getf params :min-p) 0.05f0) 1.0f0)))
+          (%set-status app (format nil "Running ~A via ~A (effort ~A, temp ~,2F)..."
+                                   model (string-downcase (symbol-name (%ml-llm-route app)))
+                                   (or (getf params :reasoning-effort) "auto")
+                                   (float (or (getf params :temperature) 0.8f0) 1.0f0)))
           (%spawn-bg app :llm-run
                      (lambda ()
-                       (ml-run-llm-completion be model msgs params :system-prompt sys :prefill pf)))
+                       (ml-run-llm-completion be model msgs params
+                                              :system-prompt sys :prefill pf :session-id sid :llm-url url)))
           t))))
 
 (defun ml-app-run-ab-compare (app &key sync-p)
@@ -584,7 +744,9 @@
          (p (or (and (slot-boundp app 'w-text-prompt-in) (ui-value (%w-text-prompt-in app)))
                 (%ml-last-user-prompt app)))
          (msgs (list (list (cons "role" "user") (cons "content" p))))
-         (model (%ml-active-llm-alias app))
+         (model (%ml-active-llm-model app))
+         (url (%active-llm-base-url app))
+         (sid (%ml-session-id app))
          (sys (%ml-system-prompt app))
          (pa (copy-list (ml-app-llm-params app)))
          (pb (copy-list (ml-app-llm-params app))))
@@ -600,14 +762,14 @@
                    (ui-selected-index (%w-text-deck app)) 1)
              (%set-status app "A/B Sampler Compare finished (Config A temp=0.25 vs Config B temp=1.05 DRY=0.8)")))
       (if (or sync-p (typep be 'mock-model-lab-backend))
-          (apply-ab (ml-run-llm-completion be model msgs pa :system-prompt sys)
-                    (ml-run-llm-completion be model msgs pb :system-prompt sys))
+          (apply-ab (ml-run-llm-completion be model msgs pa :system-prompt sys :session-id sid :llm-url url)
+                    (ml-run-llm-completion be model msgs pb :system-prompt sys :session-id sid :llm-url url))
           (progn
             (%set-status app "Running A/B Sampler Compare (Config A then Config B)...")
             (%spawn-bg app :ab-run
                        (lambda ()
-                         (list (ml-run-llm-completion be model msgs pa :system-prompt sys)
-                               (ml-run-llm-completion be model msgs pb :system-prompt sys))))
+                         (list (ml-run-llm-completion be model msgs pa :system-prompt sys :session-id sid :llm-url url)
+                               (ml-run-llm-completion be model msgs pb :system-prompt sys :session-id sid :llm-url url))))
             t)))))
 
 (defun %apply-rendered-image (app img seed elapsed-s &optional path)
@@ -681,15 +843,19 @@
             t)))))
 
 (defun ml-app-director-expand (app &key sync-p)
-  "Ask the local LLM on chungus2 to expand the Director rough idea tailored for the active diffusion model family."
+  "Ask the local LLM route to expand the Director rough idea tailored for the active diffusion model family."
   (let* ((be (%ml-backend app))
          (idea (or (and (slot-boundp app 'w-dir-idea-in) (ui-value (%w-dir-idea-in app)))
                    "forgotten lunar observatory made of brass and basalt"))
          (g (diffusion-family-guardrail (%ml-active-diff-model app)))
          (preset (getf g :preset))
          (sys (format nil "Expand the user's rough scene idea into one rich image prompt tailored for ~A. Output only the prompt." preset))
+         (model (%ml-active-llm-model app))
+         (url (%active-llm-base-url app))
+         (sid (%ml-session-id app))
          (params (copy-list (ml-app-llm-params app))))
     (setf (getf params :enable-thinking) nil
+          (getf params :reasoning-effort) "none"
           (getf params :max-tokens) 240)
     (flet ((finish (res)
              (let ((expanded (or (getf res :text) idea)))
@@ -700,16 +866,16 @@
                  (%refresh-compiled-prompt app))
                (%set-status app (format nil "Director expanded prompt for ~A" preset)))))
       (if (or sync-p (typep be 'mock-model-lab-backend))
-          (finish (ml-run-llm-completion be (%ml-active-llm-alias app)
+          (finish (ml-run-llm-completion be model
                                          (list (list (cons "role" "user") (cons "content" idea)))
-                                         params :system-prompt sys))
+                                         params :system-prompt sys :session-id sid :llm-url url))
           (progn
-            (%set-status app (format nil "Director expanding prompt via ~A..." (%ml-active-llm-alias app)))
+            (%set-status app (format nil "Director expanding prompt via ~A..." model))
             (%spawn-bg app :dir-expand
                        (lambda ()
-                         (ml-run-llm-completion be (%ml-active-llm-alias app)
+                         (ml-run-llm-completion be model
                                                 (list (list (cons "role" "user") (cons "content" idea)))
-                                                params :system-prompt sys)))
+                                                params :system-prompt sys :session-id sid :llm-url url)))
             t)))))
 
 (defun ml-app-director-render (app &key sync-p)
@@ -718,7 +884,7 @@
     (ml-app-queue-render app :prompt prompt :sync-p sync-p)))
 
 (defun ml-app-director-critique (app &key sync-p)
-  "Send the latest rendered image to the active vision LLM on chungus2 for critique and prompt suggestions."
+  "Send the latest rendered image to the active vision LLM route for critique and prompt suggestions."
   (let* ((be (%ml-backend app))
          (img (canvas-image-a (%w-img-canvas app)))
          (path (or (%ml-active-image-path app)
@@ -728,22 +894,27 @@
                        p))))
          (prompt (format nil "Critique this image generated from prompt: ~S. Give 2 concise concrete prompt or CFG/steps improvements."
                          (ui-label-text (%w-dir-prompt-lbl app))))
+         (model (%ml-active-llm-model app))
+         (url (%active-llm-base-url app))
+         (sid (%ml-session-id app))
          (params (copy-list (ml-app-llm-params app))))
-    (setf (getf params :enable-thinking) nil (getf params :max-tokens) 260)
+    (setf (getf params :enable-thinking) nil
+          (getf params :reasoning-effort) "none"
+          (getf params :max-tokens) 260)
     (flet ((finish (res)
              (setf (ui-label-text (%w-dir-critique-lbl app)) (or (getf res :text) "No critique returned."))
              (%set-status app "Vision critique complete")))
       (if (or sync-p (typep be 'mock-model-lab-backend))
-          (finish (ml-run-llm-completion be (%ml-active-llm-alias app)
+          (finish (ml-run-llm-completion be model
                                          (list (list (cons "role" "user") (cons "content" prompt)))
-                                         params :image-path path))
+                                         params :image-path path :session-id sid :llm-url url))
           (progn
-            (%set-status app "Running Vision critique on chungus2...")
+            (%set-status app (format nil "Running Vision critique via ~A..." model))
             (%spawn-bg app :dir-critique
                        (lambda ()
-                         (ml-run-llm-completion be (%ml-active-llm-alias app)
+                         (ml-run-llm-completion be model
                                                 (list (list (cons "role" "user") (cons "content" prompt)))
-                                                params :image-path path)))
+                                                params :image-path path :session-id sid :llm-url url)))
             t)))))
 
 (defun ml-app-clip-notes (app)
@@ -903,11 +1074,14 @@
   (unless (%ml-backend app)
     (setf (%ml-backend app) (or *default-model-lab-backend* (make-instance 'live-model-lab-backend))))
   (pushnew app *active-model-lab-apps*)
-  (let* (;; 1. Shared Fleet Bar (backed by model-ctl :8195)
+  (let* (;; 1. Shared Fleet Bar (backed by model-ctl :8195 + llm-router :18180)
+         (router-led (make-instance 'ui-status-led :state :ok))
+         (router-badge (make-instance 'ui-badge :surface :sunken-well :caption "Router 2/2 (chungus2,cachy)"
+                                      :tooltip "Session-sticky Switchyard-aware llm-router (:18180)"))
          (ch-led (make-instance 'ui-status-led :state :ok))
-         (ch-badge (make-instance 'ui-badge :surface :chrome :caption "chungus2: qwen4"
+         (ch-badge (make-instance 'ui-badge :surface :chrome :caption "chungus2: caldera:qwen4"
                                   :tooltip "Active LLM runtime on chungus2 (model-ctl :8195)"))
-         (ch-vram (make-instance 'ml-vram-gauge :ratio 0.72f0 :caption "17.3/24G"
+         (ch-vram (make-instance 'ml-vram-gauge :ratio 0.98f0 :caption "23.6/24G"
                                  :tooltip "chungus2 RX 7900 XTX VRAM - click to open Fleet Switcher"
                                  :on-click (lambda () (%toggle-switcher app))))
          (bc-led (make-instance 'ui-status-led :state :ok))
@@ -919,19 +1093,20 @@
          (audio-badge (make-instance 'ui-badge :surface :sunken-well :caption "Kokoro:OK | Whisper:OK"
                                      :tooltip "bc250-1 sibling speech services"))
          (fleet-bar (ui-toolbar
+                      router-led router-badge
                       ch-led ch-badge ch-vram
                       bc-led bc-badge bc-vram
                       audio-badge
                       (ui-btn "Refresh" (lambda () (ml-app-refresh-fleet app))
                               :tooltip "Refresh telemetry and catalogs from model-ctl :8195")
                       (ui-btn "Switch Models" (lambda () (%toggle-switcher app)) :primary t
-                              :tooltip "Open Fleet Model Switcher for chungus2 and bc250-1")))
+                              :tooltip "Open Fleet Model Switcher for chungus2 (caldera/avalon/ollama) and bc250-1")))
 
          ;; 2. Collapsible Fleet Switcher Strip
          (sw-llm (make-instance 'ui-cycle-button :prefix "LLM: "
                                 :options (mapcar (lambda (s) (cons s s)) (%ml-llm-choices app))
                                 :value (%ml-active-llm-profile app)
-                                :tooltip "Cycle chungus2 Avalon/Ollama target (right-click back)"))
+                                :tooltip "Cycle chungus2 Caldera / Avalon / Ollama target via llm-switch (right-click back)"))
          (sw-diff (make-instance 'ui-cycle-button :prefix "Diff: "
                                  :options (mapcar (lambda (s) (cons s s)) (%ml-diff-choices app))
                                  :value (%ml-active-diff-model app)
@@ -992,6 +1167,26 @@
                                  :tooltip "Inspect live Model Lab CLOS object in Object Inspector")))
 
          ;; 4A. TEXT LAB MODE
+         (route-cycle (make-instance 'ui-cycle-button :prefix "Route: "
+                                     :options '((:router . "Router :18180")
+                                                (:chungus2 . "chungus2 :18190")
+                                                (:cachy . "cachy :18190")
+                                                (:ollama . "Ollama :11434"))
+                                     :value (%ml-llm-route app)
+                                     :on-change (lambda (n v) (declare (ignore n)) (ml-app-set-llm-route app v))
+                                     :tooltip "Cycle inference route: session-sticky llm-router, direct chungus2, direct cachy, or Ollama"))
+         (model-cycle (make-instance 'ui-cycle-button :prefix "Model: "
+                                     :options (mapcar (lambda (s) (cons s s)) (%ml-router-models app))
+                                     :value (%ml-active-llm-model app)
+                                     :on-change (lambda (n v) (declare (ignore n)) (ml-app-set-llm-model app v))
+                                     :tooltip "Cycle model on active route (qwen4-auto balances across chungus2 and cachy)"))
+         (effort-cycle (make-instance 'ui-cycle-button :prefix "Effort: "
+                                      :options '(("auto" . "auto") ("none" . "none") ("low" . "low")
+                                                 ("medium" . "medium") ("high" . "high")
+                                                 ("xhigh" . "xhigh") ("max" . "max"))
+                                      :value (or (getf (ml-app-llm-params app) :reasoning-effort) "auto")
+                                      :on-change (lambda (n v) (declare (ignore n)) (ml-app-set-reasoning-effort app v))
+                                      :tooltip "Caldera/Basalt reasoning_effort budget (auto/none/low/medium/high/xhigh/max)"))
          (text-subbar (make-instance 'ui-segmented-bar
                                      :options '((:xray . "Token X-Ray")
                                                 (:ab . "A/B Compare")
@@ -1052,6 +1247,12 @@
          (text-prompt-in (make-instance 'ui-text-input :value (%ml-last-user-prompt app) :weight 1
                                         :tooltip "Prompt for Text Lab"))
          (text-page (ui-col :padding 4 :gap 6 :weight 1
+                      (ui-row :padding 0 :gap 4
+                        route-cycle
+                        model-cycle
+                        effort-cycle
+                        (ui-btn "New Sticky" (lambda () (ml-app-reset-session app))
+                                :tooltip "Rotate X-Session-Id to open a fresh llm-router KV cache lane"))
                       (ui-row :padding 0 :gap 4
                         text-subbar
                         xray-color-btn
@@ -1176,9 +1377,9 @@
                             (ui-btn "3. Critique (Vision)" (lambda () (ml-app-director-critique app))))
                           (ui-row :padding 0 :gap 6 :weight 1
                             (ui-col :padding 0 :gap 6 :weight 1
-                              (make-instance 'ui-section-card :title "MODEL-TUNED PROMPT (chungus2 LLM)" :well-body-p t :weight 1
+                              (make-instance 'ui-section-card :title "MODEL-TUNED PROMPT (LLM)" :well-body-p t :weight 1
                                              :children (list dir-prompt-lbl))
-                              (make-instance 'ui-section-card :title "VISION CRITIQUE (qwen4 / muse-glimmer)" :well-body-p t :weight 1
+                              (make-instance 'ui-section-card :title "VISION CRITIQUE (LLM)" :well-body-p t :weight 1
                                              :children (list dir-critique-lbl)))
                             (make-instance 'ui-section-card :title "LIVE RENDER VIEWPORT (bc250-1)" :weight 1
                                            :children (list dir-canvas)))))
@@ -1245,7 +1446,9 @@
                              :font :mono-small :color-role :well :weight 1)))
 
     ;; Save widget references
-    (setf (%w-ch-led app) ch-led
+    (setf (%w-router-led app) router-led
+          (%w-router-badge app) router-badge
+          (%w-ch-led app) ch-led
           (%w-ch-badge app) ch-badge
           (%w-ch-vram app) ch-vram
           (%w-bc-led app) bc-led
@@ -1260,6 +1463,9 @@
           (%w-switch-log-lbl app) sw-log
           (%w-mode-bar app) mode-bar
           (%w-mode-deck app) mode-deck
+          (%w-route-cycle app) route-cycle
+          (%w-model-cycle app) model-cycle
+          (%w-effort-cycle app) effort-cycle
           (%w-text-subbar app) text-subbar
           (%w-text-deck app) text-deck
           (%w-xray-view app) xray-view
@@ -1363,6 +1569,7 @@
          (app (make-instance 'model-lab-app :backend *default-model-lab-backend*)))
     (unwind-protect
          (progn
+           (ml-app-set-reasoning-effort app "medium")
            (ml-app-send-prompt app :sync-p t)
            (ml-app-run-ab-compare app :sync-p t)
            (ml-app-set-mode app :image)
@@ -1374,6 +1581,7 @@
            (ml-app-director-expand app :sync-p t)
            (ml-app-director-critique app :sync-p t)
            (assert (plusp (length (xray-tokens (%w-xray-view app)))))
+           (assert (equal "chungus2" (%ml-last-routed-backend app)))
            (assert (canvas-image-a (%w-img-canvas app)))
            (assert (= 9 (length (canvas-xy-cells (%w-img-canvas app)))))
            (list :ok t :app :model-lab :version (model-lab-package-version)))

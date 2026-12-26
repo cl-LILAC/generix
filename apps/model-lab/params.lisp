@@ -233,10 +233,15 @@
     :title "max_tokens (Output Ceiling)"
     :guide "Maximum completion tokens per reply (including thinking tokens when reasoning is on). Increase for long code blocks or reasoning traces.")
    (make-param-spec
+    :key :reasoning-effort :label "reasoning_effort" :tier :simple :kind :choice
+    :choices '("auto" "none" "low" "medium" "high" "xhigh" "max") :default "auto"
+    :title "reasoning_effort (Caldera / Basalt)"
+    :guide "Controls Caldera/Basalt thinking budget per turn (none/low/medium/high/xhigh/max). 'auto' uses the model default; 'none' disables reasoning for fast direct answers.")
+   (make-param-spec
     :key :enable-thinking :label "enable_thinking" :tier :simple :kind :bool
     :default t
     :title "enable_thinking (Reasoning Trace)"
-    :guide "Sends chat_template_kwargs.enable_thinking. Turn OFF on Qwen models for low-latency prompt expansion, extraction, or quick direct answers.")
+    :guide "Sends chat_template_kwargs.enable_thinking. Turn OFF for low-latency prompt expansion, extraction, or quick direct answers on Qwen/Avalon.")
    (make-param-spec
     :key :logprobs :label "logprobs (X-Ray)" :tier :simple :kind :bool
     :default t
@@ -432,9 +437,13 @@ for diffusion model name or preset string PRESET-OR-MODEL."
            (dry (float (or (getf params :dry-multiplier) 0.0f0) 1.0f0))
            (xtc (float (or (getf params :xtc-probability) 0.0f0) 1.0f0))
            (rep (float (or (getf params :repeat-penalty) 1.0f0) 1.0f0))
-           (think-p (getf params :enable-thinking t))
+           (effort (getf params :reasoning-effort "auto"))
+           (effort-str (and (stringp effort) (plusp (length effort))
+                            (not (string-equal effort "auto")) effort))
+           (think-p (and (getf params :enable-thinking t)
+                         (not (and effort-str (string-equal effort-str "none")))))
            (lp-p (getf params :logprobs t))
-           (alist (list (cons "model" (or model "qwen4-35b-a3b-avalon"))
+           (alist (list (cons "model" (or model "qwen4-auto"))
                         (cons "messages" (coerce (nreverse msg-list) 'vector))
                         (cons "temperature" temp)
                         (cons "max_tokens" max-tok)
@@ -445,6 +454,8 @@ for diffusion model name or preset string PRESET-OR-MODEL."
                         (cons "stream" (if stream-p t :false))
                         (cons "chat_template_kwargs"
                               (list (cons "enable_thinking" (if think-p t :false)))))))
+      (when effort-str
+        (setf alist (append alist (list (cons "reasoning_effort" effort-str)))))
       (when (plusp dry)
         (setf alist (append alist (list (cons "dry_multiplier" dry)))))
       (when (plusp xtc)

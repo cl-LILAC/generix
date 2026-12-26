@@ -11,6 +11,18 @@
 (defvar *model-ctl-url* "http://192.168.1.104:8195"
   "Base URL of the fleet model-ctl aggregator daemon (chungus2 :8195).")
 
+(defvar *default-llm-router-url* "http://192.168.1.104:18180/v1"
+  "Default session-sticky Switchyard-aware llm-router OpenAI base URL (chungus2 :18180).")
+
+(defvar *default-chungus2-llm-url* "http://192.168.1.104:18190/v1"
+  "Default direct Caldera/Avalon OpenAI base URL on chungus2 (:18190).")
+
+(defvar *default-cachy-llm-url* "http://192.168.1.143:18190/v1"
+  "Default direct Caldera OpenAI base URL on cachy (:18190).")
+
+(defvar *default-ollama-openai-url* "http://192.168.1.104:11434/v1"
+  "Default Ollama OpenAI-compatible base URL on chungus2 (:11434).")
+
 (defvar *model-lab-notes-dir* nil
   "Optional override for SilverBullet Lab Card clipping directory.")
 
@@ -68,20 +80,22 @@
 
 (defclass model-lab-backend ()
   ((ctl-url :initarg :ctl-url :initform *model-ctl-url* :accessor %backend-ctl-url)
-   (llm-url :initarg :llm-url :initform "http://192.168.1.104:18190/v1" :accessor %backend-llm-url)
+   (llm-url :initarg :llm-url :initform *default-llm-router-url* :accessor %backend-llm-url)
    (playground-url :initarg :playground-url :initform "http://192.168.1.67:8190" :accessor %backend-playground-url)
    (kokoro-url :initarg :kokoro-url :initform "http://192.168.1.67:8880/v1" :accessor %backend-kokoro-url))
   (:documentation "Base protocol class for Model Lab fleet control and inference backends."))
 
 (defclass live-model-lab-backend (model-lab-backend)
   ()
-  (:documentation "Live LAN backend talking to model-ctl (:8195), Avalon (:18190), BC-250 (:8190), and Kokoro (:8880)."))
+  (:documentation "Live LAN backend talking to model-ctl (:8195), llm-router (:18180), Caldera/Avalon (:18190), BC-250 (:8190), and Kokoro (:8880)."))
 
 (defclass mock-model-lab-backend (model-lab-backend)
-  ((active-llm :initarg :active-llm :initform "qwen4" :accessor %mock-active-llm)
+  ((active-llm :initarg :active-llm :initform "caldera:qwen4" :accessor %mock-active-llm)
    (active-diff :initarg :active-diff :initform "z_image_turbo-Q4_K" :accessor %mock-active-diff)
    (active-workflow :initarg :active-workflow :initform "01-z-image-turbo" :accessor %mock-active-workflow)
+   (cachy-gaming-p :initarg :cachy-gaming-p :initform nil :accessor %mock-cachy-gaming-p)
    (busy-p :initarg :busy-p :initform nil :accessor %mock-busy-p)
+   (last-llm-request :initform nil :accessor %mock-last-llm-request)
    (job-counter :initform 0 :accessor %mock-job-counter))
   (:documentation "Deterministic zero-network backend for headless tests, self-check, and offline exploration."))
 
@@ -104,8 +118,8 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
 (defgeneric ml-poll-switch-job (backend host job-id)
   (:documentation "Poll status and log lines of switch job JOB-ID on HOST."))
 
-(defgeneric ml-run-llm-completion (backend model messages params &key system-prompt prefill image-path)
-  (:documentation "Execute an LLM completion returning a plist (:TEXT :THINKING :TOKENS :TIMINGS :MODEL :RAW-JSON)."))
+(defgeneric ml-run-llm-completion (backend model messages params &key system-prompt prefill image-path session-id llm-url)
+  (:documentation "Execute an LLM completion returning a plist (:TEXT :THINKING :TOKENS :TIMINGS :MODEL :ROUTED-BACKEND :ROUTED-MODEL :ROUTER-STICKY :RAW-JSON)."))
 
 (defgeneric ml-submit-image-job (backend prompt params &key negative-prompt mode src-image-path)
   (:documentation "Submit a diffusion render job and return a job plist (:ID :STATUS :IMAGE :IMAGE-PATH :ELAPSED-S :SEED)."))
@@ -123,42 +137,73 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
 ;;; 4. Bounded HTTP Helpers (curl via generix.async, no shell)
 ;;; ---------------------------------------------------------------------------
 
-(defun %curl-http-status-and-body (method url &key json-body (timeout 10))
-  "Run curl returning (VALUES HTTP-STATUS BODY-STRING). Never throws on 4xx/5xx."
+(defun %parse-http-headers-file (path)
+  "Read curl -D response headers from PATH into a lowercase-keyed alist."
+  (when (and path (probe-file path))
+    (let ((headers nil))
+      (ignore-errors
+        (with-open-file (in path :external-format :utf-8)
+          (loop for raw = (read-line in nil nil)
+                while raw do
+                  (let* ((line (string-trim '(#\Return #\Newline) raw))
+                         (colon (position #\: line)))
+                    (when (and colon (plusp colon))
+                      (let ((k (string-downcase (string-trim '(#\Space #\Tab) (subseq line 0 colon))))
+                            (v (string-trim '(#\Space #\Tab) (subseq line (1+ colon)))))
+                        (push (cons k v) headers)))))))
+      headers)))
+
+(defun %curl-http-status-and-body (method url &key json-body headers capture-headers-p (timeout 10))
+  "Run curl returning (VALUES HTTP-STATUS BODY-STRING RESP-HEADERS). Never throws on 4xx/5xx."
   (let* ((marker "__ML_HTTP_STATUS__:")
+         (hdr-path (when capture-headers-p
+                     (merge-pathnames (format nil "hdr-~D-~D.txt" (sb-posix:getpid) (get-internal-real-time))
+                                      (%resolve-cache-dir))))
+         (hdr-args (loop for (k . v) in headers
+                         when (and (stringp k) (stringp v))
+                           append (list "-H" (format nil "~A: ~A" k v))))
          (argv (append (list "curl" "-sSL" "--max-time" (format nil "~D" (max 2 timeout))
                              "-X" method
                              "-w" (concatenate 'string (string #\Newline) marker "%{http_code}"))
+                       (when hdr-path
+                         (list "-D" (sb-ext:native-namestring hdr-path)))
+                       hdr-args
                        (when json-body
                          (list "-H" "Content-Type: application/json" "--data-binary" "@-"))
                        (list url))))
-    (multiple-value-bind (stdout stderr exit-code)
-        (async:run-bounded-command argv
-                                   :timeout (+ (max 2 timeout) 3)
-                                   :input json-body
-                                   :output-limit (* 16 1024 1024)
-                                   :error-limit 16384)
-      (unless (zerop exit-code)
-        (error "HTTP ~A ~A failed (exit ~D): ~A"
-               method url exit-code (subseq stderr 0 (min 180 (length stderr)))))
-      (let ((pos (search marker stdout :from-end t)))
-        (if pos
-            (let* ((code-str (string-trim '(#\Space #\Tab #\Newline #\Return)
-                                          (subseq stdout (+ pos (length marker)))))
-                   (code (or (ignore-errors (parse-integer code-str)) 0))
-                   (body (subseq stdout 0 (max 0 (if (and (plusp pos) (char= (char stdout (1- pos)) #\Newline))
-                                                     (1- pos) pos)))))
-              (values code body))
-            (values 200 stdout))))))
+    (unwind-protect
+         (multiple-value-bind (stdout stderr exit-code)
+             (async:run-bounded-command argv
+                                        :timeout (+ (max 2 timeout) 3)
+                                        :input json-body
+                                        :output-limit (* 16 1024 1024)
+                                        :error-limit 16384)
+           (unless (zerop exit-code)
+             (error "HTTP ~A ~A failed (exit ~D): ~A"
+                    method url exit-code (subseq stderr 0 (min 180 (length stderr)))))
+           (let ((resp-headers (when hdr-path (%parse-http-headers-file hdr-path)))
+                 (pos (search marker stdout :from-end t)))
+             (if pos
+                 (let* ((code-str (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                               (subseq stdout (+ pos (length marker)))))
+                        (code (or (ignore-errors (parse-integer code-str)) 0))
+                        (body (subseq stdout 0 (max 0 (if (and (plusp pos) (char= (char stdout (1- pos)) #\Newline))
+                                                          (1- pos) pos)))))
+                   (values code body resp-headers))
+                 (values 200 stdout resp-headers))))
+      (when (and hdr-path (probe-file hdr-path))
+        (ignore-errors (delete-file hdr-path))))))
 
-(defun %curl-json-req (method url &key body (timeout 10))
-  (multiple-value-bind (status raw)
+(defun %curl-json-req (method url &key body headers capture-headers-p (timeout 10))
+  (multiple-value-bind (status raw resp-headers)
       (%curl-http-status-and-body method url
                                   :json-body (when body (ml-json-encode body))
+                                  :headers headers
+                                  :capture-headers-p capture-headers-p
                                   :timeout timeout)
     (let ((parsed (when (plusp (length (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
                     (ignore-errors (json:parse-json raw)))))
-      (values status (or parsed raw)))))
+      (values status (or parsed raw) resp-headers))))
 
 (defun %read-file-bytes (path)
   (with-open-file (in path :element-type '(unsigned-byte 8))
@@ -251,7 +296,7 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
     data))
 
 (defmethod ml-run-llm-completion ((b live-model-lab-backend) model messages params
-                                  &key system-prompt prefill image-path)
+                                  &key system-prompt prefill image-path session-id llm-url)
   (let* ((msgs (if (and image-path (probe-file image-path) messages)
                    (let* ((uri (%encode-image-uri image-path))
                           (rev (reverse messages))
@@ -268,23 +313,36 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
                                           :system-prompt system-prompt
                                           :prefill prefill
                                           :stream-p nil))
-         (url (format nil "~A/chat/completions" (%strip-slash (%backend-llm-url b)))))
-    (multiple-value-bind (st data) (%curl-json-req "POST" url :body payload :timeout 120)
+         (base-url (or llm-url (%backend-llm-url b)))
+         (url (format nil "~A/chat/completions" (%strip-slash base-url)))
+         (req-headers (when (and (stringp session-id) (plusp (length session-id)))
+                        (list (cons "X-Session-Id" session-id)))))
+    (multiple-value-bind (st data resp-headers)
+        (%curl-json-req "POST" url :body payload :headers req-headers :capture-headers-p t :timeout 120)
       (unless (= st 200)
         (error "LLM completion HTTP ~D: ~A" st data))
       (let* ((choices (and (hash-table-p data) (json:json-field data "choices")))
              (choice (and (vectorp choices) (plusp (length choices)) (aref choices 0)))
              (msg (and (hash-table-p choice) (json:json-field choice "message")))
              (raw-content (or (and (hash-table-p msg) (json:json-field msg "content")) ""))
-             (raw-reason (or (and (hash-table-p msg) (json:json-field msg "reasoning_content")) ""))
+             (raw-reason (or (and (hash-table-p msg)
+                                  (or (json:json-field msg "reasoning_content")
+                                      (json:json-field msg "reasoning")))
+                             ""))
              (tokens (%extract-logprobs choice))
              (timings (and (hash-table-p data) (json:json-field data "timings")))
-             (usage (and (hash-table-p data) (json:json-field data "usage"))))
+             (usage (and (hash-table-p data) (json:json-field data "usage")))
+             (routed-backend (cdr (assoc "x-llm-router-backend" resp-headers :test #'string=)))
+             (routed-model (cdr (assoc "x-llm-router-model" resp-headers :test #'string=)))
+             (router-sticky (cdr (assoc "x-llm-router-sticky" resp-headers :test #'string=))))
         (multiple-value-bind (clean-text tag-think) (%split-think-tags raw-content)
           (list :text clean-text
                 :thinking (if (plusp (length raw-reason)) raw-reason tag-think)
                 :tokens tokens
-                :model (or (and (hash-table-p data) (json:json-field data "model")) model)
+                :model (or routed-model (and (hash-table-p data) (json:json-field data "model")) model)
+                :routed-backend routed-backend
+                :routed-model routed-model
+                :router-sticky router-sticky
                 :timings (list :tok-per-sec (and (hash-table-p timings) (json:json-field timings "predicted_per_second"))
                                :prompt-tok-per-sec (and (hash-table-p timings) (json:json-field timings "prompt_per_second"))
                                :cache-n (and (hash-table-p timings) (json:json-field timings "cache_n"))
@@ -411,25 +469,70 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
     ht))
 
 (defmethod ml-fetch-fleet-status ((b mock-model-lab-backend))
-  (let ((llm (%mock-active-llm b))
-        (diff (%mock-active-diff b)))
+  (let* ((llm (%mock-active-llm b))
+         (diff (%mock-active-diff b))
+         (is-caldera (or (uiop:string-prefix-p "caldera" llm) (string= llm "qwen4-35b-a3b-caldera")))
+         (is-ollama (uiop:string-prefix-p "ollama" llm))
+         (is-avalon (and (not is-caldera) (not is-ollama)))
+         (cachy-avail (not (%mock-cachy-gaming-p b)))
+         (avalon-alias (cond
+                         ((search "125b" llm) "qwen3.8-flash-next-125b")
+                         ((search "muse" llm) "muse-glimmer-1.5-30b")
+                         (t "qwen4-35b-a3b-avalon")))
+         (ch2-models (cond
+                       (is-caldera (vector "qwen4-35b-a3b-caldera"))
+                       (is-avalon (vector avalon-alias))
+                       (t #())))
+         (router-models (if cachy-avail
+                            (vector "qwen4-auto" "qwen4-35b-a3b-caldera" "qwen4-35b-a3b-caldera-stq")
+                            (vector "qwen4-auto" "qwen4-35b-a3b-caldera"))))
     (%ht "hosts"
          (%ht "chungus2"
               (%ht "host" "chungus2" "online" t "busy" (%mock-busy-p b)
-                   "telemetry" (%ht "gpu" (%ht "vram_used_gib" 17.3 "vram_total_gib" 23.98 "temp_c" 56.0)
-                                    "memory" (%ht "ram_available_gib" 4.2 "ram_total_gib" 30.5))
-                   "services" (%ht "llm" (%ht "active_runtime" (if (string= llm "ollama") "ollama" "avalon")
+                   "telemetry" (%ht "gpu" (%ht "vram_used_gib" 23.65 "vram_total_gib" 23.98 "temp_c" 56.0)
+                                    "memory" (%ht "ram_available_gib" 6.4 "ram_total_gib" 30.5))
+                   "services" (%ht "llm" (%ht "active_runtime" (cond (is-caldera "caldera")
+                                                                     (is-ollama "ollama")
+                                                                     (t "avalon"))
                                               "active_model" llm
                                               "busy" (%mock-busy-p b)
-                                              "avalon" (%ht "online" (not (string= llm "ollama"))
-                                                            "loaded_alias" (if (string= llm "qwen125b")
-                                                                               "qwen3.8-flash-next-125b"
-                                                                               (if (string= llm "muse-glimmer")
-                                                                                   "muse-glimmer-1.5-30b"
-                                                                                   "qwen4-35b-a3b-avalon"))
-                                                            "n_ctx" 262144
-                                                            "total_slots" 4
-                                                            "busy_slots" (if (%mock-busy-p b) 1 0)))
+                                              "caldera" (%ht "online" is-caldera
+                                                             "loaded_alias" (when is-caldera "qwen4-35b-a3b-caldera")
+                                                             "build_info" (when is-caldera "basalt 0.7.3")
+                                                             "n_ctx" (when is-caldera 131072)
+                                                             "total_slots" (if is-caldera 4 0)
+                                                             "busy_slots" (if (and is-caldera (%mock-busy-p b)) 1 0)
+                                                             "reasoning_efforts" (if is-caldera
+                                                                                     (vector "max" "xhigh" "high" "medium" "low" "none")
+                                                                                     #()))
+                                              "avalon" (%ht "online" is-avalon
+                                                            "loaded_alias" (when is-avalon avalon-alias)
+                                                            "n_ctx" (when is-avalon 262144)
+                                                            "total_slots" (if is-avalon 4 0)
+                                                            "busy_slots" (if (and is-avalon (%mock-busy-p b)) 1 0))
+                                              "router" (%ht "online" t
+                                                            "sticky_sessions" 1
+                                                            "available_backends" (if cachy-avail 2 1)
+                                                            "total_backends" 2
+                                                            "in_flight" 0
+                                                            "models" router-models
+                                                            "backends"
+                                                            (vector (%ht "name" "chungus2"
+                                                                         "url" "http://127.0.0.1:18190"
+                                                                         "available" (not is-ollama)
+                                                                         "healthy" (not is-ollama)
+                                                                         "switchyard_mode" "open"
+                                                                         "switchyard_label" "Compute"
+                                                                         "models" ch2-models
+                                                                         "in_flight" 0)
+                                                                    (%ht "name" "cachy"
+                                                                         "url" "http://192.168.1.143:18190"
+                                                                         "available" cachy-avail
+                                                                         "healthy" cachy-avail
+                                                                         "switchyard_mode" (if cachy-avail "open" "blocked")
+                                                                         "switchyard_label" (if cachy-avail "Compute" "Gaming")
+                                                                         "models" (if cachy-avail (vector "qwen4-35b-a3b-caldera-stq") #())
+                                                                         "in_flight" 0))))
                                    "comfyui" (%ht "online" t "active_workflow" (%mock-active-workflow b) "busy" nil)))
               "bc250-1"
               (%ht "host" "bc250-1" "online" t "busy" (%mock-busy-p b)
@@ -448,10 +551,11 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
               (%ht "host" "chungus2"
                    "domains"
                    (%ht "llm" (%ht "models"
-                                   (vector (%ht "id" "qwen4" "name" "qwen4-35b-a3b-avalon" "active" (string= llm "qwen4") "default_ctx" 262144 "supports_vision" t)
-                                           (%ht "id" "qwen125b" "name" "qwen3.8-flash-next-125b" "active" (string= llm "qwen125b") "default_ctx" 262144 "supports_vision" t)
-                                           (%ht "id" "muse-glimmer" "name" "muse-glimmer-1.5-30b" "active" (string= llm "muse-glimmer") "default_ctx" 524288 "supports_vision" t)
-                                           (%ht "id" "ollama" "name" "Ollama ROCm (Switchyard)" "active" (string= llm "ollama"))))
+                                   (vector (%ht "id" "caldera:qwen4" "name" "qwen4-35b-a3b-caldera" "runtime" "caldera" "active" (string= llm "caldera:qwen4") "default_ctx" 131072 "supports_vision" t)
+                                           (%ht "id" "avalon:qwen4" "name" "qwen4-35b-a3b-avalon" "runtime" "avalon" "active" (string= llm "avalon:qwen4") "default_ctx" 524288 "supports_vision" t)
+                                           (%ht "id" "avalon:qwen125b" "name" "qwen3.8-flash-next-125b" "runtime" "avalon" "active" (or (string= llm "avalon:qwen125b") (string= llm "qwen125b")) "default_ctx" 262144 "supports_vision" t)
+                                           (%ht "id" "avalon:muse-glimmer" "name" "muse-glimmer-1.5-30b" "runtime" "avalon" "active" (string= llm "avalon:muse-glimmer") "default_ctx" 524288 "supports_vision" t)
+                                           (%ht "id" "ollama" "name" "Ollama ROCm (Switchyard)" "runtime" "ollama" "active" (string= llm "ollama"))))
                         "comfyui" (%ht "workflows"
                                        (vector (%ht "id" "workflow:01-z-image-turbo" "slug" "01-z-image-turbo" "name" "01-z-image-turbo")
                                                (%ht "id" "workflow:03-sdxl-lora" "slug" "03-sdxl-lora" "name" "03-sdxl-lora")))))
@@ -468,7 +572,9 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
 
 (defmethod ml-fetch-fleet-endpoints ((b mock-model-lab-backend))
   (%ht "endpoints"
-       (vector (%ht "id" "chungus2-avalon" "host" "chungus2" "domain" "llm" "online" t "base_url" "http://192.168.1.104:18190/v1")
+       (vector (%ht "id" "chungus2-router" "host" "chungus2" "domain" "llm" "kind" "llm-router" "online" t "base_url" *default-llm-router-url*)
+               (%ht "id" "chungus2-caldera" "host" "chungus2" "domain" "llm" "kind" "openai-compat" "online" t "base_url" *default-chungus2-llm-url*)
+               (%ht "id" "router-cachy" "host" "chungus2" "domain" "llm" "kind" "openai-compat" "online" (not (%mock-cachy-gaming-p b)) "base_url" *default-cachy-llm-url*)
                (%ht "id" "bc250-playground" "host" "bc250-1" "domain" "diffusion" "online" t "base_url" "http://192.168.1.67:8190"))))
 
 (defmethod ml-request-switch ((b mock-model-lab-backend) host domain target &key force)
@@ -488,9 +594,21 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
   (%ht "id" job-id "host" host "status" "succeeded" "logs" (vector "[mock] switch complete")))
 
 (defmethod ml-run-llm-completion ((b mock-model-lab-backend) model messages params
-                                  &key system-prompt prefill image-path)
+                                  &key system-prompt prefill image-path session-id llm-url)
   (let* ((temp (float (or (getf params :temperature) 0.8f0) 1.0f0))
          (pref (or prefill ""))
+         (effort (or (getf params :reasoning-effort) "auto"))
+         (use-url (or llm-url (%backend-llm-url b)))
+         (is-router (not (null (search ":18180" use-url))))
+         (routed-node (cond
+                        ((and (stringp model) (search "-stq" model)) "cachy")
+                        ((search "192.168.1.143" use-url) "cachy")
+                        (t "chungus2")))
+         (resolved-model (if (equal model "qwen4-auto")
+                             (if (equal routed-node "cachy")
+                                 "qwen4-35b-a3b-caldera-stq"
+                                 "qwen4-35b-a3b-caldera")
+                             (or model "qwen4-35b-a3b-caldera")))
          (toks (if (< temp 0.45f0)
                    (list (make-ml-token-entry "Perched" 0.76f0 '(("Perched" . 0.76f0) ("Cradled" . 0.14f0) ("Anchored" . 0.06f0) ("Built" . 0.03f0) ("Set" . 0.01f0)))
                          (make-ml-token-entry " atop" 0.88f0 '((" atop" . 0.88f0) (" on" . 0.08f0) (" over" . 0.02f0) (" above" . 0.01f0) (" beside" . 0.01f0)))
@@ -518,12 +636,17 @@ Returns (VALUES OK-P PAYLOAD-OR-ERROR HTTP-STATUS)."))
                    "Vision critique: strong brass dome silhouette; tighten horizon shadows and add crisp starfield contrast."
                    (concatenate 'string pref (apply #'concatenate 'string (mapcar #'token-entry-text toks)))))
          (payload (build-llm-wire-payload model messages params :system-prompt system-prompt :prefill prefill)))
+    (setf (%mock-last-llm-request b)
+          (list :url use-url :model model :session-id session-id :reasoning-effort effort :payload payload))
     (list :text body
-          :thinking (if (getf params :enable-thinking t)
+          :thinking (if (and (getf params :enable-thinking t) (not (string-equal effort "none")))
                         "Comparing basalt silhouette against warm lantern rim lighting."
                         "")
           :tokens toks
-          :model (or model "qwen4-35b-a3b-avalon")
+          :model resolved-model
+          :routed-backend (when is-router routed-node)
+          :routed-model (when is-router resolved-model)
+          :router-sticky (when is-router (if session-id "hit" "new"))
           :timings (list :tok-per-sec 204.2f0 :prompt-tok-per-sec 860.0f0
                          :cache-n 39 :prompt-tokens 42 :completion-tokens (length toks))
           :raw-json (ml-pretty-json payload))))
