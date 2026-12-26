@@ -6,6 +6,11 @@
 ;;; Both :lisp-shell (defaults to glish) and :terminal (defaults to $SHELL)
 ;;; share the same native VT100/xterm/Kitty-keyboard PTY widget with multi-tab
 ;;; management, font zoom, OSC 0/2/7/133 metadata, and 0 B idle polling.
+;;;
+;;; A tab whose shell is on another host (an interactive ssh, mosh or telnet in
+;;; the foreground, or a non-local OSC 7 host) is marked in that host's accent
+;;; color: a frame around the viewport, "@host" and a stripe on its tab button,
+;;; and a REMOTE badge in the status bar.
 ;;; ---------------------------------------------------------------------------
 
 (defstruct term-tab
@@ -29,7 +34,8 @@
   tab-strip     ; ui-hstack
   deck          ; ui-deck
   zoom-btn      ; ui-button showing "13px"
-  info-label)   ; ui-label showing pid/cwd/grid
+  info-label    ; ui-label showing pid/cwd/grid
+  remote-badge) ; ui-badge shown while the active tab's shell is on another host
 
 (defvar *terminal-hosts* (make-hash-table :test #'eq :weakness :key)
   "Map WORKBENCH-APP -> alist of ((:lisp-shell . host) (:terminal . host)).")
@@ -90,10 +96,37 @@
             (concatenate 'string "..." (subseq clean (- (length clean) 33)))
             clean))))
 
+(defun %clip-host (host limit)
+  (if (> (length host) limit)
+      (concatenate 'string (subseq host 0 (- limit 3)) "...")
+      host))
+
+(defun %tab-remote-host (tab)
+  "Return the host TAB's shell is on when that is not this machine, else NIL."
+  (and tab (term:terminal-remote-host (term-tab-view tab))))
+
+(defclass term-tab-button (ui-button)
+  ((tab :initarg :tab :reader term-tab-button-tab))
+  (:documentation "Shell tab selector. While its tab's shell is on another host, the button
+carries a stripe in that host's accent color beside the @host label."))
+
+(defmethod ui-render :after ((n term-tab-button) c theme root)
+  (let ((accent (term:terminal-remote-accent (term-tab-view (term-tab-button-tab n)) theme)))
+    (when (and accent (> (ui-w n) 8) (> (ui-h n) 4))
+      (let ((x (+ (ui-draw-x n root) 1))
+            (y (+ (ui-draw-y n root) 1))
+            (h (- (ui-h n) 2)))
+        (canvas-fill-rect c x y 3 h accent)
+        ;; The button under the stripe may be light or dark (latched, hovered), so a
+        ;; one-pixel edge in the opposite tone keeps the stripe readable on both.
+        (canvas-fill-rect c (+ x 3) y 1 h (auto-contrast-fg accent))))))
+
 (defun %tab-display-title (tab)
   (let* ((view (term-tab-view tab))
          (osc-title (term:terminal-title view))
-         (base (cond ((and osc-title (plusp (length osc-title)))
+         (remote (%tab-remote-host tab))
+         (base (cond (remote (concatenate 'string "@" (%clip-host remote 20)))
+                     ((and osc-title (plusp (length osc-title)))
                       (if (> (length osc-title) 24)
                           (concatenate 'string (subseq osc-title 0 21) "...")
                           osc-title))
@@ -102,10 +135,28 @@
         (format nil "~A [exit ~D]" base (term-tab-exit-code tab))
         base)))
 
+(defun %refresh-remote-badge (host tab)
+  "Show HOST's REMOTE badge while TAB's shell is on another machine, and hide it otherwise."
+  (let ((badge (term-host-remote-badge host)))
+    (when badge
+      (let ((remote (%tab-remote-host tab)))
+        (cond
+          (remote
+           (let ((text (concatenate 'string "REMOTE " (%clip-host remote 28))))
+             (unless (equal text (ui-label-text badge))
+               (setf (ui-label-text badge) text
+                     (ui-badge-hint badge)
+                     (format nil "This tab's shell is on ~A, not this machine" remote))))
+           (unless (ui-visible-p badge)
+             (setf (ui-visible-p badge) t)))
+          ((ui-visible-p badge)
+           (setf (ui-visible-p badge) nil)))))))
+
 (defun %refresh-term-info (host)
   (let* ((tab (%active-term-tab host))
          (lbl (term-host-info-label host))
          (zbtn (term-host-zoom-btn host)))
+    (%refresh-remote-badge host tab)
     (when (and tab zbtn)
       (let ((ztxt (format nil "~Dpx" (term:terminal-font-size (term-tab-view tab)))))
         (unless (equal ztxt (ui-label-text zbtn))
@@ -141,10 +192,14 @@
       (let ((buttons
               (loop for tab in tabs for idx from 0
                     collect (let ((i idx) (this-tab tab))
-                              (make-instance 'ui-button
+                              (make-instance 'term-tab-button
+                                :tab this-tab
                                 :id (list :term-tab (term-host-kind host) (term-tab-id this-tab))
                                 :label (%tab-display-title this-tab)
-                                :hint "Switch to this shell tab"
+                                :hint (let ((remote (%tab-remote-host this-tab)))
+                                        (if remote
+                                            (format nil "Switch to this shell tab (on ~A)" remote)
+                                            "Switch to this shell tab"))
                                 :active-fn (lambda () (= i (term-host-active-index host)))
                                 :on-click (lambda () (select-terminal-tab host i)))))))
         (ui-rebuild-children
@@ -348,13 +403,21 @@
          (info (make-instance 'ui-label :text "" :font :mono-small :color-role :muted))
          (host (or (%get-term-host app kind)
                    (%set-term-host app kind
-                                   (make-term-host :app app :kind kind :active-index 0 :next-seq 0)))))
+                                   (make-term-host :app app :kind kind :active-index 0 :next-seq 0))))
+         ;; The tint follows the active tab and the live theme at paint time.
+         (badge (make-instance 'ui-badge
+                  :id (list :term-remote kind) :text "REMOTE" :surface :pill
+                  :color-role :warn :visible-p nil
+                  :tint (lambda (theme)
+                          (let ((tab (%active-term-tab host)))
+                            (and tab (term:terminal-remote-accent (term-tab-view tab) theme)))))))
     (setf (term-host-tab-strip host) strip
           (term-host-deck host) deck
-          (term-host-info-label host) info)
+          (term-host-info-label host) info
+          (term-host-remote-badge host) badge)
     (%rebuild-term-strip host)
     (make-instance 'ui-vstack :padding 0 :gap 2 :weight 1
-                   :children (list strip deck (ui-status-bar info)))))
+                   :children (list strip deck (ui-status-bar badge info)))))
 
 (defun build-terminal-header (app kind)
   (let* ((host (or (%get-term-host app kind)
@@ -461,7 +524,11 @@
             (return-from send-to-lisp-shell nil)))
         (generix.jewel:jewel-pulse-lambda :eval)
         (generix.jewel:jewel-sound :eval)
-        (status app "Sent to the glish terminal")
+        ;; Say so when the keystrokes went to a session on another host.
+        (let ((remote (%tab-remote-host tab)))
+          (status app (if remote
+                          (format nil "Sent to the remote shell on ~A" remote)
+                          "Sent to the glish terminal")))
         payload))))
 
 (define-command open-workbench-lisp-shell ((target presentation-object)) ()

@@ -937,7 +937,7 @@
            #:ui-split-orientation #:ui-scroll-to
            #:ui-text-insert #:ui-text-set-caret
            #:*ui-well-context-p*
-           #:ui-badge #:ui-badge-caption #:ui-badge-surface #:ui-badge-color-role #:ui-badge-led-role #:ui-badge-hint
+           #:ui-badge #:ui-badge-caption #:ui-badge-surface #:ui-badge-color-role #:ui-badge-led-role #:ui-badge-hint #:ui-badge-tint
            #:ui-status-led #:led-state #:led-shape
            #:ui-rich-text #:map-text-runs #:ui-article-image #:article-image #:ui-wrapped-label #:ui-segmented-bar #:segmented-options
            #:ui-deck #:ui-section-card #:ui-readout-strip #:ui-cycle-button #:cycle-options
@@ -1127,6 +1127,11 @@
    #:terminal-cwd
    #:terminal-osc7502
    #:terminal-osc133-exit-code
+   #:terminal-remote-host
+   #:terminal-probe-remote
+   #:terminal-remote-host-from-argv
+   #:terminal-remote-accent
+   #:terminal-host-accent
    #:terminal-extract-text
    #:terminal-screen-text
    #:terminal-font-size

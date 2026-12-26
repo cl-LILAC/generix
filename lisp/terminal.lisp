@@ -118,6 +118,18 @@
   (term sb-sys:system-area-pointer))
 (sb-alien:define-alien-routine ("generix_term_osc7502" %term-osc7502) sb-alien:c-string
   (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_remote_host" %term-remote-host) sb-alien:c-string
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_remote_p" %term-remote-p) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_probe_remote" %term-probe-remote) sb-alien:int
+  (term sb-sys:system-area-pointer))
+(sb-alien:define-alien-routine ("generix_term_remote_from_cmdline" %term-remote-from-cmdline) sb-alien:int
+  (comm sb-alien:c-string)
+  (cmdline sb-sys:system-area-pointer)
+  (len sb-alien:int)
+  (out sb-sys:system-area-pointer)
+  (out-cap sb-alien:int))
 
 (declaim (inline %term-cell-cp %term-cell-fg %term-cell-bg %term-cell-attrs))
 (sb-alien:define-alien-routine ("generix_term_cell_cp" %term-cell-cp) (sb-alien:unsigned 32)
@@ -624,7 +636,11 @@ Returns T when any particle/pulse remains active or just finished (needing a rep
                    :reader %term-ansi-rgb-cache)
    (ansi-cache-gen :initform -1 :accessor %term-ansi-cache-gen)
    (last-cur-row   :initform -1 :accessor %term-last-cur-row)
-   (has-painted-p  :initform nil :accessor %term-has-painted-p))
+   (has-painted-p  :initform nil :accessor %term-has-painted-p)
+   (remote-host    :initform nil :accessor %term-remote-cache)
+   (remote-hue     :initform nil :accessor %term-remote-hue)
+   (remote-accent  :initform 0 :accessor %term-remote-accent)
+   (remote-accent-gen :initform -1 :accessor %term-remote-accent-gen))
   (:default-initargs :focusable-p t :weight 1 :min-w 120 :min-h 64)
   (:documentation "Native VT100/xterm/Kitty-keyboard PTY terminal emulator widget."))
 
@@ -861,6 +877,65 @@ Returns child PID (> 0) or NIL on failure."
           (%free-c-string-array c-env env-bufs)
           (%free-c-string-array c-argv argv-bufs))))))
 
+;;; Each remote host gets one of six hues from the theme's ANSI palette, chosen by
+;;; a stable hash of its name, so a host keeps its color across tabs and sessions.
+
+(defparameter *remote-hue-ansi-slots* #(1 3 4 5 6 2)
+  "ANSI palette indices (red, yellow, blue, magenta, cyan, green) used as remote-host hues.")
+
+(defun %host-hue (host)
+  "Map HOST, case-insensitively, to a stable index into *REMOTE-HUE-ANSI-SLOTS* (xor-folded FNV-1a)."
+  (let ((h #x811C9DC5))
+    (declare (type (unsigned-byte 32) h))
+    (loop for ch across host
+          do (setf h (logand #xFFFFFFFF
+                             (* (logxor h (logand #xFF (char-code (char-downcase ch))))
+                                #x01000193))))
+    (mod (logxor h (ash h -16)) (length *remote-hue-ansi-slots*))))
+
+(defun %hue-accent (theme hue)
+  "Resolve remote-host HUE against THEME, falling back to the well ink when the palette
+entry would not stand out from the terminal background (monochrome themes)."
+  (let* ((color (svref (theme-ansi-palette theme) (svref *remote-hue-ansi-slots* hue)))
+         (ground (theme-well-base theme))
+         (l1 (rgba-relative-luminance color))
+         (l2 (rgba-relative-luminance ground)))
+    (if (>= (/ (+ (max l1 l2) 0.05f0) (+ (min l1 l2) 0.05f0)) 2.2f0)
+        color
+        (theme-well-fg theme))))
+
+(defun terminal-host-accent (theme host)
+  "Return the RGBA accent color that marks remote HOST (a string) under THEME.
+The same host name always gets the same one of six theme hues."
+  (%hue-accent theme (%host-hue host)))
+
+(defun terminal-remote-accent (view theme)
+  "Return the RGBA accent color for the remote host VIEW is on under THEME, or NIL while
+VIEW's shell is local. Cached per theme generation, so render methods may call it freely."
+  (let ((hue (%term-remote-hue view)))
+    (when hue
+      (let ((gen (theme-generation)))
+        (unless (= gen (%term-remote-accent-gen view))
+          (setf (%term-remote-accent view) (%hue-accent theme hue)
+                (%term-remote-accent-gen view) gen)))
+      (%term-remote-accent view))))
+
+(defun %sync-term-remote (view h)
+  "Copy the emulator's remote host into VIEW's cache. Allocates only when the host changes
+or a remote session reports new metadata; a local terminal costs one foreign call."
+  (let ((old (%term-remote-cache view)))
+    (if (zerop (%term-remote-p h))
+        (when old
+          (setf (%term-remote-cache view) nil
+                (%term-remote-hue view) nil)
+          (ui-invalidate view))
+        (let ((host (%term-remote-host h)))
+          (unless (equal host old)
+            (setf (%term-remote-cache view) host
+                  (%term-remote-hue view) (%host-hue host)
+                  (%term-remote-accent-gen view) -1)
+            (ui-invalidate view))))))
+
 (defun terminal-feed (view text-or-octets)
   "Feed raw VT/UTF-8 string or octet vector directly into VIEW's emulator."
   (let ((h (terminal-handle view)))
@@ -871,6 +946,7 @@ Returns child PID (> 0) or NIL on failure."
         (when (plusp (length octets))
           (sb-sys:with-pinned-objects (octets)
             (%term-feed h (sb-sys:vector-sap octets) (length octets)))
+          (%sync-term-remote view h)
           (%invalidate-dirty-term-rows view))))))
 
 (defun terminal-write-string (view text)
@@ -899,6 +975,7 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
           (when (logtest flags +term-poll-dirty+)
             (%invalidate-dirty-term-rows view))
           (when (logtest flags +term-poll-meta+)
+            (%sync-term-remote view h)
             (let ((j (%term-juice view)))
               (when (and j (%tj-awaiting-exit-p j))
                 (setf (%tj-awaiting-exit-p j) nil)
@@ -983,6 +1060,33 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
 (defun terminal-osc7502 (view)
   "Return the most recent OSC 7502 presentation payload reported on VIEW."
   (let ((h (terminal-handle view))) (if h (or (%term-osc7502 h) "") "")))
+(defun terminal-remote-host (view)
+  "Return the host VIEW's shell is on when that is not this machine, else NIL.
+A terminal is remote while its foreground job holds an interactive ssh, slogin, dbclient,
+telnet or mosh-client whose input is this terminal, or else while the shell last reported a
+non-local host through OSC 7. The value is cached by TERMINAL-POLL, so reading it is free."
+  (%term-remote-cache view))
+(defun terminal-probe-remote (view)
+  "Inspect VIEW's foreground job now instead of waiting for the next 250 ms poll.
+Returns the remote host string, or NIL while the shell is local."
+  (let ((h (terminal-handle view)))
+    (when h
+      (%term-probe-remote h)
+      (%sync-term-remote view h))
+    (%term-remote-cache view)))
+(defun terminal-remote-host-from-argv (program argv)
+  "Return the host that PROGRAM run with ARGV (a list of strings, program name first) would
+open a remote shell on, or NIL. PROGRAM is the process name: ssh, slogin, dbclient, telnet
+or mosh-client. Tunnels and control commands such as ssh -N or ssh -O return NIL."
+  (when (and (terminal-library-available-p) argv)
+    (let* ((cmdline (sb-ext:string-to-octets
+                     (format nil "~{~A~C~}" (loop for a in argv collect a collect (code-char 0)))
+                     :external-format :utf-8))
+           (out (make-array 96 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (sb-sys:with-pinned-objects (cmdline out)
+        (when (plusp (%term-remote-from-cmdline program (sb-sys:vector-sap cmdline)
+                                                (length cmdline) (sb-sys:vector-sap out) 96))
+          (sb-ext:octets-to-string out :end (position 0 out) :external-format :utf-8))))))
 
 (defun terminal-extract-text (view r0 c0 r1 c1)
   "Extract UTF-8 text from cell range [R0,C0]..[R1,C1] inclusive."
@@ -1378,6 +1482,18 @@ Allocates 0 bytes when idle. Returns T when the terminal changed."
        (canvas-fill-rect canvas x (- (+ y h) 4) w 4 ground)
        (canvas-fill-rect canvas x (+ y 4) 4 (- h 8) ground)
        (canvas-fill-rect canvas (- (+ x w) 4) (+ y 4) 4 (- h 8) ground)
+       ;; A shell on another host frames the viewport in that host's color. The
+       ;; toolkit paints its focus ring over the outer 1px (2px on Lithograph themes),
+       ;; so the band is sized to keep two pixels of the host color showing. With a
+       ;; single ink, a double rule tells the frame from the focus ring instead.
+       (let ((accent (terminal-remote-accent view theme)))
+         (when accent
+           (cond
+             ((mono-theme-p theme)
+              (canvas-stroke-rect canvas x y w h 2 accent)
+              (canvas-stroke-rect canvas (+ x 3) (+ y 3) (- w 6) (- h 6) 1 accent))
+             (t
+              (canvas-stroke-rect canvas x y w h (if (litho-theme-p theme) 4 3) accent)))))
        (let* ((sfp (canvas-scale-fp canvas))
               (hi-p (> sfp +canvas-scale-fp-one+))
               (draw-addr (%font-draw-clipped-addr))
