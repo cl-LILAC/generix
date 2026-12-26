@@ -519,8 +519,8 @@
                  (:file "weather")))))
 
 (asdf:defsystem "generix/signal"
-  :description "Generix Signal, local Reticulum station and path diagnostics"
-  :version "0.1.0"
+  :description "Generix Signal, Reticulum station diagnostics, route discovery and rnsh launcher"
+  :version "0.2.0"
   :depends-on ("generix/base")
   :components
   ((:module "apps/signal"

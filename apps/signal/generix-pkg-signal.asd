@@ -1,6 +1,6 @@
 (asdf:defsystem "generix-pkg-signal"
-  :description "Live-updatable Generix Signal station and path diagnostics"
-  :version "0.1.0"
+  :description "Live-updatable Generix Signal station diagnostics, route discovery and rnsh launcher"
+  :version "0.2.0"
   :depends-on ("generix/base")
   :serial t
   :components ((:file "model")

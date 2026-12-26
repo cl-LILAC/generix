@@ -78,7 +78,9 @@ def snapshot():
         if errors or paths is None:
             return {"error": "paths"}
         fields = ("name short_name hash type status rxb txb bitrate "
-                  "frequency bandwidth txpower sf cr rssi snr")
+                  "frequency bandwidth txpower sf cr rssi snr "
+                  "noise_floor interference airtime_short channel_load_short "
+                  "signal_quality cpu_temp battery_percent")
         return {
             # The diagnostic client itself creates a local socket. Counting
             # it would change the result just by looking at the station.
