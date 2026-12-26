@@ -54,12 +54,24 @@ open(sys.argv[2], 'wb').write(png)"
       (zerop (sb-ext:process-exit-code proc)))))
 
 (defun pump (session n &optional (dt 0.015))
+  ;; One real desktop cycle per step. SESSION-STEP also advances window motion, which
+  ;; a bare ENGINE-TICK does not, so windows reach the geometry the layout gave them.
   (dotimes (i n)
-    (engine-tick (session-engine session))
+    (session-step session :timeout-ms 0)
     (session-sync-workspace session)
     (sleep dt)))
 
+(defun settle-motion (session)
+  "Run real desktop cycles until window motion has come to rest, so a capture shows
+windows where the layout put them. Bounded at about two seconds."
+  (loop repeat 120
+        do (session-step session :timeout-ms 0)
+           (sleep 0.016)
+        while (or (generix.motion:motion-any-active-p)
+                  (engine-window-springs-active-p (session-engine session)))))
+
 (defun capture-png (session path)
+  (settle-motion session)
   (session-sync-workspace session :force t)
   (dotimes (i 4)
     (engine-tick (session-engine session))
@@ -86,15 +98,18 @@ open(sys.argv[2], 'wb').write(png)"
     (hal-inject-pointer-button b 272 0 0)
     (pump session 4 0.01)))
 
-(defun spawn-alacritty (disp title cmd)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" disp)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty" "--title" title
-         "-e" "/bin/sh" "-c" cmd)
-   :wait nil :output nil :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun family-frame-tests (theme)
   (let* ((amiga (eq :amiga-wb3 (theme-name theme)))
@@ -350,11 +365,9 @@ open(sys.argv[2], 'wb').write(png)"
                (shell-run-command sapp "(list-themes)")
                (pump session 4 0.015)))
 
-           ;; Spawn a real floating foreign Wayland client (Alacritty) wearing unified 5px Motif SSD chrome!
+           ;; Spawn a real floating foreign Wayland client wearing unified 5px Motif SSD chrome!
            (setf term-proc
-                 (spawn-alacritty (backend-display-name backend)
-                                  "Alacritty-Motif-SSD"
-                                  "printf '\\033[1;33mUnified 5px Motif SSD Frame\\033[0m\\nForeign Wayland client wrapped by\\nthe exact same CLOS draw-window-frame!\\n'; sleep 25"))
+                 (spawn-wayland-client (backend-display-name backend) "Foreign-Motif-SSD"))
            (let ((foreign nil))
              (dotimes (i 80)
                (pump session 1 0.025)

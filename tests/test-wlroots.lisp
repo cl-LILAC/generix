@@ -67,18 +67,18 @@ open(sys.argv[2], 'wb').write(png)"
       (ignore-errors (delete-file raw-path))
       (zerop (sb-ext:process-exit-code proc)))))
 
-(defun spawn-alacritty (wayland-display title cmd-str)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty"
-         "--title" title
-         "-e" "/bin/sh" "-c" cmd-str)
-   :wait nil
-   :output nil
-   :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun run-wlroots-test ()
   (format t "~%=== wlroots 0.20 Live Headless Compositor + SBCL Integration ===~%")
@@ -120,12 +120,10 @@ open(sys.argv[2], 'wb').write(png)"
                      (aref r 2) (float ov-w 1.0f0)
                      (aref r 3) (float ov-h 1.0f0)))
 
-             ;; Launch two real Linux Wayland clients (Alacritty) into our compositor!
-             (push (spawn-alacritty disp "SBCL-REPL"
-                                    "printf '\\033[1;36m=== generix hosted Wayland client #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Running live inside wlroots 0.20 + SBCL Tier-1 compositor!'; sleep 30")
+             ;; Launch two real foreign Wayland clients into our compositor!
+             (push (spawn-wayland-client disp "SBCL-REPL")
                    children)
-             (push (spawn-alacritty disp "System-Info"
-                                    "printf '\\033[1;35m=== generix hosted Wayland client #2 ===\\033[0m\\n\\n'; uname -srm; echo \"WAYLAND_DISPLAY=$WAYLAND_DISPLAY\"; echo ''; ls -la c/ lisp/; sleep 30")
+             (push (spawn-wayland-client disp "System-Info")
                    children)
 
              ;; Pump compositor ticks until both real Wayland apps map (up to 4s wall-clock)
@@ -142,10 +140,10 @@ open(sys.argv[2], 'wb').write(png)"
                  (format t "    -> id=0x~X app=~S title=~S ~Dx~D~%"
                          (surface-entry-id s) (surface-entry-app-id s)
                          (surface-entry-title s) (surface-entry-width s) (surface-entry-height s)))
-               (check "two real Alacritty Wayland clients mapped via wlroots 0.20"
+               (check "two real foreign Wayland clients mapped via wlroots 0.20"
                       (= (length active) 2)))
 
-             ;; Let clients finish tiled configure & render their terminal contents (~0.8s)
+             ;; Let clients finish tiled configure & render their contents (~0.8s)
              (dotimes (i 40)
                (engine-tick engine)
                (sleep 0.02))

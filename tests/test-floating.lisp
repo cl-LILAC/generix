@@ -53,12 +53,24 @@ open(sys.argv[2], 'wb').write(png)"
       (zerop (sb-ext:process-exit-code proc)))))
 
 (defun pump (session n &optional (dt 0.02))
+  ;; One real desktop cycle per step. SESSION-STEP also advances window motion, which
+  ;; a bare ENGINE-TICK does not, so windows reach the geometry the layout gave them.
   (dotimes (i n)
-    (engine-tick (session-engine session))
+    (session-step session :timeout-ms 0)
     (session-sync-workspace session)
     (sleep dt)))
 
+(defun settle-motion (session)
+  "Run real desktop cycles until window motion has come to rest, so a capture shows
+windows where the layout put them. Bounded at about two seconds."
+  (loop repeat 120
+        do (session-step session :timeout-ms 0)
+           (sleep 0.016)
+        while (or (generix.motion:motion-any-active-p)
+                  (engine-window-springs-active-p (session-engine session)))))
+
 (defun capture-rgba-and-png (session path)
+  (settle-motion session)
   (session-sync-workspace session :force t)
   (dotimes (i 5)
     (engine-tick (session-engine session))
@@ -78,18 +90,18 @@ open(sys.argv[2], 'wb').write(png)"
           (incf sum (+ (aref rgba off) (aref rgba (+ off 1)) (aref rgba (+ off 2)))))))
     sum))
 
-(defun spawn-bright-terminal (wayland-display)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty"
-         "--title" "Floating-Wayland-Term"
-         "-o" "colors.primary.background=\"#1e3a5f\""
-         "-e" "/bin/sh" "-c"
-         "printf '\\033[1;33m=== Floating Foreign Wayland Surface ===\\033[0m\\n\\nTrue unified painter-order Z-stacking!\\nForeign Wayland surface floats ABOVE native Lisp windows\\nand native Lisp windows float ABOVE Wayland surfaces.\\n'; sleep 30")
-   :wait nil :output nil :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun run-floating-tests ()
   (format t "~%=== Floating Windows & Unified Painter's-Order Z-Stacking Suite ===~%")
@@ -107,7 +119,7 @@ open(sys.argv[2], 'wb').write(png)"
          (children '()))
     (unwind-protect
          (progn
-           (push (spawn-bright-terminal disp) children)
+           (push (spawn-wayland-client disp "Floating-Wayland-Client") children)
            (let ((deadline (+ (get-internal-real-time) (* 4 internal-time-units-per-second))))
              (loop while (< (get-internal-real-time) deadline)
                    until (some (lambda (e) (eq (surface-entry-kind e) :foreign))
@@ -116,7 +128,7 @@ open(sys.argv[2], 'wb').write(png)"
            (pump session 20 0.02)
 
            (let ((term (find :foreign (engine-list-active-surfaces engine) :key #'surface-entry-kind)))
-             (check "real Alacritty Wayland client mapped alongside native windows" (not (null term)))
+             (check "real foreign Wayland client mapped alongside native windows" (not (null term)))
 
              ;; 1) Toggle Object Inspector into floating mode via Super+Shift+Space
              (invoke-command 'focus-window ientry)
@@ -126,19 +138,19 @@ open(sys.argv[2], 'wb').write(png)"
              (check "Super+Shift+Space toggled Object Inspector into floating mode"
                     (surface-entry-floating-p ientry))
 
-             ;; 2) Float BOTH foreign Alacritty & native Object Inspector with clear overlap
-             ;;    Alacritty: (180, 90) 560x380  [blue-tinted Wayland surface]
+             ;; 2) Float BOTH the foreign client & native Object Inspector with clear overlap
+             ;;    Foreign client: (180, 90) 560x380
              ;;    Inspector: (420, 190) 520x320 [dark native Lisp pane]
              ;;    Overlap:   (420..740, 190..470)
              (engine-set-floating engine (surface-entry-id term) t :x 180 :y 90 :width 560 :height 380)
              (engine-set-floating engine (surface-entry-id ientry) t :x 420 :y 190 :width 520 :height 320)
              ;; Inspect the terminal inside the Inspector so Inspector has rich content
              (invoke-command 'inspect-anything term)
-             ;; Raise FOREIGN Alacritty ON TOP OF NATIVE Inspector!
+             ;; Raise the FOREIGN client ON TOP OF NATIVE Inspector!
              (engine-raise-window engine (surface-entry-id term))
              (pump session 20 0.02)
 
-             (check "top-down hit-test returns FOREIGN Alacritty in overlap region when raised"
+             (check "top-down hit-test returns the FOREIGN client in overlap region when raised"
                     (eq (engine-surface-at-point engine 560 300) term))
              (multiple-value-bind (rgba1 w1 h1)
                  (capture-rgba-and-png session "build/float-1-foreign-over-native.png")
@@ -154,7 +166,7 @@ open(sys.argv[2], 'wb').write(png)"
                (hal-inject-pointer-button backend 272 0 0)
                (pump session 8 0.02)
 
-               (check "click-to-raise raised NATIVE Object Inspector above FOREIGN Alacritty"
+               (check "click-to-raise raised NATIVE Object Inspector above the FOREIGN client"
                       (and (> (surface-entry-z-order ientry) (surface-entry-z-order term))
                            (eq (engine-surface-at-point engine 560 300) ientry)))
 

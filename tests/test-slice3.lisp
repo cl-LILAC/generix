@@ -52,7 +52,17 @@ open(sys.argv[2], 'wb').write(png)"
       (ignore-errors (delete-file raw-path))
       (zerop (sb-ext:process-exit-code proc)))))
 
+(defun settle-motion (session)
+  "Run real desktop cycles until window motion has come to rest, so a capture shows
+windows where the layout put them. Bounded at about two seconds."
+  (loop repeat 120
+        do (session-step session :timeout-ms 0)
+           (sleep 0.016)
+        while (or (generix.motion:motion-any-active-p)
+                  (engine-window-springs-active-p (session-engine session)))))
+
 (defun capture-png (session path)
+  (settle-motion session)
   (session-sync-hud session :force t)
   (dotimes (i 4)
     (engine-tick (session-engine session))
@@ -62,16 +72,18 @@ open(sys.argv[2], 'wb').write(png)"
                             (engine-output-id (session-engine session)))
     (and rgba (save-rgba-as-png rgba w h path))))
 
-(defun spawn-alacritty (wayland-display title cmd-str)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty"
-         "--title" title
-         "-e" "/bin/sh" "-c" cmd-str)
-   :wait nil :output nil :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun repl-eval-over-tcp (port expr-str)
   (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
@@ -90,8 +102,10 @@ open(sys.argv[2], 'wb').write(png)"
       (ignore-errors (sb-bsd-sockets:socket-close sock)))))
 
 (defun pump-session (session n &optional (dt 0.02))
+  ;; One real desktop cycle per step. SESSION-STEP also advances window motion, which
+  ;; a bare ENGINE-TICK does not, so windows reach the geometry the layout gave them.
   (dotimes (i n)
-    (engine-tick (session-engine session))
+    (session-step session :timeout-ms 0)
     (session-sync-hud session)
     (sleep dt)))
 
@@ -112,12 +126,10 @@ open(sys.argv[2], 'wb').write(png)"
            (let ((repl-kind (session-start-repl-server session :port 4095)))
              (check "live TCP REPL server started" (member repl-kind '(:tcp-repl :swank))))
 
-           ;; Spawn two real Alacritty Wayland clients
-           (push (spawn-alacritty disp "SBCL-REPL"
-                                  "printf '\\033[1;36m=== generix interactive host #1 ===\\033[0m\\n\\n'; sbcl --version; echo ''; echo 'Slice 3: hover pill -> amber window highlight!'; echo 'Click pill -> live Object Inspector + layout swap!'; sleep 30")
+           ;; Spawn two real foreign Wayland clients
+           (push (spawn-wayland-client disp "SBCL-REPL")
                  children)
-           (push (spawn-alacritty disp "System-Info"
-                                  "printf '\\033[1;35m=== generix interactive host #2 ===\\033[0m\\n\\n'; uname -srm; echo ''; echo 'Live master-stack resize & fault recovery test'; sleep 30")
+           (push (spawn-wayland-client disp "System-Info")
                  children)
 
            ;; Wait up to 4s wall-clock for both surfaces to map
@@ -129,7 +141,7 @@ open(sys.argv[2], 'wb').write(png)"
            (pump-session session 25 0.02)
 
            (let ((active (engine-list-active-surfaces engine)))
-             (check "two real Alacritty surfaces mapped" (= (length active) 2))
+             (check "two real foreign client surfaces mapped" (= (length active) 2))
 
              ;; Verify live TCP REPL dispatches race-free onto the main thread via mailbox!
              (let* ((reply nil)
@@ -187,7 +199,7 @@ open(sys.argv[2], 'wb').write(png)"
                      (hal-inject-pointer-button backend 272 1)
                      (pump-session session 3 0.02)
                      (hal-inject-pointer-button backend 272 0)
-                     ;; Give Alacritty time to re-render at new Tabbed geometry
+                     ;; Give the client time to re-render at new Tabbed geometry
                      (pump-session session 25 0.02)))
 
                  (check "live layout hot-swapped to :TABBED"
@@ -207,6 +219,9 @@ open(sys.argv[2], 'wb').write(png)"
                                       (lambda (eng fbuf)
                                         (declare (ignore eng fbuf))
                                         (error "Live-edit bug: division by zero in custom layout")))
+                 ;; The hook builds each committed frame. An idle desktop commits none,
+                 ;; so ask for one: that is the frame on which the broken hook runs.
+                 (engine-mark-dirty engine)
                  (pump-session session 8 0.02)
                  (let ((hook (engine-layout-hook engine)))
                    (check "circuit breaker tripped & rolled back to tabbed without crashing"

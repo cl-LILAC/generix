@@ -53,12 +53,24 @@ open(sys.argv[2], 'wb').write(png)"
       (zerop (sb-ext:process-exit-code proc)))))
 
 (defun pump (session n &optional (dt 0.02))
+  ;; One real desktop cycle per step. SESSION-STEP also advances window motion, which
+  ;; a bare ENGINE-TICK does not, so windows reach the geometry the layout gave them.
   (dotimes (i n)
-    (engine-tick (session-engine session))
+    (session-step session :timeout-ms 0)
     (session-sync-workspace session)
     (sleep dt)))
 
+(defun settle-motion (session)
+  "Run real desktop cycles until window motion has come to rest, so a capture shows
+windows where the layout put them. Bounded at about two seconds."
+  (loop repeat 120
+        do (session-step session :timeout-ms 0)
+           (sleep 0.016)
+        while (or (generix.motion:motion-any-active-p)
+                  (engine-window-springs-active-p (session-engine session)))))
+
 (defun capture-png (session path)
+  (settle-motion session)
   (session-sync-workspace session :force t)
   (dotimes (i 4)
     (engine-tick (session-engine session))
@@ -140,16 +152,18 @@ open(sys.argv[2], 'wb').write(png)"
       (invoke-command 'close-window (window-entry dw))
       (setf (listener-app-history listener) nil))))
 
-(defun spawn-alacritty (wayland-display title cmd-str)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty"
-         "--title" title
-         "-e" "/bin/sh" "-c" cmd-str)
-   :wait nil :output nil :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun run-m2-tests ()
   (format t "~%=== Milestone 2 (Slices 1 & 2): Unified Windows, Native App Toolkit, SSD, Activities & WM Chords ===~%")
@@ -185,9 +199,8 @@ open(sys.argv[2], 'wb').write(png)"
 
            (native-app-tests session)
 
-           ;; Launch real Alacritty into :DEV (should negotiate Server-Side Decorations = no CSD titlebar!)
-           (push (spawn-alacritty disp "Dev-Terminal"
-                                  "printf '\\033[1;36m=== generix Milestone 2 Unified Workspace ===\\033[0m\\n\\n'; echo 'Server-Side Decorations (xdg_decoration): NO duplicate titlebar!'; echo 'Tiled seamlessly beside native Presentation Listener + Inspector.'; echo ''; sbcl --version; sleep 30")
+           ;; Launch a real foreign client into :DEV (the compositor draws its server-side frame)
+           (push (spawn-wayland-client disp "Dev-Terminal")
                  children)
 
            (let ((deadline (+ (get-internal-real-time)
@@ -196,26 +209,26 @@ open(sys.argv[2], 'wb').write(png)"
                    until (>= (length (engine-list-active-surfaces engine)) 3)
                    do (pump session 1 0.02)))
            (pump session 15 0.02)
-           (check "Alacritty mapped as 3rd peer window alongside 2 native Lisp windows"
+           (check "Foreign client mapped as 3rd peer window alongside 2 native Lisp windows"
                   (= (length (engine-list-active-surfaces engine)) 3))
 
-           ;; Find Alacritty, focus it, and promote it to Master via Super+Shift+Return!
+           ;; Find the foreign client, focus it, and promote it to Master via Super+Shift+Return!
            (let ((alac (find :foreign (engine-list-active-surfaces engine) :key #'surface-entry-kind)))
              (invoke-command 'focus-window alac)
              (send-super session #xFF0D :shift-p t) ;; Super+Shift+Return -> promote master
              (pump session 20 0.02)
-             (check "Super+Shift+Return promoted Alacritty into left Master slot"
+             (check "Super+Shift+Return promoted the foreign client into left Master slot"
                     (eq (first (engine-list-active-surfaces engine)) alac))
 
              ;; Evaluate (list-windows) inside the tileable Native Presentation Listener!
              (session-eval-listener-input session "(list-windows)")
              (pump session 6 0.02)
 
-             ;; Hover Alacritty's presentation pill inside the Native Listener window!
+             ;; Hover the foreign client's presentation pill inside the Native Listener window!
              (let* ((lwin (session-listener-win session))
                     (pill (find-widget (ui-app-root (native-window-app lwin))
                             (lambda (node) (and (typep node 'ui-presentation-chip) (eq alac (ui-object node)))))))
-               (check "Listener presents Alacritty as a retained chip" pill)
+               (check "Listener presents the foreign client as a retained chip" pill)
                (move-to-widget session lwin pill)
                (pump session 4 0.02)
                (check "hovering pill inside Native Listener highlights peer Wayland window"
@@ -228,7 +241,7 @@ open(sys.argv[2], 'wb').write(png)"
                (format t "  [INFO] 60 unified workspace frames (foreign + 2 native + top bar): total GC bytes=~D~%" gc-total)
                (check "ZERO GC-heap bytes across 60 unified workspace frames" (= gc-total 0)))
 
-             (check "captured Frame 1 (Unified Master-Stack: SSD Alacritty + Native Listener & Inspector)"
+             (check "captured Frame 1 (Unified Master-Stack: SSD foreign client + Native Listener & Inspector)"
                     (capture-png session "build/m2-1-unified-workspace.png")))
 
            ;; --- SLICE 2: Activities (Super+2 -> :WEB), Super+d (Docs), Super+j/k, Super+m (Monocle), Super+q ---
@@ -237,10 +250,9 @@ open(sys.argv[2], 'wb').write(png)"
                   (and (eq (engine-active-activity engine) :web)
                        (= (length (engine-list-active-surfaces engine)) 0)))
 
-           ;; Launch Document Examiner native window via Super+d AND a second Alacritty in :WEB
+           ;; Launch Document Examiner native window via Super+d AND a second foreign client in :WEB
            (send-super session #x64) ;; Super+d -> Document Examiner
-           (push (spawn-alacritty disp "Web-Activity-Shell"
-                                  "printf '\\033[1;33m=== Activity :WEB ===\\033[0m\\n\\n'; echo 'Isolated workspace via Super+1..3'; echo 'Document Examiner tiled right beside this terminal!'; sleep 30")
+           (push (spawn-wayland-client disp "Web-Activity-Shell")
                  children)
            (let ((deadline (+ (get-internal-real-time)
                               (* 4 internal-time-units-per-second))))
@@ -248,7 +260,7 @@ open(sys.argv[2], 'wb').write(png)"
                    until (>= (length (engine-list-active-surfaces engine)) 2)
                    do (pump session 1 0.02)))
            (pump session 20 0.02)
-           (check ":WEB Activity hosts Document Examiner + Alacritty (2 windows; :DEV still has 3)"
+           (check ":WEB Activity hosts Document Examiner + foreign client (2 windows; :DEV still has 3)"
                   (and (= (length (engine-list-active-surfaces engine)) 2)
                        (= (length (engine-list-all-active-surfaces engine)) 5)))
 
@@ -258,7 +270,7 @@ open(sys.argv[2], 'wb').write(png)"
              (check "Super+j cycled keyboard focus to next peer window"
                     (/= (engine-focused-surface-id engine) before-id)))
 
-           (check "captured Frame 2 (:WEB Activity with Document Examiner + SSD Alacritty)"
+           (check "captured Frame 2 (:WEB Activity with Document Examiner + SSD foreign client)"
                   (capture-png session "build/m2-2-activities-docs.png"))
 
            ;; Test Super+m Monocle toggle!

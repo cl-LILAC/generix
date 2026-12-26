@@ -52,12 +52,24 @@ open(sys.argv[2], 'wb').write(png)"
       (zerop (sb-ext:process-exit-code proc)))))
 
 (defun pump-session (session n &optional (dt 0.02))
+  ;; One real desktop cycle per step. SESSION-STEP also advances window motion, which
+  ;; a bare ENGINE-TICK does not, so windows reach the geometry the layout gave them.
   (dotimes (i n)
-    (engine-tick (session-engine session))
+    (session-step session :timeout-ms 0)
     (session-sync-hud session)
     (sleep dt)))
 
+(defun settle-motion (session)
+  "Run real desktop cycles until window motion has come to rest, so a capture shows
+windows where the layout put them. Bounded at about two seconds."
+  (loop repeat 120
+        do (session-step session :timeout-ms 0)
+           (sleep 0.016)
+        while (or (generix.motion:motion-any-active-p)
+                  (engine-window-springs-active-p (session-engine session)))))
+
 (defun capture-png (session path)
+  (settle-motion session)
   (session-sync-hud session :force t)
   (dotimes (i 4)
     (engine-tick (session-engine session))
@@ -92,16 +104,18 @@ open(sys.argv[2], 'wb').write(png)"
       (hal-inject-key b 28 #xFF0D 0 +hal-key-released+))
     (pump-session session 5 0.015)))
 
-(defun spawn-alacritty (wayland-display title cmd-str)
-  (sb-ext:run-program
-   "/usr/bin/env"
-   (list "-u" "DISPLAY"
-         (format nil "WAYLAND_DISPLAY=~A" wayland-display)
-         "WINIT_UNIX_BACKEND=wayland"
-         "alacritty"
-         "--title" title
-         "-e" "/bin/sh" "-c" cmd-str)
-   :wait nil :output nil :error nil))
+(defun spawn-wayland-client (wayland-display title)
+  "Start the in-tree wl_shm client as a real foreign Wayland window titled TITLE.
+It asks for server-side decorations (--ssd) the way a terminal emulator does, so the
+compositor frames it. It needs no installed program and no GPU, and runs until killed."
+  (let ((client "build/wl-bridge-client"))
+    (assert (probe-file client) () "~A is missing. Its make target builds it." client)
+    (sb-ext:run-program
+     "/usr/bin/env"
+     (list "-u" "DISPLAY"
+           (format nil "WAYLAND_DISPLAY=~A" wayland-display)
+           client "--ssd" title)
+     :wait nil :output nil :error nil)))
 
 (defun run-m1-tests ()
   (format t "~%=== Milestone 1: FreeType2 Listener, Visual Probe, Doc Examiner & Layer 2 Workers ===~%")
@@ -119,12 +133,10 @@ open(sys.argv[2], 'wb').write(png)"
          (progn
            (check "FreeType2 anti-aliased monospace font loaded" (ensure-fonts-loaded))
 
-           ;; Spawn two real Alacritty Wayland clients
-           (push (spawn-alacritty disp "Genera-Term"
-                                  "printf '\\033[1;36m=== generix Milestone 1 ===\\033[0m\\n\\n'; echo 'FreeType2 HUD + Interactive Listener'; echo 'Visual Probe (Super+?) + Doc Examiner'; echo 'Layer 2 Out-of-Core SBCL Workers'; sleep 30")
+           ;; Spawn two real foreign Wayland clients
+           (push (spawn-wayland-client disp "Genera-Term")
                  children)
-           (push (spawn-alacritty disp "Kernel-Notes"
-                                  "printf '\\033[1;32m=== Concurrent Lisp Kernel HAL ===\\033[0m\\n\\n'; echo 'Option D queued: pure-Lisp framebuffer backend'; echo 'Standalone DRM/KMS ready: Ctrl+Alt+F1..12 safe'; sleep 30")
+           (push (spawn-wayland-client disp "Kernel-Notes")
                  children)
 
            (let ((deadline (+ (get-internal-real-time)
@@ -134,7 +146,7 @@ open(sys.argv[2], 'wb').write(png)"
                    do (pump-session session 1 0.02)))
            (pump-session session 25 0.02)
            (let ((active (engine-list-active-surfaces engine)))
-             (check "two real Alacritty surfaces mapped" (= (length active) 2))
+             (check "two real foreign client surfaces mapped" (= (length active) 2))
 
              ;; ================================================================
              ;; OPTION A: Interactive Listener typing, Presentation Splicing & Visual Probe
