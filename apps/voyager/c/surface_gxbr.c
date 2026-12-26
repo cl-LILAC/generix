@@ -215,15 +215,19 @@ static void on_gxbr_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer u
         const uint8_t *src = (const uint8_t *)g_bytes_get_data(bytes, &data_len);
         gxbr_commit_pixels(tab, w, h, src, (size_t)data_len, stride);
     } else {
-        /* Explicit SHM mode or non-SHM fallback: linearize via WPEBuffer pixel import. */
+        /* Explicit SHM mode or non-SHM fallback: linearize via WPEBuffer pixel import.
+         * IMPORTANT: wpe_buffer_import_to_pixels() is (transfer none) — the returned
+         * GBytes is owned/cached by the WPEBuffer itself (never call g_bytes_unref!). */
         GError *perr = NULL;
         GBytes *bytes = wpe_buffer_import_to_pixels(buffer, &perr);
         if (bytes) {
             gsize data_len = 0;
             const uint8_t *src = (const uint8_t *)g_bytes_get_data(bytes, &data_len);
-            uint32_t stride = (h > 0) ? (uint32_t)(data_len / (gsize)h) : (uint32_t)(w * 4);
+            gsize row_bytes = (gsize)w * 4u;
+            uint32_t stride = (data_len >= row_bytes * (gsize)h)
+                ? (uint32_t)row_bytes
+                : ((h > 0) ? (uint32_t)(data_len / (gsize)h) : (uint32_t)row_bytes);
             gxbr_commit_pixels(tab, w, h, src, (size_t)data_len, stride);
-            g_bytes_unref(bytes);
         }
         g_clear_error(&perr);
     }
@@ -273,6 +277,33 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
         return;
     }
 
+    if (hdr->kind == KMS_K2B_SURFACE_FOCUS) {
+        if (len >= sizeof(uint32_t)) {
+            VoyagerTab *ftab = voyager_engine_find_tab(d, hdr->bridge_id);
+            if (ftab && ftab->wpe_view) {
+                uint32_t focused = 0;
+                memcpy(&focused, payload, sizeof(uint32_t));
+                if (focused) wpe_view_focus_in(ftab->wpe_view);
+                else wpe_view_focus_out(ftab->wpe_view);
+            }
+        } else if (d->tabs) {
+            /* hal_kms_bridge.c sends 0-byte KMS_K2B_SURFACE_FOCUS with bridge_id=target (or 0 to unfocus all). */
+            GHashTableIter iter;
+            gpointer k, v;
+            g_hash_table_iter_init(&iter, d->tabs);
+            while (g_hash_table_iter_next(&iter, &k, &v)) {
+                VoyagerTab *t = (VoyagerTab *)v;
+                if (!t || !t->wpe_view) continue;
+                if (hdr->bridge_id != 0 && t->id == hdr->bridge_id) {
+                    wpe_view_focus_in(t->wpe_view);
+                } else {
+                    wpe_view_focus_out(t->wpe_view);
+                }
+            }
+        }
+        return;
+    }
+
     VoyagerTab *tab = voyager_engine_find_tab(d, hdr->bridge_id);
     if (!tab || !tab->wpe_view) return;
 
@@ -280,14 +311,6 @@ static void gxbr_handle_k2b(VoyagerDaemon *d, const kms_bridge_hdr_t *hdr,
         case KMS_K2B_SURFACE_CONFIGURE:
             /* Embedded Voyager viewports are sized authoritatively by Lisp via :tab-resize,
              * not by top-level WM configure broadcasts. */
-            break;
-        case KMS_K2B_SURFACE_FOCUS:
-            if (len >= sizeof(uint32_t)) {
-                uint32_t focused = 0;
-                memcpy(&focused, payload, sizeof(uint32_t));
-                if (focused) wpe_view_focus_in(tab->wpe_view);
-                else wpe_view_focus_out(tab->wpe_view);
-            }
             break;
         case KMS_K2B_INPUT_POINTER_MOTION:
             if (len >= sizeof(kms_k2b_pointer_motion_t)) {

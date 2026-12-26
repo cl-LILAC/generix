@@ -1057,8 +1057,8 @@ void voyager_engine_set_color_scheme(VoyagerDaemon *d, gboolean dark) {
     if (d->display) {
         WPESettings *s = wpe_display_get_settings(d->display);
         if (s) {
-            GVariant *v = g_variant_new_boolean(dark);
-            wpe_settings_set_value(s, "dark-mode", v, WPE_SETTINGS_SOURCE_APPLICATION, NULL);
+            wpe_settings_set_boolean(s, WPE_SETTING_DARK_MODE, dark,
+                                     WPE_SETTINGS_SOURCE_APPLICATION, NULL);
         }
     }
 }

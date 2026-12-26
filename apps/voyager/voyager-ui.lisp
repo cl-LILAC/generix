@@ -306,12 +306,18 @@
                            (+ x 24) (+ y 104) err-fg :font :mono-small)))
       ((eq (web-tab-lifecycle tab) :crashed)
        (let* ((ox (- x lx)) (oy (- y ly))
-              (bx (+ x 24)) (by (+ y 104)) (bw 140) (bh 28))
+              (bx (+ x 24)) (by (+ y (if *voyager-last-engine-error* 126 104))) (bw 140) (bh 28))
          (canvas-draw-text canvas
                            (format nil "Web Process Terminated (~A)" (or (web-tab-crash-reason tab) :crash))
                            (+ x 24) (+ y 28) err-fg :font :mono)
          (canvas-draw-text canvas (web-tab-url tab) (+ x 24) (+ y 52) muted :font :mono-small)
-         (canvas-draw-text canvas "Click Reload Tab or press Ctrl+R to recover cleanly." (+ x 24) (+ y 76) fg :font :mono-small)
+         (when *voyager-last-engine-error*
+           (canvas-draw-text canvas
+                             (%truncate-label *voyager-last-engine-error*
+                                              (max 24 (truncate (- w 48) 7)))
+                             (+ x 24) (+ y 76) err-fg :font :mono-small))
+         (canvas-draw-text canvas "Click Reload Tab or press Ctrl+R to recover cleanly."
+                           (+ x 24) (+ y (if *voyager-last-engine-error* 100 76)) fg :font :mono-small)
          (paint-bevel canvas bx by bw bh (bevel-ramp-base ramp)
                       (bevel-ramp-hi ramp) (bevel-ramp-lo ramp) :bevel 1)
          (canvas-fill-rect canvas bx by 3 bh accent)
@@ -724,7 +730,19 @@
            (%emit-conductor-event :voyager-tab-crashed (web-tab-url tab))
            (dolist (w *voyager-windows*)
              (%voyager-sync-embedded-surface w)
-             (%voyager-sync-chrome w))))))))
+             (%voyager-sync-chrome w)))))
+      (:engine-disconnected
+       (dolist (tab (voyager-all-tabs))
+         (when (eq (web-tab-lifecycle tab) :live)
+           (setf (web-tab-lifecycle tab) :crashed
+                 (web-tab-crash-reason tab) :engine-exit
+                 (web-tab-surface-id tab) 0
+                 (web-tab-surface-tag tab) nil
+                 (web-tab-loading-p tab) nil)))
+       (%emit-conductor-event :voyager-tab-crashed (or (getf args :error) "engine disconnected"))
+       (dolist (w *voyager-windows*)
+         (%voyager-sync-embedded-surface w)
+         (%voyager-sync-chrome w))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core Browser Actions & REPL API
@@ -1554,7 +1572,7 @@ When REMEMBER-P is non-NIL, also pin (HOST . SHA256-FINGERPRINT) persistently to
 
 (defun voyager-package-version ()
   "Return the current Voyager live-package SemVer string."
-  "0.2.0")
+  "0.2.1")
 
 (defmethod generix.keymap-overlay:contextual-keymap-entries ((target voyager-app))
   "Publish Voyager's modeless browser chords and Spacemacs leader tree into Super+/."

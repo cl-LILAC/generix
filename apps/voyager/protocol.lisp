@@ -183,7 +183,7 @@ modifiers require pixel import) or when VOYAGER_GXBR_SHM is set; zero-copy DMA-B
       (handler-case
           (%fd-write-all fd frame)
         (error ()
-          (setf (web-engine-connected-p engine) nil)
+          (%handle-engine-disconnect engine)
           nil)))))
 
 (defun %parse-vygr-event (octets start len)
@@ -234,8 +234,8 @@ Returns the number of events processed."
                (replace rx chunk :start1 old :end2 n)))
             ((= n -2) (return))
             (t
-             ;; EOF or broken pipe
-             (setf (web-engine-connected-p engine) nil)
+             ;; EOF or broken pipe: capture exit signal/log and notify Voyager windows
+             (%handle-engine-disconnect engine)
              (return)))))
       ;; Decode complete length-prefixed frames
       (loop while (>= (length rx) 4) do
@@ -294,9 +294,67 @@ Returns the number of events processed."
         (when (and (stringp sock) (plusp (length sock)) (probe-file sock))
           sock)))))
 
+(defun %daemon-log-path ()
+  (namestring (merge-pathnames "voyager-wpe.log" (voyager-state-dir))))
+
+(defun %read-daemon-log-tail (&optional (max-bytes 1536))
+  (let ((path (%daemon-log-path)))
+    (when (probe-file path)
+      (ignore-errors
+        (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+          (let* ((len (file-length in))
+                 (start (max 0 (- len max-bytes)))
+                 (n (max 0 (- len start)))
+                 (buf (make-array n :element-type '(unsigned-byte 8))))
+            (when (> start 0) (file-position in start))
+            (let ((got (read-sequence buf in)))
+              (string-trim '(#\Space #\Tab #\Newline #\Return)
+                           (sb-ext:octets-to-string buf :external-format :utf-8
+                                                    :start 0 :end got)))))))))
+
+(defun %extract-log-summary-line (tail)
+  (when (and (stringp tail) (plusp (length tail)))
+    (let ((crash-pos (search "=== voyager-wpe CRASH" tail :from-end t)))
+      (if crash-pos
+          (let ((end (position #\Newline tail :start crash-pos)))
+            (subseq tail crash-pos (or end (length tail))))
+          (let ((nl (position #\Newline tail :from-end t)))
+            (if nl (subseq tail (1+ nl)) tail))))))
+
+(defun %handle-engine-disconnect (engine)
+  "Clean up a disconnected WEB-ENGINE, capture exit signal + voyager-wpe.log tail,
+and notify Voyager UI listeners via :ENGINE-DISCONNECTED so dead viewports repaint cleanly."
+  (when (and engine (web-engine-connected-p engine))
+    (setf (web-engine-connected-p engine) nil)
+    (when (web-engine-socket engine)
+      (ignore-errors (sock:socket-close (web-engine-socket engine)))
+      (setf (web-engine-socket engine) nil
+            (web-engine-fd engine) -1))
+    (let ((proc (web-engine-process engine)))
+      ;; Wait briefly for SIGCHLD/log flush if EOF raced process reaping
+      (when (and proc (eq (ignore-errors (sb-ext:process-status proc)) :running))
+        (loop repeat 20
+              while (eq (ignore-errors (sb-ext:process-status proc)) :running)
+              do (sleep 0.005)))
+      (let* ((st (and proc (ignore-errors (sb-ext:process-status proc))))
+             (code (and proc (member st '(:exited :signaled))
+                        (ignore-errors (sb-ext:process-exit-code proc))))
+             (tail (%read-daemon-log-tail 1024))
+             (last-line (%extract-log-summary-line tail))
+             (summary (cond
+                        ((eq st :signaled)
+                         (format nil "voyager-wpe crashed (signal ~D)~@[ — ~A~]" code last-line))
+                        ((eq st :exited)
+                         (format nil "voyager-wpe exited (code ~D)~@[ — ~A~]" code last-line))
+                        (t
+                         (format nil "voyager-wpe disconnected~@[ — ~A~]" last-line)))))
+        (setf *voyager-last-engine-error* summary)
+        (format *error-output* "~&[voyager] ~A (log: ~A)~%" summary (%daemon-log-path))
+        (%handle-engine-event engine (list :engine-disconnected :error summary :status st :code code))))))
+
 (defun %drain-proc-stderr (proc)
   (let ((st (and proc (ignore-errors (sb-ext:process-error proc)))))
-    (when st
+    (when (and st (streamp st))
       (let ((out (with-output-to-string (s)
                    (loop repeat 4096
                          while (ignore-errors (listen st))
@@ -357,8 +415,10 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
                          (when shm-p (list "--shm"))
                          (when reform-p (list "--reform"))))
            (child-env (%build-daemon-env shm-p reform-p))
+           (log-path (%daemon-log-path))
            (proc (handler-case
-                     (sb-ext:run-program bin args :wait nil :output nil :error :stream
+                     (sb-ext:run-program bin args :wait nil :output nil
+                                         :error log-path :if-error-exists :supersede
                                          :environment child-env)
                    (error (e)
                      (setf *voyager-last-engine-error*
@@ -390,13 +450,11 @@ Returns the connected WEB-ENGINE, or NIL if the binary is unavailable or failed 
           (unless sock
             (let* ((alive-p (sb-ext:process-alive-p proc))
                    (code (unless alive-p (ignore-errors (sb-ext:process-exit-code proc))))
-                   (stderr (%drain-proc-stderr proc)))
+                   (stderr nil))
               (when alive-p
                 (ignore-errors (sb-ext:process-kill proc 15))
                 (ignore-errors (sb-ext:process-wait proc)))
-              (let ((more (%drain-proc-stderr proc)))
-                (when (and more (plusp (length more)) (or (null stderr) (zerop (length stderr))))
-                  (setf stderr more)))
+              (setf stderr (or (%read-daemon-log-tail 1024) (%drain-proc-stderr proc)))
               (setf *voyager-last-engine-error*
                     (cond
                       ((and stderr (plusp (length stderr)))
