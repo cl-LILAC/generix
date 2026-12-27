@@ -2724,7 +2724,7 @@ and :BLINKENLIGHTS (live play + mainframe CPU/memory front panel)."
     app))
 
 (defun gbc-studio-select-tab (app tab)
-  "Select inspector TAB (:CPU :VRAM :OAM :MEMORY :BREAKS or index 0..4) on APP."
+  "Select a LAB inspector TAB on APP by keyword (including :LINK) or index 0..8."
   (let* ((idx (etypecase tab
                 (keyword (or (position tab *studio-tabs*)
                              (error "Unknown CHROMA Studio tab: ~S" tab)))
