@@ -47,6 +47,9 @@ typedef struct {
 
 struct gx_gbc_instance {
     GB_gameboy_t *gb;
+    gx_gbc_t *link_peer;
+    uint64_t link_due, link_bits;
+    bool link_bit;
 
     /* Native 160x144 premultiplied BGRA8888 framebuffer */
     uint32_t framebuffer[GX_GBC_SCREEN_W * GX_GBC_SCREEN_H];
@@ -964,6 +967,60 @@ int32_t gx_gbc_is_cgb_mode(gx_gbc_t *ctx)
 /* -------------------------------------------------------------------------
  * Execution
  * ------------------------------------------------------------------------- */
+
+/* GB_run() returns 8 MHz ticks even for a double-speed CGB. Bound the
+ * difference to one instruction, retaining overshoot across calls. These are
+ * dedicated, independent link-test cores, never the debugger's live CPU. */
+static void gx_link_start(GB_gameboy_t *gb, bool bit)
+{
+    gx_gbc_t *self = GB_get_user_data(gb);
+    self->link_bit = bit;
+}
+
+static bool gx_link_end(GB_gameboy_t *gb)
+{
+    gx_gbc_t *self = GB_get_user_data(gb);
+    if (!self->link_peer) return true;
+    GB_gameboy_t *peer = self->link_peer->gb;
+    bool in = GB_serial_get_data_bit(peer);
+    GB_serial_set_data_bit(peer, self->link_bit);
+    self->link_bits++;
+    return in;
+}
+
+uint64_t gx_gbc_link_bits(gx_gbc_t *ctx)
+{
+    return ctx ? ctx->link_bits : 0;
+}
+
+int32_t gx_gbc_link_step(gx_gbc_t *a, gx_gbc_t *b, uint32_t frames, int32_t connected)
+{
+    if (!a || !b || a == b || !a->gb || !b->gb || !frames || frames > 180)
+        return -1;
+    gx_gbc_t *pair[] = {a,b};
+    for (int i = 0; i < 2; ++i) {
+        gx_gbc_t *ctx = pair[i];
+        ctx->link_peer = connected ? pair[1-i] : NULL;
+        GB_set_serial_transfer_bit_start_callback(ctx->gb, gx_link_start);
+        GB_set_serial_transfer_bit_end_callback(ctx->gb, gx_link_end);
+        ctx->link_due += 140448ull * frames;
+    }
+    int32_t rc = 0;
+    unsigned stalled = 0;
+    while (a->total_cycles < a->link_due || b->total_cycles < b->link_due) {
+        gx_gbc_t *ctx = a->total_cycles <= b->total_cycles ? a : b;
+        unsigned ticks = GB_run(ctx->gb);
+        ctx->total_cycles += ticks;
+        if (ticks) stalled = 0;
+        else if (++stalled > 1024) { rc = -2; break; }
+    }
+    /* No cross-core pointer can outlive a step, even on an early return. */
+    for (int i = 0; i < 2; ++i) {
+        pair[i]->link_peer = NULL;
+        GB_disconnect_serial(pair[i]->gb);
+    }
+    return rc;
+}
 
 uint32_t gx_gbc_step_instruction(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop)
 {

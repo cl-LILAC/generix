@@ -734,6 +734,28 @@
 ;;; Run Suite
 ;;; ---------------------------------------------------------------------------
 
+(defun studio-link-tests (s)
+  (when (gbc:sameboy-available-p)
+    (multiple-value-bind (win app) (gbc:launch-gbc-studio-with-rom nil :backend :sameboy)
+      (let* ((m (gbc:studio-machine app))
+             (rom (make-array 32768 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (replace rom #(24 254) :start1 #x100)
+        (gbc:gbc-load-rom-octets m rom)
+        (gbc:gbc-studio-select-tab app :link)
+        (pump s 5)
+        (click-id s win app :link-pair)
+        (check "LINK creates two isolated machines" (and (gbc::%cable m)
+               (not (eq m (gbc::cable-a (gbc::%cable m))))))
+        (click-id s win app :link-15)
+        (click-id s win app :link-b-start)
+        (check "LINK pad advances a bounded tap" (= 20 (gbc::cable-elapsed (gbc::%cable m))))
+        (click-id s win app :link-plug)
+        (check "LINK can unplug without resetting" (not (gbc::cable-connected (gbc::%cable m))))
+        (click-id s win app :link-close)
+        (check "LINK closes both copies" (null (gbc::%cable m)))
+        (invoke-command 'close-window (window-entry win))
+        (pump s 3)))))
+
 (ensure-directories-exist "build/")
 (with-checks ("CHROMA Studio UI")
   (presentation-tests)
@@ -741,5 +763,5 @@
   (let ((capture (let ((v (uiop:getenv "GENERIX_GBC_CAPTURE")))
                    (and v (plusp (length v)) (not (string= v "0"))))))
     (call-with-gbc-session capture
-      (lambda (s) (studio-desktop-tests s capture)))))
+      (lambda (s) (studio-desktop-tests s capture) (studio-link-tests s)))))
 (format t "~&CHROMA Studio UI checks passed.~%")

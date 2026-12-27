@@ -67,3 +67,41 @@ Ask for `tools/list` on this connection. The running image supplies the schemas,
 - For a worked example, [Can one button press score twice?](https://github.com/cl-LILAC/generix-handbook/blob/main/examples/CHROMA.md#chapter-studio-automation) follows input from a client into the game's own memory. It explains how the button can be up while the game's last sample still says down.
 
 Run `make test-gbc-mcp-stdio test-gbc-mcp-hardening` to exercise the protocol and live attachment paths in a development checkout.
+
+### Two-cartridge link tests
+
+Open LAB → LINK for two independent test LCDs. Pair ROM starts fresh copies of
+the current cartridge in private CGB-E cores. Each pad button holds the named
+input for three frame intervals and releases it for two. Use the frame buttons
+to advance time without input. Unplug and Plug preserve RAM. Close discards
+both copies. Loading another cartridge in the main debugger does not change
+an existing pair. Pair again to test the new code.
+
+The core and full MCP profiles include `gbc_link`. In a single session, try
+these tool arguments in order after compiling a cartridge.
+
+```json
+{"action":"start"}
+{"action":"step","frames":140}
+{"action":"step","frames":3,"buttons_a":["a"],"buttons_b":["b"]}
+{"action":"step","frames":5}
+{"action":"read","side":"b","address":"$FF01","length":2}
+{"action":"screenshot","side":"a","scale":2}
+{"action":"disconnect"}
+{"action":"step","frames":30}
+{"action":"connect"}
+{"action":"status"}
+{"action":"close"}
+```
+
+Start also accepts `rom_a_path` and `rom_b_path` for independent files.
+B defaults to A. Neither writes a battery file. The pair belongs to the
+debugger machine and is shared with its attached Studio. Step accepts 1–180
+intervals of 140,448 ticks at 8 MHz, with button arrays or masks for A and B.
+Both masks release on return. For interactive use keep live batches short.
+Status reports elapsed intervals, each CPU, SB, SC and clock bits driven
+while plugged in. Eight clock bits alone do not prove a byte arrived. Read
+the receiver's memory or inspect its screen. Both external clocks will wait
+forever. Two internal clocks constitute a wiring error. Use a single clock
+producer. Run `python3 tests/test-gbc-link.py` with a rebuilt SameBoy shim
+for normal and fast bidirectional tests.

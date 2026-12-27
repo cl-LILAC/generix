@@ -657,7 +657,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defclass sameboy-machine (gbc-machine)
-  ((handle-box    :initarg :handle-box    :reader %sameboy-handle-box)
+  ((link-pair :initform nil :accessor %link-pair)
+   (handle-box    :initarg :handle-box    :reader %sameboy-handle-box)
    (fb-sap        :initarg :fb-sap        :initform nil :accessor %sameboy-fb-sap)
    (boot-rom-path :initarg :boot-rom-path :initform nil :accessor %sameboy-boot-rom-path)))
 

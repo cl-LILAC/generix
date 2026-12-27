@@ -664,6 +664,24 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
           "description" "Reload the currently loaded ROM (and its symbol file), optionally restoring a named save slot."
           "inputSchema" (%schema-obj
                          (%jobj "restore_slot" (%jobj "type" "string" "description" "Optional save slot name to restore after reload."))))
+   (%jobj "name" "gbc_link"
+          "description" "Test a serial cable between two isolated CGBs. Start boots the loaded cartridge twice unless paths override it (B defaults to A). Step holds independent buttons for 1..180 frame intervals then releases. Disconnect simulates unplugging without resetting. Read and screenshot require side a or b. Close frees both cores."
+          "inputSchema" (%schema-obj
+                         (%jobj "action" (%jobj "type" "string" "enum"
+                                                (%jarr "start" "step" "status" "disconnect" "connect" "read" "screenshot" "close"))
+                                "rom_a_path" (%jobj "type" "string")
+                                "rom_b_path" (%jobj "type" "string")
+                                "frames" (%jobj "type" "integer" "minimum" 1 "maximum" 180)
+                                "buttons_a" (%jobj "description" "Player A button array or byte mask.")
+                                "buttons_b" (%jobj "description" "Player B button array or byte mask.")
+                                "side" (%jobj "type" "string" "enum" (%jarr "a" "b"))
+                                "address" (%jobj "description" "Bus address or region offset.")
+                                "length" (%jobj "type" "integer" "minimum" 1 "maximum" 4096)
+                                "region" (%jobj "type" "string")
+                                "scale" (%jobj "type" "integer" "minimum" 1 "maximum" 4)
+                                "path" (%jobj "type" "string")
+                                "include_image" (%jobj "type" "boolean"))
+                         :required '("action")))
    (%jobj "name" "gbc_step"
           "description" "Advance emulation by frames, instructions, scanlines, or until breakpoint/watchpoint, optionally holding joypad buttons."
           "inputSchema" (%schema-obj
@@ -851,7 +869,7 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
                                                "enum" (%jarr "lab" "make" "hack")
                                                "description" "Target deck for select_deck (or optional deck qualifier for select_tab).")
                                  "tab" (%jobj "type" "string"
-                                              "description" "Target tab name (LAB: cpu|vram|oam|memory|breaks|ram|cdl|diff; MAKE: cart|spr|pal|map|sfx|uge|data; HACK: code|lift|patch|diff).")
+                                              "description" "Target tab name (LAB: cpu|vram|oam|memory|breaks|ram|cdl|diff|link; MAKE: cart|spr|pal|map|sfx|uge|data; HACK: code|lift|patch|diff).")
                                  "mode" (%jobj "type" "string"
                                                "enum" (%jarr "debug" "play" "blinkenlights")
                                                "description" "Target view mode for view_mode.")
@@ -863,7 +881,8 @@ HANDLER-FN takes (MACHINE ARGS-HASH) and returns a JSON-encodable hash-table/val
   (declare (ignore args))
   (let ((st (%machine-status-json m))
         (srv *current-mcp-server*))
-    (setf (gethash "mcp_transport" st) (%mcp-transport-label srv)
+    (setf (gethash "link_active" st) (%jbool (%cable m))
+          (gethash "mcp_transport" st) (%mcp-transport-label srv)
           (gethash "studio_attached" st) (%jbool (not (null (%mcp-resolve-attached-studio srv m))))
           (gethash "server_pid" st) (sb-posix:getpid)
           (gethash "socket_path" st) (and srv (mcp-server-socket-path srv))
@@ -1581,6 +1600,59 @@ cooperatively across bounded main-loop slices."
                                  "mimeType" "image/png")))))
           payload)))))
 
+(defun %link-endpoint-json (m)
+  (%jobj "title" (gbc-rom-title m) "clock_bits" (%cable-bits m)
+         "sb" (gbc-read-u8 m #xff01) "sc" (gbc-read-u8 m #xff02)
+         "cpu" (%cpu->json (gbc-snapshot-cpu m))))
+
+(defun %link-rom-argument (args key)
+  (let ((path (%arg args key)))
+    (when path
+      (unless (and (stringp path) (plusp (length path)))
+        (%invalid-params "~A must be a ROM path" key))
+      (with-open-file (in path :element-type '(unsigned-byte 8))
+        (let ((size (file-length in)))
+          (unless (<= #x150 size #x800000) (%invalid-params "Invalid ROM size"))
+          (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+            (unless (= (read-sequence bytes in) size) (error "Short ROM read"))
+            bytes))))))
+
+(defun %tool-gbc-link (m args)
+  (let ((action (%arg args "action")))
+    (unless (stringp action) (%invalid-params "Expected a link action"))
+    (cond
+      ((string= action "start")
+       (%start-cable m (%link-rom-argument args "rom_a_path")
+                      (%link-rom-argument args "rom_b_path")))
+      ((string= action "close") (%close-cable m))
+      ((string= action "step")
+       (let ((frames (or (%arg args "frames") 1)))
+         (unless (typep frames '(integer 1 180))
+           (%invalid-params "frames must be in 1..180"))
+         (%step-cable (%require-cable m) frames
+                      (%parse-gbc-buttons (or (%arg args "buttons_a") 0))
+                      (%parse-gbc-buttons (or (%arg args "buttons_b") 0)))))
+      ((member action '("connect" "disconnect") :test #'string=)
+       (setf (cable-connected (%require-cable m)) (string= action "connect")))
+      ((member action '("screenshot" "read") :test #'string=)
+       (let* ((pair (%require-cable m))
+              (side (%arg args "side"))
+              (target (cond ((equal side "a") (cable-a pair))
+                            ((equal side "b") (cable-b pair))
+                            (t (%invalid-params "side must be a or b")))))
+         (return-from %tool-gbc-link
+           (if (string= action "read")
+               (%tool-gbc-read-memory target args)
+               (%tool-gbc-screenshot target args)))))
+      ((not (string= action "status")) (%invalid-params "Unknown link action")))
+    (let ((pair (%cable m)))
+      (if pair
+          (%jobj "active" :true "connected" (%jbool (cable-connected pair))
+                 "frames" (cable-elapsed pair)
+                 "a" (%link-endpoint-json (cable-a pair))
+                 "b" (%link-endpoint-json (cable-b pair)))
+          (%jobj "active" :false)))))
+
 (defun %tool-gbc-eval-debugger (m args)
   (let ((cmd (%arg args "command")))
     (unless (and (stringp cmd) (plusp (length cmd)))
@@ -2030,6 +2102,7 @@ cooperatively across bounded main-loop slices."
   '(("gbc_status"        . %tool-gbc-status)
     ("gbc_load_rom"      . %tool-gbc-load-rom)
     ("gbc_reload_rom"    . %tool-gbc-reload-rom)
+    ("gbc_link"          . %tool-gbc-link)
     ("gbc_step"          . %tool-gbc-step)
     ("gbc_tap"           . %tool-gbc-tap)
     ("gbc_set_input"     . %tool-gbc-set-input)

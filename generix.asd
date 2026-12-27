@@ -308,6 +308,7 @@
                  (:file "symbols")
                  (:file "disasm")
                  (:file "sameboy-backend")
+                 (:file "link-cable")
                  (:file "gamepad-rewind")
                  (:file "studio-ui")
                  (:file "agentic")

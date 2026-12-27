@@ -182,6 +182,9 @@ int32_t  gx_gbc_get_model(gx_gbc_t *ctx);
 int32_t  gx_gbc_is_cgb_mode(gx_gbc_t *ctx);
 
 /* Execution (all populate *out_stop if non-NULL and return stop reason) */
+/* Only use with two freshly loaded private cores, stepped exclusively as a pair. */
+int32_t gx_gbc_link_step(gx_gbc_t *a, gx_gbc_t *b, uint32_t frames, int32_t connected);
+uint64_t gx_gbc_link_bits(gx_gbc_t *ctx);
 uint32_t gx_gbc_step_instruction(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop);
 uint32_t gx_gbc_step_frame(gx_gbc_t *ctx, gx_gbc_stop_info_t *out_stop);
 uint32_t gx_gbc_step_frames(gx_gbc_t *ctx, uint32_t count, gx_gbc_stop_info_t *out_stop);

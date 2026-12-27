@@ -47,7 +47,7 @@ LAZY_ATTACH_METHODS = frozenset(
 HEADLESS_ROM_LOADER_TOOLS = frozenset(("gbc_load_rom", "chroma_compile", "gbc_load_state"))
 GBC_CORE_TOOLS = frozenset((
     "gbc_status", "gbc_load_rom", "gbc_reload_rom",
-    "gbc_step", "gbc_tap", "gbc_run_until",
+    "gbc_link", "gbc_step", "gbc_tap", "gbc_run_until",
     "gbc_screenshot", "gbc_read_memory", "gbc_write_memory",
     "gbc_disassemble", "gbc_breakpoints", "gbc_symbols",
     "gbc_capture_audio", "gbc_studio_ui",
@@ -757,6 +757,8 @@ class AutoModeRouter:
             return True
         payload = _extract_tool_payload(reply)
         if not isinstance(payload, dict):
+            return False
+        if payload.get("link_active"):
             return False
         has_rom = bool(
             payload.get("rom_path")

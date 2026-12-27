@@ -31,11 +31,11 @@
 (defparameter *studio-view-modes* #(:debug :play :blinkenlights)
   "Ordered CHROMA Studio display modes: full debugger, expanded play view, and Blinkenlights live front panel.")
 
-(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl :diff)
-  "Ordered LAB inspector tab keywords matching the 8-tab UI-TAB-VIEW.")
+(defparameter *studio-tabs* #(:cpu :vram :oam :memory :breaks :search :cdl :diff :link)
+  "Ordered LAB inspector tab keywords matching the 9-tab UI-TAB-VIEW.")
 
-(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL" "DIFF")
-  "Display titles for the 8 LAB inspector tabs.")
+(defparameter *studio-tab-titles* '("CPU" "VRAM" "OAM" "Memory" "Breaks" "RAM" "CDL" "DIFF" "LINK")
+  "Display titles for the 9 LAB inspector tabs.")
 
 (defparameter *studio-make-tabs* #(:cart :spr :pal :map :sfx :uge :data)
   "Ordered MAKE toolkit tab keywords matching the 7-tab CHROMA Studio maker deck.")
@@ -660,6 +660,24 @@
                          for sx fixnum = (min (1- src-w) (the fixnum (floor (the fixnum (* (- px px0) src-w)) prw)))
                          do (setf (sb-sys:sap-ref-32 sap (the fixnum (ash (the fixnum (+ dst-row px)) 2)))
                                   (sb-sys:sap-ref-32 src-sap (the fixnum (ash (the fixnum (+ src-row sx)) 2)))))))))))
+
+(defclass ui-link-lcd (ui-node)
+  ((machine :initarg :machine :reader %lcd-owner)
+   (side :initarg :side :reader %lcd-side)))
+
+(defmethod ui-render ((node ui-link-lcd) canvas theme root)
+  (let* ((pair (%cable (%lcd-owner node)))
+         (x (ui-draw-x node root)) (y (ui-draw-y node root))
+         (w (ui-w node)) (h (ui-h node))
+         (scale (max 1 (min (floor w 160) (floor h 144)))))
+    (with-widget-clip (canvas x y w h)
+      (canvas-fill-rect canvas x y w h (theme-well-base theme))
+      (when pair
+        (let ((core (if (eq (%lcd-side node) :a) (cable-a pair) (cable-b pair))))
+          (%studio-blit-sap-hidpi (%sameboy-fb-sap core) 160 144 canvas
+                                  (+ x (floor (- w (* scale 160)) 2))
+                                  (+ y (floor (- h (* scale 144)) 2))
+                                  (* scale 160) (* scale 144)))))))
 
 (defmethod ui-render ((node ui-gbc-screen) canvas theme root)
   (let* ((app (screen-app node))
@@ -2040,6 +2058,18 @@ When SELECT is true (default), selects the hit live object on APP."
          (running (and m (gbc-running-p m)))
          (rom (if (and m (plusp (length (gbc-rom-title m)))) (gbc-rom-title m) "NO-ROM"))
          (sc (studio-scale app)))
+    (when (eq (studio-active-tab app) :link)
+      (let ((tab (%studio-widget app :tab-link))) (when tab (ui-invalidate tab)))
+      (let ((pair (%cable m)))
+        (%studio-set-label app :link-plug
+                           (if (and pair (not (cable-connected pair))) "Plug" "Unplug"))
+        (%studio-set-label app :link-status
+          (if pair
+              (format nil "~A  ~DF  P1/P2 clocks: ~D / ~D bits"
+                      (if (cable-connected pair) "Linked" "Unplugged")
+                      (cable-elapsed pair) (%cable-bits (cable-a pair))
+                      (%cable-bits (cable-b pair)))
+              "Pair ROM boots two private copies."))))
     (%studio-set-label app :btn-run (if running "PAUSE" "RUN"))
     (let ((run-btn (%studio-widget app :btn-run)))
       (when run-btn
@@ -3687,6 +3717,47 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                               (lambda () (gbc-studio-select-deck app :hack)))
                                          (make-instance 'ui-label :text "" :weight 1)))))
              ;; Right Pane A: 7-Tab LAB Inspector (visible in :debug + :lab deck)
+             (tab-link
+               (labels ((act (thunk)
+                          (handler-case
+                              (progn (funcall thunk)
+                                     (%studio-bump-revision app)
+                                     (%studio-sync app :force t))
+                            (error (err) (%studio-set-label app :link-status (princ-to-string err)))))
+                        (advance (n a b)
+                          (act (lambda () (%step-cable (%require-cable m) n a b))))
+                        (pad (side)
+                          (flet ((tap (name mask)
+                                   (btn (intern (format nil "LINK-~A-~A" side name) :keyword) name
+                                        (lambda ()
+                                          (advance 3 (if (eq side :a) mask 0)
+                                                     (if (eq side :b) mask 0))
+                                          (advance 2 0 0)))))
+                            (row (list (make-instance 'ui-label :text (if (eq side :a) "P1" "P2"))
+                                       (tap "L" 2) (tap "R" 1) (tap "U" 4) (tap "D" 8)
+                                       (tap "A" 16) (tap "B" 32) (tap "Sel" 64) (tap "Start" 128))
+                                 :gap 2)))
+                        (lcd (side)
+                          (make-instance 'ui-link-lcd :machine m :side side
+                                         :min-w 160 :min-h 144 :weight 1)))
+                 (reg (make-instance 'ui-vstack :id :tab-link :gap 4 :padding 4
+                        :children
+                        (list
+                         (row (list (btn :link-pair "Pair ROM" (lambda () (act (lambda () (%start-cable m)))))
+                                    (btn :link-1 "+1F" (lambda () (advance 1 0 0)))
+                                    (btn :link-15 "+15F" (lambda () (advance 15 0 0)))
+                                    (btn :link-60 "+60F" (lambda () (advance 60 0 0)))
+                                    (btn :link-plug "Unplug"
+                                         (lambda ()
+                                           (act (lambda ()
+                                                  (let ((pair (%require-cable m)))
+                                                    (setf (cable-connected pair)
+                                                          (not (cable-connected pair))))))))
+                                    (btn :link-close "Close" (lambda () (act (lambda () (%close-cable m))))))
+                              :gap 2)
+                         (lbl :link-status "Pair ROM boots two private copies.")
+                         (row (list (lcd :a) (lcd :b)) :weight 1)
+                         (pad :a) (pad :b))))))
              (tabs
                (reg (make-instance 'ui-tab-view
                                    :id :inspector-tabs :min-w 360 :weight 1
@@ -3701,7 +3772,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                                                     (unless (eq tab (studio-active-tab app))
                                                       (setf (studio-active-tab app) tab)
                                                       (%studio-sync app)))))
-                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl tab-diff))))
+                                   :children (list tab-cpu tab-vram tab-oam tab-memory tab-breaks tab-search tab-cdl tab-diff tab-link))))
              ;; Right Pane A2: 6-Tab MAKE Creation Deck (visible in :debug + :make deck)
              (make-tabs
                (labels ((chroma-tab (tab-id class-name widget-id fallback-text &key (pass-app t) commit-bar-id)
