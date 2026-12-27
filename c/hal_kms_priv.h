@@ -397,6 +397,9 @@ struct hal_ctx {
     uint32_t                    focused_foreign_bridge_id;
     int                         hovered_foreign_peer_idx;
     uint32_t                    hovered_foreign_bridge_id;
+    int                         pressed_foreign_peer_idx;
+    uint32_t                    pressed_foreign_bridge_id;
+    uint32_t                    pressed_buttons_mask;
     struct kms_foreign_surface *foreign_surfaces; /* heap array [KMS_MAX_FOREIGN_SURFACES] */
     _Atomic bool                foreign_repaint_pending;
 };
@@ -536,6 +539,7 @@ void kms_bridge_send_output_info(hal_ctx_t *ctx);
 void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                             uint32_t modifiers, uint32_t state);
 void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);
+void kms_bridge_sync_hover(hal_ctx_t *ctx);
 void kms_bridge_forward_pointer_rel(hal_ctx_t *ctx, float dx, float dy,
                                     float unaccel_dx, float unaccel_dy);
 void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,

@@ -935,6 +935,90 @@ static void kms_update_hw_cursor(hal_ctx_t *ctx) {
     atomic_store_explicit(&ctx->sw_cursor_active, any_sw, memory_order_release);
 }
 
+/* Atomically update foreign surface & popup hit-test placements directly from fb
+ * WITHOUT ever clearing placed=false before a deferred page flip (prevents bare-metal
+ * flip_pending vblank windows from dropping clicks, right-clicks, and scroll events!). */
+static void kms_update_foreign_placements(hal_ctx_t *ctx, const hal_frame_buffer_t *fb) {
+    if (!ctx || !ctx->foreign_surfaces || !fb) return;
+
+    pthread_mutex_lock(&ctx->input_lock);
+    uint32_t grab_flags = ctx->input_grab;
+    pthread_mutex_unlock(&ctx->input_lock);
+
+    bool seen[KMS_MAX_FOREIGN_SURFACES];
+    memset(seen, 0, sizeof(seen));
+    uint32_t count = fb->op_count <= HAL_MAX_DRAW_OPS ? fb->op_count : HAL_MAX_DRAW_OPS;
+
+    pthread_mutex_lock(&ctx->foreign_lock);
+    for (uint32_t i = 0; i < count; i++) {
+        const hal_draw_op_t *op = &fb->ops[i];
+        if (op->kind != HAL_OP_FOREIGN_SURFACE) continue;
+        uint32_t fidx = kms_handle_index(op->handle);
+        if (fidx >= KMS_MAX_FOREIGN_SURFACES) continue;
+        struct kms_foreign_surface *fs = &ctx->foreign_surfaces[fidx];
+        if (!fs->in_use || fs->pending_destroy || fs->gen != kms_handle_gen(op->handle)) continue;
+
+        float logical_w = op->w;
+        float logical_h = op->h;
+        if (fs->logical_w > 0 && fs->logical_h > 0) {
+            logical_w = (float)fs->logical_w;
+            logical_h = (float)fs->logical_h;
+        } else if (fs->buf_w > 0 && fs->buf_h > 0) {
+            logical_w = (float)fs->buf_w;
+            logical_h = (float)fs->buf_h;
+        }
+        fs->placed = true;
+        fs->place_x = op->x;
+        fs->place_y = op->y;
+        fs->place_w = logical_w;
+        fs->place_h = logical_h;
+        fs->place_z = i;
+        seen[fidx] = true;
+    }
+
+    if (!(grab_flags & HAL_HIDE_POPUPS)) {
+        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+            struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
+            if (!fs->in_use || fs->pending_destroy || !fs->is_popup || !fs->has_buffer) continue;
+            float abs_x = (float)fs->popup_rel_x;
+            float abs_y = (float)fs->popup_rel_y;
+            bool visible = (fs->parent_bridge_id == 0u);
+            if (fs->parent_bridge_id != 0u) {
+                for (uint32_t j = 0; j < KMS_MAX_FOREIGN_SURFACES; j++) {
+                    struct kms_foreign_surface *p = &ctx->foreign_surfaces[j];
+                    if (seen[j] && p->in_use && !p->pending_destroy &&
+                        p->peer_idx == fs->peer_idx &&
+                        p->bridge_id == fs->parent_bridge_id && p->placed) {
+                        abs_x = p->place_x + (float)fs->popup_rel_x;
+                        abs_y = p->place_y + (float)fs->popup_rel_y;
+                        visible = true;
+                        break;
+                    }
+                }
+            }
+            if (!visible) continue;
+            float draw_w = (float)(fs->logical_w > 0 ? fs->logical_w
+                                                     : (fs->buf_w > 0 ? fs->buf_w : 1u));
+            float draw_h = (float)(fs->logical_h > 0 ? fs->logical_h
+                                                     : (fs->buf_h > 0 ? fs->buf_h : 1u));
+            fs->placed = true;
+            fs->place_x = abs_x;
+            fs->place_y = abs_y;
+            fs->place_w = draw_w;
+            fs->place_h = draw_h;
+            fs->place_z = 1000000u + i;
+            seen[i] = true;
+        }
+    }
+
+    for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+        if (!seen[i] && ctx->foreign_surfaces[i].placed) {
+            ctx->foreign_surfaces[i].placed = false;
+        }
+    }
+    pthread_mutex_unlock(&ctx->foreign_lock);
+}
+
 static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb,
                                     uint64_t target_commit, bool force_all) {
     bool any_deferred = false;
@@ -944,11 +1028,7 @@ static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb
      * one shared hal_frame_buffer_t (tagged with the primary output handle), so
      * every enabled output renders its own viewport from fb (matching hal_wlroots). */
     if (ctx->foreign_surfaces && fb && (force_all || target_commit > ctx->last_applied_commit)) {
-        pthread_mutex_lock(&ctx->foreign_lock);
-        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
-            ctx->foreign_surfaces[i].placed = false;
-        }
-        pthread_mutex_unlock(&ctx->foreign_lock);
+        kms_update_foreign_placements(ctx, fb);
     }
 
     pthread_mutex_lock(&ctx->out_lock);
@@ -1440,6 +1520,9 @@ hal_ctx_t *hal_create(const hal_config_t *cfg) {
     ctx->bridge_listen_fd = -1;
     ctx->focused_foreign_peer_idx = -1;
     ctx->hovered_foreign_peer_idx = -1;
+    ctx->pressed_foreign_peer_idx = -1;
+    ctx->pressed_foreign_bridge_id = 0;
+    ctx->pressed_buttons_mask = 0;
     for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) {
         ctx->bridge_peers[p].active = false;
         ctx->bridge_peers[p].fd = -1;

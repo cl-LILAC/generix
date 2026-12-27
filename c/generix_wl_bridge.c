@@ -190,6 +190,9 @@ struct bridge_state {
     bool enable_xwayland;
     bool shm_only;
     bool clip_from_kms;
+    uint32_t last_ptr_bid;
+    double   last_ptr_sx;
+    double   last_ptr_sy;
     struct bridge_clip_read *active_clip_read;
 };
 
@@ -1626,6 +1629,29 @@ static void apply_bridge_xkb(struct bridge_state *st, const kms_k2b_xkb_config_t
     wlr_keyboard_set_repeat_info(&st->vkb, rate, delay);
 }
 
+static void bridge_enter_pointer(struct bridge_state *st, struct bridge_surface *s,
+                                 double sx, double sy, bool send_motion) {
+    if (!st || !s || !s->wlr_surf) return;
+    int gx = 0, gy = 0, gw = 0, gh = 0;
+    get_surface_geometry(s, &gx, &gy, &gw, &gh);
+    double rx = sx + (double)gx;
+    double ry = sy + (double)gy;
+    double sub_x = rx, sub_y = ry;
+    struct wlr_surface *target = wlr_surface_surface_at(s->wlr_surf, rx, ry, &sub_x, &sub_y);
+    if (!target) {
+        target = s->wlr_surf;
+        sub_x = rx;
+        sub_y = ry;
+    }
+    st->last_ptr_bid = s->bridge_id;
+    st->last_ptr_sx = sx;
+    st->last_ptr_sy = sy;
+    wlr_seat_pointer_notify_enter(st->seat, target, sub_x, sub_y);
+    if (send_motion) {
+        wlr_seat_pointer_notify_motion(st->seat, now_msec(), sub_x, sub_y);
+    }
+}
+
 static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
                            const uint8_t *payload, int recv_fd) {
     if (hdr->kind != KMS_K2B_CLIPBOARD_DATA && recv_fd >= 0) {
@@ -1726,21 +1752,10 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         const kms_k2b_pointer_motion_t *pm = (const kms_k2b_pointer_motion_t *)payload;
         struct bridge_surface *s = find_surface(st, hdr->bridge_id);
         if (s && s->wlr_surf) {
-            int gx = 0, gy = 0, gw = 0, gh = 0;
-            get_surface_geometry(s, &gx, &gy, &gw, &gh);
-            double rx = (double)pm->sx + (double)gx;
-            double ry = (double)pm->sy + (double)gy;
-            double sub_x = rx, sub_y = ry;
-            struct wlr_surface *target = wlr_surface_surface_at(s->wlr_surf, rx, ry, &sub_x, &sub_y);
-            if (!target) {
-                target = s->wlr_surf;
-                sub_x = rx;
-                sub_y = ry;
-            }
-            wlr_seat_pointer_notify_enter(st->seat, target, sub_x, sub_y);
-            wlr_seat_pointer_notify_motion(st->seat, now_msec(), sub_x, sub_y);
+            bridge_enter_pointer(st, s, (double)pm->sx, (double)pm->sy, true);
             wlr_seat_pointer_notify_frame(st->seat);
         } else {
+            st->last_ptr_bid = 0u;
             wlr_seat_pointer_clear_focus(st->seat);
         }
         break;
@@ -1749,6 +1764,19 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
     case KMS_K2B_INPUT_POINTER_BUTTON: {
         if (hdr->payload_len < sizeof(kms_k2b_pointer_button_t)) break;
         const kms_k2b_pointer_button_t *pb = (const kms_k2b_pointer_button_t *)payload;
+        if (!st->seat->pointer_state.focused_surface && hdr->bridge_id != 0u) {
+            struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+            if (s && s->wlr_surf) {
+                double sx = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sx : 0.0;
+                double sy = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sy : 0.0;
+                bridge_enter_pointer(st, s, sx, sy, false);
+            }
+        }
+        if (st->seat->keyboard_state.focused_surface) {
+            struct wlr_keyboard_modifiers mods = { .depressed = pb->modifiers };
+            wlr_seat_set_keyboard(st->seat, &st->vkb);
+            wlr_seat_keyboard_notify_modifiers(st->seat, &mods);
+        }
         wlr_seat_pointer_notify_button(st->seat, now_msec(), pb->button,
                                        pb->state ? WL_POINTER_BUTTON_STATE_PRESSED
                                                  : WL_POINTER_BUTTON_STATE_RELEASED);
@@ -1759,21 +1787,40 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
     case KMS_K2B_INPUT_POINTER_AXIS: {
         if (hdr->payload_len < sizeof(kms_k2b_pointer_axis_t)) break;
         const kms_k2b_pointer_axis_t *pa = (const kms_k2b_pointer_axis_t *)payload;
-        if (pa->dy != 0.0f) {
+        if (!st->seat->pointer_state.focused_surface && hdr->bridge_id != 0u) {
+            struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+            if (s && s->wlr_surf) {
+                double sx = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sx : 0.0;
+                double sy = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sy : 0.0;
+                bridge_enter_pointer(st, s, sx, sy, false);
+            }
+        }
+        uint32_t raw_src = pa->source & KMS_AXIS_SOURCE_MASK;
+        int32_t v120 = (pa->source & KMS_AXIS_FLAG_V120) ? pa->discrete : (pa->discrete * 120);
+        bool stop_v = (pa->source & KMS_AXIS_FLAG_STOP_V) != 0u;
+        bool stop_h = (pa->source & KMS_AXIS_FLAG_STOP_H) != 0u;
+        bool sent = false;
+        if (pa->dy != 0.0f || stop_v) {
             wlr_seat_pointer_notify_axis(st->seat, now_msec(),
                                          WL_POINTER_AXIS_VERTICAL_SCROLL,
-                                         pa->dy, pa->discrete * 120,
-                                         (enum wl_pointer_axis_source)pa->source,
+                                         stop_v ? 0.0 : (double)pa->dy,
+                                         stop_v ? 0 : v120,
+                                         (enum wl_pointer_axis_source)raw_src,
                                          WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+            sent = true;
         }
-        if (pa->dx != 0.0f) {
+        if (pa->dx != 0.0f || stop_h) {
             wlr_seat_pointer_notify_axis(st->seat, now_msec(),
                                          WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                                         pa->dx, pa->discrete * 120,
-                                         (enum wl_pointer_axis_source)pa->source,
+                                         stop_h ? 0.0 : (double)pa->dx,
+                                         stop_h ? 0 : v120,
+                                         (enum wl_pointer_axis_source)raw_src,
                                          WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+            sent = true;
         }
-        wlr_seat_pointer_notify_frame(st->seat);
+        if (sent) {
+            wlr_seat_pointer_notify_frame(st->seat);
+        }
         break;
     }
 

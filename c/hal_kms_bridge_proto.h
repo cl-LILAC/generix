@@ -193,6 +193,12 @@ typedef struct kms_k2b_pointer_button {
     uint32_t modifiers;
 } kms_k2b_pointer_button_t;
 
+/* Flags packed into kms_k2b_pointer_axis_t.source (low byte = wl_pointer_axis_source) */
+#define KMS_AXIS_SOURCE_MASK 0xFFu
+#define KMS_AXIS_FLAG_V120   (1u << 8)  /* discrete carries raw value120, not whole detents */
+#define KMS_AXIS_FLAG_STOP_V (1u << 9)  /* emit vertical axis_stop (delta = 0.0) */
+#define KMS_AXIS_FLAG_STOP_H (1u << 10) /* emit horizontal axis_stop (delta = 0.0) */
+
 typedef struct kms_k2b_pointer_axis {
     uint32_t source;
     int32_t  discrete;

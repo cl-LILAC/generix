@@ -219,6 +219,56 @@
                                 "Wayland client repainted live emerald badge after click RGB=(~D,~D,~D)"
                                 r1 g1 b1))
 
+                       ;; 5a2. End-to-end scroll wheel (v120), touchpad finger scroll + axis_stop,
+                       ;;      and paired button release when dragging outside the window!
+                       (let ((inject-axis (sb-sys:find-dynamic-foreign-symbol-address "hal_kms_inject_pointer_axis")))
+                         (check (not (null inject-axis))
+                                "libhal_kms.so exports hal_kms_inject_pointer_axis for scroll verification")
+                         (when inject-axis
+                           (flet ((send-axis (src disc dx dy)
+                                    (sb-alien:alien-funcall
+                                     (sb-alien:sap-alien (sb-sys:int-sap inject-axis)
+                                                         (function sb-alien:void
+                                                                   sb-sys:system-area-pointer
+                                                                   (sb-alien:unsigned 32)
+                                                                   (sb-alien:signed 32)
+                                                                   sb-alien:single-float
+                                                                   sb-alien:single-float))
+                                     (generix.hal:c-hal-backend-ctx be)
+                                     src disc (float dx 1.0f0) (float dy 1.0f0))))
+                             ;; Wheel detent (v120 = 120, source = 0 | KMS_AXIS_FLAG_V120)
+                             (send-axis (logior 0 (ash 1 8)) 120 0.0f0 15.0f0)
+                             (pump session 8 12)
+                             (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                               (check (and (some (lambda (l) (search "EVENT:POINTER_AXIS 0 15.0" l)) lines)
+                                           (some (lambda (l) (search "EVENT:POINTER_AXIS_DISCRETE 0 1" l)) lines))
+                                      "Mouse wheel scroll (v120) forwarded end-to-end to Wayland client (lines=~S)" lines))
+                             ;; Touchpad finger scroll + axis_stop (source = 1, then 1 | KMS_AXIS_FLAG_STOP_V)
+                             (send-axis 1 0 0.0f0 8.5f0)
+                             (send-axis (logior 1 (ash 1 9)) 0 0.0f0 0.0f0)
+                             (pump session 8 12)
+                             (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                               (check (and (some (lambda (l) (search "EVENT:POINTER_AXIS 0 8.5" l)) lines)
+                                           (some (lambda (l) (search "EVENT:POINTER_AXIS_STOP 0" l)) lines))
+                                      "Touchpad finger scroll + axis_stop forwarded end-to-end (lines=~S)" lines)))))
+
+                       ;; Press inside foreign window, drag OUTSIDE (x=10, y=10), release -> must still pair release!
+                       (hal-inject-pointer-motion be (float fx 1.0f0) (float fy 1.0f0))
+                       (pump session 3 10)
+                       (hal-inject-pointer-button be 272 1 0)
+                       (pump session 3 10)
+                       (hal-inject-pointer-motion be 10.0f0 10.0f0)
+                       (pump session 3 10)
+                       (hal-inject-pointer-button be 272 0 0)
+                       (pump session 8 12)
+                       (let ((lines (drain-stream-lines (sb-ext:process-output client-proc))))
+                         (check (and (some (lambda (l) (search "EVENT:POINTER_BUTTON 272 1" l)) lines)
+                                     (some (lambda (l) (search "EVENT:POINTER_BUTTON 272 0" l)) lines))
+                                "Button press->drag-outside->release stays paired cleanly (lines=~S)" lines))
+                       ;; Move back inside so subsequent tests have pointer over foreign window
+                       (hal-inject-pointer-motion be (float fx 1.0f0) (float fy 1.0f0))
+                       (pump session 3 10)
+
                        ;; Keyboard forwarding check
                        (backend-focus-surface be 1 (surface-entry-id fe))
                        (pump session 3 10)

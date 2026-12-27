@@ -7,6 +7,7 @@
  */
 
 #include "hal_kms_priv.h"
+#include "hal_kms_bridge_proto.h"
 
 #include <errno.h>
 #include <linux/input-event-codes.h>
@@ -594,6 +595,7 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             pthread_mutex_lock(&ctx->input_lock);
             uint32_t mods = ctx->modifiers;
             pthread_mutex_unlock(&ctx->input_lock);
+            if (st) kms_wake_outputs_if_blanked(ctx);
 
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
@@ -614,41 +616,75 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             struct libinput_event_pointer *pev = libinput_event_get_pointer_event(lev);
             uint32_t src = (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) ? 0u
                          : (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) ? 1u : 2u;
+            kms_wake_outputs_if_blanked(ctx);
+
+            bool has_v = libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) != 0;
+            bool has_h = libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL) != 0;
             float dx = 0.0f, dy = 0.0f;
-            int32_t discrete = 0;
-            if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
+            int32_t v120_v = 0, v120_h = 0;
+            int32_t lisp_discrete = 0;
+
+            if (has_v) {
                 dy = (float)libinput_event_pointer_get_scroll_value(
                     pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
                 if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
                     double v120 = libinput_event_pointer_get_scroll_value_v120(
                         pev, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+                    v120_v = (int32_t)lround(v120);
+                    if (dy == 0.0f && v120_v != 0) dy = (float)(v120 * (15.0 / 120.0));
                     int32_t steps = (int32_t)(v120 / 120.0);
                     if (steps == 0 && v120 != 0.0) steps = (v120 > 0.0) ? 1 : -1;
-                    discrete = steps;
+                    lisp_discrete = steps;
                 }
             }
-            if (libinput_event_pointer_has_axis(pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
+            if (has_h) {
                 dx = (float)libinput_event_pointer_get_scroll_value(
                     pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-                if (discrete == 0 && type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
+                if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
                     double v120 = libinput_event_pointer_get_scroll_value_v120(
                         pev, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
-                    int32_t steps = (int32_t)(v120 / 120.0);
-                    if (steps == 0 && v120 != 0.0) steps = (v120 > 0.0) ? 1 : -1;
-                    discrete = steps;
+                    v120_h = (int32_t)lround(v120);
+                    if (dx == 0.0f && v120_h != 0) dx = (float)(v120 * (15.0 / 120.0));
+                    if (lisp_discrete == 0) {
+                        int32_t steps = (int32_t)(v120 / 120.0);
+                        if (steps == 0 && v120 != 0.0) steps = (v120 > 0.0) ? 1 : -1;
+                        lisp_discrete = steps;
+                    }
                 }
             }
+
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = HAL_EV_POINTER_AXIS;
             ev.time_ns = kms_monotonic_ns();
             ev.target = 1u;
             ev.u.pointer_axis.source = src;
-            ev.u.pointer_axis.discrete = discrete;
+            ev.u.pointer_axis.discrete = lisp_discrete;
             ev.u.pointer_axis.dx = dx;
             ev.u.pointer_axis.dy = dy;
             kms_push_event(ctx, &ev);
-            kms_bridge_forward_pointer_axis(ctx, src, discrete, dx, dy);
+
+            /* Forward vertical & horizontal axes independently with exact v120 and
+             * explicit axis_stop flags so Wayland clients (Firefox/GTK3) get smooth
+             * hi-res wheel detents and proper touchpad kinetic scroll termination. */
+            if (has_v) {
+                uint32_t bsrc = src;
+                if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
+                    bsrc |= KMS_AXIS_FLAG_V120;
+                } else if (dy == 0.0f) {
+                    bsrc |= KMS_AXIS_FLAG_STOP_V;
+                }
+                kms_bridge_forward_pointer_axis(ctx, bsrc, v120_v, 0.0f, dy);
+            }
+            if (has_h) {
+                uint32_t bsrc = src;
+                if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL) {
+                    bsrc |= KMS_AXIS_FLAG_V120;
+                } else if (dx == 0.0f) {
+                    bsrc |= KMS_AXIS_FLAG_STOP_H;
+                }
+                kms_bridge_forward_pointer_axis(ctx, bsrc, v120_h, dx, 0.0f);
+            }
             break;
         }
 
@@ -1154,6 +1190,22 @@ void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
     ev.u.pointer_button.modifiers = modifiers;
     kms_push_event(ctx, &ev);
     kms_bridge_forward_pointer_button(ctx, button, state, modifiers);
+}
+
+void hal_kms_inject_pointer_axis(hal_ctx_t *ctx, uint32_t source, int32_t discrete,
+                                 float dx, float dy) {
+    if (!ctx) return;
+    hal_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = HAL_EV_POINTER_AXIS;
+    ev.time_ns = kms_monotonic_ns();
+    ev.target = 1u;
+    ev.u.pointer_axis.source = source & KMS_AXIS_SOURCE_MASK;
+    ev.u.pointer_axis.discrete = (source & KMS_AXIS_FLAG_V120) ? (discrete / 120) : discrete;
+    ev.u.pointer_axis.dx = dx;
+    ev.u.pointer_axis.dy = dy;
+    kms_push_event(ctx, &ev);
+    kms_bridge_forward_pointer_axis(ctx, source, discrete, dx, dy);
 }
 
 void hal_inject_gesture_swipe(hal_ctx_t *ctx, uint32_t phase, uint32_t fingers,
