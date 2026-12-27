@@ -424,6 +424,8 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
                 atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
             }
 
+            float wx = nx, wy = ny;
+            kms_warp_pointer_for_display(ctx, nx, ny, &wx, &wy);
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = HAL_EV_POINTER_MOTION;
@@ -431,10 +433,10 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.target = 1u;
             ev.u.pointer_motion.dx = dx;
             ev.u.pointer_motion.dy = dy;
-            ev.u.pointer_motion.abs_x = nx;
-            ev.u.pointer_motion.abs_y = ny;
+            ev.u.pointer_motion.abs_x = wx;
+            ev.u.pointer_motion.abs_y = wy;
             kms_push_event(ctx, &ev);
-            kms_bridge_forward_pointer_motion(ctx, nx, ny);
+            kms_bridge_forward_pointer_motion(ctx, wx, wy);
             kms_bridge_forward_pointer_rel(ctx, dx, dy, udx, udy);
             break;
         }
@@ -459,6 +461,8 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
                 atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
             }
 
+            float wx = nx, wy = ny;
+            kms_warp_pointer_for_display(ctx, nx, ny, &wx, &wy);
             hal_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.kind = HAL_EV_POINTER_MOTION;
@@ -466,10 +470,10 @@ void kms_input_dispatch(hal_ctx_t *ctx) {
             ev.target = 1u;
             ev.u.pointer_motion.dx = dx;
             ev.u.pointer_motion.dy = dy;
-            ev.u.pointer_motion.abs_x = nx;
-            ev.u.pointer_motion.abs_y = ny;
+            ev.u.pointer_motion.abs_x = wx;
+            ev.u.pointer_motion.abs_y = wy;
             kms_push_event(ctx, &ev);
-            kms_bridge_forward_pointer_motion(ctx, nx, ny);
+            kms_bridge_forward_pointer_motion(ctx, wx, wy);
             break;
         }
 
@@ -1122,6 +1126,8 @@ void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
         kms_wake_render_thread(ctx);
     }
 
+    float wx = abs_x, wy = abs_y;
+    kms_warp_pointer_for_display(ctx, abs_x, abs_y, &wx, &wy);
     hal_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.kind = HAL_EV_POINTER_MOTION;
@@ -1129,10 +1135,10 @@ void hal_inject_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
     ev.target = 1u;
     ev.u.pointer_motion.dx = dx;
     ev.u.pointer_motion.dy = dy;
-    ev.u.pointer_motion.abs_x = abs_x;
-    ev.u.pointer_motion.abs_y = abs_y;
+    ev.u.pointer_motion.abs_x = wx;
+    ev.u.pointer_motion.abs_y = wy;
     kms_push_event(ctx, &ev);
-    kms_bridge_forward_pointer_motion(ctx, abs_x, abs_y);
+    kms_bridge_forward_pointer_motion(ctx, wx, wy);
 }
 
 void hal_inject_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,

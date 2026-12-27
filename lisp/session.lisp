@@ -2411,6 +2411,34 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
           (front-panel-dirty-p (session-front-panel session)) t))
   (%mark-all-native-dirty session))
 
+(define-session-setting-handler :gpu-ui-pointer-style (session new-val)
+  (setf generix.gpu-ui:*gpu-ui-pointer-style* (or new-val :auto))
+  (%mark-all-native-dirty session))
+
+(define-session-setting-handler :gpu-ui-pointer-diameter (session new-val)
+  (setf generix.gpu-ui:*gpu-ui-pointer-diameter* (or new-val 320))
+  (%mark-all-native-dirty session))
+
+(define-session-setting-handler :gpu-ui-pointer-intensity (session new-val)
+  (setf generix.gpu-ui:*gpu-ui-pointer-intensity* (or new-val 100))
+  (%mark-all-native-dirty session))
+
+(defun %sync-display-emulation (session)
+  (unless generix.display-emulation::*applying-display-preset-p*
+    (when (and session (session-backend session))
+      (generix.display-emulation:sync-display-emulation-to-backend (session-backend session)))))
+
+(macrolet ((def-disp-handlers (&rest keys)
+             `(progn
+                ,@(loop for k in keys collect
+                        `(define-session-setting-handler ,k (session new-val)
+                           (declare (ignore new-val))
+                           (%sync-display-emulation session))))))
+  (def-disp-handlers
+   :display-emulation :display-quality :display-scanline :display-mask
+   :display-pitch :display-curvature :display-convergence :display-bloom
+   :display-persistence :display-vignette :display-tint-amount :display-ab-split))
+
 (define-session-setting-handler :chrome-mode (session new-val)
   (declare (ignore new-val))
   (%sync-chrome-mode session))
@@ -2963,7 +2991,10 @@ when LIBRARY is not passed explicitly."
                    generix.theme:*minimal-session-p* (and minimal-p t)
                    generix.tier1:*window-springs-enabled-p* (not minimal-p)
                    generix.gpu-ui:*gpu-ui-enabled-p* (not (null (setting-value :gpu-ui)))
-                   generix.gpu-ui:*gpu-ui-materials-mode* (or (setting-value :gpu-ui-materials) :rich))
+                   generix.gpu-ui:*gpu-ui-materials-mode* (or (setting-value :gpu-ui-materials) :rich)
+                   generix.gpu-ui:*gpu-ui-pointer-style* (or (setting-value :gpu-ui-pointer-style) :auto)
+                   generix.gpu-ui:*gpu-ui-pointer-diameter* (or (setting-value :gpu-ui-pointer-diameter) 320)
+                   generix.gpu-ui:*gpu-ui-pointer-intensity* (or (setting-value :gpu-ui-pointer-intensity) 100))
              ;; Enable unified SSD frame insets for foreign Wayland surfaces (zeroed in minimal mode).
              (unless minimal-p
                (generix.theme:set-show-window-titlebars (setting-value :show-window-titlebars)))
@@ -2984,6 +3015,7 @@ when LIBRARY is not passed explicitly."
              (apply-input-settings session)
              (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
              (backend-start backend)
+             (%sync-display-emulation session)
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
              ;; On Pure KMS Minimal (no Wayland), default cleanly to :casio-lcd and :off GPU materials

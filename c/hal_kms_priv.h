@@ -115,6 +115,20 @@ struct kms_output {
     GLuint               headless_tex;
     uint64_t             last_presented_commit;
 
+    /* Lazy whole-output display emulation post-process FBOs (0 when :off) */
+    GLuint               pp_scene_fbo;
+    GLuint               pp_scene_tex;
+    GLuint               pp_temp_fbo[2];
+    GLuint               pp_temp_tex[2];
+    uint8_t              pp_temp_idx;
+    bool                 pp_temp_valid;
+    GLuint               pp_bloom_fbo[2];
+    GLuint               pp_bloom_tex[2];
+    uint32_t             pp_w;
+    uint32_t             pp_h;
+    uint64_t             decay_tail_until_ns;
+    uint64_t             last_decay_present_ns;
+
     /* Hardware DRM cursor BO (64x64 ARGB8888) */
     struct gbm_bo       *cursor_bo;
     bool                 cursor_visible;
@@ -162,6 +176,7 @@ struct kms_shader_slot {
     GLint                u_time;
     GLint                u_scale;
     GLint                u_ui_env;
+    GLint                u_ui_ptr;
     GLint                u_atlas;
     /* Small cached uniform name -> location table */
     char                 ucache_names[KMS_MAX_UNIFORMS][64];
@@ -318,6 +333,17 @@ struct hal_ctx {
     float                      *ui_gles2_buf;
     uint32_t                    ui_gles2_cap;
     float                       ui_env[4];
+    float                       ui_ptr[4];
+
+    /* Whole-output display emulation post-process state (0=bypass) */
+    hal_display_filter_cfg_t    disp_cfg;
+    _Atomic uint32_t            disp_gen;
+    _Atomic bool                disp_dirty;
+    GLuint                      prog_disp_light;
+    GLuint                      prog_disp_full;
+    GLuint                      prog_disp_temporal;
+    GLuint                      prog_disp_blur;
+    bool                        disp_progs_tried;
 
     /* Synchronized GL request mailbox (Lisp -> render thread) */
     pthread_mutex_t             gl_lock;
@@ -480,6 +506,8 @@ EGLSurface kms_gl_create_window_surface(hal_ctx_t *ctx, struct gbm_surface *gbm_
 bool kms_gl_activate_first_output(hal_ctx_t *ctx);
 bool kms_gl_create_headless_output(hal_ctx_t *ctx, struct kms_output *out, uint32_t w, uint32_t h);
 void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out);
+void kms_gl_destroy_output_postprocess(hal_ctx_t *ctx, struct kms_output *out);
+void kms_warp_pointer_for_display(hal_ctx_t *ctx, float in_x, float in_y, float *out_x, float *out_y);
 void kms_gl_sync_textures(hal_ctx_t *ctx);
 void kms_gl_sync_foreign_surfaces(hal_ctx_t *ctx);
 void kms_gl_destroy_foreign_gl(hal_ctx_t *ctx, struct kms_foreign_surface *fs);

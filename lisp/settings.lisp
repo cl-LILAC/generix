@@ -26,6 +26,36 @@
   "Render native Generix windows and desktop chrome overlays via the experimental 1-draw-call glisp GPU shader UI pipeline (NIL = classic CPU RGBA-CANVAS).")
 (define-setting :gpu-ui-materials (member :insane :rich :subtle :off) :rich
   "Procedural GPU surface materials when :gpu-ui is enabled (:off = flat CPU parity, :subtle = quiet archival texture, :rich = tactile Litho paper / Motif brushed metal + pointer catch-light, :insane = full demoscene liquid-metal / prismatic specular / CRT showcase).")
+(define-setting :gpu-ui-pointer-style (member :auto :off :white :warm :prismatic) :auto
+  "Decoupled GPU-UI pointer highlight / catch-light style (:auto matches :gpu-ui-materials, :off disables hover spotlight completely, :white/:warm/:prismatic forces that spotlight independently of surface grain).")
+(define-setting :gpu-ui-pointer-diameter (integer 60 720) 320
+  "GPU-UI pointer highlight / catch-light diameter in physical pixels (60..720 px).")
+(define-setting :gpu-ui-pointer-intensity (integer 0 200) 100
+  "GPU-UI pointer highlight / catch-light intensity percentage (0..200%; 0 disables pointer spotlight).")
+(define-setting :display-emulation (member :off :sony-pvm :trinitron :shadow-mask :casio-lcd :dmg-lcd :thinkpad-dstn :amber-plasma :vfd-cyan :eink-carta) :off
+  "Whole-output KMS compositor display emulation preset (:off bypasses post-process FBOs with zero overhead).")
+(define-setting :display-quality (member :light :rich :ultra) :rich
+  "Display emulation shader quality tier (:light = GLES 2.0 single-pass Reform-safe, :rich = 1-pass curvature/convergence/bloom, :ultra = multi-pass half-res halation FBO + bounded-tail temporal persistence/ghosting).")
+(define-setting :display-scanline (integer 0 100) 52
+  "Display emulation scanline modulation intensity percentage (0..100%).")
+(define-setting :display-mask (integer 0 100) 36
+  "Display emulation phosphor mask / LCD pixel grid / dot-matrix / E-Ink grain strength (0..100%).")
+(define-setting :display-pitch (real 1.5 6.0) 3.0f0
+  "Display emulation cell / phosphor triad pitch in physical pixels (1.5..6.0).")
+(define-setting :display-curvature (real 0.0 10.0) 0.0f0
+  "CRT barrel curvature percentage (0.0 = flat glass default, up to 10.0% with matched inverse pointer hit-testing).")
+(define-setting :display-convergence (integer 0 100) 22
+  "CRT RGB phosphor convergence / chromatic fringing percentage (0..100%, :rich/:ultra).")
+(define-setting :display-bloom (integer 0 100) 44
+  "Display emulation phosphor halation / bloom intensity percentage (0..100%, :rich/:ultra).")
+(define-setting :display-persistence (integer 0 92) 52
+  "Display emulation temporal phosphor afterglow / passive LCD ghosting percentage (0..92%, :ultra bounded tail -> 0 Hz idle).")
+(define-setting :display-vignette (integer 0 100) 26
+  "Display emulation corner vignette intensity percentage (0..100%).")
+(define-setting :display-tint-amount (integer 0 100) 100
+  "Display emulation phosphor / LCD backlight / paper tint blend percentage (0..100%).")
+(define-setting :display-ab-split (integer 0 100) 0
+  "Live A/B split-screen comparison divider percentage (0 = full emulated, 1..99 = raw left vs emulated right).")
 (define-setting :terminal-typing-juice (member :off :subtle :arcade) :subtle
   "Terminal/glish typing particle & caret feedback level (:off, :subtle, or :arcade; 0 B idle when not typing).")
 (define-setting :workbench-show-repl-in-rail boolean nil

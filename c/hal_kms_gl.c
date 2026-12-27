@@ -493,8 +493,25 @@ bool kms_gl_create_headless_output(hal_ctx_t *ctx, struct kms_output *out, uint3
     return true;
 }
 
-void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out) {
+void kms_gl_destroy_output_postprocess(hal_ctx_t *ctx, struct kms_output *out) {
     (void)ctx;
+    if (!out) return;
+    if (out->pp_scene_fbo) { glDeleteFramebuffers(1, &out->pp_scene_fbo); out->pp_scene_fbo = 0; }
+    if (out->pp_scene_tex) { glDeleteTextures(1, &out->pp_scene_tex); out->pp_scene_tex = 0; }
+    for (int b = 0; b < 2; b++) {
+        if (out->pp_temp_fbo[b])  { glDeleteFramebuffers(1, &out->pp_temp_fbo[b]);  out->pp_temp_fbo[b] = 0; }
+        if (out->pp_temp_tex[b])  { glDeleteTextures(1, &out->pp_temp_tex[b]);      out->pp_temp_tex[b] = 0; }
+        if (out->pp_bloom_fbo[b]) { glDeleteFramebuffers(1, &out->pp_bloom_fbo[b]); out->pp_bloom_fbo[b] = 0; }
+        if (out->pp_bloom_tex[b]) { glDeleteTextures(1, &out->pp_bloom_tex[b]);     out->pp_bloom_tex[b] = 0; }
+    }
+    out->pp_w = 0;
+    out->pp_h = 0;
+    out->pp_temp_idx = 0;
+    out->pp_temp_valid = false;
+}
+
+void kms_gl_destroy_headless_output(hal_ctx_t *ctx, struct kms_output *out) {
+    kms_gl_destroy_output_postprocess(ctx, out);
     if (out->headless_fbo) {
         glDeleteFramebuffers(1, &out->headless_fbo);
         out->headless_fbo = 0;
@@ -553,6 +570,11 @@ void kms_gl_shutdown(hal_ctx_t *ctx) {
         }
         if (ctx->prog_rect) glDeleteProgram(ctx->prog_rect);
         if (ctx->prog_quad) glDeleteProgram(ctx->prog_quad);
+        if (ctx->prog_disp_light)    { glDeleteProgram(ctx->prog_disp_light);    ctx->prog_disp_light = 0; }
+        if (ctx->prog_disp_full)     { glDeleteProgram(ctx->prog_disp_full);     ctx->prog_disp_full = 0; }
+        if (ctx->prog_disp_temporal) { glDeleteProgram(ctx->prog_disp_temporal); ctx->prog_disp_temporal = 0; }
+        if (ctx->prog_disp_blur)     { glDeleteProgram(ctx->prog_disp_blur);     ctx->prog_disp_blur = 0; }
+        ctx->disp_progs_tried = false;
         if (ctx->unit_quad_vbo) glDeleteBuffers(1, &ctx->unit_quad_vbo);
         if (ctx->ui_inst_vbo) glDeleteBuffers(1, &ctx->ui_inst_vbo);
         if (ctx->sw_cursor_tex) {
@@ -825,6 +847,445 @@ static void logical_rect_to_gl_scissor(const struct kms_output *out,
     *ih = (y1 > y0) ? (y1 - y0) : 0;
 }
 
+/* --------------------------------------------------------------------------
+ * Whole-Output Display Emulation Post-Process Pipeline (Light / Rich / Ultra)
+ * -------------------------------------------------------------------------- */
+
+static const char *k_disp_vert_es100 =
+    "#version 100\n"
+    "attribute vec2 a_pos;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "  v_uv = a_pos;\n"
+    "  gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+/* GLES 2.0 ultra-compact single-pass display emulation (:light, MNT Reform safe!) */
+static const char *k_disp_light_frag_es100 =
+    "#version 100\n"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
+    "precision mediump float;\n"
+    "#endif\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_scene;\n"
+    "uniform vec2 u_res;\n"
+    "uniform vec4 u_mode;\n"
+    "uniform vec4 u_p1;\n"
+    "uniform vec4 u_p2;\n"
+    "uniform vec3 u_tint;\n"
+    "uniform vec3 u_bgtint;\n"
+    "uniform float u_split;\n"
+    "void main() {\n"
+    "  if (u_split > 0.002 && v_uv.x < u_split) {\n"
+    "    vec3 raw = texture2D(u_scene, v_uv).rgb;\n"
+    "    if (abs(v_uv.x - u_split) * u_res.x < 1.5) raw = vec3(1.0, 0.35, 0.45);\n"
+    "    gl_FragColor = vec4(raw, 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  vec3 col = texture2D(u_scene, v_uv).rgb;\n"
+    "  float fam = u_mode.x;\n"
+    "  float mtype = u_mode.y;\n"
+    "  float isMono = u_mode.w;\n"
+    "  vec2 p = v_uv * u_res;\n"
+    "  float scan = u_p1.x;\n"
+    "  float maskStr = u_p1.y;\n"
+    "  float pitch = max(1.5, u_p1.z);\n"
+    "  float vig = u_p2.z;\n"
+    "  float tintAmt = u_p2.w;\n"
+    "  if (isMono > 0.5) {\n"
+    "    float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "    col = mix(col, mix(u_bgtint, u_tint, clamp(lum, 0.0, 1.0)), tintAmt);\n"
+    "  } else {\n"
+    "    col *= mix(vec3(1.0), u_tint, tintAmt);\n"
+    "  }\n"
+    "  if (fam < 1.5) {\n"
+    "    float sl = sin(p.y * 3.1415926 / max(1.0, pitch * 0.55));\n"
+    "    col *= (1.0 - scan * (0.5 - 0.5 * sl) * 0.82);\n"
+    "    float sx = mod(floor(p.x / max(1.0, pitch * 0.34)), 3.0);\n"
+    "    vec3 m = (sx < 0.5) ? vec3(1.16, 0.84, 0.84) : ((sx < 1.5) ? vec3(0.84, 1.16, 0.84) : vec3(0.84, 0.84, 1.16));\n"
+    "    col *= mix(vec3(1.0), m, maskStr) * (1.0 + scan * 0.20);\n"
+    "  } else if (fam < 2.5) {\n"
+    "    vec2 cell = fract(p / pitch);\n"
+    "    float g = step(0.10, cell.x) * step(cell.x, 0.90) * step(0.10, cell.y) * step(cell.y, 0.90);\n"
+    "    float sl = 1.0 - scan * 0.24 * (0.5 - 0.5 * sin(p.y * 3.14159 / max(1.0, pitch * 0.5)));\n"
+    "    col *= mix(1.0, mix(0.74, 1.05, g), maskStr) * sl;\n"
+    "  } else if (fam < 3.5) {\n"
+    "    vec2 cell = fract(p / pitch) - 0.5;\n"
+    "    float d = 1.0 - smoothstep(0.28, 0.48, length(cell));\n"
+    "    col *= mix(1.0, d * 1.24, maskStr);\n"
+    "  } else {\n"
+    "    vec2 gp = mod(floor(p / max(1.0, pitch * 0.5)), 64.0);\n"
+    "    float g = (fract(sin(dot(gp, vec2(12.9898, 78.233))) * 437.5453) - 0.5) * 0.08 * maskStr;\n"
+    "    col += vec3(g);\n"
+    "  }\n"
+    "  vec2 vc = v_uv * 2.0 - 1.0;\n"
+    "  col *= clamp(1.0 - vig * 0.50 * dot(vc, vc), 0.25, 1.0);\n"
+    "  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+/* Full Rich (1-pass) + Ultra (multi-pass bloom + temporal persistence) display emulation */
+static const char *k_disp_full_frag_es100 =
+    "#version 100\n"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
+    "precision mediump float;\n"
+    "#endif\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_scene;\n"
+    "uniform sampler2D u_bloom;\n"
+    "uniform vec2 u_res;\n"
+    "uniform vec4 u_mode;\n"
+    "uniform vec4 u_p1;\n"
+    "uniform vec4 u_p2;\n"
+    "uniform vec3 u_tint;\n"
+    "uniform vec3 u_bgtint;\n"
+    "uniform float u_split;\n"
+    "vec2 barrelWarp(vec2 uv, float k) {\n"
+    "  if (k <= 0.0001) return uv;\n"
+    "  vec2 cc = uv * 2.0 - 1.0;\n"
+    "  float r2 = dot(cc, cc);\n"
+    "  cc *= 1.0 + k * r2;\n"
+    "  return cc * 0.5 + 0.5;\n"
+    "}\n"
+    "void main() {\n"
+    "  if (u_split > 0.002 && v_uv.x < u_split) {\n"
+    "    vec3 raw = texture2D(u_scene, v_uv).rgb;\n"
+    "    if (abs(v_uv.x - u_split) * u_res.x < 1.5) raw = vec3(1.0, 0.35, 0.45);\n"
+    "    gl_FragColor = vec4(raw, 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  float fam = u_mode.x;\n"
+    "  float mtype = u_mode.y;\n"
+    "  float tier = u_mode.z;\n"
+    "  float isMono = u_mode.w;\n"
+    "  float curv = (tier >= 0.5) ? (u_p1.w * 2.2) : 0.0;\n"
+    "  vec2 uv = barrelWarp(v_uv, curv);\n"
+    "  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {\n"
+    "    gl_FragColor = vec4(0.02, 0.02, 0.025, 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  float bezel = 1.0;\n"
+    "  if (curv > 0.002) {\n"
+    "    vec2 edge = abs(uv * 2.0 - 1.0);\n"
+    "    vec2 q = max(edge - vec2(0.955), vec2(0.0));\n"
+    "    bezel = 1.0 - smoothstep(0.032, 0.048, length(q));\n"
+    "  }\n"
+    "  float convPx = (tier >= 0.5 && fam < 1.5) ? (u_p2.x * 2.8) : 0.0;\n"
+    "  vec3 col;\n"
+    "  if (convPx > 0.05) {\n"
+    "    vec2 off = vec2(convPx / u_res.x, 0.0);\n"
+    "    col.r = texture2D(u_scene, clamp(uv + off, 0.0, 1.0)).r;\n"
+    "    col.g = texture2D(u_scene, uv).g;\n"
+    "    col.b = texture2D(u_scene, clamp(uv - off, 0.0, 1.0)).b;\n"
+    "  } else {\n"
+    "    col = texture2D(u_scene, uv).rgb;\n"
+    "  }\n"
+    "  vec3 hal = vec3(0.0);\n"
+    "  if (u_p2.y > 0.01 && tier >= 0.5) {\n"
+    "    if (tier >= 1.5) {\n"
+    "      hal = texture2D(u_bloom, uv).rgb;\n"
+    "    } else {\n"
+    "      vec2 px = vec2(2.2) / u_res;\n"
+    "      vec3 b = (texture2D(u_scene, uv + vec2(px.x, 0.0)).rgb +\n"
+    "                texture2D(u_scene, uv - vec2(px.x, 0.0)).rgb +\n"
+    "                texture2D(u_scene, uv + vec2(0.0, px.y)).rgb +\n"
+    "                texture2D(u_scene, uv - vec2(0.0, px.y)).rgb) * 0.25;\n"
+    "      hal = max(b - vec3(0.28), vec3(0.0)) * 1.1;\n"
+    "    }\n"
+    "  }\n"
+    "  vec2 p = uv * u_res;\n"
+    "  float scan = u_p1.x;\n"
+    "  float maskStr = u_p1.y;\n"
+    "  float pitch = max(1.5, u_p1.z);\n"
+    "  float vig = u_p2.z;\n"
+    "  float tintAmt = u_p2.w;\n"
+    "  if (isMono > 0.5) {\n"
+    "    float lum = dot(col, vec3(0.299, 0.587, 0.114));\n"
+    "    vec3 mapped = mix(u_bgtint, u_tint, pow(clamp(lum, 0.0, 1.0), fam > 3.5 ? 1.15 : 0.92));\n"
+    "    col = mix(col, mapped, tintAmt);\n"
+    "    float hlum = dot(hal, vec3(0.299, 0.587, 0.114));\n"
+    "    hal = mix(hal, u_tint * hlum, tintAmt);\n"
+    "  } else {\n"
+    "    col *= mix(vec3(1.0), u_tint, tintAmt);\n"
+    "  }\n"
+    "  if (fam < 1.5) {\n"
+    "    float sl = sin(p.y * 3.14159265 / max(1.0, pitch * 0.55));\n"
+    "    float lb = mix(0.65, 1.0, dot(col, vec3(0.299, 0.587, 0.114)));\n"
+    "    col *= 1.0 - scan * (0.5 - 0.5 * sl) * (1.0 - 0.35 * lb);\n"
+    "    vec3 m = vec3(1.0);\n"
+    "    if (mtype < 1.5) {\n"
+    "      float sx = mod(floor(p.x / max(1.0, pitch * 0.34)), 3.0);\n"
+    "      m = (sx < 0.5) ? vec3(1.18, 0.82, 0.82) : ((sx < 1.5) ? vec3(0.82, 1.18, 0.82) : vec3(0.82, 0.82, 1.18));\n"
+    "    } else {\n"
+    "      float row = floor(p.y / pitch);\n"
+    "      float sx = mod(floor((p.x + mod(row, 2.0) * pitch * 0.5) / max(1.0, pitch * 0.36)), 3.0);\n"
+    "      float dotY = 0.72 + 0.28 * sin((p.y / pitch) * 6.28318);\n"
+    "      m = ((sx < 0.5) ? vec3(1.22, 0.78, 0.78) : ((sx < 1.5) ? vec3(0.78, 1.22, 0.78) : vec3(0.78, 0.78, 1.22))) * dotY;\n"
+    "    }\n"
+    "    col *= mix(vec3(1.0), m, maskStr);\n"
+    "    col += hal * u_p2.y * 0.72;\n"
+    "    col *= 1.0 + scan * 0.22 + maskStr * 0.08;\n"
+    "  } else if (fam < 2.5) {\n"
+    "    vec2 cell = fract(p / pitch);\n"
+    "    float gx = smoothstep(0.0, 0.14, cell.x) * (1.0 - smoothstep(0.86, 1.0, cell.x));\n"
+    "    float gy = smoothstep(0.0, 0.14, cell.y) * (1.0 - smoothstep(0.86, 1.0, cell.y));\n"
+    "    float grid = mix(1.0, gx * gy, maskStr * 0.85);\n"
+    "    if (isMono > 0.5) {\n"
+    "      vec3 sh = texture2D(u_scene, clamp(uv - vec2(1.5, 1.5) / u_res, 0.0, 1.0)).rgb;\n"
+    "      float darkSh = 1.0 - dot(sh, vec3(0.299, 0.587, 0.114));\n"
+    "      col -= vec3(darkSh * 0.085 * maskStr);\n"
+    "    }\n"
+    "    float sl = 1.0 - scan * 0.28 * (0.5 - 0.5 * sin(p.y * 3.14159 / max(1.0, pitch * 0.5)));\n"
+    "    col *= mix(0.72, 1.06, grid) * sl;\n"
+    "    if (tier >= 0.5) {\n"
+    "      float angleSheen = (1.0 - length(uv - vec2(0.38, 0.30))) * 0.07;\n"
+    "      col += u_tint * angleSheen * tintAmt + hal * u_p2.y * 0.22;\n"
+    "    }\n"
+    "  } else if (fam < 3.5) {\n"
+    "    vec2 cell = fract(p / pitch) - 0.5;\n"
+    "    float dotMask = 1.0 - smoothstep(0.28, 0.48, length(cell));\n"
+    "    float grid = mix(1.0, dotMask, maskStr);\n"
+    "    float sl = 1.0 - scan * 0.25 * (0.5 - 0.5 * sin(p.y * 3.14159 / max(1.0, pitch * 0.5)));\n"
+    "    col = col * (grid * 1.28) * sl + hal * u_p2.y * 0.95;\n"
+    "  } else {\n"
+    "    vec2 gp = mod(floor(p / max(1.0, pitch * 0.5)), 64.0);\n"
+    "    float cap = (fract(sin(dot(gp, vec2(12.9898, 78.233))) * 437.5453) - 0.5) * 0.085 * maskStr;\n"
+    "    vec2 fp = mod(floor(vec2(p.x * 0.33, p.y)), 64.0);\n"
+    "    float fib = (fract(sin(dot(fp, vec2(39.346, 11.135))) * 234.631) - 0.5) * 0.04 * maskStr;\n"
+    "    col += vec3(cap + fib);\n"
+    "  }\n"
+    "  vec2 vc = uv * 2.0 - 1.0;\n"
+    "  col *= clamp(1.0 - vig * 0.52 * dot(vc, vc), 0.2, 1.0) * bezel;\n"
+    "  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static const char *k_disp_temporal_frag_es100 =
+    "#version 100\n"
+    "precision highp float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_cur;\n"
+    "uniform sampler2D u_prev;\n"
+    "uniform float u_persist;\n"
+    "uniform float u_is_lcd;\n"
+    "void main() {\n"
+    "  vec3 cur = texture2D(u_cur, v_uv).rgb;\n"
+    "  vec3 prev = texture2D(u_prev, v_uv).rgb;\n"
+    "  vec3 outc = (u_is_lcd > 0.5) ? mix(cur, prev, u_persist * 0.92)\n"
+    "                               : max(cur, prev * (u_persist * 0.95));\n"
+    "  gl_FragColor = vec4(outc, 1.0);\n"
+    "}\n";
+
+static const char *k_disp_blur_frag_es100 =
+    "#version 100\n"
+    "precision highp float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_dir;\n"
+    "uniform float u_thresh;\n"
+    "void main() {\n"
+    "  vec3 sum = vec3(0.0);\n"
+    "  vec3 c0 = texture2D(u_tex, v_uv).rgb;\n"
+    "  if (u_thresh > 0.0) c0 = max(c0 - vec3(u_thresh), vec3(0.0)) / max(0.05, 1.0 - u_thresh);\n"
+    "  sum += c0 * 0.227027;\n"
+    "  for (int i = 1; i < 5; i++) {\n"
+    "    float fi = float(i);\n"
+    "    float wt = (i == 1) ? 0.1945946 : ((i == 2) ? 0.1216216 : ((i == 3) ? 0.054054 : 0.016216));\n"
+    "    vec2 off = u_dir * fi * 1.8;\n"
+    "    vec3 ca = texture2D(u_tex, v_uv + off).rgb;\n"
+    "    vec3 cb = texture2D(u_tex, v_uv - off).rgb;\n"
+    "    if (u_thresh > 0.0) {\n"
+    "      ca = max(ca - vec3(u_thresh), vec3(0.0)) / max(0.05, 1.0 - u_thresh);\n"
+    "      cb = max(cb - vec3(u_thresh), vec3(0.0)) / max(0.05, 1.0 - u_thresh);\n"
+    "    }\n"
+    "    sum += (ca + cb) * wt;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(sum, 1.0);\n"
+    "}\n";
+
+static bool create_pp_fbo_tex(uint32_t w, uint32_t h, GLuint *out_fbo, GLuint *out_tex) {
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return false;
+    }
+    *out_fbo = fbo;
+    *out_tex = tex;
+    return true;
+}
+
+static bool kms_gl_ensure_disp_programs(hal_ctx_t *ctx) {
+    if (!ctx->disp_progs_tried) {
+        ctx->disp_progs_tried = true;
+        char err[512];
+        err[0] = '\0';
+        ctx->prog_disp_light = link_gl_program(k_disp_vert_es100, k_disp_light_frag_es100, false, err, sizeof(err));
+        if (!ctx->prog_disp_light) {
+            fprintf(stderr, "[hal_kms] display light shader link failed: %s\n", err);
+        }
+        err[0] = '\0';
+        ctx->prog_disp_full = link_gl_program(k_disp_vert_es100, k_disp_full_frag_es100, false, err, sizeof(err));
+        if (!ctx->prog_disp_full) {
+            fprintf(stderr, "[hal_kms] display full shader link failed (using light fallback): %s\n", err);
+        }
+        err[0] = '\0';
+        ctx->prog_disp_temporal = link_gl_program(k_disp_vert_es100, k_disp_temporal_frag_es100, false, err, sizeof(err));
+        err[0] = '\0';
+        ctx->prog_disp_blur = link_gl_program(k_disp_vert_es100, k_disp_blur_frag_es100, false, err, sizeof(err));
+    }
+    return (ctx->prog_disp_light != 0 || ctx->prog_disp_full != 0);
+}
+
+static bool kms_gl_ensure_output_pp(hal_ctx_t *ctx, struct kms_output *out, uint32_t pw, uint32_t ph, bool want_ultra) {
+    if (out->pp_w != pw || out->pp_h != ph) {
+        kms_gl_destroy_output_postprocess(ctx, out);
+    }
+    if (!out->pp_scene_fbo) {
+        if (!create_pp_fbo_tex(pw, ph, &out->pp_scene_fbo, &out->pp_scene_tex)) return false;
+        out->pp_w = pw;
+        out->pp_h = ph;
+    }
+    if (want_ultra && !out->pp_temp_fbo[0]) {
+        uint32_t bw = (pw > 1u) ? (pw >> 1) : 1u;
+        uint32_t bh = (ph > 1u) ? (ph >> 1) : 1u;
+        bool ok = create_pp_fbo_tex(pw, ph, &out->pp_temp_fbo[0], &out->pp_temp_tex[0]) &&
+                  create_pp_fbo_tex(pw, ph, &out->pp_temp_fbo[1], &out->pp_temp_tex[1]) &&
+                  create_pp_fbo_tex(bw, bh, &out->pp_bloom_fbo[0], &out->pp_bloom_tex[0]) &&
+                  create_pp_fbo_tex(bw, bh, &out->pp_bloom_fbo[1], &out->pp_bloom_tex[1]);
+        if (!ok) {
+            for (int b = 0; b < 2; b++) {
+                if (out->pp_temp_fbo[b])  { glDeleteFramebuffers(1, &out->pp_temp_fbo[b]);  out->pp_temp_fbo[b] = 0; }
+                if (out->pp_temp_tex[b])  { glDeleteTextures(1, &out->pp_temp_tex[b]);      out->pp_temp_tex[b] = 0; }
+                if (out->pp_bloom_fbo[b]) { glDeleteFramebuffers(1, &out->pp_bloom_fbo[b]); out->pp_bloom_fbo[b] = 0; }
+                if (out->pp_bloom_tex[b]) { glDeleteTextures(1, &out->pp_bloom_tex[b]);     out->pp_bloom_tex[b] = 0; }
+            }
+        }
+        out->pp_temp_idx = 0;
+        out->pp_temp_valid = false;
+    }
+    return true;
+}
+
+static void kms_gl_apply_display_postprocess(hal_ctx_t *ctx, struct kms_output *out,
+                                             const hal_display_filter_cfg_t *cfg,
+                                             GLuint final_fbo) {
+    uint32_t pw = out->width;
+    uint32_t ph = out->height;
+    int gles = atomic_load_explicit(&ctx->gles_version, memory_order_acquire);
+    uint32_t eff_tier = cfg->quality;
+    if (eff_tier >= 2u && (gles < 3 || !ctx->prog_disp_temporal || !ctx->prog_disp_blur || !out->pp_temp_fbo[0])) {
+        eff_tier = 1u;
+    }
+    if (eff_tier >= 1u && !ctx->prog_disp_full) {
+        eff_tier = 0u;
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->unit_quad_vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (const void *)0);
+
+    GLuint active_tex = out->pp_scene_tex;
+
+    /* Ultra Pass 1: Temporal persistence / LCD ghosting ping-pong FBO */
+    if (eff_tier >= 2u && cfg->persistence > 0.01f && out->pp_temp_fbo[0] && out->pp_temp_fbo[1]) {
+        uint8_t dst_i = out->pp_temp_idx & 1u;
+        uint8_t prev_i = 1u - dst_i;
+        glBindFramebuffer(GL_FRAMEBUFFER, out->pp_temp_fbo[dst_i]);
+        glViewport(0, 0, (GLsizei)pw, (GLsizei)ph);
+        glUseProgram(ctx->prog_disp_temporal);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, out->pp_scene_tex);
+        glUniform1i(glGetUniformLocation(ctx->prog_disp_temporal, "u_cur"), 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, out->pp_temp_valid ? out->pp_temp_tex[prev_i] : out->pp_scene_tex);
+        glUniform1i(glGetUniformLocation(ctx->prog_disp_temporal, "u_prev"), 1);
+        glUniform1f(glGetUniformLocation(ctx->prog_disp_temporal, "u_persist"),
+                    out->pp_temp_valid ? cfg->persistence : 0.0f);
+        glUniform1f(glGetUniformLocation(ctx->prog_disp_temporal, "u_is_lcd"),
+                    (cfg->family == 2u || cfg->family == 4u) ? 1.0f : 0.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        active_tex = out->pp_temp_tex[dst_i];
+        out->pp_temp_idx = prev_i;
+        out->pp_temp_valid = true;
+    } else {
+        out->pp_temp_valid = false;
+    }
+
+    /* Ultra Pass 2: Half-res separable 2-pass Gaussian halation / bloom */
+    GLuint bloom_tex = active_tex;
+    if (eff_tier >= 2u && cfg->bloom > 0.01f && out->pp_bloom_fbo[0] && out->pp_bloom_fbo[1]) {
+        uint32_t bw = (pw > 1u) ? (pw >> 1) : 1u;
+        uint32_t bh = (ph > 1u) ? (ph >> 1) : 1u;
+        glUseProgram(ctx->prog_disp_blur);
+        glViewport(0, 0, (GLsizei)bw, (GLsizei)bh);
+        glBindFramebuffer(GL_FRAMEBUFFER, out->pp_bloom_fbo[0]);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, active_tex);
+        glUniform1i(glGetUniformLocation(ctx->prog_disp_blur, "u_tex"), 0);
+        glUniform2f(glGetUniformLocation(ctx->prog_disp_blur, "u_dir"), 1.0f / (float)bw, 0.0f);
+        glUniform1f(glGetUniformLocation(ctx->prog_disp_blur, "u_thresh"), 0.22f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, out->pp_bloom_fbo[1]);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, out->pp_bloom_tex[0]);
+        glUniform2f(glGetUniformLocation(ctx->prog_disp_blur, "u_dir"), 0.0f, 1.0f / (float)bh);
+        glUniform1f(glGetUniformLocation(ctx->prog_disp_blur, "u_thresh"), 0.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        bloom_tex = out->pp_bloom_tex[1];
+    }
+
+    /* Final Composite Pass into scanout / headless FBO */
+    GLuint prog = (eff_tier == 0u && ctx->prog_disp_light) ? ctx->prog_disp_light : ctx->prog_disp_full;
+    glBindFramebuffer(GL_FRAMEBUFFER, final_fbo);
+    glViewport(0, 0, (GLsizei)pw, (GLsizei)ph);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, active_tex);
+    glUniform1i(glGetUniformLocation(prog, "u_scene"), 0);
+    if (prog == ctx->prog_disp_full) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, bloom_tex);
+        glUniform1i(glGetUniformLocation(prog, "u_bloom"), 1);
+    }
+    glUniform2f(glGetUniformLocation(prog, "u_res"), (float)pw, (float)ph);
+    glUniform4f(glGetUniformLocation(prog, "u_mode"),
+                (float)cfg->family, (float)cfg->mask_type, (float)eff_tier, (float)cfg->mono);
+    glUniform4f(glGetUniformLocation(prog, "u_p1"),
+                cfg->scanline, cfg->mask, cfg->pitch, cfg->curvature);
+    glUniform4f(glGetUniformLocation(prog, "u_p2"),
+                cfg->convergence, cfg->bloom, cfg->vignette, cfg->tint_amt);
+    glUniform3fv(glGetUniformLocation(prog, "u_tint"), 1, cfg->tint_rgb);
+    glUniform3fv(glGetUniformLocation(prog, "u_bgtint"), 1, cfg->bg_rgb);
+    glUniform1f(glGetUniformLocation(prog, "u_split"), cfg->ab_split);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glActiveTexture(GL_TEXTURE0);
+    glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
 void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_frame_buffer_t *fb) {
     if (!out || !out->in_use || !out->enabled) return;
     if (!ctx->cfg.headless_p && out->egl_surf != EGL_NO_SURFACE) {
@@ -839,14 +1300,27 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     kms_gl_sync_textures(ctx);
     kms_gl_sync_foreign_surfaces(ctx);
 
-    if (ctx->cfg.headless_p) {
-        glBindFramebuffer(GL_FRAMEBUFFER, out->headless_fbo);
-    } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    }
+    hal_display_filter_cfg_t dcfg;
+    pthread_mutex_lock(&ctx->gl_lock);
+    dcfg = ctx->disp_cfg;
+    pthread_mutex_unlock(&ctx->gl_lock);
 
+    GLuint final_fbo = ctx->cfg.headless_p ? out->headless_fbo : 0u;
     uint32_t pw = out->width;
     uint32_t ph = out->height;
+    bool use_pp = false;
+    if (dcfg.family > 0u && pw > 0u && ph > 0u) {
+        bool want_ultra = (dcfg.quality >= 2u &&
+                           atomic_load_explicit(&ctx->gles_version, memory_order_acquire) >= 3);
+        if (kms_gl_ensure_disp_programs(ctx) &&
+            kms_gl_ensure_output_pp(ctx, out, pw, ph, want_ultra)) {
+            use_pp = true;
+        }
+    } else {
+        out->pp_temp_valid = false;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, use_pp ? out->pp_scene_fbo : final_fbo);
     float ox = (float)out->x;
     float oy = (float)out->y;
     uint32_t lw_u = 0, lh_u = 0;
@@ -1168,6 +1642,9 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
 
     glDisableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (use_pp) {
+        kms_gl_apply_display_postprocess(ctx, out, &dcfg, final_fbo);
+    }
     glFlush();
 }
 
@@ -1202,6 +1679,7 @@ static void exec_shader_create(hal_ctx_t *ctx, struct kms_gl_req *req, bool is_p
             ss->u_time = glGetUniformLocation(prog, "u_time");
             ss->u_scale = glGetUniformLocation(prog, "u_scale");
             ss->u_ui_env = glGetUniformLocation(prog, "u_ui_env");
+            ss->u_ui_ptr = glGetUniformLocation(prog, "u_ui_ptr");
             ss->u_atlas = glGetUniformLocation(prog, "u_atlas");
             req->out_handle = ss->handle;
             req->out_rc = 0;
@@ -1461,6 +1939,7 @@ static void exec_draw_ui_batch(hal_ctx_t *ctx, struct kms_gl_req *req) {
         glUseProgram(ss->program);
         if (ss->u_resolution >= 0) glUniform2f(ss->u_resolution, (float)width, (float)height);
         if (ss->u_ui_env >= 0) glUniform4fv(ss->u_ui_env, 1, ctx->ui_env);
+        if (ss->u_ui_ptr >= 0) glUniform4fv(ss->u_ui_ptr, 1, ctx->ui_ptr);
         if (req->atlas_tex != 0) {
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, (GLuint)req->atlas_tex);

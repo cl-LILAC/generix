@@ -791,6 +791,93 @@
                                             (lambda () (%safe-set-setting-value :gpu-ui-materials :insane))
                                             "Demoscene showcase: liquid-metal prismatic Fresnel sheen, foil-stamped paper, and CRT/LCD scanline bloom"
                                             "Full demoscene GPU shader UI showcase: iridescent Fresnel pointer catch-light & CNC brushed titanium in Motif, foil-stamped tactile paper & pearlescent gallery spotlight in Lithograph, and phosphor scanline backlight bloom on monochrome themes."))
+                             (%setting-row "Pointer Highlight"
+                               (%choice-btn app :set-gpu-ptr-auto "Auto"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-pointer-style :auto) :auto))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-pointer-style :auto))
+                                            "Match active GPU Materials tier automatically")
+                               (%choice-btn app :set-gpu-ptr-off "Off"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-pointer-style :auto) :off))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-pointer-style :off))
+                                            "Disable pointer catch-light completely while keeping surface materials")
+                               (%choice-btn app :set-gpu-ptr-white "White"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-pointer-style :auto) :white))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-pointer-style :white))
+                                            "Crisp neutral white specular catch-light")
+                               (%choice-btn app :set-gpu-ptr-warm "Warm"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-pointer-style :auto) :warm))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-pointer-style :warm))
+                                            "Warm gallery studio spotlight")
+                               (%choice-btn app :set-gpu-ptr-prismatic "Prismatic"
+                                            (lambda () (eq (%safe-setting-value :gpu-ui-pointer-style :auto) :prismatic))
+                                            (lambda () (%safe-set-setting-value :gpu-ui-pointer-style :prismatic))
+                                            "Iridescent Fresnel holographic pointer halo")
+                               (button "Ø-"
+                                       (lambda ()
+                                         (%safe-set-setting-value :gpu-ui-pointer-diameter
+                                                                  (max 60 (- (%safe-setting-value :gpu-ui-pointer-diameter 320) 40)))
+                                         (%refresh-settings-ui app))
+                                       :id :set-gpu-ptr-diam-dec :hint "Decrease pointer highlight diameter by 40 px")
+                               (button "Ø+"
+                                       (lambda ()
+                                         (%safe-set-setting-value :gpu-ui-pointer-diameter
+                                                                  (min 720 (+ (%safe-setting-value :gpu-ui-pointer-diameter 320) 40)))
+                                         (%refresh-settings-ui app))
+                                       :id :set-gpu-ptr-diam-inc :hint "Increase pointer highlight diameter by 40 px")
+                               (button "Int-"
+                                       (lambda ()
+                                         (%safe-set-setting-value :gpu-ui-pointer-intensity
+                                                                  (max 0 (- (%safe-setting-value :gpu-ui-pointer-intensity 100) 20)))
+                                         (%refresh-settings-ui app))
+                                       :id :set-gpu-ptr-int-dec :hint "Decrease pointer highlight intensity by 20%")
+                               (button "Int+"
+                                       (lambda ()
+                                         (%safe-set-setting-value :gpu-ui-pointer-intensity
+                                                                  (min 200 (+ (%safe-setting-value :gpu-ui-pointer-intensity 100) 20)))
+                                         (%refresh-settings-ui app))
+                                       :id :set-gpu-ptr-int-inc :hint "Increase pointer highlight intensity by 20%"))
+                             (%setting-row "Display Emulation"
+                               (%choice-btn app :set-disp-off "Off"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :off))
+                                            (lambda () (generix.display-emulation:apply-display-preset :off :by :workbench))
+                                            "Bypass whole-output display post-process (0 FBO overhead)")
+                               (%choice-btn app :set-disp-pvm "Sony PVM"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :sony-pvm))
+                                            (lambda () (generix.display-emulation:apply-display-preset :sony-pvm :by :workbench))
+                                            "CRT Aperture Grille scanlines, halation, and persistence")
+                               (%choice-btn app :set-disp-casio "Casio LCD"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :casio-lcd))
+                                            (lambda () (generix.display-emulation:apply-display-preset :casio-lcd :by :workbench))
+                                            "Reflective olive-sage passive LCD pixel grid & drop shadow")
+                               (%choice-btn app :set-disp-amber "Amber"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :amber-plasma))
+                                            (lambda () (generix.display-emulation:apply-display-preset :amber-plasma :by :workbench))
+                                            "Monochrome amber gas-plasma dot matrix")
+                               (%choice-btn app :set-disp-vfd "VFD"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :vfd-cyan))
+                                            (lambda () (generix.display-emulation:apply-display-preset :vfd-cyan :by :workbench))
+                                            "Vacuum fluorescent cyan dot matrix")
+                               (%choice-btn app :set-disp-eink "E-Ink"
+                                            (lambda () (eq (%safe-setting-value :display-emulation :off) :eink-carta))
+                                            (lambda () (generix.display-emulation:apply-display-preset :eink-carta :by :workbench))
+                                            "Matte micro-capsule reflective paper matrix"))
+                             (%setting-row "Display Quality"
+                               (%choice-btn app :set-disp-qual-light "Light"
+                                            (lambda () (eq (%safe-setting-value :display-quality :rich) :light))
+                                            (lambda () (%safe-set-setting-value :display-quality :light))
+                                            "Single-pass GLES 2.0 (MNT Reform safe)")
+                               (%choice-btn app :set-disp-qual-rich "Rich"
+                                            (lambda () (eq (%safe-setting-value :display-quality :rich) :rich))
+                                            (lambda () (%safe-set-setting-value :display-quality :rich))
+                                            "1-pass curvature, convergence & bloom")
+                               (%choice-btn app :set-disp-qual-ultra "Ultra"
+                                            (lambda () (eq (%safe-setting-value :display-quality :rich) :ultra))
+                                            (lambda () (%safe-set-setting-value :display-quality :ultra))
+                                            "Multi-pass half-res halation + bounded temporal persistence")
+                               (button "DISPLAY LAB..."
+                                       (lambda () (generix.protocol:invoke-command 'generix.display-lab:open-display-lab))
+                                       :id :set-display-lab-open
+                                       :hint "Open the live Display Lab shader tuner (all 10 presets, A/B split, fine sliders)"))
                              (%setting-row "Window Titlebars"
                                (%choice-btn app :set-window-titlebars-show "Show"
                                             (lambda () (not (null (%safe-setting-value :show-window-titlebars t))))

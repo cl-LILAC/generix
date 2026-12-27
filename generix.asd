@@ -94,6 +94,7 @@
      (:file "terminal"           :pathname "lisp/terminal"           :depends-on ("ui-core" "notifications"))
      (:file "palette"            :pathname "lisp/palette"            :depends-on ("ui-rich-text" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
+     (:file "display-emulation"  :pathname "lisp/display-emulation"  :depends-on ("shader-hal" "settings"))
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
      (:file "side2-cl-backend"   :pathname "apps/side2/side2-cl-backend" :depends-on ("side2-client"))
@@ -126,6 +127,7 @@
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "temperature" "session" "shader-hal" "shader"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))
+     (:file "display-lab"        :pathname "lisp/display-lab"        :depends-on ("display-emulation" "session-workspace"))
      (:file "stream-export"      :pathname "lisp/stream-export"      :depends-on ("session-workspace"))
      (:file "side2-markdown"     :pathname "apps/side2/side2-markdown" :depends-on ("session-workspace" "editor-view" "async-jobs"))
      (:file "user-facade"        :pathname "lisp/user-facade"        :depends-on ("session-workspace"))

@@ -38,6 +38,9 @@
    #:hal-shader-upload-atlas
    #:hal-shader-draw-ui-batch
    #:hal-shader-set-ui-env
+   #:hal-shader-set-ui-ptr
+   #:hal-display-filter-supported-p
+   #:hal-set-display-filter
    ;; Standalone headless surfaceless EGL/GLES shim (backed by glisp/egl)
    #:egl-shader-available-p
    #:egl-shader-renderer-info
@@ -398,23 +401,19 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 (defvar *addr-hal-shader-upload-atlas* nil)
 (defvar *addr-hal-shader-draw-ui-batch* nil)
 (defvar *addr-hal-shader-set-ui-env* nil)
-
-(defun %current-hal-lib-tag ()
-  (let ((pkg (find-package :generix.hal)))
-    (when pkg
-      (let ((sym (find-symbol "*LOADED-HAL-LIBRARY*" pkg)))
-        (when (and sym (boundp sym))
-          (symbol-value sym))))))
+(defvar *addr-hal-shader-set-ui-ptr* nil)
+(defvar *addr-hal-set-display-filter* nil)
+(defvar *display-filter-scratch-alien* nil)
+(defvar *display-filter-scratch-sap* (sb-sys:int-sap 0))
 
 (defun %probe-hal-shader-syms ()
-  (let ((cur (%current-hal-lib-tag))
+  (let ((cur generix.hal::*loaded-hal-library*)
         (gen generix.hal::*hal-library-generation*))
     ;; The generation matters as much as the name: a second session in one process
     ;; reloads the same library, which may map it at a new address and leave every
     ;; address cached here pointing at unmapped memory.
-    (unless (and (equal cur *hal-shader-lib-tag*)
-                 (eql gen *hal-shader-lib-generation*)
-                 *addr-hal-shader-supported*)
+    (unless (and (eq cur *hal-shader-lib-tag*)
+                 (eql gen *hal-shader-lib-generation*))
       (let ((a-sup (%lookup-foreign-sym "hal_shader_supported"))
             (a-ver (%lookup-foreign-sym "hal_shader_gles_version"))
             (a-cre (%lookup-foreign-sym "hal_shader_create"))
@@ -425,7 +424,9 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
             (a-pip (%lookup-foreign-sym "hal_shader_create_pipeline"))
             (a-atl (%lookup-foreign-sym "hal_shader_upload_atlas"))
             (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch"))
-            (a-env (%lookup-foreign-sym "hal_shader_set_ui_env")))
+            (a-env (%lookup-foreign-sym "hal_shader_set_ui_env"))
+            (a-ptr (%lookup-foreign-sym "hal_shader_set_ui_ptr"))
+            (a-dsp (%lookup-foreign-sym "hal_set_display_filter")))
         (setf *hal-shader-lib-tag* cur
               *hal-shader-lib-generation* gen)
         (if (and a-sup a-cre a-des a-tgt a-ren)
@@ -439,7 +440,9 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-create-pipeline* a-pip
                   *addr-hal-shader-upload-atlas* a-atl
                   *addr-hal-shader-draw-ui-batch* a-ui
-                  *addr-hal-shader-set-ui-env* a-env)
+                  *addr-hal-shader-set-ui-env* a-env
+                  *addr-hal-shader-set-ui-ptr* a-ptr
+                  *addr-hal-set-display-filter* a-dsp)
             (setf *addr-hal-shader-supported* nil
                   *addr-hal-shader-gles-version* nil
                   *addr-hal-shader-create* nil
@@ -450,7 +453,9 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-create-pipeline* nil
                   *addr-hal-shader-upload-atlas* nil
                   *addr-hal-shader-draw-ui-batch* nil
-                  *addr-hal-shader-set-ui-env* nil)))))
+                  *addr-hal-shader-set-ui-env* nil
+                  *addr-hal-shader-set-ui-ptr* nil
+                  *addr-hal-set-display-filter* nil)))))
   (not (null *addr-hal-shader-supported*)))
 
 (defun %backend-ctx-sap (backend)
@@ -696,6 +701,72 @@ Strictly 0 B allocation; no-op when unsupported."
                      (sb-alien:single-float (float z 1.0f0))
                      (sb-alien:single-float (float w 1.0f0)))
       t)))
+
+(defun hal-shader-set-ui-ptr (backend style radius-px intensity flags)
+  "Set the 4-float decoupled GPU UI pointer-highlight uniform u_ui_ptr
+\(style, radius_px, intensity, flags) on BACKEND before HAL-SHADER-DRAW-UI-BATCH.
+Strictly 0 B allocation; no-op when unsupported."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (when (and ctx *addr-hal-shader-set-ui-ptr*)
+      (%foreign-call *addr-hal-shader-set-ui-ptr* sb-alien:void
+                     (sb-sys:system-area-pointer ctx)
+                     (sb-alien:single-float (float style 1.0f0))
+                     (sb-alien:single-float (float radius-px 1.0f0))
+                     (sb-alien:single-float (float intensity 1.0f0))
+                     (sb-alien:single-float (float flags 1.0f0)))
+      t)))
+
+(defun hal-display-filter-supported-p (backend)
+  "Return T when BACKEND exports whole-output display emulation post-processing
+\(HAL-SET-DISPLAY-FILTER on libhal_kms.so)."
+  (and (%backend-ctx-sap backend)
+       (%probe-hal-shader-syms)
+       (not (null *addr-hal-set-display-filter*))
+       (hal-shader-supported-p backend)))
+
+(defun %ensure-display-filter-scratch ()
+  (when (null *display-filter-scratch-alien*)
+    (let ((a (sb-alien:make-alien (sb-alien:unsigned 8) 80)))
+      (setf *display-filter-scratch-alien* a
+            *display-filter-scratch-sap* (sb-alien:alien-sap a))))
+  *display-filter-scratch-sap*)
+
+(defun hal-set-display-filter (backend &key (family 0) (mask-type 0) (quality 1) (mono 0)
+                                            (scanline 0.0f0) (mask 0.0f0) (pitch 3.0f0)
+                                            (curvature 0.0f0) (convergence 0.0f0)
+                                            (bloom 0.0f0) (persistence 0.0f0)
+                                            (vignette 0.0f0) (tint-amt 1.0f0) (ab-split 0.0f0)
+                                            (tint-r 1.0f0) (tint-g 1.0f0) (tint-b 1.0f0)
+                                            (bg-r 0.0f0) (bg-g 0.0f0) (bg-b 0.0f0))
+  "Configure whole-output display emulation post-processing on BACKEND (0=off/bypass,
+1=CRT, 2=LCD, 3=Dot-Matrix/Plasma/VFD, 4=E-Ink). Returns T on success or NIL if unsupported."
+  (let ((ctx (%backend-ctx-sap backend)))
+    (when (and ctx (%probe-hal-shader-syms) *addr-hal-set-display-filter*)
+      (sb-thread:with-recursive-lock (*shader-ffi-lock*)
+        (let ((sap (%ensure-display-filter-scratch)))
+          (setf (sb-sys:sap-ref-32 sap 0)  (logand #xFFFFFFFF family)
+                (sb-sys:sap-ref-32 sap 4)  (logand #xFFFFFFFF mask-type)
+                (sb-sys:sap-ref-32 sap 8)  (logand #xFFFFFFFF quality)
+                (sb-sys:sap-ref-32 sap 12) (logand #xFFFFFFFF mono)
+                (sb-sys:sap-ref-single sap 16) (float scanline 1.0f0)
+                (sb-sys:sap-ref-single sap 20) (float mask 1.0f0)
+                (sb-sys:sap-ref-single sap 24) (float pitch 1.0f0)
+                (sb-sys:sap-ref-single sap 28) (float curvature 1.0f0)
+                (sb-sys:sap-ref-single sap 32) (float convergence 1.0f0)
+                (sb-sys:sap-ref-single sap 36) (float bloom 1.0f0)
+                (sb-sys:sap-ref-single sap 40) (float persistence 1.0f0)
+                (sb-sys:sap-ref-single sap 44) (float vignette 1.0f0)
+                (sb-sys:sap-ref-single sap 48) (float tint-amt 1.0f0)
+                (sb-sys:sap-ref-single sap 52) (float ab-split 1.0f0)
+                (sb-sys:sap-ref-single sap 56) (float tint-r 1.0f0)
+                (sb-sys:sap-ref-single sap 60) (float tint-g 1.0f0)
+                (sb-sys:sap-ref-single sap 64) (float tint-b 1.0f0)
+                (sb-sys:sap-ref-single sap 68) (float bg-r 1.0f0)
+                (sb-sys:sap-ref-single sap 72) (float bg-g 1.0f0)
+                (sb-sys:sap-ref-single sap 76) (float bg-b 1.0f0))
+          (zerop (%foreign-call *addr-hal-set-display-filter* sb-alien:int
+                                (sb-sys:system-area-pointer ctx)
+                                (sb-sys:system-area-pointer sap))))))))
 
 (defun hal-shader-draw-ui-batch (backend pipe-handle target-tex-handle atlas-tex
                                  instances-sap instance-count
