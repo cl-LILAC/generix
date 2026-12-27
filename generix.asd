@@ -764,6 +764,19 @@
                  (:file "state")
                  (:file "akiba")))))
 
+(asdf:defsystem "generix/generix-tube"
+  :description "Generix Tube: LAN YouTube companion frontend, mpv IPC player, and 1-key LispAmp audio handoff"
+  :version "0.1.0"
+  :depends-on ("generix/base" "generix/lispamp")
+  :components
+  ((:module "apps/generix-tube"
+    :serial t
+    :components ((:file "package")
+                 (:file "protocol")
+                 (:file "client")
+                 (:file "mpv-backend")
+                 (:file "tube-ui")))))
+
 (asdf:defsystem "generix"
   :description "Symbolics-inspired dynamic Common Lisp desktop environment"
   :version "0.1.0"
@@ -809,4 +822,5 @@
                "generix/passwords"
                "generix/sheet"
                "generix/akiba"
-               "generix/voyager"))
+               "generix/voyager"
+               "generix/generix-tube"))

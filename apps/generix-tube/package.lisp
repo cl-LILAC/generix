@@ -1,0 +1,69 @@
+;;;; Package definition for Generix Tube — LAN YouTube frontend, mpv IPC player,
+;;;; and 1-key LispAmp audio handoff.
+
+(defpackage #:generix.tube
+  (:use #:cl #:generix.protocol #:generix.ui #:generix.canvas #:generix.theme)
+  (:local-nicknames (#:async   #:generix.async)
+                    (#:json    #:generix.json)
+                    (#:img     #:generix.image)
+                    (#:session #:generix.session)
+                    (#:win     #:generix.windows)
+                    (#:wm      #:generix.tier1)
+                    (#:pal     #:generix.palette)
+                    (#:shelf   #:generix.shelf)
+                    (#:lamp    #:generix.lispamp)
+                    (#:notif   #:generix.notifications))
+  (:export
+   ;; Domain objects & presentation helpers
+   #:tube-video #:make-tube-video #:tube-video-p
+   #:tube-video-id #:tube-video-url #:tube-video-title
+   #:tube-video-channel-id #:tube-video-channel-title #:tube-video-description
+   #:tube-video-published-at #:tube-video-duration-sec #:tube-video-view-count
+   #:tube-video-thumbnail-url #:tube-video-thumbnail-png-url
+   #:tube-video-short-p #:tube-video-live-p #:tube-video-watched-p
+   #:tube-video-position-sec #:tube-video-in-queue-p #:tube-video-queue-note
+   #:tube-channel #:make-tube-channel #:tube-channel-p
+   #:tube-channel-id #:tube-channel-handle #:tube-channel-title
+   #:tube-channel-rss-url #:tube-channel-video-count #:tube-channel-unwatched-count
+   #:tube-channel-last-polled-at #:tube-channel-last-error #:tube-channel-muted-p
+   #:tube-chapter #:make-tube-chapter #:tube-chapter-title
+   #:tube-chapter-start-sec #:tube-chapter-end-sec
+   #:tube-transcript-cue #:make-tube-transcript-cue
+   #:tube-transcript-cue-start-sec #:tube-transcript-cue-end-sec #:tube-transcript-cue-text
+   #:tube-resolved-stream #:make-tube-resolved-stream #:tube-resolved-stream-p
+   #:tube-stream-video-id #:tube-stream-title #:tube-stream-channel-title
+   #:tube-stream-channel-id #:tube-stream-description #:tube-stream-duration-sec
+   #:tube-stream-view-count #:tube-stream-live-p #:tube-stream-used-cookies-p
+   #:tube-stream-premium-available-p #:tube-stream-presets
+   #:tube-stream-chapters #:tube-stream-subtitles #:tube-stream-expires-at
+   #:tube-stream-preset #:tube-format-duration #:tube-format-views
+   ;; Settings & client hooks
+   #:*tube-http-request-fn* #:*tube-thumbnail-cache-dir*
+   #:tube-service-url #:tube-token-file #:tube-ca-cert-path
+   #:tube-fetch-status #:tube-fetch-feed #:tube-search
+   #:tube-fetch-subscriptions #:tube-subscribe #:tube-unsubscribe
+   #:tube-sync-youtube-subscriptions #:tube-refresh-feed
+   #:tube-fetch-queue #:tube-queue-add #:tube-queue-remove
+   #:tube-fetch-history #:tube-fetch-playlist
+   #:tube-resolve-video #:tube-fetch-transcript
+   #:tube-update-watch-state #:tube-trigger-ytdlp-update
+   #:tube-fetch-thumbnail-png #:tube-thumbnail-cache-path
+   ;; Video player backend protocol & implementations
+   #:video-player-protocol #:video-player-backend
+   #:player-name #:player-alive-p #:player-playing-p
+   #:player-position-sec #:player-duration-sec #:player-speed #:player-volume
+   #:player-current-video-id #:player-current-title #:player-status-text
+   #:player-start-video #:player-play-pause #:player-seek
+   #:player-set-speed #:player-set-volume #:player-toggle-captions
+   #:player-poll-state #:player-stop
+   #:mpv-ipc-backend #:mock-video-player-backend
+   ;; LispAmp 1-key audio handoff
+   #:tube-lispamp-backend #:tube-handoff-to-lispamp
+   ;; Application, commands, integrations & packaging
+   #:generix-tube-app #:generix-tube #:open-generix-tube #:generix-tube-open-url
+   #:tube-active-tab #:tube-detail-tab #:tube-selected-video #:tube-player
+   #:tube-videos #:tube-channels #:tube-active-stream #:tube-transcript-cues
+   #:tube-select-tab #:tube-select-detail-tab #:tube-play-selected
+   #:tube-handoff-selected-to-lispamp #:tube-clip-selected-to-shelf
+   #:tube-register-integrations
+   #:generix-tube-package-version #:generix-tube-package-self-check))

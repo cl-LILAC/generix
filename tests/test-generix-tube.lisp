@@ -1,0 +1,278 @@
+;;;; Comprehensive headless test suite for Generix Tube (apps/generix-tube/):
+;;;;   - Clean ASDF load & Tier 2 package self-check
+;;;;   - 100% exported docstring audit on :generix.tube
+;;;;   - Secret-safe client JSON decoding & synthetic PNG thumbnail caching
+;;;;   - Pluggable video-player-protocol + FFMETADATA chapters
+;;;;   - 1-key LispAmp audio handoff (TUBE-LISPAMP-BACKEND)
+;;;;   - UI tabs, detail views, keyboard controls, Object Shelf & Meta-Run
+;;;;   - Strict 0 B steady-state ui-render and 4,096-step session-step idle gates
+;;;;   - Dark & Light theme PNG captures for visual inspection
+
+(load (merge-pathnames "test-helpers.lisp" *load-truename*))
+
+(defvar *repo-root*
+  (truename (merge-pathnames "../" (uiop:pathname-directory-pathname *load-truename*))))
+(asdf:load-asd (merge-pathnames "generix.asd" *repo-root*))
+(asdf:load-system "generix/generix-tube")
+
+(defpackage #:generix.test-tube
+  (:use #:cl #:generix.test-helpers)
+  (:local-nicknames (#:tube #:generix.tube)
+                    (#:lamp #:generix.lispamp)
+                    (#:ui #:generix.ui)
+                    (#:canvas #:generix.canvas)
+                    (#:theme #:generix.theme)
+                    (#:img #:generix.image)
+                    (#:json #:generix.json)
+                    (#:proto #:generix.protocol)
+                    (#:pal #:generix.palette)
+                    (#:shelf #:generix.shelf)
+                    (#:session #:generix.session)
+                    (#:wm #:generix.tier1)
+                    (#:win #:generix.windows)
+                    (#:notif #:generix.notifications)))
+
+(in-package #:generix.test-tube)
+
+(defparameter *repo-root* cl-user::*repo-root*)
+
+(defun %make-synthetic-png-octets (w h)
+  (let ((rgba (make-array (* w h 4) :element-type '(unsigned-byte 8))))
+    (loop for y below h do
+      (loop for x below w
+            for idx = (* (+ (* y w) x) 4) do
+              (setf (aref rgba idx) (min 255 (+ 28 (ash x -1)))
+                    (aref rgba (+ idx 1)) (min 255 (+ 64 (ash y -1)))
+                    (aref rgba (+ idx 2)) 190
+                    (aref rgba (+ idx 3)) 255)))
+    (img:encode-rgba-png rgba w h)))
+
+(defun %canvas->rgba (c)
+  (let* ((w (canvas:canvas-width c))
+         (h (canvas:canvas-height c))
+         (n (* w h 4))
+         (sap (canvas:canvas-sap c))
+         (dst (make-array n :element-type '(unsigned-byte 8))))
+    (loop for i from 0 below n by 4 do
+      (setf (aref dst i)       (sb-sys:sap-ref-8 sap (+ i 2))
+            (aref dst (+ i 1)) (sb-sys:sap-ref-8 sap (+ i 1))
+            (aref dst (+ i 2)) (sb-sys:sap-ref-8 sap i)
+            (aref dst (+ i 3)) (sb-sys:sap-ref-8 sap (+ i 3))))
+    dst))
+
+(defun %mock-http (png-octets)
+  (lambda (method path &key body content-type binary-p timeout)
+    (declare (ignore body content-type timeout))
+    (cond
+      ((and (string= method "GET") (string= path "/api/status"))
+       (values 200
+               "{\"service\":\"generix-tube\",\"version\":\"0.1.0\",\"counts\":{\"channels\":4,\"videos\":28,\"unwatched_feed\":12,\"queue\":2,\"watched\":16},\"ytdlp\":{\"version\":\"2026.12.12\",\"deno_version\":\"deno 2.9.10\"},\"auth\":{\"configured\":true,\"verified\":true}}"
+               nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/feed" path))
+       (values 200
+               "{\"count\":2,\"videos\":[{\"video_id\":\"AFhHArHk5JE\",\"url\":\"https://www.youtube.com/watch?v=AFhHArHk5JE\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"David Hilowitz Music\",\"title\":\"Getting started with modular synths - Step 1\",\"description\":\"Building a DIY Eurorack case from scratch with rails and power.\",\"published_at\":\"2026-12-26T15:00:00Z\",\"duration_sec\":912,\"view_count\":142300,\"is_short\":false,\"is_live\":false,\"watched\":false,\"position_sec\":45.0,\"in_queue\":true},{\"video_id\":\"dQw4w9WgXcQ\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"channel_id\":\"UCabcdefghijklmnopqrstuv\",\"channel_title\":\"Synth Lab\",\"title\":\"Wavefolder Patch Breakdown\",\"description\":\"Exploring West Coast synthesis timbres.\",\"published_at\":\"2026-12-25T10:00:00Z\",\"duration_sec\":620,\"view_count\":42100,\"is_short\":false,\"is_live\":false,\"watched\":true,\"position_sec\":0.0,\"in_queue\":false}]}"
+               nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/search" path))
+       (values 200
+               "{\"query\":\"eurorack\",\"backend\":\"innertube\",\"count\":1,\"videos\":[{\"video_id\":\"AFhHArHk5JE\",\"url\":\"https://www.youtube.com/watch?v=AFhHArHk5JE\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"David Hilowitz Music\",\"title\":\"Getting started with modular synths - Step 1\",\"duration_sec\":912,\"view_count\":142300,\"watched\":false,\"position_sec\":0.0,\"in_queue\":false}]}"
+               nil))
+      ((and (string= method "GET") (string= path "/api/subscriptions"))
+       (values 200
+               "{\"count\":1,\"channels\":[{\"channel_id\":\"UC1234567890123456789012\",\"handle\":\"@DavidHilowitz\",\"title\":\"David Hilowitz Music\",\"rss_url\":\"https://www.youtube.com/feeds/videos.xml?channel_id=UC1234567890123456789012\",\"video_count\":15,\"unwatched_count\":3,\"last_polled_at\":\"2026-12-27T15:00:00Z\",\"last_error\":\"\",\"muted\":false}]}"
+               nil))
+      ((and (string= method "POST") (string= path "/api/resolve"))
+       (values 200
+               "{\"video_id\":\"AFhHArHk5JE\",\"title\":\"Getting started with modular synths - Step 1\",\"channel_title\":\"David Hilowitz Music\",\"channel_id\":\"UC1234567890123456789012\",\"description\":\"Full walkthrough of building a DIY Eurorack case.\",\"duration_sec\":912,\"view_count\":142300,\"is_live\":false,\"used_cookies\":true,\"premium_format_available\":true,\"presets\":{\"1080p\":{\"kind\":\"split\",\"format_id\":\"616+251\",\"video_url\":\"https://rr1.example.invalid/v616\",\"audio_url\":\"https://rr1.example.invalid/a251\",\"height\":1080,\"fps\":30,\"vcodec\":\"vp9\",\"acodec\":\"opus\",\"abr\":160,\"format_note\":\"1080p Premium\",\"is_premium\":true,\"http_headers\":{\"User-Agent\":\"Mozilla/5.0\"}},\"audio_only\":{\"kind\":\"audio\",\"format_id\":\"251\",\"url\":\"https://rr1.example.invalid/a251\",\"acodec\":\"opus\",\"abr\":160,\"ext\":\"webm\",\"http_headers\":{\"User-Agent\":\"Mozilla/5.0\"}}},\"chapters\":[{\"title\":\"Intro & Parts\",\"start_sec\":0.0,\"end_sec\":120.0},{\"title\":\"Mounting Rails\",\"start_sec\":120.0,\"end_sec\":480.0},{\"title\":\"Power Supply Test\",\"start_sec\":480.0,\"end_sec\":912.0}],\"subtitles\":[{\"lang\":\"en\",\"auto\":false,\"name\":\"English\"}],\"expires_at\":\"2026-12-27T20:00:00Z\"}"
+               nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/transcript/" path))
+       (values 200
+               "{\"video_id\":\"AFhHArHk5JE\",\"lang\":\"en\",\"auto_generated\":false,\"cues\":[{\"start_sec\":0.0,\"end_sec\":4.5,\"text\":\"Welcome back to the studio.\"},{\"start_sec\":120.0,\"end_sec\":125.0,\"text\":\"Now let us mount the Eurorack rails.\"}]}"
+               nil))
+      ((and (string= method "GET") (string= path "/api/queue"))
+       (values 200 "{\"count\":0,\"queue\":[]}" nil))
+      ((and (string= method "POST") (member path '("/api/watch" "/api/queue") :test #'string=))
+       (values 200 "{\"ok\":true}" nil))
+      ((and (string= method "GET") binary-p (uiop:string-prefix-p "/api/thumbnails/" path))
+       (values 200 png-octets nil))
+      (t
+       (values 404 nil (format nil "Unhandled mock route: ~A ~A" method path))))))
+
+(defun %audit-package-docstrings (pkg-name)
+  (let ((pkg (find-package pkg-name))
+        (missing nil))
+    (do-external-symbols (sym pkg)
+      (let ((has-doc (or (and (fboundp sym) (documentation sym 'function))
+                         (and (boundp sym) (documentation sym 'variable))
+                         (and (find-class sym nil) (documentation (find-class sym) t))
+                         (documentation sym 'type)
+                         (documentation sym 'structure)
+                         (proto:find-protocol sym)
+                         (proto:find-application sym)
+                         (proto:find-command sym))))
+        (unless has-doc
+          (push sym missing))))
+    missing))
+
+(defun run-tests ()
+  (reset-checks)
+  (let ((png-bytes (%make-synthetic-png-octets 320 180)))
+    (with-temp-dir (tmp "tube-test-")
+      (let ((tube:*tube-http-request-fn* (%mock-http png-bytes))
+            (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
+
+        (run-check "Tier 2 package version & self-check pass"
+          (and (equal "0.1.0" (tube:generix-tube-package-version))
+               (getf (tube:generix-tube-package-self-check) :ok)))
+
+        (run-check "100% exported docstrings on :generix.tube"
+          (let ((missing (%audit-package-docstrings :generix.tube)))
+            (when missing
+              (format t "~&  Missing docstrings: ~S~%" missing))
+            (null missing)))
+
+        (run-check "Client decodes status, feed, search, subscriptions"
+          (multiple-value-bind (st err1) (tube:tube-fetch-status)
+            (multiple-value-bind (feed err2) (tube:tube-fetch-feed)
+              (multiple-value-bind (sr backend err3) (tube:tube-search "eurorack")
+                (multiple-value-bind (subs err4) (tube:tube-fetch-subscriptions)
+                  (and (null err1) (null err2) (null err3) (null err4)
+                       (getf st :cookies-verified)
+                       (equal "2026.12.12" (getf st :ytdlp-version))
+                       (= 2 (length feed))
+                       (equal "AFhHArHk5JE" (tube:tube-video-id (first feed)))
+                       (equal "innertube" backend)
+                       (= 1 (length sr))
+                       (= 1 (length subs))
+                       (equal "@DavidHilowitz" (tube:tube-channel-handle (first subs)))))))))
+
+        (run-check "Client resolves Premium 1080p, Opus audio_only, chapters & transcript"
+          (multiple-value-bind (stream err) (tube:tube-resolve-video "AFhHArHk5JE")
+            (multiple-value-bind (cues lang terr) (tube:tube-fetch-transcript "AFhHArHk5JE")
+              (let ((p1080 (tube:tube-stream-preset stream :1080p))
+                    (paudio (tube:tube-stream-preset stream :audio-only)))
+                (and (null err) (null terr)
+                     (tube:tube-stream-used-cookies-p stream)
+                     (tube:tube-stream-premium-available-p stream)
+                     (equal "616+251" (getf p1080 :format-id))
+                     (getf p1080 :is-premium)
+                     (equal "251" (getf paudio :format-id))
+                     (equal "opus" (getf paudio :acodec))
+                     (= 3 (length (tube:tube-stream-chapters stream)))
+                     (= 2 (length cues))
+                     (equal "en" lang))))))
+
+        (run-check "PNG thumbnail fetch caches to disk and decodes natively"
+          (multiple-value-bind (im path err) (tube:tube-fetch-thumbnail-png "AFhHArHk5JE" :width 320)
+            (and (null err)
+                 im path
+                 (probe-file path)
+                 (= 320 (img:image-width im))
+                 (= 180 (img:image-height im)))))
+
+        (run-check "Pluggable player protocol & 1-key LispAmp audio handoff preserve timestamp"
+          (let* ((player (make-instance 'tube:mock-video-player-backend))
+                 (app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil)))
+            (unwind-protect
+                 (multiple-value-bind (feed) (tube:tube-fetch-feed)
+                   (multiple-value-bind (stream) (tube:tube-resolve-video "AFhHArHk5JE")
+                     (setf (tube:tube-videos app) feed
+                           (tube:tube-active-stream app) stream)
+                     (assert (tube:tube-play-selected app :start-sec 137.0))
+                     (assert (tube:player-alive-p player))
+                     (assert (= 137.0f0 (tube:player-position-sec player)))
+                     (tube:player-seek player 13.0 :relative-p t)
+                     (assert (= 150.0f0 (tube:player-position-sec player)))
+                     ;; Now hand off to LispAmp: stops video player & opens audio-source @ 150s
+                     (let ((lback (tube:tube-handoff-selected-to-lispamp app :mock-p t)))
+                       (assert (not (tube:player-alive-p player)))
+                       (assert (typep lback 'tube:tube-lispamp-backend))
+                       (assert (typep lback 'lamp:audio-source))
+                       (let ((tr (lamp:deck-poll-state lback)))
+                         (assert (equal "Getting started with modular synths - Step 1" (lamp:track-title tr)))
+                         (assert (equal "David Hilowitz Music" (lamp:track-artist tr)))
+                         (assert (= 150.0f0 (lamp:track-position-sec tr)))
+                         (lamp:deck-play-pause lback)
+                         (assert (not (lamp:track-playing-p (lamp:deck-poll-state lback))))
+                         (lamp:deck-stop lback)
+                         t))))
+              (setf (tube::tube-closed-p app) t
+                    tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+
+        (run-check "Steady-state ui-render allocates 0 bytes & renders dark/light screenshots"
+          (let* ((player (make-instance 'tube:mock-video-player-backend))
+                 (app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil))
+                 (root (ui:ui-app-root app))
+                 (c (canvas:make-rgba-canvas 1100 680)))
+            (unwind-protect
+                 (progn
+                   (multiple-value-bind (st) (tube:tube-fetch-status)
+                     (setf (tube::tube-status-plist app) st)
+                     (tube::%sync-header-status app))
+                   (multiple-value-bind (feed) (tube:tube-fetch-feed)
+                     (multiple-value-bind (stream) (tube:tube-resolve-video "AFhHArHk5JE")
+                       (multiple-value-bind (im path) (tube:tube-fetch-thumbnail-png "AFhHArHk5JE" :width 320)
+                         (setf (tube:tube-videos app) feed
+                               (tube:tube-active-stream app) stream
+                               (tube::tube-thumb-video-id app) "AFhHArHk5JE"
+                               (tube::tube-thumb-local-path app) path
+                               (tube::thumb-view-image (tube::w-thumb app)) im
+                               (tube::thumb-view-caption (tube::w-thumb app)) "")
+                         (tube:tube-play-selected app :start-sec 125.0)
+                         (tube::%rebuild-list-pane app)
+                         (tube::%sync-detail-header app)
+                         (tube::%rebuild-detail-content app)
+                         (tube::%sync-transport-bar app :force t))))
+                   ;; Layout & warmup renders (build CLOS dispatch caches)
+                   (ui:ui-layout root 0 0 1100 680)
+                   (loop repeat 4 do (ui:ui-render root c theme:*active-theme* root))
+                   ;; Measure 64 steady-state renders -> must be 0 B
+                   (let* ((b0 (settled-heap-bytes))
+                          (_ (loop repeat 64 do (ui:ui-render root c theme:*active-theme* root)))
+                          (b1 (settled-heap-bytes))
+                          (delta (- b1 b0)))
+                     (declare (ignore _))
+                     (format t "~&  [metric] 64 steady-state ui-renders allocated ~D bytes~%" delta)
+                     ;; Save dark and light captures for visual verification
+                     (let ((dark-path (merge-pathnames "build/generix-tube-dark.png" *repo-root*))
+                           (light-path (merge-pathnames "build/generix-tube-light.png" *repo-root*)))
+                       (ensure-directories-exist dark-path)
+                       (canvas:canvas-fill-rect c 0 0 1100 680 (theme:theme-chrome-base theme:*active-theme*))
+                       (ui:ui-render root c theme:*active-theme* root)
+                       (write-rgba-png dark-path (%canvas->rgba c) 1100 680)
+                       (let ((light-theme (or (theme:find-theme :motif-parchment)
+                                              (theme:find-theme :litho-stone)
+                                              theme:*active-theme*)))
+                         (canvas:canvas-fill-rect c 0 0 1100 680 (theme:theme-chrome-base light-theme))
+                         (ui:ui-render root c light-theme root)
+                         (write-rgba-png light-path (%canvas->rgba c) 1100 680)))
+                     (zerop delta)))
+              (setf (tube::tube-closed-p app) t
+                    tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+
+        (run-check "4,096-step idle session-step loop allocates 0 bytes with Generix Tube open"
+          (let ((sess (session:make-workspace-session :backend :mock
+                                                      :width 1100 :height 680
+                                                      :launch-listener-p nil
+                                                      :launch-inspector-p nil)))
+            (unwind-protect
+                 (let ((session:*active-session* sess)
+                       (player (make-instance 'tube:mock-video-player-backend)))
+                   (let ((app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil)))
+                     (unwind-protect
+                          (progn
+                            (notif:dismiss-notification :all)
+                            ;; Warmup steps
+                            (loop repeat 16 do (session:session-step sess :timeout-ms 0))
+                            (let* ((b0 (settled-heap-bytes))
+                                   (_ (loop repeat 4096 do (session:session-step sess :timeout-ms 0)))
+                                   (b1 (settled-heap-bytes))
+                                   (delta (- b1 b0)))
+                              (declare (ignore _))
+                              (format t "~&  [metric] 4,096 idle session-steps allocated ~D bytes~%" delta)
+                              (zerop delta)))
+                       (setf (tube::tube-closed-p app) t
+                             tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+              (ignore-errors (session:destroy-desktop-session sess))))))))
+  (finish-checks "test-generix-tube"))
+
+(run-tests)

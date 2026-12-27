@@ -126,6 +126,9 @@ test-voyager: kms font voyager
 test-voyager-conformance: kms font voyager
 	$(TEST_SBCL) --load tests/test-voyager-conformance.lisp
 
+test-generix-tube: mock font
+	$(TEST_SBCL) --load tests/test-generix-tube.lisp
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
