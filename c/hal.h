@@ -496,6 +496,34 @@ int          hal_shader_draw_ui_batch(hal_ctx_t *ctx, hal_handle_t pipe_id,
                                       float cr, float cg, float cb, float ca);
 void         hal_shader_set_ui_env(hal_ctx_t *ctx,
                                    float x, float y, float z, float w);
+void         hal_shader_set_ui_ptr(hal_ctx_t *ctx,
+                                   float style, float radius_px,
+                                   float intensity, float flags);
+
+/* Whole-output display emulation post-process configuration (KMS-first).
+ * When family == 0 (:off), the compositor bypasses all intermediate FBOs
+ * with zero per-frame overhead. */
+typedef struct hal_display_filter_cfg {
+    uint32_t family;      /* 0=off/bypass, 1=CRT, 2=LCD, 3=DotMatrix, 4=E-Ink */
+    uint32_t mask_type;   /* sub-mask variant per family (0..2) */
+    uint32_t quality;     /* 0=light (GLES2), 1=rich (1-pass), 2=ultra (multi-pass FBO) */
+    uint32_t mono;        /* 0=color, 1=monochrome phosphor/ink tint map */
+    float    scanline;    /* 0.0 .. 1.0 */
+    float    mask;        /* 0.0 .. 1.0 */
+    float    pitch;       /* 1.5 .. 6.0 */
+    float    curvature;   /* 0.0 .. 0.10 (flat 0.0 by default) */
+    float    convergence; /* 0.0 .. 1.0 */
+    float    bloom;       /* 0.0 .. 1.0 */
+    float    persistence; /* 0.0 .. 0.92 */
+    float    vignette;    /* 0.0 .. 1.0 */
+    float    tint_amt;    /* 0.0 .. 1.0 */
+    float    ab_split;    /* 0.0 .. 1.0 (0=full emulated, >0=A/B split compare) */
+    float    tint_rgb[3]; /* primary phosphor / paper / backlight RGB */
+    float    bg_rgb[3];   /* unlit phosphor / dark ink RGB */
+} hal_display_filter_cfg_t;
+
+int          hal_set_display_filter(hal_ctx_t *ctx,
+                                    const hal_display_filter_cfg_t *cfg);
 
 #ifdef __cplusplus
 }

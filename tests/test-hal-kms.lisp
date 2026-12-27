@@ -360,7 +360,80 @@
                                 (gpu:gpu-dl-destroy qdl)
                                 (destroy-rgba-canvas qcanv)))))
                      (when (plusp t0-tex)
-                       (backend-destroy-texture backend t0-tex)))))
+                       (backend-destroy-texture backend t0-tex))))
+
+                 ;; 6g. Whole-Output KMS Display Emulation (Light/Rich/Ultra across CRT, LCD, Dot-Matrix, E-Ink)
+                 ;;     + CRT Curvature inverse pointer warp + bounded decay tail -> 0 Hz idle
+                 (check (generix.shader-hal:hal-display-filter-supported-p backend)
+                        "libhal_kms.so exports whole-output display emulation post-process")
+                 (switch-theme :motif-crimson)
+                 (pump session 4)
+                 (multiple-value-bind (base-buf bw bh) (backend-capture-rgba backend oid)
+                   (flet ((diff-vs-base (preset quality png-path)
+                            (setf (setting-value :display-quality :by :test) quality)
+                            (generix.display-emulation:apply-display-preset preset :by :test)
+                            (pump session 4)
+                            (sleep 0.06)
+                            (multiple-value-bind (buf w h) (backend-capture-rgba backend oid)
+                              (when (and png-path buf)
+                                (generix.image:write-rgba-png png-path buf w h))
+                              (let ((changed 0) (r-sum 0) (g-sum 0) (b-sum 0) (n 0))
+                                (loop for y from 20 below (min h bh (- h 20)) by 4 do
+                                  (loop for x from 20 below (min w bw (- w 20)) by 4 do
+                                    (let* ((p (* 4 (+ x (* y w))))
+                                           (r0 (aref base-buf p)) (g0 (aref base-buf (+ p 1))) (b0 (aref base-buf (+ p 2)))
+                                           (r1 (aref buf p))      (g1 (aref buf (+ p 1)))      (b1 (aref buf (+ p 2))))
+                                      (incf n)
+                                      (incf r-sum r1) (incf g-sum g1) (incf b-sum b1)
+                                      (when (> (+ (abs (- r1 r0)) (abs (- g1 g0)) (abs (- b1 b0))) 15)
+                                        (incf changed)))))
+                                (values changed (floor r-sum (max 1 n))
+                                        (floor g-sum (max 1 n)) (floor b-sum (max 1 n)))))))
+                     (multiple-value-bind (ch r g b) (diff-vs-base :sony-pvm :ultra "build/kms-disp-pvm-ultra.png")
+                       (check (> ch 2000)
+                              "KMS Sony PVM (:ultra multi-pass CRT) transforms ~D sampled px (avg RGB=~D,~D,~D)"
+                              ch r g b))
+                     (multiple-value-bind (ch r g b) (diff-vs-base :casio-lcd :light "build/kms-disp-casio-light.png")
+                       (check (and (> ch 4000) (>= g b))
+                              "KMS Casio LCD (:light GLES2) transforms ~D sampled px with olive tint (avg RGB=~D,~D,~D)"
+                              ch r g b))
+                     (multiple-value-bind (ch r g b) (diff-vs-base :amber-plasma :ultra "build/kms-disp-amber-ultra.png")
+                       (check (and (> ch 4000) (> r b))
+                              "KMS Amber Plasma (:ultra dot-matrix) transforms ~D sampled px with amber glow (avg RGB=~D,~D,~D)"
+                              ch r g b))
+                     (multiple-value-bind (ch r g b) (diff-vs-base :vfd-cyan :ultra "build/kms-disp-vfd-ultra.png")
+                       (check (and (> ch 4000) (> g r) (> b r))
+                              "KMS VFD Cyan (:ultra dot-matrix) transforms ~D sampled px with cyan glow (avg RGB=~D,~D,~D)"
+                              ch r g b))
+                     (multiple-value-bind (ch r g b) (diff-vs-base :eink-carta :light "build/kms-disp-eink-light.png")
+                       (check (> ch 4000)
+                              "KMS E-Ink Carta (:light paper matrix) transforms ~D sampled px (avg RGB=~D,~D,~D)"
+                              ch r g b))
+                     ;; Curvature inverse pointer warp verification
+                     (setf (setting-value :display-quality :by :test) :rich)
+                     (generix.display-emulation:apply-display-preset :sony-pvm :by :test)
+                     (setf (setting-value :display-curvature :by :test) 6.0f0)
+                     (pump session 2)
+                     (hal-inject-pointer-motion backend 120.0f0 100.0f0)
+                     (pump session 4)
+                     (let ((wx (engine-pointer-x eng))
+                           (wy (engine-pointer-y eng)))
+                       (check (and (< wx 112.0f0) (< wy 94.0f0))
+                              "CRT curvature 6% inverse-warps corner pointer (120,100 -> ~,1F,~,1F) for 1:1 hit-testing"
+                              wx wy))
+                     ;; Bounded decay tail -> 0 Hz / 0 commits / 0 B idle in Ultra persistence mode!
+                     (setf (setting-value :display-curvature :by :test) 0.0f0
+                           (setting-value :display-quality :by :test) :ultra
+                           (setting-value :display-persistence :by :test) 60)
+                     (pump session 4)
+                     (sleep 0.45) ;; allow 360ms bounded decay tail to settle completely
+                     (let ((c-tail (backend-commit-count backend)))
+                       (dotimes (i 512) (session-step session :timeout-ms 0))
+                       (check (= c-tail (backend-commit-count backend))
+                              "Ultra persistence bounded decay tail settles cleanly to 0 commits idle"))
+                     ;; Restore :off bypass
+                     (generix.display-emulation:apply-display-preset :off :by :test)
+                     (pump session 4))))
 
                ;; 7. 100-frame repaint benchmark on libhal_kms.so (GPU-UI :litho-stone)
                (setf (setting-value :backdrop-shader) nil)
@@ -377,15 +450,19 @@
                           "libhal_kms.so GPU-UI 1x repaint well under 5 ms/frame")))
 
                ;; 8. Strict 0 B steady-state idle gate (4,096 session-step iterations under :GPU-UI T)
-               ;; Settle springs, notifications, lambda pulse, and widget poll timer first.
+               ;; Settle springs, notifications, hover-dwell timers, lambda pulse, and widget poll timer first.
                (generix.motion:motion-clear-all)
                (generix.notifications:dismiss-notification :all)
-               (setf (generix.session::next-widget-poll session) most-positive-fixnum)
+               (generix.litho-overlays:dismiss-hover-peek)
+               (generix.litho-overlays:hide-ui-tooltip)
+               (setf (generix.session::next-widget-poll session) most-positive-fixnum
+                     generix.ai-quota::*next-check* most-positive-fixnum)
                (loop repeat 80
                      while (engine-window-springs-active-p eng)
                      do (session-step session :timeout-ms 8))
                (dotimes (i 16)
                  (session-step session :timeout-ms 0))
+               (sleep 0.1)
                (sb-ext:gc :full t)
                ;; Clear any GC Lambda LED pulse triggered by our explicit test GC.
                (let ((fp (session-front-panel session)))

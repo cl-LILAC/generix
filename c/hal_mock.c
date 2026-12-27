@@ -861,3 +861,18 @@ void hal_shader_set_ui_env(hal_ctx_t *ctx, float x, float y, float z, float w) {
     (void)z;
     (void)w;
 }
+
+void hal_shader_set_ui_ptr(hal_ctx_t *ctx, float style, float radius_px,
+                           float intensity, float flags) {
+    (void)ctx;
+    (void)style;
+    (void)radius_px;
+    (void)intensity;
+    (void)flags;
+}
+
+int hal_set_display_filter(hal_ctx_t *ctx, const hal_display_filter_cfg_t *cfg) {
+    (void)ctx;
+    (void)cfg;
+    return -1;
+}

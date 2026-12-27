@@ -1040,6 +1040,10 @@ static void exec_shader_draw_ui_batch(hal_ctx_t *ctx, struct hal_shader_req *req
             if (env_loc >= 0) {
                 glUniform4fv(env_loc, 1, ctx->shader_ui_env);
             }
+            GLint ptr_loc = slot_get_uniform_loc(ss, "u_ui_ptr");
+            if (ptr_loc >= 0) {
+                glUniform4fv(ptr_loc, 1, ctx->shader_ui_ptr);
+            }
         }
         if (req->atlas_tex != 0) {
             GLint loc = slot_get_uniform_loc(ss, "u_atlas");
@@ -1525,4 +1529,19 @@ void hal_shader_set_ui_env(hal_ctx_t *ctx, float x, float y, float z, float w) {
     ctx->shader_ui_env[1] = y;
     ctx->shader_ui_env[2] = z;
     ctx->shader_ui_env[3] = w;
+}
+
+void hal_shader_set_ui_ptr(hal_ctx_t *ctx, float style, float radius_px,
+                           float intensity, float flags) {
+    if (!ctx) return;
+    ctx->shader_ui_ptr[0] = style;
+    ctx->shader_ui_ptr[1] = radius_px;
+    ctx->shader_ui_ptr[2] = intensity;
+    ctx->shader_ui_ptr[3] = flags;
+}
+
+int hal_set_display_filter(hal_ctx_t *ctx, const hal_display_filter_cfg_t *cfg) {
+    (void)ctx;
+    (void)cfg;
+    return -1;
 }

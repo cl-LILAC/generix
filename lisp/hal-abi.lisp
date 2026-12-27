@@ -486,11 +486,13 @@ Implemented by the C11 wlroots/mock shim on Linux and by native drivers on a fut
   (out-delay-ms (* sb-alien:int)))
 
 (defvar *loaded-hal-library* nil)
+(defvar *loaded-hal-library-gen* 0)
 
 (defun load-hal-library (path)
   "Load a C11 HAL shared library (e.g. build/libhal_mock.so or build/libhal_wlroots.so)."
   (let ((truename (namestring (truename path))))
     (sb-alien:load-shared-object truename :dont-save t)
+    (incf *loaded-hal-library-gen*)
     (setf *loaded-hal-library* truename)))
 
 ;;; ---------------------------------------------------------------------------
