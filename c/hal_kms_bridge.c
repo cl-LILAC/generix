@@ -126,6 +126,9 @@ bool kms_bridge_init(hal_ctx_t *ctx) {
     ctx->focused_foreign_bridge_id = 0;
     ctx->hovered_foreign_peer_idx = -1;
     ctx->hovered_foreign_bridge_id = 0;
+    ctx->pressed_foreign_peer_idx = -1;
+    ctx->pressed_foreign_bridge_id = 0;
+    ctx->pressed_buttons_mask = 0;
     for (uint32_t p = 0; p < KMS_MAX_BRIDGE_PEERS; p++) {
         memset(&ctx->bridge_peers[p], 0, sizeof(ctx->bridge_peers[p]));
         ctx->bridge_peers[p].fd = -1;
@@ -316,6 +319,11 @@ void kms_bridge_disconnect_peer(hal_ctx_t *ctx, int peer_idx) {
     if (ctx->hovered_foreign_peer_idx == peer_idx) {
         ctx->hovered_foreign_peer_idx = -1;
         ctx->hovered_foreign_bridge_id = 0;
+    }
+    if (ctx->pressed_foreign_peer_idx == peer_idx) {
+        ctx->pressed_foreign_peer_idx = -1;
+        ctx->pressed_foreign_bridge_id = 0;
+        ctx->pressed_buttons_mask = 0;
     }
 
     if (ctx->foreign_surfaces) {
@@ -710,6 +718,12 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                 ctx->hovered_foreign_peer_idx = -1;
                 ctx->hovered_foreign_bridge_id = 0;
             }
+            if (ctx->pressed_foreign_peer_idx == peer_idx &&
+                ctx->pressed_foreign_bridge_id == hdr->bridge_id) {
+                ctx->pressed_foreign_peer_idx = -1;
+                ctx->pressed_foreign_bridge_id = 0;
+                ctx->pressed_buttons_mask = 0;
+            }
         }
         pthread_mutex_unlock(&ctx->foreign_lock);
 
@@ -830,6 +844,12 @@ static void handle_bridge_msg(hal_ctx_t *ctx, int peer_idx,
                 ctx->hovered_foreign_bridge_id == hdr->bridge_id) {
                 ctx->hovered_foreign_peer_idx = -1;
                 ctx->hovered_foreign_bridge_id = 0;
+            }
+            if (ctx->pressed_foreign_peer_idx == peer_idx &&
+                ctx->pressed_foreign_bridge_id == hdr->bridge_id) {
+                ctx->pressed_foreign_peer_idx = -1;
+                ctx->pressed_foreign_bridge_id = 0;
+                ctx->pressed_buttons_mask = 0;
             }
             atomic_store_explicit(&ctx->foreign_repaint_pending, true, memory_order_release);
         }
@@ -1042,6 +1062,13 @@ void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
     kms_bridge_send_msg(cfd, KMS_K2B_INPUT_KEY, bid, &k, sizeof(k), -1);
 }
 
+static uint32_t pointer_button_bit(uint32_t button) {
+    uint32_t idx = (button >= BTN_LEFT && button < BTN_LEFT + 32u)
+                       ? (button - BTN_LEFT)
+                       : (button & 31u);
+    return 1u << idx;
+}
+
 void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->input_lock);
@@ -1062,19 +1089,36 @@ void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y)
 
     int hit_peer = -1;
     if (!(grab & HAL_GRAB_POINTER)) {
-        int32_t best_z = -1;
-        for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
-            struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
-            if (!fs->in_use || fs->pending_destroy || !fs->placed) continue;
-            if (fs->is_popup && (grab & HAL_HIDE_POPUPS)) continue;
-            if (abs_x >= fs->place_x && abs_x < fs->place_x + fs->place_w &&
-                abs_y >= fs->place_y && abs_y < fs->place_y + fs->place_h) {
-                if ((int32_t)fs->place_z > best_z) {
-                    best_z = (int32_t)fs->place_z;
-                    hit_peer = fs->peer_idx;
-                    hit_bid = fs->bridge_id;
-                    sx = abs_x - fs->place_x;
-                    sy = abs_y - fs->place_y;
+        /* While a mouse button is held down on a foreign surface (e.g. text selection
+         * or scrollbar drag), keep delivering motion in that surface's coordinates
+         * even if the cursor drifts outside its bounding box. */
+        if (ctx->pressed_buttons_mask != 0u &&
+            ctx->pressed_foreign_peer_idx >= 0 &&
+            ctx->pressed_foreign_bridge_id != 0u) {
+            struct kms_foreign_surface *pfs = find_by_peer_bridge_id_locked(
+                ctx, ctx->pressed_foreign_peer_idx, ctx->pressed_foreign_bridge_id);
+            if (pfs && pfs->placed && !(pfs->is_popup && (grab & HAL_HIDE_POPUPS))) {
+                hit_peer = pfs->peer_idx;
+                hit_bid = pfs->bridge_id;
+                sx = abs_x - pfs->place_x;
+                sy = abs_y - pfs->place_y;
+            }
+        }
+        if (hit_bid == 0u) {
+            int32_t best_z = -1;
+            for (uint32_t i = 0; i < KMS_MAX_FOREIGN_SURFACES; i++) {
+                struct kms_foreign_surface *fs = &ctx->foreign_surfaces[i];
+                if (!fs->in_use || fs->pending_destroy || !fs->placed) continue;
+                if (fs->is_popup && (grab & HAL_HIDE_POPUPS)) continue;
+                if (abs_x >= fs->place_x && abs_x < fs->place_x + fs->place_w &&
+                    abs_y >= fs->place_y && abs_y < fs->place_y + fs->place_h) {
+                    if ((int32_t)fs->place_z > best_z) {
+                        best_z = (int32_t)fs->place_z;
+                        hit_peer = fs->peer_idx;
+                        hit_bid = fs->bridge_id;
+                        sx = abs_x - fs->place_x;
+                        sy = abs_y - fs->place_y;
+                    }
                 }
             }
         }
@@ -1108,6 +1152,17 @@ void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y)
     }
 }
 
+void kms_bridge_sync_hover(hal_ctx_t *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->input_lock);
+    float px = ctx->pointer_x;
+    float py = ctx->pointer_y;
+    pthread_mutex_unlock(&ctx->input_lock);
+    float wx = px, wy = py;
+    kms_warp_pointer_for_display(ctx, px, py, &wx, &wy);
+    kms_bridge_forward_pointer_motion(ctx, wx, wy);
+}
+
 void kms_bridge_forward_pointer_rel(hal_ctx_t *ctx, float dx, float dy,
                                     float unaccel_dx, float unaccel_dy) {
     if (!ctx) return;
@@ -1134,15 +1189,72 @@ void kms_bridge_forward_pointer_rel(hal_ctx_t *ctx, float dx, float dy,
 void kms_bridge_forward_pointer_button(hal_ctx_t *ctx, uint32_t button, uint32_t state,
                                        uint32_t modifiers) {
     if (!ctx) return;
+    uint32_t bit = pointer_button_bit(button);
+
+    if (state == 0u) {
+        /* Always pair a button release back to the foreign surface that received the
+         * press, even if the cursor drifted outside or a grab started mid-click. */
+        int cfd = -1;
+        uint32_t bid = 0u;
+        bool was_pressed = false;
+        bool all_released = false;
+        pthread_mutex_lock(&ctx->foreign_lock);
+        if ((ctx->pressed_buttons_mask & bit) != 0u &&
+            ctx->pressed_foreign_peer_idx >= 0 &&
+            ctx->pressed_foreign_bridge_id != 0u) {
+            was_pressed = true;
+            cfd = peer_fd_locked(ctx, ctx->pressed_foreign_peer_idx);
+            bid = ctx->pressed_foreign_bridge_id;
+            ctx->pressed_buttons_mask &= ~bit;
+            if (ctx->pressed_buttons_mask == 0u) {
+                ctx->pressed_foreign_peer_idx = -1;
+                ctx->pressed_foreign_bridge_id = 0u;
+                all_released = true;
+            }
+        } else {
+            cfd = peer_fd_locked(ctx, ctx->hovered_foreign_peer_idx);
+            bid = ctx->hovered_foreign_bridge_id;
+        }
+        pthread_mutex_unlock(&ctx->foreign_lock);
+
+        if (!was_pressed) {
+            pthread_mutex_lock(&ctx->input_lock);
+            uint32_t grab = ctx->input_grab;
+            pthread_mutex_unlock(&ctx->input_lock);
+            if (grab & HAL_GRAB_POINTER) return;
+            if (button == BTN_RIGHT && (modifiers & KMS_MOD_LOGO)) return;
+        }
+        if (cfd >= 0 && bid != 0u) {
+            kms_k2b_pointer_button_t pb = { button, 0u, modifiers };
+            kms_bridge_send_msg(cfd, KMS_K2B_INPUT_POINTER_BUTTON, bid, &pb, sizeof(pb), -1);
+        }
+        if (all_released) {
+            kms_bridge_sync_hover(ctx);
+        }
+        return;
+    }
+
     pthread_mutex_lock(&ctx->input_lock);
     uint32_t grab = ctx->input_grab;
     pthread_mutex_unlock(&ctx->input_lock);
     if (grab & HAL_GRAB_POINTER) return;
     if (button == BTN_RIGHT && (modifiers & KMS_MOD_LOGO)) return;
 
+    /* Match hal_wlroots (hal_input.c): always refresh pointer hit-test & wl_pointer.enter
+     * at the live cursor coordinates right before forwarding a press! */
+    kms_bridge_sync_hover(ctx);
+
     pthread_mutex_lock(&ctx->foreign_lock);
-    int cfd = peer_fd_locked(ctx, ctx->hovered_foreign_peer_idx);
+    int peer = ctx->hovered_foreign_peer_idx;
     uint32_t bid = ctx->hovered_foreign_bridge_id;
+    int cfd = peer_fd_locked(ctx, peer);
+    if (cfd >= 0 && bid != 0u) {
+        if (ctx->pressed_buttons_mask == 0u) {
+            ctx->pressed_foreign_peer_idx = peer;
+            ctx->pressed_foreign_bridge_id = bid;
+        }
+        ctx->pressed_buttons_mask |= bit;
+    }
     pthread_mutex_unlock(&ctx->foreign_lock);
     if (cfd < 0 || bid == 0u) return;
 
@@ -1157,6 +1269,10 @@ void kms_bridge_forward_pointer_axis(hal_ctx_t *ctx, uint32_t source, int32_t di
     uint32_t grab = ctx->input_grab;
     pthread_mutex_unlock(&ctx->input_lock);
     if (grab & HAL_GRAB_POINTER) return;
+
+    /* Refresh pointer hit-test before scrolling so scrolling works immediately after
+     * switching windows via keybinds or closing a popup without wiggling the mouse. */
+    kms_bridge_sync_hover(ctx);
 
     pthread_mutex_lock(&ctx->foreign_lock);
     int cfd = peer_fd_locked(ctx, ctx->hovered_foreign_peer_idx);

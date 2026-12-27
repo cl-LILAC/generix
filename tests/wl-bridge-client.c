@@ -343,12 +343,22 @@ static void on_ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
     }
 }
 static void on_ptr_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t val) {
-    (void)data; (void)p; (void)t; (void)axis; (void)val;
+    (void)data; (void)p; (void)t;
+    printf("EVENT:POINTER_AXIS %u %.1f\n", axis, wl_fixed_to_double(val));
+    fflush(stdout);
 }
 static void on_ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
 static void on_ptr_axis_source(void *data, struct wl_pointer *p, uint32_t s) { (void)data; (void)p; (void)s; }
-static void on_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
-static void on_ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t a, int32_t d) { (void)data; (void)p; (void)a; (void)d; }
+static void on_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) {
+    (void)data; (void)p; (void)t;
+    printf("EVENT:POINTER_AXIS_STOP %u\n", a);
+    fflush(stdout);
+}
+static void on_ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t a, int32_t d) {
+    (void)data; (void)p;
+    printf("EVENT:POINTER_AXIS_DISCRETE %u %d\n", a, d);
+    fflush(stdout);
+}
 
 static const struct wl_pointer_listener k_ptr_listener = {
     .enter = on_ptr_enter,
