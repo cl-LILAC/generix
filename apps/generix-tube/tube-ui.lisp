@@ -1,0 +1,1196 @@
+;;;; Native Generix UI window, keyboard ergonomics, Meta-Run & Object Shelf
+;;;; integrations, and Tier 2 live package self-check for Generix Tube.
+;;;;
+;;;; Engineering invariants:
+;;;;   - Strict 0 B steady-state idle (session-step) and steady-state ui-render.
+;;;;   - All chrome uses generix.ui / generix.theme abstractions + crisp ASCII.
+;;;;   - Surface-aware theme contrast across all 8 Generix themes.
+
+(in-package #:generix.tube)
+
+(defvar *tube-apps* nil
+  "Active GENERIX-TUBE-APP instances tracked by the session poller.")
+
+(defvar *tube-cached-feed* nil
+  "Latest fetched feed videos, shared with the Meta-Run provider.")
+
+(defvar *tube-cached-queue* nil
+  "Latest fetched queue videos, shared with the Meta-Run provider.")
+
+;;; ---------------------------------------------------------------------------
+;;; 1. Zero-Alloc Custom Display Widgets (Thumbnail & Compact List Row)
+;;; ---------------------------------------------------------------------------
+
+(defclass tube-thumb-view (ui-node)
+  ((image :initarg :image :initform nil :accessor thumb-view-image)
+   (caption :initarg :caption :initform "NO PREVIEW" :accessor thumb-view-caption))
+  (:default-initargs :min-w 200 :min-h 140)
+  (:documentation "16:9 native PNG thumbnail preview panel with 0 B steady-state render."))
+
+(defmethod ui-measure ((n tube-thumb-view) avail-w avail-h)
+  (declare (ignore avail-h))
+  (let* ((w (max (ui-min-w n) (min 360 (max 220 avail-w))))
+         (h (max (ui-min-h n) (min 204 (round (* w 9) 16)))))
+    (values w h)))
+
+(defmethod ui-render ((n tube-thumb-view) canvas theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (img (thumb-view-image n))
+         (ramp (theme-chrome-ramp theme)))
+    (with-widget-clip (canvas x y w h)
+      (paint-bevel canvas x y w h
+                   (theme-well-base theme) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                   :sunken-p t)
+      (let ((ix (+ x 2)) (iy (+ y 2))
+            (iw (max 1 (- w 4))) (ih (max 1 (- h 4))))
+        (if (and img (typep img 'img:generix-image))
+            (let* ((sw (img:image-width img))
+                   (sh (img:image-height img))
+                   (scale-w (/ (float iw 1.0f0) (float (max 1 sw) 1.0f0)))
+                   (scale-h (/ (float ih 1.0f0) (float (max 1 sh) 1.0f0)))
+                   (s (min scale-w scale-h))
+                   (dw (max 1 (round (* sw s))))
+                   (dh (max 1 (round (* sh s))))
+                   (dx (+ ix (ash (- iw dw) -1)))
+                   (dy (+ iy (ash (- ih dh) -1))))
+              (canvas-blit-rgba canvas (img:image-rgba img) sw sh dx dy dw dh))
+            (let ((cap (thumb-view-caption n)))
+              (when (and (stringp cap) (plusp (length cap)))
+                (let* ((tw (canvas-measure-text canvas cap :font :mono-small))
+                       (tx (+ ix (max 4 (ash (- iw tw) -1))))
+                       (ty (+ iy (max 4 (ash (- ih 14) -1)))))
+                  (canvas-draw-text canvas cap tx ty (theme-semantic-fg theme :muted :surface :well)
+                                    :font :mono-small)))))))))
+
+(defclass tube-list-row (ui-node)
+  ((title-line :initarg :title-line :initform "" :accessor row-title-line)
+   (meta-line :initarg :meta-line :initform "" :accessor row-meta-line)
+   (tag-text :initarg :tag-text :initform "" :accessor row-tag-text)
+   (tag-role :initarg :tag-role :initform :muted :accessor row-tag-role)
+   (selected-p :initarg :selected-p :initform nil :accessor row-selected-p)
+   (dimmed-p :initarg :dimmed-p :initform nil :accessor row-dimmed-p)
+   (on-select :initarg :on-select :initform nil :accessor row-on-select)
+   (on-activate :initarg :on-activate :initform nil :accessor row-on-activate)
+   (last-click-ms :initform 0 :accessor row-last-click-ms))
+  (:default-initargs :min-w 120 :min-h 40 :focusable-p t)
+  (:documentation "Two-line cached video/channel/chapter/transcript list row with 0 B steady-state render."))
+
+(defmethod ui-measure ((n tube-list-row) avail-w avail-h)
+  (declare (ignore avail-h))
+  (values (max (ui-min-w n) avail-w) (ui-min-h n)))
+
+(defmethod ui-pointer-action ((n tube-list-row) (button (eql 272)))
+  (declare (ignore n))
+  (values :select "Select item (double-click to activate)"))
+
+(defmethod ui-render ((n tube-list-row) canvas theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (sel (row-selected-p n))
+         (bg (if sel (theme-active-base theme) (theme-well-base theme)))
+         (surface (if sel :active :well))
+         (fg (if sel
+                 (auto-contrast-fg bg)
+                 (theme-semantic-fg theme (if (row-dimmed-p n) :muted :fg) :surface :well)))
+         (sub-fg (if sel
+                     (auto-contrast-fg bg)
+                     (theme-semantic-fg theme :muted :surface :well)))
+         (tag (row-tag-text n)))
+    (with-widget-clip (canvas x y w h)
+      (canvas-fill-rect canvas x y w h bg)
+      (when sel
+        (canvas-fill-rect canvas x y 3 h (theme-semantic-fg theme :accent :surface :active)))
+      (canvas-fill-rect canvas x (+ y h -1) w 1 (theme-hairline theme))
+      (let ((tx (+ x 8))
+            (ty (+ y 4)))
+        (when (and (stringp tag) (plusp (length tag)))
+          (let ((tcol (if sel
+                          (auto-contrast-fg bg)
+                          (theme-semantic-fg theme (row-tag-role n) :surface surface))))
+            (canvas-draw-text canvas tag tx ty tcol :font :mono-small)
+            (incf tx (+ (canvas-measure-text canvas tag :font :mono-small) 6))))
+        (canvas-draw-text canvas (row-title-line n) tx ty fg :font :ui)
+        (when (plusp (length (row-meta-line n)))
+          (canvas-draw-text canvas (row-meta-line n) (+ x 8) (+ y 22) sub-fg :font :mono-small))))))
+
+(defmethod ui-handle-click ((n tube-list-row) lx ly button state root)
+  (declare (ignore lx ly root))
+  (when (and (= button 272) (= state 1))
+    (let* ((now-ms (truncate (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+           (dbl-p (and (plusp (row-last-click-ms n)) (< (- now-ms (row-last-click-ms n)) 420))))
+      (setf (row-last-click-ms n) now-ms)
+      (when (row-on-select n) (funcall (row-on-select n)))
+      (when (and dbl-p (row-on-activate n)) (funcall (row-on-activate n)))
+      t)))
+
+;;; ---------------------------------------------------------------------------
+;;; 2. GENERIX-TUBE-APP Application Class
+;;; ---------------------------------------------------------------------------
+
+(defclass generix-tube-app (ui-window-app)
+  ((active-tab :initarg :active-tab :initform :feed :accessor tube-active-tab)
+   (detail-tab :initarg :detail-tab :initform :info :accessor tube-detail-tab)
+   (quality :initform (or (setting-value :generix-tube-quality) :1080p) :accessor tube-quality)
+   (player :initarg :player :initform (make-instance 'mpv-ipc-backend) :accessor tube-player)
+   (videos :initform nil :accessor tube-videos)
+   (channels :initform nil :accessor tube-channels)
+   (selected-index :initform 0 :accessor tube-selected-index)
+   (active-stream :initform nil :accessor tube-active-stream)
+   (transcript-cues :initform nil :accessor tube-transcript-cues)
+   (transcript-filter :initform "" :accessor tube-transcript-filter)
+   (status-plist :initform nil :accessor tube-status-plist)
+   (status-message :initform "Ready" :accessor tube-status-message)
+   (thumb-video-id :initform nil :accessor tube-thumb-video-id)
+   (thumb-local-path :initform nil :accessor tube-thumb-local-path)
+   (async-channel :initform (async:make-async-channel) :reader tube-async-channel)
+   (pending-jobs :initform 0 :accessor tube-pending-jobs)
+   (next-poll-tick :initform 0 :accessor tube-next-poll-tick)
+   (last-sync-tick :initform 0 :accessor tube-last-sync-tick)
+   (last-display-sec :initform -1 :accessor tube-last-display-sec)
+   (last-display-playing :initform :unset :accessor tube-last-display-playing)
+   (last-display-title :initform "" :accessor tube-last-display-title)
+   (auto-fetch-p :initarg :auto-fetch-p :initform t :reader tube-auto-fetch-p)
+   (closed-p :initform nil :accessor tube-closed-p)
+   ;; Widget references for targeted 0-B updates
+   (w-led :initform nil :accessor w-led)
+   (w-status-badge :initform nil :accessor w-status-badge)
+   (w-premium-badge :initform nil :accessor w-premium-badge)
+   (w-quality-btn :initform nil :accessor w-quality-btn)
+   (w-nav-bar :initform nil :accessor w-nav-bar)
+   (w-search-input :initform nil :accessor w-search-input)
+   (w-list-box :initform nil :accessor w-list-box)
+   (w-list-scroll :initform nil :accessor w-list-scroll)
+   (w-thumb :initform nil :accessor w-thumb)
+   (w-detail-title :initform nil :accessor w-detail-title)
+   (w-detail-meta :initform nil :accessor w-detail-meta)
+   (w-detail-tabs :initform nil :accessor w-detail-tabs)
+   (w-detail-box :initform nil :accessor w-detail-box)
+   (w-detail-scroll :initform nil :accessor w-detail-scroll)
+   (w-transport-title :initform nil :accessor w-transport-title)
+   (w-transport-time :initform nil :accessor w-transport-time)
+   (w-play-btn :initform nil :accessor w-play-btn)
+   (w-speed-btn :initform nil :accessor w-speed-btn)
+   (w-footer-msg :initform nil :accessor w-footer-msg))
+  (:default-initargs :title "Generix Tube")
+  (:documentation "Native Generix YouTube browser, mpv IPC controller, and LispAmp audio handoff window."))
+
+(dolist (entry
+         '((tube-active-tab . "Return the active primary navigation tab keyword (:FEED, :SEARCH, :QUEUE, :WATCH-LATER, :HISTORY, :SUBS).")
+           (tube-detail-tab . "Return the active right-pane detail tab keyword (:INFO, :CHAPTERS, :TRANSCRIPT).")
+           (tube-player . "Return the VIDEO-PLAYER-BACKEND instance owned by a GENERIX-TUBE-APP.")
+           (tube-videos . "Return the list of TUBE-VIDEO items currently displayed in the left list.")
+           (tube-channels . "Return the list of subscribed TUBE-CHANNEL items.")
+           (tube-active-stream . "Return the latest TUBE-RESOLVED-STREAM for the selected or playing video, or NIL.")
+           (tube-transcript-cues . "Return the list of TUBE-TRANSCRIPT-CUE structs loaded for the active video.")))
+  (setf (documentation (car entry) 'function) (cdr entry)))
+
+(defun tube-selected-video (app)
+  "Return the currently highlighted TUBE-VIDEO in APP, or NIL."
+  (unless (eq (tube-active-tab app) :subs)
+    (let ((vids (tube-videos app))
+          (idx (tube-selected-index app)))
+      (when (and vids (<= 0 idx) (< idx (length vids)))
+        (nth idx vids)))))
+
+(defun %tube-selected-channel (app)
+  (when (eq (tube-active-tab app) :subs)
+    (let ((chs (tube-channels app))
+          (idx (tube-selected-index app)))
+      (when (and chs (<= 0 idx) (< idx (length chs)))
+        (nth idx chs)))))
+
+(defun %set-footer (app text)
+  (let ((clean (if (stringp text) text "")))
+    (unless (equal clean (tube-status-message app))
+      (setf (tube-status-message app) clean)
+      (when (w-footer-msg app)
+        (setf (ui-label-text (w-footer-msg app)) clean)))))
+
+(defun %submit-tube-job (app tag thunk)
+  (incf (tube-pending-jobs app))
+  (let ((ch (tube-async-channel app)))
+    (async:submit-async-job
+     (lambda ()
+       (handler-case
+           (let ((res (multiple-value-list (funcall thunk))))
+             (async:channel-post ch (cons tag (cons :ok res))))
+         (error (e)
+           (async:channel-post ch (list tag :err (format nil "~A" e)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 3. UI Rendering & List/Detail Synchronization
+;;; ---------------------------------------------------------------------------
+
+(defun %truncate-ascii (text max-len)
+  (let* ((s (or text ""))
+         (clean (with-output-to-string (out)
+                  (loop for ch across s
+                        for code = (char-code ch) do
+                          (cond
+                            ((<= 32 code 126) (write-char ch out))
+                            ((or (char= ch #\Newline) (char= ch #\Tab)) (write-char #\Space out))
+                            (t (write-char #\? out)))))))
+    (if (> (length clean) max-len)
+        (concatenate 'string (subseq clean 0 (max 0 (- max-len 3))) "...")
+        clean)))
+
+(defun %video-row-tag (v active-vid)
+  (cond
+    ((and active-vid (equal active-vid (tube-video-id v))) (values "[PLAY]" :ok))
+    ((tube-video-live-p v) (values "[LIVE]" :err))
+    ((tube-video-in-queue-p v) (values "[Q]" :accent))
+    ((tube-video-watched-p v) (values "[DONE]" :muted))
+    (t (values "[NEW]" :warn))))
+
+(defun %rebuild-list-pane (app)
+  (let ((box (w-list-box app)))
+    (when box
+      (let* ((tab (tube-active-tab app))
+             (sel (tube-selected-index app))
+             (active-vid (player-current-video-id (tube-player app)))
+             (rows
+               (cond
+                 ((eq tab :subs)
+                  (let ((chs (tube-channels app)))
+                    (if (null chs)
+                        (list (ui-lbl "No subscribed channels yet. Type @handle above or click [Sync Subs]."
+                                      :color-role :muted :font :mono-small))
+                        (loop for ch in chs for i from 0
+                              collect (let ((idx i) (cid (tube-channel-id ch)))
+                                        (make-instance
+                                         'tube-list-row
+                                         :tag-text (if (plusp (tube-channel-unwatched-count ch))
+                                                       (format nil "[~D]" (tube-channel-unwatched-count ch))
+                                                       "[0]")
+                                         :tag-role (if (plusp (tube-channel-unwatched-count ch)) :accent :muted)
+                                         :title-line (%truncate-ascii (tube-channel-title ch) 62)
+                                         :meta-line (%truncate-ascii
+                                                     (format nil "~A | ~D videos~@[ | ERR: ~A~]"
+                                                             (if (plusp (length (tube-channel-handle ch)))
+                                                                 (tube-channel-handle ch)
+                                                                 cid)
+                                                             (tube-channel-video-count ch)
+                                                             (when (plusp (length (tube-channel-last-error ch)))
+                                                               (tube-channel-last-error ch)))
+                                                     72)
+                                         :selected-p (= idx sel)
+                                         :on-select (lambda () (%select-index app idx))
+                                         :on-activate (lambda () (%open-channel-feed app cid))))))))
+                 (t
+                  (let ((vids (tube-videos app)))
+                    (if (null vids)
+                        (list (ui-lbl (case tab
+                                        (:feed "Feed empty. Click [Sync Subs] or [Refresh], or search with '/'.")
+                                        (:search "Type a query or paste a YouTube URL in the search box and press Enter.")
+                                        (:queue "Queue is empty. Press 'q' on any video to add it.")
+                                        (:watch-later "Watch Later is empty or cookies are not verified yet.")
+                                        (:history "No watch history recorded yet.")
+                                        (otherwise "No videos."))
+                                      :color-role :muted :font :mono-small))
+                        (loop for v in vids for i from 0
+                              collect (let ((idx i))
+                                        (multiple-value-bind (tag role) (%video-row-tag v active-vid)
+                                          (make-instance
+                                           'tube-list-row
+                                           :tag-text tag
+                                           :tag-role role
+                                           :title-line (%truncate-ascii (tube-video-title v) 58)
+                                           :meta-line (%truncate-ascii
+                                                       (format nil "~A | ~A~@[ | ~A~]~@[ | @~A~]"
+                                                               (tube-video-channel-title v)
+                                                               (tube-format-duration (tube-video-duration-sec v))
+                                                               (let ((vw (tube-format-views (tube-video-view-count v))))
+                                                                 (when (plusp (length vw)) vw))
+                                                               (when (> (tube-video-position-sec v) 5.0f0)
+                                                                 (tube-format-duration (tube-video-position-sec v))))
+                                                       72)
+                                           :selected-p (= idx sel)
+                                           :dimmed-p (tube-video-watched-p v)
+                                           :on-select (lambda () (%select-index app idx))
+                                           :on-activate (lambda () (tube-play-selected app))))))))))))
+        (ui-rebuild-children box rows)
+        (ui-invalidate (ui-app-root app) :layout t)))))
+
+(defun %rebuild-detail-content (app)
+  (let ((box (w-detail-box app))
+        (v (tube-selected-video app))
+        (st (tube-active-stream app))
+        (dtab (tube-detail-tab app)))
+    (when box
+      (let* ((matching-stream (and st v (equal (tube-stream-video-id st) (tube-video-id v)) st))
+             (children
+               (cond
+                 ((null v)
+                  (let ((ch (%tube-selected-channel app)))
+                    (if ch
+                        (list (ui-lbl (format nil "Channel: ~A" (%truncate-ascii (tube-channel-title ch) 48)) :font :ui)
+                              (ui-lbl (format nil "ID: ~A" (tube-channel-id ch)) :color-role :muted :font :mono-small)
+                              (ui-lbl (format nil "RSS: ~A" (%truncate-ascii (tube-channel-rss-url ch) 54)) :color-role :muted :font :mono-small)
+                              (ui-lbl "Double-click or press Enter to view this channel's feed." :color-role :accent :font :mono-small))
+                        (list (ui-lbl "Select a video to inspect details, chapters, or transcript."
+                                      :color-role :muted :font :mono-small)))))
+                 ((eq dtab :info)
+                  (let* ((stream-desc (and matching-stream (tube-stream-description matching-stream)))
+                         (vid-desc (tube-video-description v))
+                         (desc (cond
+                                 ((and (stringp stream-desc) (plusp (length stream-desc))) stream-desc)
+                                 ((and (stringp vid-desc) (plusp (length vid-desc))) vid-desc)
+                                 (t "No description loaded yet. Play or Resolve to load full metadata.")))
+                         (preset-str
+                           (if matching-stream
+                               (format nil "Streams: ~{~A~^, ~}~@[ | PREMIUM~]"
+                                       (loop for (k . p) in (tube-stream-presets matching-stream)
+                                             collect (format nil "~A(~A)"
+                                                             (if (eq k :audio-only) "AUDIO" k)
+                                                             (or (getf p :format-id) "?")))
+                                       (tube-stream-premium-available-p matching-stream))
+                               "Streams: resolved on Play or Chapters")))
+                    (list (make-instance 'ui-wrapped-label
+                                         :text (%truncate-ascii preset-str 120)
+                                         :color-role (if (and matching-stream (tube-stream-premium-available-p matching-stream))
+                                                         :ok :accent)
+                                         :font :mono-small)
+                          (make-instance 'ui-wrapped-label
+                                         :text (%truncate-ascii (tube-video-url v) 120)
+                                         :color-role :muted
+                                         :font :mono-small)
+                          (make-instance 'ui-wrapped-label
+                                         :text (%truncate-ascii desc 1600)
+                                         :font :mono-small))))
+                 ((eq dtab :chapters)
+                  (let ((chaps (and matching-stream (tube-stream-chapters matching-stream))))
+                    (if (null chaps)
+                        (list (ui-lbl (if matching-stream
+                                          "This video has no chapters."
+                                          "Play or resolve the video to load chapters.")
+                                      :color-role :muted :font :mono-small))
+                        (loop for ch in chaps
+                              collect (let ((start (tube-chapter-start-sec ch))
+                                            (ctitle (tube-chapter-title ch)))
+                                        (make-instance
+                                         'tube-list-row
+                                         :min-h 28
+                                         :tag-text (format nil "[~A]" (tube-format-duration start))
+                                         :tag-role :accent
+                                         :title-line (%truncate-ascii ctitle 48)
+                                         :meta-line ""
+                                         :on-select (lambda () (%seek-or-start-at app start))
+                                         :on-activate (lambda () (%seek-or-start-at app start))))))))
+                 ((eq dtab :transcript)
+                  (let* ((cues (tube-transcript-cues app))
+                         (flt (string-trim '(#\Space #\Tab) (tube-transcript-filter app)))
+                         (shown (if (plusp (length flt))
+                                    (remove-if-not (lambda (c) (search flt (tube-transcript-cue-text c) :test #'char-equal)) cues)
+                                    cues)))
+                    (if (null shown)
+                        (list (ui-lbl (if (null cues)
+                                          "No transcript loaded yet. Click [Load Transcript] or press 't'."
+                                          "No transcript lines match the filter.")
+                                      :color-role :muted :font :mono-small))
+                        (loop for c in (subseq shown 0 (min (length shown) 160))
+                              collect (let ((start (tube-transcript-cue-start-sec c)))
+                                        (make-instance
+                                         'tube-list-row
+                                         :min-h 26
+                                         :tag-text (format nil "[~A]" (tube-format-duration start))
+                                         :tag-role :muted
+                                         :title-line (%truncate-ascii (tube-transcript-cue-text c) 52)
+                                         :meta-line ""
+                                         :on-select (lambda () (%seek-or-start-at app start))
+                                         :on-activate (lambda () (%seek-or-start-at app start)))))))))))
+        (ui-rebuild-children box children)
+        (ui-invalidate (ui-app-root app) :layout t)))))
+
+(defun %sync-detail-header (app)
+  (let ((v (tube-selected-video app)))
+    (when (w-detail-title app)
+      (setf (ui-label-text (w-detail-title app))
+            (if v (%truncate-ascii (tube-video-title v) 52) "Generix Tube")))
+    (when (w-detail-meta app)
+      (setf (ui-label-text (w-detail-meta app))
+            (if v
+                (%truncate-ascii
+                 (format nil "~A | ~A~@[ | ~A~]"
+                         (tube-video-channel-title v)
+                         (tube-format-duration (tube-video-duration-sec v))
+                         (let ((vw (tube-format-views (tube-video-view-count v))))
+                           (when (plusp (length vw)) vw)))
+                 56)
+                (format nil "Companion: ~A" (tube-service-url)))))
+    (when (and v (not (equal (tube-thumb-video-id app) (tube-video-id v))))
+      (setf (tube-thumb-video-id app) (tube-video-id v)
+            (tube-thumb-local-path app) nil)
+      (when (w-thumb app)
+        (setf (thumb-view-image (w-thumb app)) nil
+              (thumb-view-caption (w-thumb app)) "LOADING PNG..."))
+      (let ((vid (tube-video-id v)))
+        (when (tube-auto-fetch-p app)
+          (%submit-tube-job app (list :thumb vid)
+                            (lambda () (tube-fetch-thumbnail-png vid :width 320))))))))
+
+(defun %sync-transport-bar (app &key force)
+  "Update bottom now-playing strip ONLY when integer second, play state, or title changes (0 B idle)."
+  (let* ((p (tube-player app))
+         (alive (player-alive-p p))
+         (playing (and alive (player-playing-p p)))
+         (sec (if alive (truncate (player-position-sec p)) -1))
+         (title (if alive (player-current-title p) "")))
+    (when (or force
+              (/= sec (tube-last-display-sec app))
+              (not (eq playing (tube-last-display-playing app)))
+              (not (equal title (tube-last-display-title app))))
+      (setf (tube-last-display-sec app) sec
+            (tube-last-display-playing app) playing
+            (tube-last-display-title app) title)
+      (when (w-transport-title app)
+        (setf (ui-label-text (w-transport-title app))
+              (if alive
+                  (%truncate-ascii (format nil "~:[PAUSED~;PLAYING~]: ~A" playing title) 44)
+                  "IDLE | Press Enter on any video to play in mpv, or 'a' for LispAmp")))
+      (when (w-transport-time app)
+        (setf (ui-label-text (w-transport-time app))
+              (if alive
+                  (format nil "~A / ~A (~,2Fx)"
+                          (tube-format-duration (player-position-sec p))
+                          (tube-format-duration (player-duration-sec p))
+                          (player-speed p))
+                  "--:-- / --:--")))
+      (when (w-play-btn app)
+        (setf (ui-label-text (w-play-btn app)) (if playing "Pause" "Play"))))))
+
+(defun %sync-header-status (app)
+  (let ((st (tube-status-plist app)))
+    (when (w-led app)
+      (setf (led-state (w-led app)) (if (getf st :ok) :ok :warn)))
+    (when (w-status-badge app)
+      (setf (ui-label-text (w-status-badge app))
+            (if (getf st :ok)
+                (format nil "ONLINE | yt-dlp ~A | ~D ch"
+                        (or (getf st :ytdlp-version) "?")
+                        (or (getf st :channels) 0))
+                "OFFLINE")))
+    (when (w-premium-badge app)
+      (setf (ui-label-text (w-premium-badge app))
+            (cond
+              ((getf st :cookies-verified) "PREMIUM VERIFIED")
+              ((getf st :cookies-configured) "COOKIES UNVERIFIED")
+              (t "ANONYMOUS"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; 4. Actions & Navigation
+;;; ---------------------------------------------------------------------------
+
+(defun %select-index (app idx)
+  (let* ((items (if (eq (tube-active-tab app) :subs) (tube-channels app) (tube-videos app)))
+         (n (length items)))
+    (when (plusp n)
+      (setf (tube-selected-index app) (max 0 (min (1- n) idx)))
+      (%rebuild-list-pane app)
+      (%sync-detail-header app)
+      (%rebuild-detail-content app))))
+
+(defun %open-channel-feed (app channel-id)
+  (setf (tube-active-tab app) :feed)
+  (when (w-nav-bar app) (setf (ui-value (w-nav-bar app)) :feed))
+  (%set-footer app (format nil "Loading channel ~A..." channel-id))
+  (%submit-tube-job app :feed (lambda () (tube-fetch-feed :channel-id channel-id :limit 60))))
+
+(defun tube-select-tab (app tab)
+  "Switch APP to primary navigation TAB (:FEED, :SEARCH, :QUEUE, :WATCH-LATER, :HISTORY, :SUBS)."
+  (setf (tube-active-tab app) tab
+        (tube-selected-index app) 0)
+  (when (w-nav-bar app)
+    (setf (ui-value (w-nav-bar app)) tab))
+  (when (tube-auto-fetch-p app)
+    (case tab
+      (:feed
+       (%set-footer app "Loading subscriptions feed...")
+       (%submit-tube-job app :feed (lambda () (tube-fetch-feed :limit 60))))
+      (:queue
+       (%set-footer app "Loading queue...")
+       (%submit-tube-job app :queue (lambda () (tube-fetch-queue))))
+      (:watch-later
+       (%set-footer app "Loading YouTube Watch Later (Premium cookies)...")
+       (%submit-tube-job app :watch-later (lambda () (tube-fetch-playlist :playlist "WL" :limit 50))))
+      (:history
+       (%set-footer app "Loading watch history...")
+       (%submit-tube-job app :history (lambda () (tube-fetch-history :limit 50))))
+      (:subs
+       (%set-footer app "Loading subscribed channels...")
+       (%submit-tube-job app :subs (lambda () (tube-fetch-subscriptions))))
+      (:search
+       (%rebuild-list-pane app)
+       (%sync-detail-header app)
+       (%rebuild-detail-content app))))
+  tab)
+
+(defun tube-select-detail-tab (app dtab)
+  "Switch APP's right detail pane to DTAB (:INFO, :CHAPTERS, or :TRANSCRIPT)."
+  (setf (tube-detail-tab app) dtab)
+  (when (w-detail-tabs app)
+    (setf (ui-value (w-detail-tabs app)) dtab))
+  (let ((v (tube-selected-video app)))
+    (when (and v (tube-auto-fetch-p app))
+      (cond
+        ((and (eq dtab :transcript) (null (tube-transcript-cues app)))
+         (let ((vid (tube-video-id v)))
+           (%set-footer app (format nil "Fetching transcript for ~A..." vid))
+           (%submit-tube-job app (list :transcript vid) (lambda () (tube-fetch-transcript vid)))))
+        ((and (eq dtab :chapters)
+              (not (and (tube-active-stream app)
+                        (equal (tube-stream-video-id (tube-active-stream app)) (tube-video-id v)))))
+         (let ((vid (tube-video-id v)))
+           (%set-footer app (format nil "Resolving chapters for ~A..." vid))
+           (%submit-tube-job app (list :resolve-only vid) (lambda () (tube-resolve-video vid))))))))
+  (%rebuild-detail-content app)
+  dtab)
+
+(defun %submit-search-or-url (app)
+  (let* ((inp (w-search-input app))
+         (raw (string-trim '(#\Space #\Tab #\Return #\Newline) (or (and inp (ui-value inp)) ""))))
+    (when (plusp (length raw))
+      (if (eq (tube-active-tab app) :subs)
+          (progn
+            (%set-footer app (format nil "Subscribing to ~A..." raw))
+            (%submit-tube-job app :subscribe (lambda () (tube-subscribe raw))))
+          (progn
+            (setf (tube-active-tab app) :search
+                  (tube-selected-index app) 0)
+            (when (w-nav-bar app) (setf (ui-value (w-nav-bar app)) :search))
+            (%set-footer app (format nil "Searching: ~A..." raw))
+            (%submit-tube-job app :search (lambda () (tube-search raw :limit 20))))))))
+
+(defun %sync-current-progress-to-server (app &key watched-override)
+  (let ((p (tube-player app)))
+    (when (and (player-current-video-id p) (tube-auto-fetch-p app))
+      (let ((vid (player-current-video-id p))
+            (pos (player-position-sec p))
+            (dur (player-duration-sec p)))
+        (when (or watched-override (> pos 3.0f0))
+          (%submit-tube-job
+           app :watch-sync
+           (lambda ()
+             (if watched-override
+                 (tube-update-watch-state vid :watched watched-override :position-sec pos :duration-sec dur)
+                 (tube-update-watch-state vid :position-sec pos :duration-sec dur)))))))))
+
+(defun tube-play-selected (app &key start-sec)
+  "Resolve and launch playback of APP's currently selected video in the active player backend."
+  (when (eq (tube-active-tab app) :subs)
+    (let ((ch (%tube-selected-channel app)))
+      (when ch (%open-channel-feed app (tube-channel-id ch))))
+    (return-from tube-play-selected nil))
+  (let ((v (tube-selected-video app)))
+    (unless v (return-from tube-play-selected nil))
+    (let* ((vid (tube-video-id v))
+           (resume (or start-sec (tube-video-position-sec v) 0.0f0))
+           (st (tube-active-stream app)))
+      (if (and st (equal (tube-stream-video-id st) vid))
+          (multiple-value-bind (ok err)
+              (player-start-video (tube-player app) st
+                                  :preset (tube-quality app)
+                                  :start-sec resume
+                                  :title (tube-video-title v))
+            (%set-footer app (if ok (format nil "Playing: ~A" (tube-video-title v)) (or err "Playback failed")))
+            (%sync-transport-bar app :force t)
+            (%rebuild-list-pane app)
+            ok)
+          (progn
+            (%set-footer app (format nil "Resolving stream for ~A..." (tube-video-title v)))
+            (%submit-tube-job app (list :play vid resume (tube-video-title v))
+                              (lambda () (tube-resolve-video vid)))
+            t)))))
+
+(defun %seek-or-start-at (app sec)
+  (let ((v (tube-selected-video app))
+        (p (tube-player app)))
+    (cond
+      ((and (player-alive-p p) v (equal (player-current-video-id p) (tube-video-id v)))
+       (player-seek p sec :relative-p nil)
+       (%sync-transport-bar app :force t))
+      (v
+       (tube-play-selected app :start-sec sec)))))
+
+(defun tube-handoff-selected-to-lispamp (app &key mock-p)
+  "Hand the active or selected video's Opus/AAC audio stream directly to LispAmp at the exact current timestamp."
+  (let* ((p (tube-player app))
+         (v (tube-selected-video app))
+         (vid (or (and (player-alive-p p) (player-current-video-id p))
+                  (and v (tube-video-id v))))
+         (start-sec (cond
+                      ((and (player-alive-p p) (equal vid (player-current-video-id p)))
+                       (player-position-sec p))
+                      (v (tube-video-position-sec v))
+                      (t 0.0f0)))
+         (st (tube-active-stream app)))
+    (unless vid
+      (%set-footer app "No video selected for LispAmp handoff.")
+      (return-from tube-handoff-selected-to-lispamp nil))
+    (when (player-alive-p p)
+      (%sync-current-progress-to-server app)
+      (player-stop p)
+      (%sync-transport-bar app :force t))
+    (if (and st (equal (tube-stream-video-id st) vid))
+        (multiple-value-bind (backend err)
+            (tube-handoff-to-lispamp st :start-sec start-sec
+                                        :art-path (tube-thumb-local-path app)
+                                        :mock-p mock-p)
+          (%set-footer app (if backend
+                               (format nil "Handed audio to LispAmp @ ~A: ~A"
+                                       (tube-format-duration start-sec) (tube-stream-title st))
+                               (or err "LispAmp handoff failed")))
+          backend)
+        (progn
+          (%set-footer app (format nil "Resolving audio stream for LispAmp handoff (~A)..." vid))
+          (%submit-tube-job app (list :handoff vid start-sec mock-p)
+                            (lambda () (tube-resolve-video vid)))
+          t))))
+
+(defun %toggle-queue-selected (app)
+  (let ((v (tube-selected-video app)))
+    (when v
+      (let ((vid (tube-video-id v))
+            (in-q (tube-video-in-queue-p v)))
+        (setf (tube-video-in-queue-p v) (not in-q))
+        (%rebuild-list-pane app)
+        (%set-footer app (if in-q "Removed from queue." "Added to queue."))
+        (when (tube-auto-fetch-p app)
+          (%submit-tube-job app :queue-mut
+                            (lambda ()
+                              (if in-q (tube-queue-remove vid) (tube-queue-add vid)))))))))
+
+(defun %toggle-watched-selected (app)
+  (let ((v (tube-selected-video app)))
+    (when v
+      (let ((vid (tube-video-id v))
+            (next (not (tube-video-watched-p v))))
+        (setf (tube-video-watched-p v) next)
+        (%rebuild-list-pane app)
+        (%set-footer app (if next "Marked watched." "Marked unwatched."))
+        (when (tube-auto-fetch-p app)
+          (%submit-tube-job app :watch-sync
+                            (lambda () (tube-update-watch-state vid :watched next))))))))
+
+(defun tube-clip-selected-to-shelf (app)
+  "Pin the selected video (including live timestamp if playing) onto Generix's Object Shelf."
+  (let ((v (tube-selected-video app)))
+    (when (and v session:*active-session*)
+      (let* ((p (tube-player app))
+             (pos (if (and (player-alive-p p) (equal (player-current-video-id p) (tube-video-id v)))
+                      (truncate (player-position-sec p))
+                      (truncate (tube-video-position-sec v))))
+             (url (if (> pos 5)
+                      (format nil "~A&t=~Ds" (tube-video-url v) pos)
+                      (tube-video-url v))))
+        (ignore-errors
+          (shelf:pin-item
+           session:*active-session*
+           (shelf:value-item :url
+                             (format nil "YT: ~A" (tube-video-title v))
+                             url url
+                             :detail (format nil "~A (~A)" (tube-video-channel-title v)
+                                             (tube-format-duration (tube-video-duration-sec v))))))
+        (%set-footer app (format nil "Pinned to Object Shelf: ~A" url))
+        url))))
+
+;;; ---------------------------------------------------------------------------
+;;; 5. Async Reply Drain & 0-B Session Poller
+;;; ---------------------------------------------------------------------------
+
+(defun %handle-async-reply (app msg)
+  (setf (tube-pending-jobs app) (max 0 (1- (tube-pending-jobs app))))
+  (destructuring-bind (tag kind &rest values) msg
+    (when (eq kind :err)
+      (%set-footer app (format nil "Error: ~A" (first values)))
+      (return-from %handle-async-reply nil))
+    (cond
+      ((eq tag :status)
+       (destructuring-bind (plist err) values
+         (if err
+             (%set-footer app (format nil "Daemon status error: ~A" err))
+             (progn
+               (setf (tube-status-plist app) plist)
+               (%sync-header-status app)))))
+      ((member tag '(:feed :queue :watch-later :history :search))
+       (let ((vids (first values))
+             (err (if (member tag '(:search :watch-later)) (third values) (second values))))
+         (if err
+             (%set-footer app (format nil "Fetch error: ~A" err))
+             (progn
+               (setf (tube-videos app) vids
+                     (tube-selected-index app) 0
+                     (tube-transcript-cues app) nil)
+               (when (eq tag :feed) (setf *tube-cached-feed* vids))
+               (when (eq tag :queue) (setf *tube-cached-queue* vids))
+               (%set-footer app (format nil "Loaded ~D videos (~A)." (length vids) tag))
+               (%rebuild-list-pane app)
+               (%sync-detail-header app)
+               (%rebuild-detail-content app)))))
+      ((eq tag :subs)
+       (destructuring-bind (chs err) values
+         (if err
+             (%set-footer app (format nil "Subscriptions error: ~A" err))
+             (progn
+               (setf (tube-channels app) chs
+                     (tube-selected-index app) 0)
+               (%set-footer app (format nil "~D subscribed channels." (length chs)))
+               (%rebuild-list-pane app)
+               (%sync-detail-header app)
+               (%rebuild-detail-content app)))))
+      ((eq tag :subscribe)
+       (destructuring-bind (ch err) values
+         (if err
+             (%set-footer app (format nil "Subscribe error: ~A" err))
+             (progn
+               (%set-footer app (format nil "Subscribed to ~A." (if ch (tube-channel-title ch) "channel")))
+               (tube-select-tab app :subs)))))
+      ((eq tag :sync-subs)
+       (destructuring-bind (n err) values
+         (if err
+             (%set-footer app (format nil "Sync subs error: ~A" err))
+             (progn
+               (%set-footer app (format nil "Synced ~D YouTube subscriptions into RSS." n))
+               (%submit-tube-job app :status (lambda () (tube-fetch-status)))
+               (tube-select-tab app :feed)))))
+      ((eq tag :refresh-feed)
+       (destructuring-bind (n err) values
+         (if err
+             (%set-footer app (format nil "Refresh error: ~A" err))
+             (progn
+               (%set-footer app (format nil "RSS refreshed (+~D videos)." n))
+               (tube-select-tab app :feed)))))
+      ((eq tag :update-ytdlp)
+       (destructuring-bind (ver updated-p err) values
+         (if err
+             (%set-footer app (format nil "yt-dlp update error: ~A" err))
+             (progn
+               (%set-footer app (format nil "yt-dlp ~A (~:[up to date~;updated!~])." ver updated-p))
+               (%submit-tube-job app :status (lambda () (tube-fetch-status)))))))
+      ((and (consp tag) (eq (first tag) :thumb))
+       (destructuring-bind (img local-path err) values
+         (declare (ignore err))
+         (when (equal (second tag) (tube-thumb-video-id app))
+           (setf (tube-thumb-local-path app) local-path)
+           (when (w-thumb app)
+             (setf (thumb-view-image (w-thumb app)) img
+                   (thumb-view-caption (w-thumb app)) (if img "" "NO THUMBNAIL"))
+             (ui-invalidate (w-thumb app) :layout nil)))))
+      ((and (consp tag) (eq (first tag) :resolve-only))
+       (destructuring-bind (st err) values
+         (if err
+             (%set-footer app (format nil "Resolve error: ~A" err))
+             (progn
+               (setf (tube-active-stream app) st)
+               (%set-footer app (format nil "Resolved ~A (~D chapters)." (tube-stream-title st) (length (tube-stream-chapters st))))
+               (%rebuild-detail-content app)))))
+      ((and (consp tag) (eq (first tag) :play))
+       (destructuring-bind (_ vid resume title) tag
+         (declare (ignore _ vid))
+         (destructuring-bind (st err) values
+           (if err
+               (%set-footer app (format nil "Resolve error: ~A" err))
+               (progn
+                 (setf (tube-active-stream app) st)
+                 (multiple-value-bind (ok perr)
+                     (player-start-video (tube-player app) st
+                                         :preset (tube-quality app)
+                                         :start-sec resume
+                                         :title (or title (tube-stream-title st)))
+                   (%set-footer app (if ok (format nil "Playing: ~A" (tube-stream-title st)) (or perr "Playback failed")))
+                   (%sync-transport-bar app :force t)
+                   (%rebuild-list-pane app)
+                   (%rebuild-detail-content app)))))))
+      ((and (consp tag) (eq (first tag) :handoff))
+       (destructuring-bind (_ vid start-sec mock-p) tag
+         (declare (ignore _ vid))
+         (destructuring-bind (st err) values
+           (if err
+               (%set-footer app (format nil "Handoff resolve error: ~A" err))
+               (progn
+                 (setf (tube-active-stream app) st)
+                 (multiple-value-bind (backend herr)
+                     (tube-handoff-to-lispamp st :start-sec start-sec
+                                                 :art-path (tube-thumb-local-path app)
+                                                 :mock-p mock-p)
+                   (%set-footer app (if backend
+                                        (format nil "Handed audio to LispAmp @ ~A: ~A"
+                                                (tube-format-duration start-sec) (tube-stream-title st))
+                                        (or herr "LispAmp handoff failed")))))))))
+      ((and (consp tag) (eq (first tag) :transcript))
+       (destructuring-bind (cues lang err) values
+         (if err
+             (%set-footer app (format nil "Transcript unavailable: ~A" err))
+             (progn
+               (setf (tube-transcript-cues app) cues)
+               (%set-footer app (format nil "Loaded ~D transcript cues (~A)." (length cues) lang))
+               (%rebuild-detail-content app))))))))
+
+(defun %poll-one-tube-app (app)
+  ;; Fast path: 0 bytes allocated when no async jobs are pending and no player is alive.
+  (when (plusp (tube-pending-jobs app))
+    (dolist (msg (async:channel-drain (tube-async-channel app)))
+      (%handle-async-reply app msg)))
+  (let ((p (tube-player app)))
+    (when (player-alive-p p)
+      (let ((now (get-internal-real-time)))
+        (when (>= now (tube-next-poll-tick app))
+          (setf (tube-next-poll-tick app) (+ now internal-time-units-per-second))
+          (let ((still-alive (player-poll-state p)))
+            (%sync-transport-bar app)
+            (when (or (not still-alive)
+                      (>= (- now (tube-last-sync-tick app)) (* 15 internal-time-units-per-second)))
+              (setf (tube-last-sync-tick app) now)
+              (%sync-current-progress-to-server app))))))))
+
+(defun %poll-tube-session (session)
+  (declare (ignore session))
+  (dolist (app *tube-apps*)
+    (unless (tube-closed-p app)
+      (%poll-one-tube-app app)))
+  nil)
+
+;;; ---------------------------------------------------------------------------
+;;; 6. Widget Tree Construction & Keyboard Handling
+;;; ---------------------------------------------------------------------------
+
+(defun %build-tube-ui (app)
+  (let* ((led (make-instance 'ui-status-led :state :muted))
+         (status-badge (make-instance 'ui-badge :text "CONNECTING..." :surface :sunken-well))
+         (premium-badge (make-instance 'ui-badge :text "ANONYMOUS" :surface :sunken-well :color-role :accent))
+         (quality-btn (make-instance 'ui-cycle-button
+                                     :prefix "Q: "
+                                     :options '((:best . "BEST") (:1080p . "1080P") (:720p . "720P") (:480p . "480P"))
+                                     :value (tube-quality app)
+                                     :hint "Cycle preferred stream resolution"
+                                     :on-change (lambda (node val)
+                                                  (declare (ignore node))
+                                                  (setf (tube-quality app) val)
+                                                  (%set-footer app (format nil "Quality preset: ~A" val)))))
+         (header (ui-toolbar :gap 6 :padding 4
+                             (ui-lbl "GENERIX TUBE" :font :ui-bold)
+                             led
+                             status-badge
+                             premium-badge
+                             quality-btn
+                             (ui-btn "Sync Subs"
+                                     (lambda ()
+                                       (%set-footer app "Syncing YouTube subscriptions via Premium cookies...")
+                                       (%submit-tube-job app :sync-subs (lambda () (tube-sync-youtube-subscriptions :poll t))))
+                                     :hint "Pull your YouTube subscriptions into local RSS")
+                             (ui-btn "Refresh"
+                                     (lambda ()
+                                       (%set-footer app "Refreshing Atom RSS feeds...")
+                                       (%submit-tube-job app :refresh-feed (lambda () (tube-refresh-feed))))
+                                     :hint "Poll subscribed channels' RSS feeds now")
+                             (ui-btn "Update yt-dlp"
+                                     (lambda ()
+                                       (%set-footer app "Checking yt-dlp updates on companion daemon...")
+                                       (%submit-tube-job app :update-ytdlp (lambda () (tube-trigger-ytdlp-update))))
+                                     :hint "Upgrade yt-dlp in the persistent companion venv")))
+         (nav-bar (make-instance 'ui-segmented-bar
+                                 :options '((:feed . "1:Feed")
+                                            (:search . "2:Search")
+                                            (:queue . "3:Queue")
+                                            (:watch-later . "4:Later")
+                                            (:history . "5:Hist")
+                                            (:subs . "6:Subs"))
+                                 :value (tube-active-tab app)
+                                 :on-change (lambda (node val)
+                                              (declare (ignore node))
+                                              (tube-select-tab app val))))
+         (search-input (make-instance 'ui-text-input :value "" :min-w 200 :weight 1))
+         (nav-row (ui-toolbar :gap 6 :padding 4
+                              nav-bar
+                              search-input
+                              (ui-btn "Go" (lambda () (%submit-search-or-url app))
+                                      :hint "Search YouTube, open pasted URL, or subscribe in Subs tab")))
+         (list-box (ui-col :gap 0 :padding 2 :well-p t))
+         (list-scroll (make-instance 'ui-scroll-view :well-p t :children (list list-box) :weight 1))
+         (thumb (make-instance 'tube-thumb-view))
+         (detail-title (ui-lbl "Generix Tube" :font :ui-bold))
+         (detail-meta (ui-lbl (format nil "Companion: ~A" (tube-service-url)) :color-role :muted :font :mono-small))
+         (action-row (ui-toolbar :gap 4 :padding 2
+                                 (ui-btn "Play" (lambda () (tube-play-selected app)) :primary t
+                                         :hint "Play video in mpv (Enter)")
+                                 (ui-btn "-> LispAmp" (lambda () (tube-handoff-selected-to-lispamp app))
+                                         :hint "Play Opus audio in LispAmp from current timestamp (a)")
+                                 (ui-btn "+Queue" (lambda () (%toggle-queue-selected app))
+                                         :hint "Toggle video in persistent queue (q)")
+                                 (ui-btn "Watched" (lambda () (%toggle-watched-selected app))
+                                         :hint "Toggle watched state (w)")
+                                 (ui-btn "Shelf" (lambda () (tube-clip-selected-to-shelf app))
+                                         :hint "Pin video URL and timestamp to Object Shelf (s)")))
+         (detail-tabs (make-instance 'ui-segmented-bar
+                                     :options '((:info . "Info")
+                                                (:chapters . "Chapters (c)")
+                                                (:transcript . "Transcript (t)"))
+                                     :value (tube-detail-tab app)
+                                     :on-change (lambda (node val)
+                                                  (declare (ignore node))
+                                                  (tube-select-detail-tab app val))))
+         (detail-box (ui-col :gap 4 :padding 6 :well-p t))
+         (detail-scroll (make-instance 'ui-scroll-view :well-p t :children (list detail-box) :weight 1))
+         (right-pane (ui-col :gap 4 :padding 4 :weight 1
+                             thumb detail-title detail-meta action-row detail-tabs detail-scroll))
+         (split (make-instance 'ui-split-pane
+                               :orientation :horizontal
+                               :ratio 0.54
+                               :preserve-ratio-p t
+                               :weight 1
+                               :children (list list-scroll right-pane)))
+         (transport-title (ui-lbl "IDLE | Press Enter on any video to play in mpv, or 'a' for LispAmp"
+                                  :font :mono-small :weight 1))
+         (transport-time (ui-lbl "--:-- / --:--" :font :mono-small :color-role :accent))
+         (play-btn (ui-btn "Play"
+                           (lambda ()
+                             (if (player-alive-p (tube-player app))
+                                 (progn (player-play-pause (tube-player app)) (%sync-transport-bar app :force t))
+                                 (tube-play-selected app)))))
+         (speed-btn (make-instance 'ui-cycle-button
+                                   :options '((1.0f0 . "1.0x") (1.25f0 . "1.25x") (1.5f0 . "1.5x") (2.0f0 . "2.0x"))
+                                   :value 1.0f0
+                                   :hint "Cycle playback speed"
+                                   :on-change (lambda (node val)
+                                                (declare (ignore node))
+                                                (player-set-speed (tube-player app) val)
+                                                (%sync-transport-bar app :force t))))
+         (transport-strip (ui-status-bar
+                           play-btn
+                           (ui-btn "-10s" (lambda () (player-seek (tube-player app) -10.0 :relative-p t) (%sync-transport-bar app :force t)))
+                           (ui-btn "+10s" (lambda () (player-seek (tube-player app) 10.0 :relative-p t) (%sync-transport-bar app :force t)))
+                           speed-btn
+                           (ui-btn "-> LispAmp" (lambda () (tube-handoff-selected-to-lispamp app)))
+                           (ui-btn "Stop"
+                                   (lambda ()
+                                     (%sync-current-progress-to-server app)
+                                     (player-stop (tube-player app))
+                                     (%sync-transport-bar app :force t)
+                                     (%rebuild-list-pane app)))
+                           transport-title
+                           transport-time))
+         (footer-msg (ui-lbl "Ready" :font :mono-small :color-role :muted :weight 1))
+         (footer-bar (ui-status-bar
+                      footer-msg
+                      (ui-lbl "j/k Enter:Play a:LispAmp q:Queue w:Done s:Shelf t:Text /:Search Spc:Pause"
+                              :font :mono-small :color-role :muted)))
+         (root-col (ui-col :gap 2 :padding 2 :weight 1
+                           header nav-row split transport-strip footer-bar)))
+    (setf (w-led app) led
+          (w-status-badge app) status-badge
+          (w-premium-badge app) premium-badge
+          (w-quality-btn app) quality-btn
+          (w-nav-bar app) nav-bar
+          (w-search-input app) search-input
+          (w-list-box app) list-box
+          (w-list-scroll app) list-scroll
+          (w-thumb app) thumb
+          (w-detail-title app) detail-title
+          (w-detail-meta app) detail-meta
+          (w-detail-tabs app) detail-tabs
+          (w-detail-box app) detail-box
+          (w-detail-scroll app) detail-scroll
+          (w-transport-title app) transport-title
+          (w-transport-time app) transport-time
+          (w-play-btn app) play-btn
+          (w-speed-btn app) speed-btn
+          (w-footer-msg app) footer-msg)
+    root-col))
+
+(defmethod initialize-instance :after ((app generix-tube-app) &key)
+  (ui-attach (ui-app-root app) (%build-tube-ui app))
+  (pushnew app *tube-apps* :test #'eq)
+  (%rebuild-list-pane app)
+  (%sync-detail-header app)
+  (%rebuild-detail-content app)
+  (%sync-transport-bar app :force t)
+  (when (tube-auto-fetch-p app)
+    (%submit-tube-job app :status (lambda () (tube-fetch-status)))
+    (tube-select-tab app (tube-active-tab app))))
+
+(defmethod win:app-window-closing ((app generix-tube-app) window)
+  (declare (ignore window))
+  (setf (tube-closed-p app) t
+        *tube-apps* (remove app *tube-apps* :test #'eq))
+  (when (player-alive-p (tube-player app))
+    (%sync-current-progress-to-server app)
+    (player-stop (tube-player app)))
+  (call-next-method))
+
+(defmethod win:app-handle-key ((app generix-tube-app) window engine kc ks mods state)
+  (let* ((root (ui-app-root app))
+         (focused (ui-focused-node root)))
+    (when (= state 1)
+      ;; When typing in the search/URL input
+      (when (eq focused (w-search-input app))
+        (cond
+          ((= ks #xff0d) (%submit-search-or-url app) (ui-focus root nil) (return-from win:app-handle-key t))
+          ((= ks #xff1b) (ui-focus root nil) (return-from win:app-handle-key t))
+          (t (return-from win:app-handle-key (call-next-method)))))
+      ;; Navigation & transport hotkeys when no text input is focused
+      (unless (logtest mods #x4c) ; ignore Ctrl/Alt/Super chords
+        (case ks
+          ((#x6a #xff54) (%select-index app (1+ (tube-selected-index app))) (return-from win:app-handle-key t)) ; j / Down
+          ((#x6b #xff52) (%select-index app (1- (tube-selected-index app))) (return-from win:app-handle-key t)) ; k / Up
+          (#xff0d (tube-play-selected app) (return-from win:app-handle-key t))                                  ; Enter
+          (#x61 (tube-handoff-selected-to-lispamp app) (return-from win:app-handle-key t))                      ; a
+          (#x71 (%toggle-queue-selected app) (return-from win:app-handle-key t))                                ; q
+          (#x77 (%toggle-watched-selected app) (return-from win:app-handle-key t))                              ; w
+          (#x73 (tube-clip-selected-to-shelf app) (return-from win:app-handle-key t))                           ; s
+          (#x74 (tube-select-detail-tab app :transcript) (return-from win:app-handle-key t))                    ; t
+          (#x63 (tube-select-detail-tab app :chapters) (return-from win:app-handle-key t))                      ; c
+          (#x69 (tube-select-detail-tab app :info) (return-from win:app-handle-key t))                          ; i
+          (#x2f (ui-focus root (w-search-input app)) (return-from win:app-handle-key t))                         ; /
+          (#x31 (tube-select-tab app :feed) (return-from win:app-handle-key t))                                 ; 1
+          (#x32 (tube-select-tab app :search) (return-from win:app-handle-key t))                               ; 2
+          (#x33 (tube-select-tab app :queue) (return-from win:app-handle-key t))                                ; 3
+          (#x34 (tube-select-tab app :watch-later) (return-from win:app-handle-key t))                          ; 4
+          (#x35 (tube-select-tab app :history) (return-from win:app-handle-key t))                              ; 5
+          (#x36 (tube-select-tab app :subs) (return-from win:app-handle-key t))                                 ; 6
+          (#x20 (when (player-alive-p (tube-player app))                                                        ; Space
+                  (player-play-pause (tube-player app))
+                  (%sync-transport-bar app :force t)
+                  (return-from win:app-handle-key t)))
+          (#x5b (when (player-alive-p (tube-player app))                                                        ; [
+                  (player-seek (tube-player app) -10.0 :relative-p t)
+                  (%sync-transport-bar app :force t)
+                  (return-from win:app-handle-key t)))
+          (#x5d (when (player-alive-p (tube-player app))                                                        ; ]
+                  (player-seek (tube-player app) 10.0 :relative-p t)
+                  (%sync-transport-bar app :force t)
+                  (return-from win:app-handle-key t)))
+          (#x78 (when (player-alive-p (tube-player app))                                                        ; x
+                  (%sync-current-progress-to-server app)
+                  (player-stop (tube-player app))
+                  (%sync-transport-bar app :force t)
+                  (%rebuild-list-pane app)
+                  (return-from win:app-handle-key t)))
+          (#x72 (tube-select-tab app (tube-active-tab app)) (return-from win:app-handle-key t))))))             ; r
+  (call-next-method))
+
+;;; ---------------------------------------------------------------------------
+;;; 7. Desktop Registration, Commands, Meta-Run & Tier 2 Live Package Metadata
+;;; ---------------------------------------------------------------------------
+
+(define-application generix-tube (:title "Generix Tube | YouTube Client")
+  "LAN-backed YouTube browser, mpv IPC player, and 1-key LispAmp audio handoff."
+  (make-instance 'generix-tube-app))
+
+(define-command open-generix-tube ((object presentation-object)) ()
+  "Open the Generix Tube YouTube browser and player."
+  (declare (ignore object))
+  (session:open-session-tool 'generix-tube))
+
+(define-command generix-tube-open-url ((url presentation-object)) ()
+  "Open a YouTube URL or video ID directly in Generix Tube."
+  (let* ((win (session:open-session-tool 'generix-tube))
+         (app (and win (win:native-window-app win)))
+         (target (if (stringp url) url (princ-to-string url))))
+    (when (and app (typep app 'generix-tube-app) (plusp (length target)))
+      (when (w-search-input app)
+        (setf (ui-value (w-search-input app)) target))
+      (%submit-search-or-url app))
+    win))
+
+(defun %tube-meta-run-candidates ()
+  (let ((items nil)
+        (seen (make-hash-table :test 'equal)))
+    (dolist (pair (list (cons *tube-cached-queue* "[YT-Q]")
+                        (cons *tube-cached-feed* "[YT]")))
+      (dolist (v (car pair))
+        (unless (gethash (tube-video-id v) seen)
+          (setf (gethash (tube-video-id v) seen) t)
+          (let ((target-url (tube-video-url v)))
+            (push (make-instance
+                   'pal:palette-item
+                   :kind :tube-video
+                   :provider-id :generix-tube
+                   :category :media
+                   :badge (cdr pair)
+                   :label (format nil "~A | ~A (~A)"
+                                  (tube-video-title v)
+                                  (tube-video-channel-title v)
+                                  (tube-format-duration (tube-video-duration-sec v)))
+                   :detail target-url
+                   :object v
+                   :action-fn (lambda () (invoke-command 'generix-tube-open-url target-url)))
+                  items)))))
+    (nreverse items)))
+
+(defun tube-register-integrations ()
+  "Register Generix Tube's 0-B session poller and Meta-Run fuzzy provider."
+  (session:register-session-poller :generix-tube '%poll-tube-session)
+  (when (fboundp 'pal:register-meta-run-provider)
+    (ignore-errors
+      (pal:register-meta-run-provider
+       :generix-tube
+       :category :media
+       :category-label "Generix Tube"
+       :prefix "yt "
+       :badge "[YT]"
+       :priority 52
+       :documentation "Generix Tube cached subscriptions feed and playback queue."
+       :collector (lambda (query)
+                    (declare (ignore query))
+                    (%tube-meta-run-candidates)))))
+  t)
+
+(tube-register-integrations)
+
+(pushnew '("generix-tube" . "generix/generix-tube") generix.packages:*builtin-package-systems*
+         :key #'car :test #'string=)
+
+(defun generix-tube-package-version ()
+  "Return the SemVer string of the Generix Tube Tier 2 live package."
+  "0.1.0")
+
+(defun generix-tube-package-self-check ()
+  "Run offline invariants for Generix Tube inside an isolated worker subprocess."
+  (assert (equal "1:02:05" (tube-format-duration 3725)))
+  (assert (equal "42.1K views" (tube-format-views 42100)))
+  (let* ((sample-stream
+           (make-tube-resolved-stream
+            :video-id "dQw4w9WgXcQ"
+            :title "Modular Synth Patch"
+            :channel-title "Synth Lab"
+            :duration-sec 600
+            :used-cookies-p t
+            :premium-available-p t
+            :presets (list (cons :1080p (list :kind "split" :format-id "616+251"
+                                              :video-url "https://example.invalid/v"
+                                              :audio-url "https://example.invalid/a"
+                                              :format-note "1080p Premium" :is-premium t))
+                           (cons :audio-only (list :kind "audio" :format-id "251"
+                                                   :url "https://example.invalid/a"
+                                                   :acodec "opus" :abr 160)))
+            :chapters (list (make-tube-chapter :title "Intro" :start-sec 0.0f0 :end-sec 60.0f0))))
+         (player (make-instance 'mock-video-player-backend))
+         (app (make-instance 'generix-tube-app :player player :auto-fetch-p nil)))
+    (unwind-protect
+         (progn
+           (assert (player-start-video player sample-stream :preset :1080p :start-sec 42.0))
+           (assert (player-alive-p player))
+           (assert (player-playing-p player))
+           (assert (= 42.0f0 (player-position-sec player)))
+           (player-seek player 18.0 :relative-p t)
+           (assert (= 60.0f0 (player-position-sec player)))
+           ;; Verify 1-key LispAmp handoff backend implements audio-deck-protocol
+           (multiple-value-bind (lback err)
+               (tube-handoff-to-lispamp sample-stream :start-sec 60.0 :mock-p t :open-deck-p nil)
+             (assert (null err))
+             (assert (typep lback 'lamp:audio-source))
+             (let ((tr (lamp:deck-poll-state lback)))
+               (assert (equal "Modular Synth Patch" (lamp:track-title tr)))
+               (assert (= 60.0f0 (lamp:track-position-sec tr))))
+             (lamp:deck-stop lback))
+           ;; Verify headless UI layout & render
+           (let ((canvas (make-rgba-canvas 960 600)))
+             (ui-layout (ui-app-root app) 0 0 960 600)
+             (ui-render (ui-app-root app) canvas *active-theme* (ui-app-root app))))
+      (setf (tube-closed-p app) t
+            *tube-apps* (remove app *tube-apps* :test #'eq))))
+  (list :ok t :app :generix-tube :version (generix-tube-package-version)))
