@@ -3728,7 +3728,7 @@ already-selected ROM row, or clicking any directory), loads or enters it."
                           (act (lambda () (%step-cable (%require-cable m) n a b))))
                         (pad (side)
                           (flet ((tap (name mask)
-                                   (btn (intern (format nil "LINK-~A-~A" side name) :keyword) name
+                                   (btn (intern (format nil "LINK-~A-~A" side (string-upcase name)) :keyword) name
                                         (lambda ()
                                           (advance 3 (if (eq side :a) mask 0)
                                                      (if (eq side :b) mask 0))
