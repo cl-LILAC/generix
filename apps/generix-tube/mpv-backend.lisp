@@ -7,7 +7,22 @@
 (in-package #:generix.tube)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-bsd-sockets))
+  (require :sb-bsd-sockets)
+  ;; Allow Tier 2 precompilation & hot-load onto base generations (e.g. gen-029)
+  ;; whose isolated --worker image predates LispAmp 0.5.1's video-control GFs.
+  (let ((pkg (find-package :generix.lispamp)))
+    (when pkg
+      (dolist (spec '(("DECK-VIDEO-ACTIONS"
+                       . "Return a list of extra video/player control action plists for BACKEND, or NIL.")
+                      ("DECK-CAN-FOCUS-SURFACE-P"
+                       . "Return true when BACKEND supports raising or focusing its backing player window.")
+                      ("DECK-SUPPORTS-REPEAT-P"
+                       . "Return true when BACKEND supports toggling repeat/loop playback.")))
+        (let ((sym (intern (car spec) pkg)))
+          (export sym pkg)
+          (unless (fboundp sym)
+            (ensure-generic-function sym :lambda-list '(backend))
+            (setf (documentation sym 'function) (cdr spec))))))))
 
 (defvar *mpv-ipc-seq* 0)
 

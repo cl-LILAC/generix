@@ -133,7 +133,7 @@
             (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
 
         (run-check "Tier 2 package version & self-check pass"
-          (and (equal "0.3.0" (tube:generix-tube-package-version))
+          (and (equal "0.3.1" (tube:generix-tube-package-version))
                (getf (tube:generix-tube-package-self-check) :ok)))
 
         (run-check "100% exported docstrings on :generix.tube"

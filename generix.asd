@@ -769,7 +769,7 @@
 
 (asdf:defsystem "generix/generix-tube"
   :description "Generix Tube: LAN YouTube companion frontend, mpv IPC player, and 1-key LispAmp audio handoff"
-  :version "0.1.1"
+  :version "0.3.1"
   :depends-on ("generix/base" "generix/lispamp")
   :components
   ((:module "apps/generix-tube"

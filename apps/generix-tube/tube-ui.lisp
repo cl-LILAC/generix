@@ -2001,6 +2001,7 @@
 (define-command open-generix-tube ((object presentation-object)) ()
   "Open the Generix Tube YouTube browser and player."
   (declare (ignore object))
+  (%register-tube-lispamp-source)
   (session:open-session-tool 'generix-tube))
 
 (define-command generix-tube-open-url ((url presentation-object)) ()
@@ -2039,15 +2040,20 @@
                   items)))))
     (nreverse items)))
 
+(defun %register-tube-lispamp-source ()
+  (let* ((pkg (find-package :generix.lispamp))
+         (fn (and pkg (find-symbol "REGISTER-AUDIO-SOURCE" pkg))))
+    (when (and fn (fboundp fn))
+      (ignore-errors
+        (funcall fn
+                 :generix-tube
+                 (lambda () (tube-lispamp-source))
+                 :description "Control Generix Tube video and audio playback.")))))
+
 (defun tube-register-integrations ()
   "Register Generix Tube's Tier 1 embedded-surface claimer, LispAmp source, 0-B session poller, and Meta-Run fuzzy provider."
   (wm:register-embedded-surface-claimer :generix-tube '%tube-claim-embedded-surface)
-  (when (fboundp 'lamp:register-audio-source)
-    (ignore-errors
-      (lamp:register-audio-source
-       :generix-tube
-       (lambda () (tube-lispamp-source))
-       :description "Control Generix Tube video and audio playback.")))
+  (%register-tube-lispamp-source)
   (session:register-session-poller :generix-tube '%poll-tube-session)
   (when (fboundp 'pal:register-meta-run-provider)
     (ignore-errors
@@ -2071,7 +2077,7 @@
 
 (defun generix-tube-package-version ()
   "Return the SemVer string of the Generix Tube Tier 2 live package."
-  "0.3.0")
+  "0.3.1")
 
 (defun generix-tube-package-self-check ()
   "Run offline invariants for Generix Tube inside an isolated worker subprocess."
