@@ -15,7 +15,8 @@
             ide-structural-op ide-check-form ide-show-outline ide-show-xref
             ide-show-macroexpand ide-show-diagnostics ide-show-system-browser
             ide-toggle-cheatsheet ide-attach-lsp ide-buffer-diagnostics
-            ide-arglist-text ide-poll-lsp ide-close-lsp-servers)))
+            ide-arglist-text ide-poll-lsp ide-close-lsp-servers
+            ide-make-lsp-completion-provider ide-install-completion-providers)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Per-Workbench IDE state (weak-keyed so live reload never breaks instances)
@@ -256,8 +257,8 @@
          (w (ui-w view)) (h (ui-h view))
          (ramp (theme-chrome-ramp theme)))
     (when (and app (eq view (workbench-code app)) (not (ed:editor-minibuffer-active-p view)))
-      ;; Live arglist strip on bottom-left (never collides with bottom-right mode badge)
-      (let ((arg (ide-arglist-text app view)))
+      ;; Live arglist strip on bottom-left (suppressed while completion popup shows full signature)
+      (let ((arg (unless (ed:editor-completion-open-p view) (ide-arglist-text app view))))
         (when (and arg (> w 180) (> h 48))
           (let* ((max-w (max 60 (- w 120)))
                  (cw (max 1 (measure-text "M" :font :mono-small)))
@@ -676,8 +677,72 @@
     (:diag (ide-show-diagnostics app))
     (:browser (ide-show-system-browser app))))
 
+(defun ide-make-lsp-completion-provider (app)
+  "Create a GENERIX.EDITOR callback completion provider backed by APP's attached async LSP servers."
+  (ed:make-callback-completion-provider
+   :name "lsp"
+   :priority 20
+   :complete-fn
+   (lambda (buf line col prefix &key context callback)
+     (declare (ignore context))
+     (let* ((st (gethash app *ide-states*))
+            (path (and st buf (ed:buffer-pathname buf)))
+            (lang (and path (ed:buffer-language buf)))
+            (client (and lang (cdr (assoc lang (ide-state-lsp-clients st))))))
+       (when (and client callback (eq (generix.lsp:lsp-server-state client) :ready))
+         (ide-sync-lsp-buffer app buf)
+         (let ((uri (generix.lsp:lsp-file-uri path))
+               (src (format nil "lsp:~(~A~)" lang)))
+           (generix.lsp:lsp-request-completion
+            client uri line col
+            :callback (lambda (items err)
+                        (when (and (null err) items)
+                          (let ((cands (loop for item in items
+                                             for c = (ed:lsp-item-to-completion-candidate
+                                                      item :prefix prefix :source src)
+                                             when c collect c)))
+                            (when cands (funcall callback cands))))))))
+       nil))
+   :hover-fn
+   (lambda (buf line col &key callback)
+     (let* ((st (gethash app *ide-states*))
+            (path (and st buf (ed:buffer-pathname buf)))
+            (lang (and path (ed:buffer-language buf)))
+            (client (and lang (cdr (assoc lang (ide-state-lsp-clients st))))))
+       (when (and client callback (eq (generix.lsp:lsp-server-state client) :ready))
+         (ide-sync-lsp-buffer app buf)
+         (let ((uri (generix.lsp:lsp-file-uri path))
+               (src (format nil "lsp:~(~A~)" lang)))
+           (generix.lsp:lsp-request-hover
+            client uri line col
+            :callback (lambda (hover err)
+                        (when (and (null err) hover (stringp (getf hover :text))
+                                   (plusp (length (getf hover :text))))
+                          (let* ((txt (getf hover :text))
+                                 (nl (position #\Newline txt))
+                                 (first-line (if nl (subseq txt 0 nl) txt))
+                                 (rest (if nl (string-trim '(#\Newline #\Return #\Space) (subseq txt (1+ nl))) "")))
+                            (funcall callback
+                                     (ed:make-completion-candidate
+                                      :text (or (ed::%token-at-cursor (ed:buffer-lines buf) line col) "hover")
+                                      :kind :lsp
+                                      :source src
+                                      :signature first-line
+                                      :doc (if (plusp (length rest)) rest txt)))))))))
+       nil))))
+
+(defun ide-install-completion-providers (app)
+  "Install native Lisp and async LSP completion providers on APP's main code editor view."
+  (let ((view (and app (workbench-code app))))
+    (when view
+      (setf (ed:editor-completion-providers view)
+            (list (ed:make-lisp-completion-provider)
+                  (ide-make-lsp-completion-provider app))))
+    view))
+
 (defun build-ide-drawer (app)
   "Build the retained IDE Context Drawer (Outline, Xref, Macroexpand, Diagnostics, System Browser, LSP)."
+  (ide-install-completion-providers app)
   (let* ((st (%ide-state app))
          (hdr (control app 'ui-label :ide-header :text "IDE · Outline"))
          (lsp-btn (control app 'ui-button :ide-lsp-btn :label "LSP"
@@ -738,6 +803,7 @@
                               (ui-invalidate (workbench-code app)))))))))
         (setf (ide-state-lsp-clients st)
               (acons lang client (remove lang (ide-state-lsp-clients st) :key #'car)))
+        (ide-install-completion-providers app)
         (ide-sync-lsp-buffer app b :open-p t)
         (status app (format nil "LSP started: ~A (~A)" cmd lang))
         client))))

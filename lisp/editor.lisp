@@ -1520,7 +1520,14 @@ At the start of a line it joins the line above. Returns the text."
    (click-count          :initform 0   :accessor %editor-click-count)
    (click-time           :initform 0   :accessor %editor-click-time)
    (click-line           :initform -1  :accessor %editor-click-line)
-   (click-col            :initform -1  :accessor %editor-click-col))
+   (click-col            :initform -1  :accessor %editor-click-col)
+   ;; Generic completion & hover documentation state (all NIL/0-init for CLOS reload safety).
+   (completion-providers :initarg :completion-providers :initform nil :accessor editor-completion-providers)
+   (completion-auto-p    :initarg :completion-auto-p    :initform t   :accessor editor-completion-auto-p)
+   (completion-state     :initform nil :accessor %editor-completion-state)
+   (cursor-screen-x      :initform 0   :accessor %editor-cursor-screen-x)
+   (cursor-screen-y      :initform 0   :accessor %editor-cursor-screen-y)
+   (cursor-screen-h      :initform 18  :accessor %editor-cursor-screen-h))
   (:documentation "Modal editing, selection and input state shared by standalone and embedded document views."))
 
 (defun editor-paint-rows (view buf count cols)

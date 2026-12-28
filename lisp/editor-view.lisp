@@ -172,15 +172,20 @@
                                               :start va :end vz :font :mono-small)))))
                     (when (and focused (= line cursor-line) (<= lo cursor-col)
                                (or (< cursor-col end) (and lastp (= cursor-col end))))
-                      (if (eq mode :insert)
-                          (canvas-fill-rect c (px cursor-col) (+ sy 2) 2 15 (theme-well-fg theme))
-                          (let* ((left (px cursor-col))
-                                 (width (if (< cursor-col len) (max 1 (- (px (1+ cursor-col)) left)) step)))
-                            (canvas-fill-rect c left (+ sy 2) width 15 (theme-well-fg theme))
-                            (when (< cursor-col len)
-                              (canvas-draw-text c text left (+ sy 2)
-                                                (theme-well-base theme) :font :mono-small
-                                                :start cursor-col :end (1+ cursor-col))))))))))
+                      (let ((cx-pos (px cursor-col)))
+                        (setf (%editor-cursor-screen-x view) cx-pos
+                              (%editor-cursor-screen-y view) (+ sy 2)
+                              (%editor-cursor-screen-h view) 16)
+                        (if (eq mode :insert)
+                            (canvas-fill-rect c cx-pos (+ sy 2) 2 15 (theme-well-fg theme))
+                            (let ((width (if (< cursor-col len) (max 1 (- (px (1+ cursor-col)) cx-pos)) step)))
+                              (canvas-fill-rect c cx-pos (+ sy 2) width 15 (theme-well-fg theme))
+                              (when (< cursor-col len)
+                                (canvas-draw-text c text cx-pos (+ sy 2)
+                                                  (theme-well-base theme) :font :mono-small
+                                                  :start cursor-col :end (1+ cursor-col)))))))))))
+      ;; Floating blink.cmp-style completion / hover documentation popup
+      (render-editor-completion view c theme (+ x 1) (+ y 1) (max 0 (- w 2)) (max 0 (- h 2)))
       ;; Bottom mode / minibuffer badge
       (if (editor-minibuffer-active-p view)
           (let ((top (- (+ y h) 20)))
@@ -207,6 +212,10 @@
 
 (defmethod generix.ui:ui-handle-pointer ((view ui-editor-view) phase x y button mods)
   (declare (ignore mods))
+  (when (editor-completion-handle-pointer view phase x y button)
+    (sync-editor-view-label view)
+    (generix.ui:ui-invalidate view)
+    (return-from generix.ui:ui-handle-pointer t))
   (case phase
     (:press
      (when (= button 272)
@@ -249,18 +258,36 @@
 (defmethod generix.ui:ui-handle-key ((view ui-editor-view) kc ks mods state)
   (declare (ignore kc))
   (when (= state 1)
-    (cond
-      ;; Ctrl+S saves when editable
-      ((and (logbitp 2 mods) (= ks #x73) (not (editor-view-read-only-p view)))
-       (editor-ex-command view "w" nil nil generix.ui::*input-engine*)
-       (return-from generix.ui:ui-handle-key t))
-      ;; Block mutations when read-only
-      ((ev-read-only-blocked-p view ks mods)
-       (setf (editor-status-message view) (editor-view-read-only-message view))
-       (return-from generix.ui:ui-handle-key t))
-      (t
-       (when (editor-handle-key view nil generix.ui::*input-engine* ks mods)
+    (let ((b (editor-view-buffer view))
+          (async-cb (lambda () (generix.ui:ui-invalidate view))))
+      (cond
+        ;; Completion & hover documentation popup keys
+        ((editor-completion-handle-key view ks mods
+                                       :read-only-p (editor-view-read-only-p view)
+                                       :on-async-update async-cb)
          (ev-reveal-cursor view)
          (sync-editor-view-label view)
          (generix.ui:ui-invalidate view)
-         t)))))
+         (return-from generix.ui:ui-handle-key t))
+        ;; Ctrl+S saves when editable
+        ((and (logbitp 2 mods) (= ks #x73) (not (editor-view-read-only-p view)))
+         (editor-completion-dismiss view)
+         (editor-ex-command view "w" nil nil generix.ui::*input-engine*)
+         (return-from generix.ui:ui-handle-key t))
+        ;; Block mutations when read-only
+        ((ev-read-only-blocked-p view ks mods)
+         (setf (editor-status-message view) (editor-view-read-only-message view))
+         (return-from generix.ui:ui-handle-key t))
+        (t
+         (let ((rev-before (buffer-revision b)))
+           (when (editor-handle-key view nil generix.ui::*input-engine* ks mods)
+             (if (and (not (editor-view-read-only-p view))
+                      (eq (editor-mode view) :insert)
+                      (/= rev-before (buffer-revision b)))
+                 (editor-completion-after-edit view :on-async-update async-cb)
+                 (when (editor-completion-open-p view)
+                   (editor-completion-dismiss view)))
+             (ev-reveal-cursor view)
+             (sync-editor-view-label view)
+             (generix.ui:ui-invalidate view)
+             t)))))))

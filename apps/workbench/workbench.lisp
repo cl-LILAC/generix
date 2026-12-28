@@ -1584,6 +1584,9 @@ One column stays free for the cursor after the last character of a row."
                                                   t
                                                   (and (< row-sel-lo row-sel-hi)
                                                        (<= row-sel-lo cursor-col row-sel-hi))))))
+                      (setf (ed::%editor-cursor-screen-x view) cx-pos
+                            (ed::%editor-cursor-screen-y view) (+ sy cursor-dy)
+                            (ed::%editor-cursor-screen-h view) cursor-h)
                       (if (eq mode :insert)
                           (canvas-fill-rect c cx-pos (+ sy cursor-dy) 2 cursor-h
                                             (if caret-in-sel sel-fg (theme-well-fg theme)))
@@ -1599,7 +1602,8 @@ One column stays free for the cursor after the last character of a row."
                               (canvas-draw-text c text cx-pos (+ sy text-dy)
                                                 cur-fg :font font :start cursor-col :end (1+ cursor-col)))))))))))
     (call-next-method)
-    (paint-code-overlay view c theme x y)))
+    (paint-code-overlay view c theme x y)
+    (ed:render-editor-completion view c theme x y (ui-w view) (ui-h view))))
 
 (defmethod ui-render :around ((view ui-code-view) canvas theme root)
   (call-next-method)
@@ -1650,6 +1654,13 @@ One column stays free for the cursor after the last character of a row."
   (values :focus "Place cursor · drag to select · double/triple-click · Ctrl+click [[link]]"))
 
 (defmethod ui-handle-pointer ((view ui-code-view) phase x y button mods)
+  (let* ((b (code-buffer view))
+         (rev-before (ed:buffer-revision b)))
+    (when (ed:editor-completion-handle-pointer view phase x y button)
+      (if (/= rev-before (ed:buffer-revision b))
+          (edited view)
+          (ui-invalidate view))
+      (return-from ui-handle-pointer t)))
   (case phase
     (:press
      (when (= button 272)
@@ -1815,6 +1826,18 @@ One column stays free for the cursor after the last character of a row."
                         (refresh-zoom-label view))
                       (if (eq b (code-buffer view)) (reveal-cursor view) (ui-invalidate view :layout t)))
                     t)
+            ;; Completion & hover documentation popup (intercepts Tab/Enter/Up/Down/Esc when open,
+            ;; plus Ctrl+Space trigger and Normal-mode K hover card).
+            ((and (eq view (workbench-code app))
+                  (let ((rev-before (ed:buffer-revision b)))
+                    (when (ed:editor-completion-handle-key
+                           view ks mods
+                           :on-async-update (lambda () (ui-invalidate view)))
+                      (if (/= rev-before (ed:buffer-revision b))
+                          (edited view)
+                          (ui-invalidate view))
+                      t)))
+             t)
             ((and alt (= ks #x2e))
              (if (and (notes-model app) (note-buffer-p app b)) (follow-note-link app) (visit-definition view))
              t)
@@ -1853,6 +1876,12 @@ One column stays free for the cursor after the last character of a row."
                  (cond ((not (eq b (code-buffer view))) (ui-invalidate view :layout t))
                        ((/= revision (ed:buffer-revision b)) (edited view))
                        (t (reveal-cursor view)))
+                 (when (eq view (workbench-code app))
+                   (if (and (eq (ed:editor-mode view) :insert)
+                            (/= revision (ed:buffer-revision b)))
+                       (ed:editor-completion-after-edit view :on-async-update (lambda () (ui-invalidate view)))
+                       (when (ed:editor-completion-open-p view)
+                         (ed:editor-completion-dismiss view))))
                  t)))))))
 
 (defun file-version (stat text)
