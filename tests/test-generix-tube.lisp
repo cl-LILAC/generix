@@ -121,7 +121,7 @@
             (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
 
         (run-check "Tier 2 package version & self-check pass"
-          (and (equal "0.1.0" (tube:generix-tube-package-version))
+          (and (equal "0.1.1" (tube:generix-tube-package-version))
                (getf (tube:generix-tube-package-self-check) :ok)))
 
         (run-check "100% exported docstrings on :generix.tube"
@@ -195,6 +195,29 @@
                          (assert (not (lamp:track-playing-p (lamp:deck-poll-state lback))))
                          (lamp:deck-stop lback)
                          t))))
+              (setf (tube::tube-closed-p app) t
+                    tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+
+        (run-check "Clicking a list row selects video and updates detail pane immediately"
+          (let* ((player (make-instance 'tube:mock-video-player-backend))
+                 (app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil)))
+            (unwind-protect
+                 (multiple-value-bind (feed) (tube:tube-fetch-feed)
+                   (setf (tube:tube-videos app) feed)
+                   (tube::%rebuild-list-pane app)
+                   (tube::%sync-detail-header app)
+                   (tube::%rebuild-detail-content app)
+                   (let* ((rows (ui:ui-children (tube::w-list-box app)))
+                          (row1 (second rows)))
+                     (assert (= 2 (length rows)))
+                     (assert (equal "AFhHArHk5JE" (tube:tube-video-id (tube:tube-selected-video app))))
+                     ;; Single-click row 1 via real Generix UI pointer dispatch
+                     (ui:ui-handle-pointer row1 :press 10 10 272 0)
+                     (assert (equal "dQw4w9WgXcQ" (tube:tube-video-id (tube:tube-selected-video app))))
+                     (assert (equal "Wavefolder Patch Breakdown" (ui:ui-label-text (tube::w-detail-title app))))
+                     (assert (tube::row-selected-p row1))
+                     (assert (not (tube::row-selected-p (first rows))))
+                     t))
               (setf (tube::tube-closed-p app) t
                     tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
 

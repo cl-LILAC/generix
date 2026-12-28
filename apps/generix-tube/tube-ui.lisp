@@ -118,15 +118,15 @@
         (when (plusp (length (row-meta-line n)))
           (canvas-draw-text canvas (row-meta-line n) (+ x 8) (+ y 22) sub-fg :font :mono-small))))))
 
-(defmethod ui-handle-click ((n tube-list-row) lx ly button state root)
-  (declare (ignore lx ly root))
-  (when (and (= button 272) (= state 1))
+(defmethod ui-handle-pointer ((n tube-list-row) phase x y button mods)
+  (declare (ignore x y mods))
+  (when (and (eq phase :press) (= button 272))
     (let* ((now-ms (truncate (* 1000 (get-internal-real-time)) internal-time-units-per-second))
            (dbl-p (and (plusp (row-last-click-ms n)) (< (- now-ms (row-last-click-ms n)) 420))))
       (setf (row-last-click-ms n) now-ms)
       (when (row-on-select n) (funcall (row-on-select n)))
       (when (and dbl-p (row-on-activate n)) (funcall (row-on-activate n)))
-      t)))
+      (values t nil))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. GENERIX-TUBE-APP Application Class
@@ -489,10 +489,32 @@
   (let* ((items (if (eq (tube-active-tab app) :subs) (tube-channels app) (tube-videos app)))
          (n (length items)))
     (when (plusp n)
-      (setf (tube-selected-index app) (max 0 (min (1- n) idx)))
-      (%rebuild-list-pane app)
-      (%sync-detail-header app)
-      (%rebuild-detail-content app))))
+      (let ((clamped (max 0 (min (1- n) idx))))
+        (setf (tube-selected-index app) clamped)
+        ;; Update row selection highlight in-place (preserves double-click timing & scroll position)
+        (let* ((box (w-list-box app))
+               (children (and box (ui-children box))))
+          (if (and children (= (length children) n)
+                   (every (lambda (c) (typep c 'tube-list-row)) children))
+              (progn
+                (loop for row in children for i from 0 do
+                  (setf (row-selected-p row) (= i clamped)))
+                (ui-invalidate box))
+              (%rebuild-list-pane app)))
+        ;; Keep selected row visible in the scroll viewport
+        (let* ((scroll (w-list-scroll app))
+               (box (w-list-box app))
+               (row (and box (nth clamped (ui-children box)))))
+          (when (and scroll row (plusp (ui-h scroll)))
+            (let* ((ry (ui-y row))
+                   (rh (ui-h row))
+                   (sy (ui-scroll-y scroll))
+                   (vh (ui-h scroll)))
+              (cond
+                ((< ry sy) (ui-scroll-to scroll :y ry))
+                ((> (+ ry rh) (+ sy vh)) (ui-scroll-to scroll :y (- (+ ry rh) vh)))))))
+        (%sync-detail-header app)
+        (%rebuild-detail-content app)))))
 
 (defun %open-channel-feed (app channel-id)
   (setf (tube-active-tab app) :feed)
@@ -1146,7 +1168,7 @@
 
 (defun generix-tube-package-version ()
   "Return the SemVer string of the Generix Tube Tier 2 live package."
-  "0.1.0")
+  "0.1.1")
 
 (defun generix-tube-package-self-check ()
   "Run offline invariants for Generix Tube inside an isolated worker subprocess."
