@@ -36,15 +36,19 @@
                     start-ms end-ms title))))
       (namestring path))))
 
-(defun %mpv-header-fields-arg (headers-alist)
-  "Format HTTP headers alist for mpv --http-header-fields."
+(defun %mpv-header-append-args (headers-alist)
+  "Return per-header --http-header-fields-append arguments (preserves commas inside header values)."
   (when headers-alist
-    (let ((parts (loop for (k . v) in headers-alist
-                       when (and (stringp k) (stringp v)
-                                 (not (string-equal k "user-agent")))
-                         collect (format nil "~A: ~A" k v))))
-      (when parts
-        (format nil "~{~A~^,~}" parts)))))
+    (loop for (k . v) in headers-alist
+          when (and (stringp k) (stringp v)
+                    (not (string-equal k "user-agent")))
+            collect (format nil "--http-header-fields-append=~A: ~A" k v))))
+
+(defun %mpv-log-path ()
+  (namestring (merge-pathnames "mpv.log" (%tube-runtime-dir))))
+
+(defun %fresh-mpv-wayland-app-id ()
+  (format nil "generix-tube-mpv:~D-~D" (sb-posix:getpid) (incf *mpv-ipc-seq*)))
 
 (defun %mpv-user-agent (headers-alist)
   (cdr (assoc "user-agent" headers-alist :test #'string-equal)))
@@ -120,9 +124,20 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
   ((binary :initarg :binary :initform nil :accessor mpv-binary)
    (process :initform nil :accessor mpv-process)
    (socket-path :initform nil :accessor mpv-socket-path)
-   (chapters-file :initform nil :accessor mpv-chapters-file))
+   (chapters-file :initform nil :accessor mpv-chapters-file)
+   (wayland-app-id :initform "" :accessor mpv-wayland-app-id)
+   (surface-id :initform 0 :accessor mpv-surface-id)
+   (embedded-p :initarg :embedded-p :initform t :accessor mpv-embedded-p)
+   (fullscreen-p :initform nil :accessor mpv-fullscreen-p))
   (:default-initargs :name "mpv (IPC)")
-  (:documentation "External mpv video player driven over AF_UNIX JSON IPC (--input-ipc-server)."))
+  (:documentation "External mpv video player driven over AF_UNIX JSON IPC (--input-ipc-server) with Tier 1 Wayland embedding."))
+
+(dolist (entry
+         '((mpv-wayland-app-id . "Return the unique Wayland app-id tag used to claim mpv's embedded surface.")
+           (mpv-surface-id . "Return the HAL foreign surface ID for the active mpv window, or 0 when unclaimed.")
+           (mpv-embedded-p . "Return true when mpv is configured to render embedded inside Generix Tube (NIL when popped out).")
+           (mpv-fullscreen-p . "Return true when mpv's Wayland surface is currently fullscreen.")))
+  (setf (documentation (car entry) 'function) (cdr entry)))
 
 (defun %effective-mpv-binary (backend)
   (or (and (slot-boundp backend 'binary) (mpv-binary backend))
@@ -136,17 +151,25 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
          (aurl (and picked (getf picked :audio-url)))
          (hdrs (and picked (getf picked :http-headers)))
          (ua (%mpv-user-agent hdrs))
-         (hf (%mpv-header-fields-arg hdrs))
+         (hf-args (%mpv-header-append-args hdrs))
          (bin (%effective-mpv-binary b))
          (sock (%fresh-mpv-socket-path "vid"))
+         (app-id (%fresh-mpv-wayland-app-id))
          (chap (%write-ffmetadata-chapters (tube-stream-chapters stream)))
          (display-title (or title (tube-stream-title stream) (tube-stream-video-id stream) "Generix Tube")))
     (unless (and (stringp vurl) (plusp (length vurl)))
       (setf (player-status-text b) "No playable stream URL")
       (return-from player-start-video (values nil "No playable stream URL")))
+    ;; Set wayland-app-id BEFORE spawning so Tier 1's claimer matches immediately when mpv maps.
+    (setf (mpv-wayland-app-id b) app-id
+          (mpv-surface-id b) 0
+          (mpv-fullscreen-p b) nil)
     (let ((args (append
                  (list (format nil "--input-ipc-server=~A" sock)
+                       (format nil "--wayland-app-id=~A" app-id)
                        "--no-terminal"
+                       "--no-border"
+                       "--keepaspect=yes"
                        "--force-window=yes"
                        "--hwdec=auto-safe"
                        "--keep-open=yes"
@@ -158,14 +181,15 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
                    (list (format nil "--audio-file=~A" aurl)))
                  (when ua
                    (list (format nil "--user-agent=~A" ua)))
-                 (when hf
-                   (list (format nil "--http-header-fields=~A" hf)))
+                 hf-args
                  (when chap
                    (list (format nil "--chapters-file=~A" chap)))
                  (list "--" vurl))))
       (handler-case
           (let ((proc (sb-ext:run-program bin args :search t :wait nil
-                                          :input nil :output nil :error nil)))
+                                          :input nil :output nil
+                                          :error (%mpv-log-path)
+                                          :if-error-exists :supersede)))
             (setf (mpv-process b) proc
                   (mpv-socket-path b) sock
                   (mpv-chapters-file b) chap
@@ -181,7 +205,10 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
         (error (e)
           (ignore-errors (when (and chap (probe-file chap)) (delete-file chap)))
           (let ((msg (format nil "Failed to launch ~A: ~A" bin e)))
-            (setf (player-alive-p b) nil
+            (setf (mpv-wayland-app-id b) ""
+                  (mpv-surface-id b) 0
+                  (mpv-fullscreen-p b) nil
+                  (player-alive-p b) nil
                   (player-playing-p b) nil
                   (player-status-text b) msg)
             (values nil msg)))))))
@@ -262,6 +289,9 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
   (setf (mpv-process b) nil
         (mpv-socket-path b) nil
         (mpv-chapters-file b) nil
+        (mpv-wayland-app-id b) ""
+        (mpv-surface-id b) 0
+        (mpv-fullscreen-p b) nil
         (player-alive-p b) nil
         (player-playing-p b) nil
         (player-status-text b) "Idle")
@@ -499,7 +529,7 @@ Returns (VALUES TUBE-LISPAMP-BACKEND ERROR-STRING)."
         (let* ((bin (or (setting-value :generix-tube-mpv-binary) "mpv"))
                (sock (%fresh-mpv-socket-path "audio"))
                (ua (%mpv-user-agent hdrs))
-               (hf (%mpv-header-fields-arg hdrs))
+               (hf-args (%mpv-header-append-args hdrs))
                (args (append
                       (list (format nil "--input-ipc-server=~A" sock)
                             "--no-video"
@@ -508,7 +538,7 @@ Returns (VALUES TUBE-LISPAMP-BACKEND ERROR-STRING)."
                       (when (and (numberp start-sec) (> start-sec 1.0))
                         (list (format nil "--start=~,1F" start-sec)))
                       (when ua (list (format nil "--user-agent=~A" ua)))
-                      (when hf (list (format nil "--http-header-fields=~A" hf)))
+                      hf-args
                       (list "--" aurl))))
           (handler-case
               (let ((proc (sb-ext:run-program bin args :search t :wait nil

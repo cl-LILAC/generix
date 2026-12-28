@@ -72,6 +72,18 @@
        (values 200
                "{\"count\":2,\"videos\":[{\"video_id\":\"AFhHArHk5JE\",\"url\":\"https://www.youtube.com/watch?v=AFhHArHk5JE\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"David Hilowitz Music\",\"title\":\"Getting started with modular synths - Step 1\",\"description\":\"Building a DIY Eurorack case from scratch with rails and power.\",\"published_at\":\"2026-12-26T15:00:00Z\",\"duration_sec\":912,\"view_count\":142300,\"is_short\":false,\"is_live\":false,\"watched\":false,\"position_sec\":45.0,\"in_queue\":true},{\"video_id\":\"dQw4w9WgXcQ\",\"url\":\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\",\"channel_id\":\"UCabcdefghijklmnopqrstuv\",\"channel_title\":\"Synth Lab\",\"title\":\"Wavefolder Patch Breakdown\",\"description\":\"Exploring West Coast synthesis timbres.\",\"published_at\":\"2026-12-25T10:00:00Z\",\"duration_sec\":620,\"view_count\":42100,\"is_short\":false,\"is_live\":false,\"watched\":true,\"position_sec\":0.0,\"in_queue\":false}]}"
                nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/recommended" path))
+       (values 200
+               "{\"source\":\"recommended\",\"used_cookies\":true,\"count\":1,\"continuation\":\"HOME_CONT_2\",\"videos\":[{\"video_id\":\"NmkRfKwTgYs\",\"url\":\"https://www.youtube.com/watch?v=NmkRfKwTgYs\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"Modular Desk\",\"title\":\"Live Techno Patch From Scratch\",\"description\":\"2 days ago\",\"duration_sec\":1420,\"view_count\":89500,\"watched\":false,\"position_sec\":0.0,\"in_queue\":false}]}"
+               nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/related/" path))
+       (values 200
+               "{\"video_id\":\"AFhHArHk5JE\",\"count\":1,\"videos\":[{\"video_id\":\"NmkRfKwTgYs\",\"url\":\"https://www.youtube.com/watch?v=NmkRfKwTgYs\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"Modular Desk\",\"title\":\"Live Techno Patch From Scratch\",\"duration_sec\":1420,\"view_count\":89500,\"watched\":false,\"position_sec\":0.0,\"in_queue\":false}]}"
+               nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/comments/" path))
+       (values 200
+               "{\"video_id\":\"AFhHArHk5JE\",\"count\":2,\"continuation\":\"CMT_CONT_2\",\"comments\":[{\"comment_id\":\"Ugx1\",\"author\":\"@DavidHilowitz\",\"channel_id\":\"UC1234567890123456789012\",\"is_creator\":true,\"is_verified\":true,\"published_time\":\"1 day ago\",\"likes\":\"412\",\"reply_count\":\"18\",\"text\":\"Parts list is in the description!\"},{\"comment_id\":\"Ugx2\",\"author\":\"@synthfan\",\"channel_id\":\"UC999\",\"is_creator\":false,\"is_verified\":false,\"published_time\":\"12 hours ago\",\"likes\":\"29\",\"reply_count\":\"0\",\"text\":\"That rails trick saved me an hour.\"}]}"
+               nil))
       ((and (string= method "GET") (uiop:string-prefix-p "/api/search" path))
        (values 200
                "{\"query\":\"eurorack\",\"backend\":\"innertube\",\"count\":1,\"videos\":[{\"video_id\":\"AFhHArHk5JE\",\"url\":\"https://www.youtube.com/watch?v=AFhHArHk5JE\",\"channel_id\":\"UC1234567890123456789012\",\"channel_title\":\"David Hilowitz Music\",\"title\":\"Getting started with modular synths - Step 1\",\"duration_sec\":912,\"view_count\":142300,\"watched\":false,\"position_sec\":0.0,\"in_queue\":false}]}"
@@ -121,7 +133,7 @@
             (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
 
         (run-check "Tier 2 package version & self-check pass"
-          (and (equal "0.1.1" (tube:generix-tube-package-version))
+          (and (equal "0.2.0" (tube:generix-tube-package-version))
                (getf (tube:generix-tube-package-self-check) :ok)))
 
         (run-check "100% exported docstrings on :generix.tube"
@@ -130,20 +142,31 @@
               (format t "~&  Missing docstrings: ~S~%" missing))
             (null missing)))
 
-        (run-check "Client decodes status, feed, search, subscriptions"
+        (run-check "Client decodes status, feed, recommended, related, comments, search, subscriptions"
           (multiple-value-bind (st err1) (tube:tube-fetch-status)
             (multiple-value-bind (feed err2) (tube:tube-fetch-feed)
               (multiple-value-bind (sr backend err3) (tube:tube-search "eurorack")
                 (multiple-value-bind (subs err4) (tube:tube-fetch-subscriptions)
-                  (and (null err1) (null err2) (null err3) (null err4)
-                       (getf st :cookies-verified)
-                       (equal "2026.12.12" (getf st :ytdlp-version))
-                       (= 2 (length feed))
-                       (equal "AFhHArHk5JE" (tube:tube-video-id (first feed)))
-                       (equal "innertube" backend)
-                       (= 1 (length sr))
-                       (= 1 (length subs))
-                       (equal "@DavidHilowitz" (tube:tube-channel-handle (first subs)))))))))
+                  (multiple-value-bind (recs rcont err5) (tube:tube-fetch-recommended)
+                    (multiple-value-bind (rel err6) (tube:tube-fetch-related "AFhHArHk5JE")
+                      (multiple-value-bind (cmts ccont err7) (tube:tube-fetch-comments "AFhHArHk5JE")
+                        (and (null err1) (null err2) (null err3) (null err4)
+                             (null err5) (null err6) (null err7)
+                             (getf st :cookies-verified)
+                             (equal "2026.12.12" (getf st :ytdlp-version))
+                             (= 2 (length feed))
+                             (equal "AFhHArHk5JE" (tube:tube-video-id (first feed)))
+                             (equal "innertube" backend)
+                             (= 1 (length sr))
+                             (= 1 (length subs))
+                             (equal "@DavidHilowitz" (tube:tube-channel-handle (first subs)))
+                             (= 1 (length recs))
+                             (equal "HOME_CONT_2" rcont)
+                             (= 1 (length rel))
+                             (equal "NmkRfKwTgYs" (tube:tube-video-id (first rel)))
+                             (= 2 (length cmts))
+                             (tube:tube-comment-creator-p (first cmts))
+                             (equal "CMT_CONT_2" ccont))))))))))
 
         (run-check "Client resolves Premium 1080p, Opus audio_only, chapters & transcript"
           (multiple-value-bind (stream err) (tube:tube-resolve-video "AFhHArHk5JE")
@@ -218,6 +241,42 @@
                      (assert (tube::row-selected-p row1))
                      (assert (not (tube::row-selected-p (first rows))))
                      t))
+              (setf (tube::tube-closed-p app) t
+                    tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+
+        (run-check "Embedded mpv claimer, Pop-Out, Fullscreen, Related & Comments UI work cleanly"
+          (let* ((player (make-instance 'tube:mpv-ipc-backend))
+                 (app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil)))
+            (unwind-protect
+                 (multiple-value-bind (feed) (tube:tube-fetch-feed)
+                   (multiple-value-bind (rel) (tube:tube-fetch-related "AFhHArHk5JE")
+                     (multiple-value-bind (cmts ccont) (tube:tube-fetch-comments "AFhHArHk5JE")
+                       (setf (tube:tube-videos app) feed
+                             (tube::tube-related-video-id app) "AFhHArHk5JE"
+                             (tube:tube-related-videos app) rel
+                             (tube::tube-comments-video-id app) "AFhHArHk5JE"
+                             (tube:tube-comments app) cmts
+                             (tube::tube-comments-continuation app) ccont)
+                       ;; Switch through Related and Comments detail tabs
+                       (tube:tube-select-detail-tab app :related)
+                       (assert (= 1 (length (ui:ui-children (tube::w-detail-box app)))))
+                       (tube:tube-select-detail-tab app :comments)
+                       (assert (>= (length (ui:ui-children (tube::w-detail-box app))) 5))
+                       ;; Verify embedded surface claimer matches mpv app-id
+                       (setf (tube:mpv-wayland-app-id player) "generix-tube-mpv:999-1"
+                             (tube:player-alive-p player) t)
+                       (assert (not (tube:tube-video-popped-out-p app)))
+                       (assert (tube:tube-toggle-popout app))
+                       (assert (not (tube:mpv-embedded-p player)))
+                       (assert (equal "Dock" (ui:ui-label-text (tube::w-popout-btn app))))
+                       (assert (tube:tube-toggle-fullscreen app))
+                       (assert (tube:tube-video-fullscreen-p app))
+                       (assert (not (tube:tube-toggle-popout app)))
+                       (assert (tube:mpv-embedded-p player))
+                       (assert (not (tube:tube-video-fullscreen-p app)))
+                       (assert (equal "Pop Out" (ui:ui-label-text (tube::w-popout-btn app))))
+                       (setf (tube:player-alive-p player) nil)
+                       t)))
               (setf (tube::tube-closed-p app) t
                     tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
 

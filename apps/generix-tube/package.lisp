@@ -6,6 +6,7 @@
   (:local-nicknames (#:async   #:generix.async)
                     (#:json    #:generix.json)
                     (#:img     #:generix.image)
+                    (#:hal     #:generix.hal)
                     (#:session #:generix.session)
                     (#:win     #:generix.windows)
                     (#:wm      #:generix.tier1)
@@ -30,6 +31,11 @@
    #:tube-chapter-start-sec #:tube-chapter-end-sec
    #:tube-transcript-cue #:make-tube-transcript-cue
    #:tube-transcript-cue-start-sec #:tube-transcript-cue-end-sec #:tube-transcript-cue-text
+   #:tube-comment #:make-tube-comment #:tube-comment-p
+   #:tube-comment-id #:tube-comment-author #:tube-comment-channel-id
+   #:tube-comment-creator-p #:tube-comment-verified-p
+   #:tube-comment-published-time #:tube-comment-likes #:tube-comment-reply-count
+   #:tube-comment-text
    #:tube-resolved-stream #:make-tube-resolved-stream #:tube-resolved-stream-p
    #:tube-stream-video-id #:tube-stream-title #:tube-stream-channel-title
    #:tube-stream-channel-id #:tube-stream-description #:tube-stream-duration-sec
@@ -40,7 +46,8 @@
    ;; Settings & client hooks
    #:*tube-http-request-fn* #:*tube-thumbnail-cache-dir*
    #:tube-service-url #:tube-token-file #:tube-ca-cert-path
-   #:tube-fetch-status #:tube-fetch-feed #:tube-search
+   #:tube-fetch-status #:tube-fetch-feed #:tube-fetch-recommended
+   #:tube-fetch-related #:tube-fetch-comments #:tube-search
    #:tube-fetch-subscriptions #:tube-subscribe #:tube-unsubscribe
    #:tube-sync-youtube-subscriptions #:tube-refresh-feed
    #:tube-fetch-queue #:tube-queue-add #:tube-queue-remove
@@ -57,13 +64,17 @@
    #:player-set-speed #:player-set-volume #:player-toggle-captions
    #:player-poll-state #:player-stop
    #:mpv-ipc-backend #:mock-video-player-backend
+   #:mpv-wayland-app-id #:mpv-surface-id #:mpv-embedded-p #:mpv-fullscreen-p
    ;; LispAmp 1-key audio handoff
    #:tube-lispamp-backend #:tube-handoff-to-lispamp
    ;; Application, commands, integrations & packaging
    #:generix-tube-app #:generix-tube #:open-generix-tube #:generix-tube-open-url
    #:tube-active-tab #:tube-detail-tab #:tube-selected-video #:tube-player
    #:tube-videos #:tube-channels #:tube-active-stream #:tube-transcript-cues
+   #:tube-related-videos #:tube-comments
+   #:tube-video-popped-out-p #:tube-video-fullscreen-p
    #:tube-select-tab #:tube-select-detail-tab #:tube-play-selected
+   #:tube-toggle-popout #:tube-toggle-fullscreen
    #:tube-handoff-selected-to-lispamp #:tube-clip-selected-to-shelf
    #:tube-register-integrations
    #:generix-tube-package-version #:generix-tube-package-self-check))

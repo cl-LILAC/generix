@@ -1,7 +1,7 @@
 ;;;; Secret-safe HTTP/HTTPS client for the generix-tube LAN companion daemon.
 ;;;;
 ;;;; Uses bounded curl with --config - (URL and Bearer token passed strictly via
-;;;; stdin, never argv), auto-detects the watson.lan Caddy CA, caches PNG
+;;;; stdin, never argv), auto-detects local LAN CA certificates, caches PNG
 ;;;; thumbnails on disk, and exposes *TUBE-HTTP-REQUEST-FN* for hermetic tests.
 
 (in-package #:generix.tube)
@@ -49,11 +49,13 @@ When NIL, performs bounded HTTPS requests via curl --config -.")
        (let ((p (%expand-user-path explicit)))
          (when (and p (probe-file p)) (namestring (truename p)))))
       ((uiop:string-prefix-p "https://" (tube-service-url))
-       (loop for cand in (list (merge-pathnames ".config/generix-tube/ca.crt" (user-homedir-pathname))
-                               #P"/etc/lilac/watson-lan-caddy-ca.crt"
-                               (merge-pathnames ".config/lilac/watson-lan-caddy-ca.crt"
-                                                (user-homedir-pathname)))
-             when (probe-file cand)
+       (loop for cand in (append
+                          (list (merge-pathnames ".config/generix-tube/ca.crt" (user-homedir-pathname))
+                                #P"/etc/lilac/lan-ca.crt"
+                                (merge-pathnames ".config/lilac/lan-ca.crt" (user-homedir-pathname)))
+                          (ignore-errors (directory #P"/etc/lilac/*-ca.crt"))
+                          (ignore-errors (directory (merge-pathnames ".config/lilac/*-ca.crt" (user-homedir-pathname)))))
+             when (and cand (probe-file cand))
                return (namestring (truename cand))))
       (t nil))))
 
@@ -221,6 +223,26 @@ When NIL, performs bounded HTTPS requests via curl --config -.")
             for v = (%decode-video item)
             when v collect v))))
 
+(defun %decode-comment (ht)
+  (when (hash-table-p ht)
+    (make-tube-comment
+     :id (%str (json:json-field ht "comment_id"))
+     :author (%str (json:json-field ht "author") "Anonymous")
+     :channel-id (%str (json:json-field ht "channel_id"))
+     :creator-p (not (null (json:json-truthy-p (json:json-field ht "is_creator"))))
+     :verified-p (not (null (json:json-truthy-p (json:json-field ht "is_verified"))))
+     :published-time (%str (json:json-field ht "published_time"))
+     :likes (%str (json:json-field ht "likes") "0")
+     :reply-count (%str (json:json-field ht "reply_count") "0")
+     :text (%str (json:json-field ht "text")))))
+
+(defun %decode-comment-list (ht key)
+  (let ((vec (json:json-field ht key)))
+    (when (typep vec 'sequence)
+      (loop for i below (length vec)
+            for c = (%decode-comment (elt vec i))
+            when c collect c))))
+
 (defun %decode-channel (ht)
   (when (hash-table-p ht)
     (make-tube-channel
@@ -352,6 +374,42 @@ Returns (VALUES PLIST ERROR-STRING)."
       (if err
           (values nil err)
           (values (%decode-video-list data "videos") nil)))))
+
+(defun tube-fetch-recommended (&key (limit 30) continuation force)
+  "Fetch personalized Home / Recommended videos for the active YouTube account.
+Returns (VALUES VIDEOS CONTINUATION-TOKEN ERROR-STRING)."
+  (let ((path (format nil "/api/recommended?limit=~D&force=~:[0~;1~]~@[&continuation=~A~]"
+                      limit force
+                      (when (and (stringp continuation) (plusp (length continuation)))
+                        (%url-encode continuation)))))
+    (multiple-value-bind (data err) (%tube-json-request "GET" path :timeout 45)
+      (if err
+          (values nil "" err)
+          (values (%decode-video-list data "videos")
+                  (%str (json:json-field data "continuation"))
+                  nil)))))
+
+(defun tube-fetch-related (video-id &key (limit 25) force)
+  "Fetch Up Next / Related videos for VIDEO-ID. Returns (VALUES VIDEOS ERROR-STRING)."
+  (let ((path (format nil "/api/related/~A?limit=~D&force=~:[0~;1~]"
+                      (%url-encode video-id) limit force)))
+    (multiple-value-bind (data err) (%tube-json-request "GET" path :timeout 45)
+      (if err
+          (values nil err)
+          (values (%decode-video-list data "videos") nil)))))
+
+(defun tube-fetch-comments (video-id &key (limit 30) continuation force)
+  "Fetch top comments for VIDEO-ID. Returns (VALUES COMMENTS CONTINUATION-TOKEN ERROR-STRING)."
+  (let ((path (format nil "/api/comments/~A?limit=~D&force=~:[0~;1~]~@[&continuation=~A~]"
+                      (%url-encode video-id) limit force
+                      (when (and (stringp continuation) (plusp (length continuation)))
+                        (%url-encode continuation)))))
+    (multiple-value-bind (data err) (%tube-json-request "GET" path :timeout 45)
+      (if err
+          (values nil "" err)
+          (values (%decode-comment-list data "comments")
+                  (%str (json:json-field data "continuation"))
+                  nil)))))
 
 (defun tube-search (query &key (limit 20))
   "Search YouTube via the generix-tube daemon. Returns (VALUES VIDEOS BACKEND ERROR-STRING)."
