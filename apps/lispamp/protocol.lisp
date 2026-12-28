@@ -15,7 +15,10 @@
    #:deck-volume #:deck-status #:deck-shuffle-p #:deck-repeat-p
    #:deck-play-pause #:deck-play #:deck-pause #:deck-stop #:deck-next #:deck-prev
    #:deck-seek #:deck-set-volume #:deck-toggle-shuffle #:deck-toggle-repeat
-   #:deck-focus-surface #:deck-open-bookmark #:nyxt-ytm-backend #:mpris-cockpit-backend
+   #:deck-focus-surface #:deck-open-bookmark
+   #:deck-video-actions #:deck-can-focus-surface-p #:deck-supports-repeat-p
+   #:*external-audio-sources* #:register-audio-source #:unregister-audio-source
+   #:nyxt-ytm-backend #:mpris-cockpit-backend
    #:mock-audio-deck-backend #:parse-nyxt-media-json #:log-track-to-daily-note
    #:*daily-notes-directory* #:*pw-target* #:pw-tap #:tap-start #:tap-stop #:tap-snapshot
    #:+fft-size+ #:make-analyzer #:analyze-frame #:analyzer-bins #:analyzer-bands
@@ -77,6 +80,42 @@ POLL-STATE returns the current track or NIL. Seek is absolute in seconds and vol
   (:documentation "Return true when BACKEND can currently query and toggle track Like state."))
 
 (defmethod deck-like-available-p ((b audio-source)) nil)
+
+(defgeneric deck-video-actions (backend)
+  (:documentation "Return a list of extra video/player control action plists (:ID :LABEL :ACTIVE-P :HINT :FN) for BACKEND, or NIL."))
+
+(defmethod deck-video-actions ((b audio-source))
+  (declare (ignore b))
+  nil)
+
+(defgeneric deck-can-focus-surface-p (backend)
+  (:documentation "Return true when BACKEND supports raising or focusing its backing player window."))
+
+(defmethod deck-can-focus-surface-p ((b audio-source))
+  (declare (ignore b))
+  nil)
+
+(defgeneric deck-supports-repeat-p (backend)
+  (:documentation "Return true when BACKEND supports toggling repeat/loop playback."))
+
+(defmethod deck-supports-repeat-p ((b audio-source))
+  (declare (ignore b))
+  nil)
+
+(defvar *external-audio-sources* nil
+  "Alist of (ID . (:factory FN-OR-SOURCE :description STRING)) external audio sources registered for LispAmp's Sources list.")
+
+(defun register-audio-source (id factory-or-source &key (description "Control this external audio/video source."))
+  "Register an external AUDIO-SOURCE (or zero-arg factory function) under ID so LispAmp shows it in Sources."
+  (setf *external-audio-sources*
+        (append (remove id *external-audio-sources* :key #'car :test #'eq)
+                (list (cons id (list :factory factory-or-source :description description)))))
+  id)
+
+(defun unregister-audio-source (id)
+  "Remove external audio source ID from *EXTERNAL-AUDIO-SOURCES*."
+  (setf *external-audio-sources* (remove id *external-audio-sources* :key #'car :test #'eq))
+  (values))
 
 ;; Document the generated constructors and readers for Workbench lookup.
 (dolist (entry '((make-audio-track . "Construct a playback snapshot from keyword fields.")

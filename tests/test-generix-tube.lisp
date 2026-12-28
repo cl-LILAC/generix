@@ -133,7 +133,7 @@
             (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
 
         (run-check "Tier 2 package version & self-check pass"
-          (and (equal "0.2.0" (tube:generix-tube-package-version))
+          (and (equal "0.3.0" (tube:generix-tube-package-version))
                (getf (tube:generix-tube-package-self-check) :ok)))
 
         (run-check "100% exported docstrings on :generix.tube"
@@ -277,6 +277,82 @@
                        (assert (equal "Pop Out" (ui:ui-label-text (tube::w-popout-btn app))))
                        (setf (tube:player-alive-p player) nil)
                        t)))
+              (setf (tube::tube-closed-p app) t
+                    tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
+
+        (run-check "Seek bar, volume/mute, Theater mode & LispAmp Tube video controls work cleanly"
+          (let* ((player (make-instance 'tube:mock-video-player-backend))
+                 (app (make-instance 'tube:generix-tube-app :player player :auto-fetch-p nil))
+                 (root (ui:ui-app-root app))
+                 (c (canvas:make-rgba-canvas 1100 680)))
+            (unwind-protect
+                 (multiple-value-bind (feed) (tube:tube-fetch-feed)
+                   (multiple-value-bind (stream) (tube:tube-resolve-video "AFhHArHk5JE")
+                     (setf (tube:tube-videos app) feed
+                           (tube:tube-active-stream app) stream)
+                     (assert (tube:tube-play-selected app :start-sec 120.0))
+                     (ui:ui-layout root 0 0 1100 680)
+                     ;; Seek bar click jumps to ~50% of 912s (~456s)
+                     (let* ((sb (tube::w-seek-bar app))
+                            (mid-x (truncate (ui:ui-w sb) 2)))
+                       (ui:ui-handle-pointer sb :press mid-x 9 272 0)
+                       (ui:ui-handle-pointer sb :release mid-x 9 272 0)
+                       (assert (> (tube:player-position-sec player) 400.0f0))
+                       (assert (< (tube:player-position-sec player) 510.0f0)))
+                     ;; Volume bar + mute toggle
+                     (let ((vb (tube::w-vol-bar app)))
+                       (ui:ui-handle-pointer vb :press 34 9 272 0)
+                       (ui:ui-handle-pointer vb :release 34 9 272 0)
+                       (assert (> (tube:player-volume player) 40.0f0))
+                       (assert (< (tube:player-volume player) 60.0f0)))
+                     (assert (tube:player-toggle-mute player))
+                     (tube::%sync-transport-bar app :force t)
+                     (assert (equal "MUTE" (ui:ui-label-text (tube::w-vol-lbl app))))
+                     (assert (not (tube:player-toggle-mute player)))
+                     ;; Theater mode hides browser chrome and maximizes video viewport above controls
+                     (assert (tube:tube-toggle-theater app))
+                     (assert (tube:tube-theater-mode-p app))
+                     (assert (not (ui:ui-visible-p (tube::w-split app))))
+                     (assert (ui:ui-visible-p (tube::w-theater-thumb app)))
+                     (ui:ui-layout root 0 0 1100 680)
+                     (assert (> (ui:ui-w (tube::w-theater-thumb app)) 1000))
+                     (assert (> (ui:ui-h (tube::w-theater-thumb app)) 500))
+                     ;; Save Theater mode screenshot for visual check
+                     (let ((thr-path (merge-pathnames "build/generix-tube-theater.png" *repo-root*)))
+                       (ensure-directories-exist thr-path)
+                       (canvas:canvas-fill-rect c 0 0 1100 680 (theme:theme-chrome-base theme:*active-theme*))
+                       (ui:ui-render root c theme:*active-theme* root)
+                       (write-rgba-png thr-path (%canvas->rgba c) 1100 680))
+                     ;; Verify LispAmp live Tube source exposes video controls & renders video bar
+                     (let* ((src (tube:tube-lispamp-source))
+                            (deck (make-instance 'lamp:lispamp-app :backend src :auto-select-p nil))
+                            (droot (ui:ui-app-root deck))
+                            (dc (canvas:make-rgba-canvas 878 420)))
+                       (unwind-protect
+                            (progn
+                              (assert (member src (lamp::sources deck) :test #'eq))
+                              (let ((tr (lamp:deck-poll-state src)))
+                                (assert tr)
+                                (assert (equal "Getting started with modular synths - Step 1" (lamp:track-title tr)))
+                                (lamp::sync-face deck src tr))
+                              (let ((vbar (lamp::widget deck :video-bar)))
+                                (assert vbar)
+                                (assert (ui:ui-visible-p vbar))
+                                (assert (>= (length (ui:ui-children vbar)) 7)))
+                              ;; Invoke Theater action directly from LispAmp's video-actions list
+                              (let ((thr-act (find :theater (lamp:deck-video-actions src)
+                                                   :key (lambda (a) (getf a :id)))))
+                                (assert thr-act)
+                                (funcall (getf thr-act :fn))
+                                (assert (not (tube:tube-theater-mode-p app))))
+                              (ui:ui-layout droot 0 0 878 420)
+                              (canvas:canvas-fill-rect dc 0 0 878 420 (theme:theme-chrome-base theme:*active-theme*))
+                              (ui:ui-render droot dc theme:*active-theme* droot)
+                              (let ((lp-path (merge-pathnames "build/lispamp-tube-controls.png" *repo-root*)))
+                                (write-rgba-png lp-path (%canvas->rgba dc) 878 420))
+                              t)
+                         (setf (lamp::closed-p deck) t)))
+                     t))
               (setf (tube::tube-closed-p app) t
                     tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
 

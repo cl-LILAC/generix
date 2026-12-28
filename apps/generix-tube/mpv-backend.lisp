@@ -245,13 +245,29 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
           t)))))
 
 (defmethod player-set-volume ((b mpv-ipc-backend) percent)
-  (when (player-alive-p b)
-    (let ((clamped (max 0.0f0 (min 130.0f0 (float percent 1.0f0)))))
+  (let ((clamped (max 0.0f0 (min 130.0f0 (float percent 1.0f0)))))
+    (setf (player-volume b) clamped)
+    (when (plusp clamped) (setf (player-muted-p b) nil))
+    (when (player-alive-p b)
       (multiple-value-bind (val err) (%mpv-set-property (mpv-socket-path b) "volume" (float clamped 1.0d0))
         (declare (ignore val))
-        (unless err
-          (setf (player-volume b) clamped)
-          t)))))
+        (when (and (null err) (plusp clamped))
+          (ignore-errors (%mpv-set-property (mpv-socket-path b) "mute" (json:json-bool nil))))
+        (null err)))))
+
+(defmethod player-toggle-mute ((b mpv-ipc-backend))
+  (let ((next (not (player-muted-p b))))
+    (setf (player-muted-p b) next)
+    (when (player-alive-p b)
+      (ignore-errors (%mpv-set-property (mpv-socket-path b) "mute" (json:json-bool next))))
+    next))
+
+(defmethod player-toggle-repeat ((b mpv-ipc-backend))
+  (let ((next (not (player-repeat-p b))))
+    (setf (player-repeat-p b) next)
+    (when (player-alive-p b)
+      (ignore-errors (%mpv-set-property (mpv-socket-path b) "loop-file" (if next "inf" "no"))))
+    next))
 
 (defmethod player-toggle-captions ((b mpv-ipc-backend))
   (when (player-alive-p b)
@@ -282,6 +298,12 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
      (multiple-value-bind (spd s-err) (%mpv-get-property (mpv-socket-path b) "speed")
        (when (and (null s-err) (numberp spd))
          (setf (player-speed b) (float spd 1.0f0))))
+     (multiple-value-bind (vol v-err) (%mpv-get-property (mpv-socket-path b) "volume")
+       (when (and (null v-err) (numberp vol))
+         (setf (player-volume b) (max 0.0f0 (min 130.0f0 (float vol 1.0f0))))))
+     (multiple-value-bind (muted m-err) (%mpv-get-property (mpv-socket-path b) "mute")
+       (when (null m-err)
+         (setf (player-muted-p b) (not (null (json:json-truthy-p muted))))))
      t)))
 
 (defmethod player-stop ((b mpv-ipc-backend))
@@ -346,10 +368,20 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
     t))
 
 (defmethod player-set-volume ((b mock-video-player-backend) percent)
-  (when (player-alive-p b)
-    (setf (player-volume b) (max 0.0f0 (min 130.0f0 (float percent 1.0f0))))
-    (push (list :volume (player-volume b)) (mock-player-commands b))
-    t))
+  (setf (player-volume b) (max 0.0f0 (min 130.0f0 (float percent 1.0f0))))
+  (when (plusp (player-volume b)) (setf (player-muted-p b) nil))
+  (push (list :volume (player-volume b)) (mock-player-commands b))
+  t)
+
+(defmethod player-toggle-mute ((b mock-video-player-backend))
+  (setf (player-muted-p b) (not (player-muted-p b)))
+  (push (list :mute (player-muted-p b)) (mock-player-commands b))
+  (player-muted-p b))
+
+(defmethod player-toggle-repeat ((b mock-video-player-backend))
+  (setf (player-repeat-p b) (not (player-repeat-p b)))
+  (push (list :repeat (player-repeat-p b)) (mock-player-commands b))
+  (player-repeat-p b))
 
 (defmethod player-toggle-captions ((b mock-video-player-backend))
   (when (player-alive-p b)
@@ -496,11 +528,274 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
 
 (defmethod lamp:deck-focus-surface ((b tube-lispamp-backend))
   (declare (ignore b))
-  nil)
+  (when (fboundp 'open-generix-tube)
+    (ignore-errors (invoke-command 'open-generix-tube nil)))
+  t)
 
 (defmethod lamp:deck-open-bookmark ((b tube-lispamp-backend) bookmark)
   (declare (ignore b bookmark))
   nil)
+
+(defmethod lamp:deck-can-focus-surface-p ((b tube-lispamp-backend))
+  (declare (ignore b))
+  t)
+
+(defmethod lamp:deck-supports-repeat-p ((b tube-lispamp-backend))
+  (declare (ignore b))
+  t)
+
+(defmethod lamp:deck-video-actions ((b tube-lispamp-backend))
+  (list
+   (list :id :rew10 :label "-10s" :hint "Rewind 10 seconds"
+         :fn (lambda () (lamp:deck-seek b (max 0.0f0 (- (tube-lamp-position b) 10.0f0)))))
+   (list :id :fwd10 :label "+10s" :hint "Skip forward 10 seconds"
+         :fn (lambda () (lamp:deck-seek b (+ (tube-lamp-position b) 10.0f0))))
+   (list :id :open-video :label "Open Video" :hint "Resume this stream as video in Generix Tube"
+         :fn (lambda ()
+               (let ((vid (tube-lamp-video-id b))
+                     (pos (tube-lamp-position b)))
+                 (lamp:deck-stop b)
+                 (when (and (plusp (length vid)) (fboundp '%tube-resume-video-from-lispamp))
+                   (funcall '%tube-resume-video-from-lispamp vid pos)))))
+   (list :id :show-tube :label "Show Tube" :hint "Focus Generix Tube window"
+         :fn (lambda () (lamp:deck-focus-surface b)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Unified Live Generix Tube Source for LispAmp (TUBE-DECK-SOURCE)
+;;; ---------------------------------------------------------------------------
+
+(defvar *tube-deck-source* nil
+  "Singleton TUBE-DECK-SOURCE registered with LispAmp's Sources list.")
+
+(defclass tube-deck-source (lamp:audio-source)
+  ()
+  (:default-initargs :name "Generix Tube")
+  (:documentation "Live LispAmp AUDIO-SOURCE that controls an active Generix Tube video player or audio handoff."))
+
+(defun tube-lispamp-source ()
+  "Return the singleton TUBE-DECK-SOURCE registered with LispAmp."
+  (or *tube-deck-source*
+      (setf *tube-deck-source* (make-instance 'tube-deck-source))))
+
+(defun %active-tube-app-for-deck ()
+  (when (boundp '*tube-apps*)
+    (or (find-if (lambda (a)
+                   (and (not (tube-closed-p a))
+                        (player-alive-p (tube-player a))))
+                 *tube-apps*)
+        (find-if (lambda (a) (not (tube-closed-p a))) *tube-apps*))))
+
+(defun %tube-deck-video-snapshot (src app)
+  (let* ((p (tube-player app))
+         (st (tube-active-stream app))
+         (v (tube-selected-video app))
+         (channel (or (and st (equal (tube-stream-video-id st) (player-current-video-id p))
+                           (tube-stream-channel-title st))
+                      (and v (equal (tube-video-id v) (player-current-video-id p))
+                           (tube-video-channel-title v))
+                      "YouTube"))
+         (art-path (tube-thumb-local-path app))
+         (art-uri (when (and art-path (probe-file art-path))
+                    (concatenate 'string "file://" (namestring (truename art-path)))))
+         (tr (lamp:make-audio-track
+              :title (or (player-current-title p) "")
+              :artist channel
+              :album (cond
+                       ((tube-video-fullscreen-p app) "Generix Tube | Fullscreen")
+                       ((tube-theater-mode-p app) "Generix Tube | Theater")
+                       ((tube-video-popped-out-p app) "Generix Tube | Pop-Out")
+                       (t "Generix Tube | Video"))
+              :duration-sec (player-duration-sec p)
+              :position-sec (player-position-sec p)
+              :art-url art-uri
+              :source-name "Generix Tube"
+              :playing-p (player-playing-p p))))
+    (setf (lamp:deck-track src) tr
+          (lamp:deck-volume src) (if (player-muted-p p)
+                                     0.0f0
+                                     (max 0.0f0 (min 1.0f0 (/ (player-volume p) 100.0f0))))
+          (lamp:deck-repeat-p src) (not (null (player-repeat-p p)))
+          (lamp:deck-status src) (if (player-playing-p p)
+                                     "Generix Tube video playing"
+                                     "Generix Tube video paused"))
+    tr))
+
+(defmethod lamp:deck-poll-state ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (player-poll-state (tube-player app))
+       (%tube-deck-video-snapshot src app))
+      ((and *active-tube-lispamp-backend*
+            (or (tube-lamp-mock-p *active-tube-lispamp-backend*)
+                (%process-alive-p (tube-lamp-process *active-tube-lispamp-backend*))))
+       (let ((tr (lamp:deck-poll-state *active-tube-lispamp-backend*)))
+         (setf (lamp:deck-track src) tr
+               (lamp:deck-volume src) (lamp:deck-volume *active-tube-lispamp-backend*)
+               (lamp:deck-repeat-p src) (lamp:deck-repeat-p *active-tube-lispamp-backend*)
+               (lamp:deck-status src) (lamp:deck-status *active-tube-lispamp-backend*))
+         tr))
+      (t
+       (setf (lamp:deck-track src) nil
+             (lamp:deck-status src) "Generix Tube idle | Open Tube to play a video")
+       nil))))
+
+(defmethod lamp:deck-play-pause ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (player-play-pause (tube-player app))
+       (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))
+       (%tube-deck-video-snapshot src app))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-play-pause *active-tube-lispamp-backend*))
+      (app
+       (when (fboundp 'tube-play-selected) (funcall 'tube-play-selected app))
+       (lamp:deck-poll-state src)))))
+
+(defmethod lamp:deck-play ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (unless (player-playing-p (tube-player app))
+         (player-play-pause (tube-player app)))
+       (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))
+       (%tube-deck-video-snapshot src app))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-play *active-tube-lispamp-backend*))
+      (app
+       (when (fboundp 'tube-play-selected) (funcall 'tube-play-selected app))
+       (lamp:deck-poll-state src)))))
+
+(defmethod lamp:deck-pause ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (when (player-playing-p (tube-player app))
+         (player-play-pause (tube-player app)))
+       (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))
+       (%tube-deck-video-snapshot src app))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-pause *active-tube-lispamp-backend*)))))
+
+(defmethod lamp:deck-stop ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (when (fboundp '%sync-current-progress-to-server) (funcall '%sync-current-progress-to-server app))
+       (if (fboundp '%stop-player-cleanly)
+           (funcall '%stop-player-cleanly app)
+           (player-stop (tube-player app)))
+       (setf (lamp:deck-track src) nil
+             (lamp:deck-status src) "Generix Tube video stopped")
+       nil)
+      (*active-tube-lispamp-backend*
+       (lamp:deck-stop *active-tube-lispamp-backend*)))))
+
+(defmethod lamp:deck-seek ((src tube-deck-source) seconds)
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (player-seek (tube-player app) seconds :relative-p nil)
+       (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))
+       (%tube-deck-video-snapshot src app))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-seek *active-tube-lispamp-backend* seconds)))))
+
+(defmethod lamp:deck-set-volume ((src tube-deck-source) fraction)
+  (let ((frac (max 0.0f0 (min 1.0f0 (float fraction 1.0f0))))
+        (app (%active-tube-app-for-deck)))
+    (setf (lamp:deck-volume src) frac)
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (player-set-volume (tube-player app) (* frac 100.0f0))
+       (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))
+       frac)
+      (*active-tube-lispamp-backend*
+       (lamp:deck-set-volume *active-tube-lispamp-backend* frac))
+      (t frac))))
+
+(defmethod lamp:deck-next ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)) (fboundp 'tube-play-next))
+       (funcall 'tube-play-next app)
+       (lamp:deck-poll-state src))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-next *active-tube-lispamp-backend*)))))
+
+(defmethod lamp:deck-prev ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)) (fboundp 'tube-play-prev))
+       (funcall 'tube-play-prev app)
+       (lamp:deck-poll-state src))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-prev *active-tube-lispamp-backend*)))))
+
+(defmethod lamp:deck-toggle-repeat ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (let ((next (player-toggle-repeat (tube-player app))))
+         (setf (lamp:deck-repeat-p src) next)
+         next))
+      (*active-tube-lispamp-backend*
+       (lamp:deck-toggle-repeat *active-tube-lispamp-backend*))
+      (t nil))))
+
+(defmethod lamp:deck-can-focus-surface-p ((src tube-deck-source))
+  (declare (ignore src))
+  t)
+
+(defmethod lamp:deck-supports-repeat-p ((src tube-deck-source))
+  (declare (ignore src))
+  t)
+
+(defmethod lamp:deck-focus-surface ((src tube-deck-source))
+  (declare (ignore src))
+  (when (fboundp 'open-generix-tube)
+    (ignore-errors (invoke-command 'open-generix-tube nil)))
+  t)
+
+(defmethod lamp:deck-video-actions ((src tube-deck-source))
+  (let ((app (%active-tube-app-for-deck)))
+    (cond
+      ((and app (player-alive-p (tube-player app)))
+       (let ((p (tube-player app)))
+         (list
+          (list :id :rew10 :label "-10s" :hint "Rewind video 10 seconds"
+                :fn (lambda ()
+                      (player-seek p -10.0 :relative-p t)
+                      (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))))
+          (list :id :fwd10 :label "+10s" :hint "Skip video forward 10 seconds"
+                :fn (lambda ()
+                      (player-seek p 10.0 :relative-p t)
+                      (when (fboundp '%sync-transport-bar) (funcall '%sync-transport-bar app :force t))))
+          (list :id :theater :label (if (tube-theater-mode-p app) "Exit Thr" "Theater")
+                :active-p (tube-theater-mode-p app)
+                :hint "Toggle Theater mode in Generix Tube"
+                :fn (lambda () (when (fboundp 'tube-toggle-theater) (funcall 'tube-toggle-theater app))))
+          (list :id :popout :label (if (tube-video-popped-out-p app) "Dock" "Pop Out")
+                :active-p (tube-video-popped-out-p app)
+                :hint "Pop video out or dock back into Generix Tube"
+                :fn (lambda () (when (fboundp 'tube-toggle-popout) (funcall 'tube-toggle-popout app))))
+          (list :id :full :label (if (tube-video-fullscreen-p app) "ExitFull" "Full")
+                :active-p (tube-video-fullscreen-p app)
+                :hint "Toggle fullscreen video"
+                :fn (lambda () (when (fboundp 'tube-toggle-fullscreen) (funcall 'tube-toggle-fullscreen app))))
+          (list :id :cc :label "CC" :hint "Toggle video captions"
+                :fn (lambda () (player-toggle-captions p)))
+          (list :id :show-tube :label "Show Tube" :hint "Focus Generix Tube window"
+                :fn (lambda () (lamp:deck-focus-surface src))))))
+      ((and *active-tube-lispamp-backend*
+            (or (tube-lamp-mock-p *active-tube-lispamp-backend*)
+                (%process-alive-p (tube-lamp-process *active-tube-lispamp-backend*))))
+       (lamp:deck-video-actions *active-tube-lispamp-backend*))
+      (t
+       (list
+        (list :id :show-tube :label "Open Tube" :hint "Open or focus Generix Tube"
+              :fn (lambda () (lamp:deck-focus-surface src))))))))
 
 (defun tube-handoff-to-lispamp (stream &key (start-sec 0.0) art-path mock-p (open-deck-p t))
   "Hand STREAM's audio-only Opus/AAC URL to LispAmp starting at START-SEC.
@@ -551,5 +846,5 @@ Returns (VALUES TUBE-LISPAMP-BACKEND ERROR-STRING)."
       (%tube-lamp-snapshot backend)
       (setf *active-tube-lispamp-backend* backend)
       (when (and open-deck-p session:*active-session*)
-        (ignore-errors (lamp:open-lispamp :backend backend)))
+        (ignore-errors (lamp:open-lispamp :backend (tube-lispamp-source))))
       (values backend nil))))

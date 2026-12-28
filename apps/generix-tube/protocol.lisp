@@ -7,6 +7,9 @@
 
 (in-package #:generix.tube)
 
+(defvar *tube-apps* nil
+  "Active GENERIX-TUBE-APP instances tracked by the session poller and embedded surface claimer.")
+
 ;;; ---------------------------------------------------------------------------
 ;;; 1. User Settings
 ;;; ---------------------------------------------------------------------------
@@ -260,6 +263,10 @@ implement the exact same generic functions without changing Tube UI."
             "Set playback speed multiplier (e.g. 1.0, 1.25, 1.5, 2.0) on BACKEND.")
   (:generic player-set-volume (backend percent)
             "Set playback volume percentage (0..130) on BACKEND.")
+  (:generic player-toggle-mute (backend)
+            "Toggle audio mute state on BACKEND.")
+  (:generic player-toggle-repeat (backend)
+            "Toggle single-video repeat/loop state on BACKEND.")
   (:generic player-toggle-captions (backend)
             "Toggle subtitle/caption visibility on BACKEND.")
   (:generic player-poll-state (backend)
@@ -275,6 +282,8 @@ implement the exact same generic functions without changing Tube UI."
    (duration-sec :initform 0.0f0 :accessor player-duration-sec)
    (speed :initform 1.0f0 :accessor player-speed)
    (volume :initform 100.0f0 :accessor player-volume)
+   (muted-p :initform nil :accessor player-muted-p)
+   (repeat-p :initform nil :accessor player-repeat-p)
    (current-video-id :initform nil :accessor player-current-video-id)
    (current-title :initform "" :accessor player-current-title)
    (status-text :initform "Idle" :accessor player-status-text))
@@ -288,6 +297,8 @@ implement the exact same generic functions without changing Tube UI."
            (player-duration-sec . "Return the latest media duration in seconds.")
            (player-speed . "Return the active playback speed multiplier.")
            (player-volume . "Return the active playback volume percentage (0..130).")
+           (player-muted-p . "Return true when audio playback is currently muted.")
+           (player-repeat-p . "Return true when single-video repeat/loop is enabled.")
            (player-current-video-id . "Return the video ID currently loaded in the backend, or NIL.")
            (player-current-title . "Return the display title of the video currently loaded in the backend.")
            (player-status-text . "Return a short ASCII status description of the playback backend.")))

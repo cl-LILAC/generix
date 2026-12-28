@@ -26,6 +26,7 @@
   ((image :initarg :image :initform nil :accessor thumb-view-image)
    (caption :initarg :caption :initform "NO PREVIEW" :accessor thumb-view-caption)
    (embedded-active-p :initarg :embedded-active-p :initform nil :accessor thumb-view-embedded-active-p)
+   (fill-p :initarg :fill-p :initform nil :accessor thumb-view-fill-p)
    (on-click :initarg :on-click :initform nil :accessor thumb-view-on-click)
    (on-double-click :initarg :on-double-click :initform nil :accessor thumb-view-on-double-click)
    (on-layout :initarg :on-layout :initform nil :accessor thumb-view-on-layout)
@@ -35,9 +36,11 @@
 
 (defmethod ui-measure ((n tube-thumb-view) avail-w avail-h)
   (declare (ignore avail-h))
-  (let* ((w (max (ui-min-w n) (min 460 (max 240 avail-w))))
-         (h (max (ui-min-h n) (min 258 (round (* w 9) 16)))))
-    (values w h)))
+  (if (thumb-view-fill-p n)
+      (values (ui-min-w n) (ui-min-h n))
+      (let* ((w (max (ui-min-w n) (min 460 (max 240 avail-w))))
+             (h (max (ui-min-h n) (min 258 (round (* w 9) 16)))))
+        (values w h))))
 
 (defmethod ui-layout :after ((n tube-thumb-view) x y w h)
   (declare (ignore x y w h))
@@ -98,6 +101,155 @@
                       (ty (+ iy (max 4 (ash (- ih 14) -1)))))
                  (canvas-draw-text canvas cap tx ty (theme-semantic-fg theme :muted :surface :well)
                                    :font :mono-small))))))))))
+
+(defclass tube-seek-bar (ui-node)
+  ((position-sec :initarg :position-sec :initform 0.0f0 :accessor seek-bar-position)
+   (duration-sec :initarg :duration-sec :initform 0.0f0 :accessor seek-bar-duration)
+   (chapter-fracs :initform #() :accessor seek-bar-chapter-fracs)
+   (dragging-p :initform nil :accessor seek-bar-dragging-p)
+   (on-seek :initarg :on-seek :initform nil :accessor seek-bar-on-seek))
+  (:default-initargs :min-w 160 :min-h 18 :weight 1)
+  (:documentation "Clickable and draggable video seek scrubber with chapter ticks and 0 B steady-state render."))
+
+(defmethod ui-measure ((n tube-seek-bar) avail-w avail-h)
+  (declare (ignore avail-w avail-h))
+  (values (ui-min-w n) 18))
+
+(defmethod ui-pointer-action ((n tube-seek-bar) (button (eql 272)))
+  (declare (ignore n))
+  (values :seek "Click or drag to seek video position"))
+
+(defun %seek-bar-sec-at-x (n local-x)
+  (let* ((w (max 1 (- (ui-w n) 8)))
+         (dur (seek-bar-duration n))
+         (frac (max 0.0f0 (min 1.0f0 (/ (float (- local-x 4) 1.0f0) (float w 1.0f0))))))
+    (* frac (max 0.0f0 dur))))
+
+(defmethod ui-handle-pointer ((n tube-seek-bar) phase x y button mods)
+  (declare (ignore y mods))
+  (let ((dur (seek-bar-duration n)))
+    (cond
+      ((and (eq phase :press) (= button 272) (plusp dur))
+       (let ((target (%seek-bar-sec-at-x n x)))
+         (setf (seek-bar-dragging-p n) t
+               (seek-bar-position n) target)
+         (when (seek-bar-on-seek n) (funcall (seek-bar-on-seek n) target))
+         (ui-invalidate n :layout nil)
+         (values t :capture)))
+      ((and (eq phase :drag) (seek-bar-dragging-p n) (plusp dur))
+       (let ((target (%seek-bar-sec-at-x n x)))
+         (setf (seek-bar-position n) target)
+         (when (seek-bar-on-seek n) (funcall (seek-bar-on-seek n) target))
+         (ui-invalidate n :layout nil)
+         (values t nil)))
+      ((and (eq phase :release) (seek-bar-dragging-p n))
+       (setf (seek-bar-dragging-p n) nil)
+       (ui-invalidate n :layout nil)
+       (values t :release))
+      (t (values nil nil)))))
+
+(defmethod ui-render ((n tube-seek-bar) canvas theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (ramp (theme-chrome-ramp theme))
+         (ty (+ y (ash (- h 8) -1)))
+         (tw (max 1 (- w 8)))
+         (tx (+ x 4))
+         (dur (seek-bar-duration n))
+         (frac (if (plusp dur)
+                   (max 0.0f0 (min 1.0f0 (/ (seek-bar-position n) dur)))
+                   0.0f0))
+         (fill-w (round (* tw frac)))
+         (accent (theme-semantic-fg theme :accent :surface :well))
+         (fg (theme-semantic-fg theme :fg :surface :well))
+         (ticks (seek-bar-chapter-fracs n)))
+    (with-widget-clip (canvas x y w h)
+      (paint-bevel canvas tx ty tw 8
+                   (theme-well-base theme) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                   :bevel 1 :sunken-p t)
+      (when (plusp fill-w)
+        (canvas-fill-rect canvas (+ tx 1) (+ ty 1) (max 0 (min (- tw 2) fill-w)) 6 accent))
+      ;; Chapter tick marks (zero-alloc loop over precomputed simple-vector)
+      (when (and (simple-vector-p ticks) (plusp (length ticks)))
+        (dotimes (i (length ticks))
+          (let* ((cf (svref ticks i))
+                 (cx (+ tx (round (* tw cf)))))
+            (when (and (> cx (+ tx 2)) (< cx (+ tx tw -2)))
+              (canvas-fill-rect canvas cx (+ ty 1) 1 6 (theme-chrome-base theme))))))
+      ;; Playhead thumb
+      (when (plusp dur)
+        (let ((kx (max tx (min (+ tx tw -6) (+ tx fill-w -3)))))
+          (canvas-fill-rect canvas kx (+ y 2) 6 (max 4 (- h 4)) fg))))))
+
+(defclass tube-volume-bar (ui-node)
+  ((volume-pct :initarg :volume-pct :initform 100.0f0 :accessor volume-bar-pct)
+   (muted-p :initarg :muted-p :initform nil :accessor volume-bar-muted-p)
+   (dragging-p :initform nil :accessor volume-bar-dragging-p)
+   (on-volume :initarg :on-volume :initform nil :accessor volume-bar-on-volume))
+  (:default-initargs :min-w 68 :min-h 18 :weight 0)
+  (:documentation "Clickable and draggable compact volume slider (0..100%) with 0 B steady-state render."))
+
+(defmethod ui-measure ((n tube-volume-bar) avail-w avail-h)
+  (declare (ignore avail-w avail-h))
+  (values 68 18))
+
+(defmethod ui-pointer-action ((n tube-volume-bar) (button (eql 272)))
+  (declare (ignore n))
+  (values :volume "Click or drag to adjust volume"))
+
+(defun %vol-bar-pct-at-x (n local-x)
+  (let* ((w (max 1 (- (ui-w n) 6)))
+         (frac (max 0.0f0 (min 1.0f0 (/ (float (- local-x 3) 1.0f0) (float w 1.0f0))))))
+    (* frac 100.0f0)))
+
+(defmethod ui-handle-pointer ((n tube-volume-bar) phase x y button mods)
+  (declare (ignore y mods))
+  (cond
+    ((and (eq phase :press) (= button 272))
+     (let ((pct (%vol-bar-pct-at-x n x)))
+       (setf (volume-bar-dragging-p n) t
+             (volume-bar-pct n) pct
+             (volume-bar-muted-p n) nil)
+       (when (volume-bar-on-volume n) (funcall (volume-bar-on-volume n) pct))
+       (ui-invalidate n :layout nil)
+       (values t :capture)))
+    ((and (eq phase :drag) (volume-bar-dragging-p n))
+     (let ((pct (%vol-bar-pct-at-x n x)))
+       (setf (volume-bar-pct n) pct
+             (volume-bar-muted-p n) nil)
+       (when (volume-bar-on-volume n) (funcall (volume-bar-on-volume n) pct))
+       (ui-invalidate n :layout nil)
+       (values t nil)))
+    ((and (eq phase :release) (volume-bar-dragging-p n))
+     (setf (volume-bar-dragging-p n) nil)
+     (ui-invalidate n :layout nil)
+     (values t :release))
+    (t (values nil nil))))
+
+(defmethod ui-render ((n tube-volume-bar) canvas theme root)
+  (let* ((x (ui-draw-x n root))
+         (y (ui-draw-y n root))
+         (w (ui-w n))
+         (h (ui-h n))
+         (ramp (theme-chrome-ramp theme))
+         (ty (+ y (ash (- h 8) -1)))
+         (tw (max 1 (- w 6)))
+         (tx (+ x 3))
+         (muted (volume-bar-muted-p n))
+         (frac (if muted 0.0f0 (max 0.0f0 (min 1.0f0 (/ (volume-bar-pct n) 100.0f0)))))
+         (fill-w (round (* tw frac)))
+         (col (theme-semantic-fg theme (if muted :muted :ok) :surface :well)))
+    (with-widget-clip (canvas x y w h)
+      (paint-bevel canvas tx ty tw 8
+                   (theme-well-base theme) (bevel-ramp-hi ramp) (bevel-ramp-lo ramp)
+                   :bevel 1 :sunken-p t)
+      (when (plusp fill-w)
+        (canvas-fill-rect canvas (+ tx 1) (+ ty 1) (max 0 (min (- tw 2) fill-w)) 6 col))
+      (let ((kx (max tx (min (+ tx tw -4) (+ tx fill-w -2)))))
+        (canvas-fill-rect canvas kx (+ y 3) 4 (max 4 (- h 6))
+                          (theme-semantic-fg theme :fg :surface :well))))))
 
 (defclass tube-list-row (ui-node)
   ((title-line :initarg :title-line :initform "" :accessor row-title-line)
@@ -186,6 +338,7 @@
    (comments-continuation :initform "" :accessor tube-comments-continuation)
    (video-popped-out-p :initform nil :accessor tube-video-popped-out-p)
    (video-fullscreen-p :initform nil :accessor tube-video-fullscreen-p)
+   (theater-mode-p :initform nil :accessor tube-theater-mode-p)
    (pending-focus-mpv-p :initform nil :accessor tube-pending-focus-mpv-p)
    ;; Cached embedded foreign surface geometry (0 B when unchanged)
    (last-embed-sid :initform 0 :accessor tube-last-embed-sid)
@@ -204,9 +357,15 @@
    (last-display-sec :initform -1 :accessor tube-last-display-sec)
    (last-display-playing :initform :unset :accessor tube-last-display-playing)
    (last-display-title :initform "" :accessor tube-last-display-title)
+   (last-display-vol :initform -1 :accessor tube-last-display-vol)
+   (last-display-muted :initform :unset :accessor tube-last-display-muted)
    (auto-fetch-p :initarg :auto-fetch-p :initform t :reader tube-auto-fetch-p)
    (closed-p :initform nil :accessor tube-closed-p)
    ;; Widget references for targeted 0-B updates
+   (w-header :initform nil :accessor w-header)
+   (w-nav-row :initform nil :accessor w-nav-row)
+   (w-split :initform nil :accessor w-split)
+   (w-theater-thumb :initform nil :accessor w-theater-thumb)
    (w-led :initform nil :accessor w-led)
    (w-status-badge :initform nil :accessor w-status-badge)
    (w-premium-badge :initform nil :accessor w-premium-badge)
@@ -220,9 +379,19 @@
    (w-detail-meta :initform nil :accessor w-detail-meta)
    (w-popout-btn :initform nil :accessor w-popout-btn)
    (w-full-btn :initform nil :accessor w-full-btn)
+   (w-theater-btn :initform nil :accessor w-theater-btn)
+   (w-bar-theater-btn :initform nil :accessor w-bar-theater-btn)
+   (w-bar-popout-btn :initform nil :accessor w-bar-popout-btn)
+   (w-bar-full-btn :initform nil :accessor w-bar-full-btn)
    (w-detail-tabs :initform nil :accessor w-detail-tabs)
    (w-detail-box :initform nil :accessor w-detail-box)
    (w-detail-scroll :initform nil :accessor w-detail-scroll)
+   (w-seek-bar :initform nil :accessor w-seek-bar)
+   (w-elapsed-lbl :initform nil :accessor w-elapsed-lbl)
+   (w-duration-lbl :initform nil :accessor w-duration-lbl)
+   (w-vol-bar :initform nil :accessor w-vol-bar)
+   (w-vol-lbl :initform nil :accessor w-vol-lbl)
+   (w-mute-btn :initform nil :accessor w-mute-btn)
    (w-transport-title :initform nil :accessor w-transport-title)
    (w-transport-time :initform nil :accessor w-transport-time)
    (w-play-btn :initform nil :accessor w-play-btn)
@@ -242,7 +411,8 @@
            (tube-related-videos . "Return the list of Up Next / Related TUBE-VIDEO items loaded for the active video.")
            (tube-comments . "Return the list of TUBE-COMMENT structs loaded for the active video.")
            (tube-video-popped-out-p . "Return true when APP's video player is popped out into its own desktop window.")
-           (tube-video-fullscreen-p . "Return true when APP's video player is currently fullscreen.")))
+           (tube-video-fullscreen-p . "Return true when APP's video player is currently fullscreen.")
+           (tube-theater-mode-p . "Return true when APP is in full-window Theater mode with bottom video controls.")))
   (setf (documentation (car entry) 'function) (cdr entry)))
 
 ;; Keep keyboard focus in Generix Tube while embedded mpv renders in the video pane.
@@ -306,13 +476,21 @@
         (or (mpv-surface-id p) 0)
         0)))
 
+(defun %active-video-viewport (app)
+  (if (tube-theater-mode-p app)
+      (w-theater-thumb app)
+      (w-thumb app)))
+
 (defun %tube-sync-video-mode-buttons (app)
-  (when (w-popout-btn app)
-    (setf (ui-label-text (w-popout-btn app))
-          (if (tube-video-popped-out-p app) "Dock" "Pop Out")))
-  (when (w-full-btn app)
-    (setf (ui-label-text (w-full-btn app))
-          (if (tube-video-fullscreen-p app) "ExitFull" "Full"))))
+  (let ((pop-lbl (if (tube-video-popped-out-p app) "Dock" "Pop Out"))
+        (full-lbl (if (tube-video-fullscreen-p app) "ExitFull" "Full"))
+        (thr-lbl (if (tube-theater-mode-p app) "Normal" "Theater")))
+    (when (w-popout-btn app) (setf (ui-label-text (w-popout-btn app)) pop-lbl))
+    (when (w-bar-popout-btn app) (setf (ui-label-text (w-bar-popout-btn app)) pop-lbl))
+    (when (w-full-btn app) (setf (ui-label-text (w-full-btn app)) full-lbl))
+    (when (w-bar-full-btn app) (setf (ui-label-text (w-bar-full-btn app)) full-lbl))
+    (when (w-theater-btn app) (setf (ui-label-text (w-theater-btn app)) thr-lbl))
+    (when (w-bar-theater-btn app) (setf (ui-label-text (w-bar-theater-btn app)) thr-lbl))))
 
 (defun %tube-detach-embedded-surface (app)
   (let* ((nw (%tube-find-native-window app))
@@ -321,10 +499,10 @@
          (eng (and s (session:session-engine s))))
     (when entry
       (wm:surface-entry-detach-foreign-surface entry))
-    (when (w-thumb app)
-      (when (thumb-view-embedded-active-p (w-thumb app))
-        (setf (thumb-view-embedded-active-p (w-thumb app)) nil)
-        (ui-invalidate (w-thumb app) :layout nil)))
+    (dolist (vp (list (w-thumb app) (w-theater-thumb app)))
+      (when (and vp (thumb-view-embedded-active-p vp))
+        (setf (thumb-view-embedded-active-p vp) nil)
+        (ui-invalidate vp :layout nil)))
     (when (plusp (tube-last-embed-sid app))
       (setf (tube-last-embed-sid app) 0
             (tube-last-embed-x app) -1
@@ -334,7 +512,7 @@
       (when eng (wm:engine-mark-dirty eng)))))
 
 (defun %tube-sync-embedded-surface (app &key force)
-  "Sync mpv's foreign Wayland surface into APP's video viewport (0 B steady-state when unchanged)."
+  "Sync mpv's foreign Wayland surface into APP's active video viewport (0 B steady-state when unchanged)."
   (let* ((p (tube-player app))
          (mpv-p (typep p 'mpv-ipc-backend))
          (sid (if mpv-p (or (mpv-surface-id p) 0) 0))
@@ -345,12 +523,17 @@
                           (not (tube-video-fullscreen-p app))))
          (nw (%tube-find-native-window app))
          (entry (and nw (win:window-entry nw)))
-         (thumb (w-thumb app))
+         (thumb (%active-video-viewport app))
+         (other-thumb (if (tube-theater-mode-p app) (w-thumb app) (w-theater-thumb app)))
          (root (ui-app-root app))
          (s (and (boundp 'session:*active-session*) session:*active-session*))
          (eng (and s (session:session-engine s))))
+    (when (and other-thumb (thumb-view-embedded-active-p other-thumb))
+      (setf (thumb-view-embedded-active-p other-thumb) nil)
+      (ui-invalidate other-thumb :layout nil))
     (cond
       ((and want-embed entry thumb root eng
+            (ui-visible-p thumb)
             (> (ui-w thumb) 8) (> (ui-h thumb) 8))
        (multiple-value-bind (cx cy cw ch)
            (frame-content-geometry *active-theme*
@@ -502,6 +685,31 @@
                 (%set-footer app "Exited fullscreen (popped-out window).")))))
     (%tube-sync-video-mode-buttons app)
     next-fs))
+
+(defun tube-toggle-theater (app)
+  "Toggle Theater mode: maximize the video viewport to fill the Generix Tube window while keeping bottom controls visible."
+  (let ((next (not (tube-theater-mode-p app))))
+    ;; If entering Theater mode while popped out or fullscreen, dock back in seamlessly
+    (when (and next (or (tube-video-popped-out-p app) (tube-video-fullscreen-p app)))
+      (when (tube-video-fullscreen-p app) (tube-toggle-fullscreen app))
+      (when (tube-video-popped-out-p app) (tube-toggle-popout app)))
+    (setf (tube-theater-mode-p app) next)
+    (when (w-header app) (setf (ui-visible-p (w-header app)) (not next)))
+    (when (w-nav-row app) (setf (ui-visible-p (w-nav-row app)) (not next)))
+    (when (w-split app) (setf (ui-visible-p (w-split app)) (not next)))
+    (when (w-theater-thumb app)
+      (setf (ui-visible-p (w-theater-thumb app)) next)
+      (when (and next (w-thumb app))
+        (setf (thumb-view-image (w-theater-thumb app)) (thumb-view-image (w-thumb app))
+              (thumb-view-caption (w-theater-thumb app))
+              (if (player-alive-p (tube-player app)) "" "THEATER MODE | Press Enter to Play or T/Esc to exit"))))
+    (%tube-sync-video-mode-buttons app)
+    (ui-invalidate (ui-app-root app) :layout t)
+    (%tube-sync-embedded-surface app :force t)
+    (%set-footer app (if next
+                         "Theater mode active (press T or Esc to return to browser)."
+                         "Returned to browser layout."))
+    next))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. UI Rendering & List/Detail Synchronization
@@ -818,33 +1026,75 @@
              (%set-footer app (format nil "Resolving chapters for ~A..." vid))
              (%submit-tube-job app (list :resolve-only vid) (lambda () (tube-resolve-video vid))))))))))
 
+(defun %sync-seek-chapters (app)
+  (let ((sb (w-seek-bar app))
+        (st (tube-active-stream app)))
+    (when sb
+      (let* ((dur (and st (tube-stream-duration-sec st)))
+             (chaps (and st (tube-stream-chapters st))))
+        (setf (seek-bar-chapter-fracs sb)
+              (if (and (numberp dur) (plusp dur) chaps)
+                  (coerce
+                   (loop for ch in chaps
+                         for s = (tube-chapter-start-sec ch)
+                         when (and (> s 0.5f0) (< s dur))
+                           collect (max 0.0f0 (min 1.0f0 (/ (float s 1.0f0) (float dur 1.0f0)))))
+                   'simple-vector)
+                  #()))))))
+
 (defun %sync-transport-bar (app &key force)
-  "Update bottom now-playing strip ONLY when integer second, play state, or title changes (0 B idle)."
+  "Update bottom seek bar, volume, and now-playing strip ONLY when visible state changes (0 B idle)."
   (let* ((p (tube-player app))
          (alive (player-alive-p p))
          (playing (and alive (player-playing-p p)))
-         (sec (if alive (truncate (player-position-sec p)) -1))
-         (title (if alive (player-current-title p) "")))
+         (pos (if alive (player-position-sec p) 0.0f0))
+         (dur (if alive (player-duration-sec p) 0.0f0))
+         (sec (if alive (truncate pos) -1))
+         (title (if alive (player-current-title p) ""))
+         (vol-int (round (player-volume p)))
+         (muted (not (null (player-muted-p p)))))
     (when (or force
               (/= sec (tube-last-display-sec app))
               (not (eq playing (tube-last-display-playing app)))
-              (not (equal title (tube-last-display-title app))))
+              (not (equal title (tube-last-display-title app)))
+              (/= vol-int (tube-last-display-vol app))
+              (not (eq muted (tube-last-display-muted app))))
       (setf (tube-last-display-sec app) sec
             (tube-last-display-playing app) playing
-            (tube-last-display-title app) title)
+            (tube-last-display-title app) title
+            (tube-last-display-vol app) vol-int
+            (tube-last-display-muted app) muted)
+      (when (w-seek-bar app)
+        (unless (seek-bar-dragging-p (w-seek-bar app))
+          (setf (seek-bar-position (w-seek-bar app)) pos))
+        (setf (seek-bar-duration (w-seek-bar app)) dur)
+        (ui-invalidate (w-seek-bar app) :layout nil))
+      (when (w-elapsed-lbl app)
+        (setf (ui-label-text (w-elapsed-lbl app))
+              (if alive (tube-format-duration pos) "--:--")))
+      (when (w-duration-lbl app)
+        (setf (ui-label-text (w-duration-lbl app))
+              (if alive (tube-format-duration dur) "--:--")))
+      (when (w-vol-bar app)
+        (unless (volume-bar-dragging-p (w-vol-bar app))
+          (setf (volume-bar-pct (w-vol-bar app)) (float vol-int 1.0f0)))
+        (setf (volume-bar-muted-p (w-vol-bar app)) muted)
+        (ui-invalidate (w-vol-bar app) :layout nil))
+      (when (w-vol-lbl app)
+        (setf (ui-label-text (w-vol-lbl app))
+              (if muted "MUTE" (format nil "~D%" vol-int))))
+      (when (w-mute-btn app)
+        (setf (ui-label-text (w-mute-btn app)) (if muted "Unm" "Mute")))
       (when (w-transport-title app)
         (setf (ui-label-text (w-transport-title app))
               (if alive
-                  (%truncate-ascii (format nil "~:[PAUSED~;PLAYING~]: ~A" playing title) 42)
-                  "IDLE | Enter:Play embedded, p:Pop Out, f:Full, a:LispAmp")))
+                  (%truncate-ascii (format nil "~:[PAUSED~;PLAYING~]: ~A" playing title) 46)
+                  "IDLE | Enter:Play embedded, T:Theater, p:Pop Out, f:Full, a:LispAmp")))
       (when (w-transport-time app)
         (setf (ui-label-text (w-transport-time app))
               (if alive
-                  (format nil "~A / ~A (~,2Fx)"
-                          (tube-format-duration (player-position-sec p))
-                          (tube-format-duration (player-duration-sec p))
-                          (player-speed p))
-                  "--:-- / --:--")))
+                  (format nil "~,2Fx" (player-speed p))
+                  "1.00x")))
       (when (w-play-btn app)
         (setf (ui-label-text (w-play-btn app)) (if playing "Pause" "Play"))))))
 
@@ -1025,6 +1275,7 @@
                                     :preset (tube-quality app)
                                     :start-sec resume
                                     :title (tube-video-title v))
+              (%sync-seek-chapters app)
               (%tube-sync-video-mode-buttons app)
               (%set-footer app (if ok (format nil "Playing: ~A" (tube-video-title v)) (or err "Playback failed")))
               (%sync-transport-bar app :force t)
@@ -1035,6 +1286,53 @@
             (%submit-tube-job app (list :play vid resume (tube-video-title v))
                               (lambda () (tube-resolve-video vid)))
             t)))))
+
+(defun tube-play-next (app)
+  "Advance to the next video in APP's active list and start playback."
+  (let* ((vids (tube-videos app))
+         (n (length vids)))
+    (when (plusp n)
+      (let ((next-idx (min (1- n) (1+ (tube-selected-index app)))))
+        (when (or (/= next-idx (tube-selected-index app)) (not (player-alive-p (tube-player app))))
+          (%select-index app next-idx)
+          (tube-play-selected app :start-sec 0.0f0))))))
+
+(defun tube-play-prev (app)
+  "Restart the current video if past 5 seconds, or play the previous video in APP's active list."
+  (let ((p (tube-player app)))
+    (cond
+      ((and (player-alive-p p) (> (player-position-sec p) 5.0f0))
+       (player-seek p 0.0 :relative-p nil)
+       (%sync-transport-bar app :force t)
+       t)
+      ((plusp (length (tube-videos app)))
+       (let ((prev-idx (max 0 (1- (tube-selected-index app)))))
+         (%select-index app prev-idx)
+         (tube-play-selected app :start-sec 0.0f0))))))
+
+(defun %adjust-volume (app delta-pct)
+  (let* ((p (tube-player app))
+         (next (max 0.0f0 (min 100.0f0 (+ (player-volume p) (float delta-pct 1.0f0))))))
+    (player-set-volume p next)
+    (%sync-transport-bar app :force t)
+    (%set-footer app (format nil "Volume: ~D%" (round next)))))
+
+(defun %tube-resume-video-from-lispamp (video-id start-sec)
+  "Open or focus Generix Tube and resume VIDEO-ID as video starting at START-SEC."
+  (let* ((win (when (boundp 'session:*active-session*)
+                (ignore-errors (session:open-session-tool 'generix-tube))))
+         (app (and win (win:native-window-app win))))
+    (when (and app (typep app 'generix-tube-app))
+      (let ((existing (position video-id (tube-videos app) :key #'tube-video-id :test #'equal)))
+        (if existing
+            (progn
+              (%select-index app existing)
+              (tube-play-selected app :start-sec start-sec))
+            (progn
+              (%set-footer app (format nil "Resolving video ~A @ ~A..."
+                                       video-id (tube-format-duration start-sec)))
+              (%submit-tube-job app (list :play video-id start-sec nil)
+                                (lambda () (tube-resolve-video video-id)))))))))
 
 (defun %seek-or-start-at (app sec)
   (let ((v (tube-selected-video app))
@@ -1234,10 +1532,11 @@
          (declare (ignore err))
          (when (equal (second tag) (tube-thumb-video-id app))
            (setf (tube-thumb-local-path app) local-path)
-           (when (w-thumb app)
-             (setf (thumb-view-image (w-thumb app)) img
-                   (thumb-view-caption (w-thumb app)) (if img "" "NO THUMBNAIL"))
-             (ui-invalidate (w-thumb app) :layout nil)))))
+           (dolist (vp (list (w-thumb app) (w-theater-thumb app)))
+             (when vp
+               (setf (thumb-view-image vp) img
+                     (thumb-view-caption vp) (if img "" "NO THUMBNAIL"))
+               (ui-invalidate vp :layout nil))))))
       ((and (consp tag) (eq (first tag) :resolve-only))
        (destructuring-bind (st err) values
          (if err
@@ -1263,6 +1562,7 @@
                                          :preset (tube-quality app)
                                          :start-sec resume
                                          :title (or title (tube-stream-title st)))
+                   (%sync-seek-chapters app)
                    (%tube-sync-video-mode-buttons app)
                    (%set-footer app (if ok (format nil "Playing: ~A" (tube-stream-title st)) (or perr "Playback failed")))
                    (%sync-transport-bar app :force t)
@@ -1426,8 +1726,23 @@
                                :on-layout (lambda ()
                                             (when (player-alive-p (tube-player app))
                                               (%tube-sync-embedded-surface app)))))
+         (theater-thumb (make-instance 'tube-thumb-view
+                                       :fill-p t :weight 1 :visible-p nil
+                                       :caption "THEATER MODE | Press Enter to Play or T/Esc to exit"
+                                       :on-click (lambda ()
+                                                   (if (player-alive-p (tube-player app))
+                                                       (progn
+                                                         (player-play-pause (tube-player app))
+                                                         (%sync-transport-bar app :force t))
+                                                       (tube-play-selected app)))
+                                       :on-double-click (lambda () (tube-toggle-fullscreen app))
+                                       :on-layout (lambda ()
+                                                    (when (player-alive-p (tube-player app))
+                                                      (%tube-sync-embedded-surface app)))))
          (detail-title (ui-lbl "Generix Tube" :font :ui-bold))
          (detail-meta (ui-lbl (format nil "Companion: ~A" (tube-service-url)) :color-role :muted :font :mono-small))
+         (theater-btn (ui-btn "Theater" (lambda () (tube-toggle-theater app))
+                              :hint "Maximize video inside Generix Tube with bottom controls (T)"))
          (popout-btn (ui-btn "Pop Out" (lambda () (tube-toggle-popout app))
                              :hint "Pop video out to dedicated window or dock back in (p)"))
          (full-btn (ui-btn "Full" (lambda () (tube-toggle-fullscreen app))
@@ -1435,6 +1750,7 @@
          (action-row (ui-toolbar :gap 4 :padding 2
                                  (ui-btn "Play" (lambda () (tube-play-selected app)) :primary t
                                          :hint "Play video embedded in Generix Tube (Enter)")
+                                 theater-btn
                                  popout-btn
                                  full-btn
                                  (ui-btn "LispAmp" (lambda () (tube-handoff-selected-to-lispamp app))
@@ -1465,14 +1781,23 @@
                                :preserve-ratio-p t
                                :weight 1
                                :children (list list-scroll right-pane)))
-         (transport-title (ui-lbl "IDLE | Enter:Play embedded, p:Pop Out, f:Full, a:LispAmp"
-                                  :font :mono-small :weight 1))
-         (transport-time (ui-lbl "--:-- / --:--" :font :mono-small :color-role :accent))
+         ;; Bottom video controls dock (always visible in both Normal and Theater modes)
+         (elapsed-lbl (ui-lbl "--:--" :font :mono-small :color-role :accent))
+         (duration-lbl (ui-lbl "--:--" :font :mono-small :color-role :muted))
+         (seek-bar (make-instance 'tube-seek-bar
+                                  :on-seek (lambda (sec)
+                                             (when (player-alive-p (tube-player app))
+                                               (player-seek (tube-player app) sec :relative-p nil)
+                                               (%sync-transport-bar app :force t)))))
+         (transport-title (ui-lbl "IDLE | Enter:Play embedded, T:Theater, p:Pop Out, f:Full, a:LispAmp"
+                                  :font :mono-small :color-role :muted))
+         (seek-strip (ui-status-bar elapsed-lbl seek-bar duration-lbl transport-title))
          (play-btn (ui-btn "Play"
                            (lambda ()
                              (if (player-alive-p (tube-player app))
                                  (progn (player-play-pause (tube-player app)) (%sync-transport-bar app :force t))
-                                 (tube-play-selected app)))))
+                                 (tube-play-selected app)))
+                           :hint "Play / Pause (Space)"))
          (speed-btn (make-instance 'ui-cycle-button
                                    :options '((1.0f0 . "1.0x") (1.25f0 . "1.25x") (1.5f0 . "1.5x") (2.0f0 . "2.0x"))
                                    :value 1.0f0
@@ -1481,26 +1806,67 @@
                                                 (declare (ignore node))
                                                 (player-set-speed (tube-player app) val)
                                                 (%sync-transport-bar app :force t))))
+         (mute-btn (ui-btn "Mute"
+                           (lambda ()
+                             (player-toggle-mute (tube-player app))
+                             (%sync-transport-bar app :force t))
+                           :hint "Mute / Unmute audio (v)"))
+         (vol-bar (make-instance 'tube-volume-bar
+                                 :on-volume (lambda (pct)
+                                              (player-set-volume (tube-player app) pct)
+                                              (%sync-transport-bar app :force t))))
+         (vol-lbl (ui-lbl "100%" :font :mono-small :color-role :accent))
+         (bar-theater-btn (ui-btn "Theater" (lambda () (tube-toggle-theater app))
+                                  :hint "Toggle Theater mode (T)"))
+         (bar-popout-btn (ui-btn "Pop Out" (lambda () (tube-toggle-popout app))
+                                 :hint "Pop video out or dock back in (p)"))
+         (bar-full-btn (ui-btn "Full" (lambda () (tube-toggle-fullscreen app))
+                               :hint "Toggle fullscreen video (f)"))
+         (transport-time (ui-lbl "1.00x" :font :mono-small :color-role :muted :visible-p nil))
          (transport-strip (ui-status-bar
+                           (ui-btn "Prev" (lambda () (tube-play-prev app)) :hint "Restart / Previous video (<)")
+                           (ui-btn "-10s" (lambda ()
+                                            (player-seek (tube-player app) -10.0 :relative-p t)
+                                            (%sync-transport-bar app :force t))
+                                   :hint "Rewind 10 seconds (Left / [)")
                            play-btn
-                           (ui-btn "-10s" (lambda () (player-seek (tube-player app) -10.0 :relative-p t) (%sync-transport-bar app :force t)))
-                           (ui-btn "+10s" (lambda () (player-seek (tube-player app) 10.0 :relative-p t) (%sync-transport-bar app :force t)))
-                           speed-btn
-                           (ui-btn "-> LispAmp" (lambda () (tube-handoff-selected-to-lispamp app)))
+                           (ui-btn "+10s" (lambda ()
+                                            (player-seek (tube-player app) 10.0 :relative-p t)
+                                            (%sync-transport-bar app :force t))
+                                   :hint "Skip forward 10 seconds (Right / ])")
+                           (ui-btn "Next" (lambda () (tube-play-next app)) :hint "Next video (>)")
                            (ui-btn "Stop"
                                    (lambda ()
                                      (%sync-current-progress-to-server app)
-                                     (%stop-player-cleanly app)))
-                           transport-title
-                           transport-time))
+                                     (%stop-player-cleanly app))
+                                   :hint "Stop playback (x)")
+                           speed-btn
+                           (ui-btn "CC" (lambda ()
+                                          (player-toggle-captions (tube-player app))
+                                          (%set-footer app "Toggled captions."))
+                                   :hint "Toggle captions (Shift+C)")
+                           mute-btn
+                           (ui-btn "-" (lambda () (%adjust-volume app -10.0f0)) :hint "Volume -10% (-)")
+                           vol-bar
+                           (ui-btn "+" (lambda () (%adjust-volume app 10.0f0)) :hint "Volume +10% (+)")
+                           vol-lbl
+                           bar-theater-btn
+                           bar-popout-btn
+                           bar-full-btn
+                           (ui-btn "LispAmp" (lambda () (tube-handoff-selected-to-lispamp app))
+                                   :hint "Send audio to LispAmp (a)")))
          (footer-msg (ui-lbl "Ready" :font :mono-small :color-role :muted :weight 1))
          (footer-bar (ui-status-bar
                       footer-msg
-                      (ui-lbl "j/k Enter:Play Spc:Pause p:Pop f:Full a:LispAmp n:Next m:Cmts /:Find"
+                      (ui-lbl "Spc:Play Left/Right:+-10s -/+:Vol v:Mute T:Theater p:Pop f:Full C:CC a:Amp"
                               :font :mono-small :color-role :muted)))
          (root-col (ui-col :gap 2 :padding 2 :weight 1
-                           header nav-row split transport-strip footer-bar)))
-    (setf (w-led app) led
+                           header nav-row split theater-thumb seek-strip transport-strip footer-bar)))
+    (setf (w-header app) header
+          (w-nav-row app) nav-row
+          (w-split app) split
+          (w-theater-thumb app) theater-thumb
+          (w-led app) led
           (w-status-badge app) status-badge
           (w-premium-badge app) premium-badge
           (w-quality-btn app) quality-btn
@@ -1511,11 +1877,21 @@
           (w-thumb app) thumb
           (w-detail-title app) detail-title
           (w-detail-meta app) detail-meta
+          (w-theater-btn app) theater-btn
           (w-popout-btn app) popout-btn
           (w-full-btn app) full-btn
+          (w-bar-theater-btn app) bar-theater-btn
+          (w-bar-popout-btn app) bar-popout-btn
+          (w-bar-full-btn app) bar-full-btn
           (w-detail-tabs app) detail-tabs
           (w-detail-box app) detail-box
           (w-detail-scroll app) detail-scroll
+          (w-seek-bar app) seek-bar
+          (w-elapsed-lbl app) elapsed-lbl
+          (w-duration-lbl app) duration-lbl
+          (w-vol-bar app) vol-bar
+          (w-vol-lbl app) vol-lbl
+          (w-mute-btn app) mute-btn
           (w-transport-title app) transport-title
           (w-transport-time app) transport-time
           (w-play-btn app) play-btn
@@ -1558,12 +1934,27 @@
       ;; Navigation & transport hotkeys when no text input is focused
       (unless (logtest mods #x4c) ; ignore Ctrl/Alt/Super chords
         (case ks
+          (#xff1b (when (tube-theater-mode-p app)                                                              ; Esc exits Theater
+                    (tube-toggle-theater app)
+                    (return-from win:app-handle-key t)))
           ((#x6a #xff54) (%select-index app (1+ (tube-selected-index app))) (return-from win:app-handle-key t)) ; j / Down
           ((#x6b #xff52) (%select-index app (1- (tube-selected-index app))) (return-from win:app-handle-key t)) ; k / Up
           (#xff0d (tube-play-selected app) (return-from win:app-handle-key t))                                  ; Enter
+          (#x54 (tube-toggle-theater app) (return-from win:app-handle-key t))                                   ; T (Theater)
           (#x70 (tube-toggle-popout app) (return-from win:app-handle-key t))                                    ; p
           (#x66 (tube-toggle-fullscreen app) (return-from win:app-handle-key t))                                ; f
           (#x61 (tube-handoff-selected-to-lispamp app) (return-from win:app-handle-key t))                      ; a
+          (#x76 (player-toggle-mute (tube-player app))                                                          ; v (Mute)
+                (%sync-transport-bar app :force t)
+                (return-from win:app-handle-key t))
+          ((#x2d #x5f) (%adjust-volume app -10.0f0) (return-from win:app-handle-key t))                         ; - / _
+          ((#x3d #x2b) (%adjust-volume app 10.0f0) (return-from win:app-handle-key t))                          ; = / +
+          (#x43 (when (player-alive-p (tube-player app))                                                        ; C (Captions)
+                  (player-toggle-captions (tube-player app))
+                  (%set-footer app "Toggled captions.")
+                  (return-from win:app-handle-key t)))
+          (#x3c (tube-play-prev app) (return-from win:app-handle-key t))                                        ; <
+          (#x3e (tube-play-next app) (return-from win:app-handle-key t))                                        ; >
           (#x71 (%toggle-queue-selected app) (return-from win:app-handle-key t))                                ; q
           (#x77 (%toggle-watched-selected app) (return-from win:app-handle-key t))                              ; w
           (#x73 (tube-clip-selected-to-shelf app) (return-from win:app-handle-key t))                           ; s
@@ -1584,14 +1975,14 @@
                   (player-play-pause (tube-player app))
                   (%sync-transport-bar app :force t)
                   (return-from win:app-handle-key t)))
-          (#x5b (when (player-alive-p (tube-player app))                                                        ; [
-                  (player-seek (tube-player app) -10.0 :relative-p t)
-                  (%sync-transport-bar app :force t)
-                  (return-from win:app-handle-key t)))
-          (#x5d (when (player-alive-p (tube-player app))                                                        ; ]
-                  (player-seek (tube-player app) 10.0 :relative-p t)
-                  (%sync-transport-bar app :force t)
-                  (return-from win:app-handle-key t)))
+          ((#x5b #xff51) (when (player-alive-p (tube-player app))                                               ; [ / Left
+                           (player-seek (tube-player app) (if (logtest mods 1) -30.0 -10.0) :relative-p t)
+                           (%sync-transport-bar app :force t)
+                           (return-from win:app-handle-key t)))
+          ((#x5d #xff53) (when (player-alive-p (tube-player app))                                               ; ] / Right
+                           (player-seek (tube-player app) (if (logtest mods 1) 30.0 10.0) :relative-p t)
+                           (%sync-transport-bar app :force t)
+                           (return-from win:app-handle-key t)))
           (#x78 (when (player-alive-p (tube-player app))                                                        ; x
                   (%sync-current-progress-to-server app)
                   (%stop-player-cleanly app)
@@ -1649,8 +2040,14 @@
     (nreverse items)))
 
 (defun tube-register-integrations ()
-  "Register Generix Tube's Tier 1 embedded-surface claimer, 0-B session poller, and Meta-Run fuzzy provider."
+  "Register Generix Tube's Tier 1 embedded-surface claimer, LispAmp source, 0-B session poller, and Meta-Run fuzzy provider."
   (wm:register-embedded-surface-claimer :generix-tube '%tube-claim-embedded-surface)
+  (when (fboundp 'lamp:register-audio-source)
+    (ignore-errors
+      (lamp:register-audio-source
+       :generix-tube
+       (lambda () (tube-lispamp-source))
+       :description "Control Generix Tube video and audio playback.")))
   (session:register-session-poller :generix-tube '%poll-tube-session)
   (when (fboundp 'pal:register-meta-run-provider)
     (ignore-errors
@@ -1674,7 +2071,7 @@
 
 (defun generix-tube-package-version ()
   "Return the SemVer string of the Generix Tube Tier 2 live package."
-  "0.2.0")
+  "0.3.0")
 
 (defun generix-tube-package-self-check ()
   "Run offline invariants for Generix Tube inside an isolated worker subprocess."
@@ -1706,13 +2103,29 @@
            (assert (= 42.0f0 (player-position-sec player)))
            (player-seek player 18.0 :relative-p t)
            (assert (= 60.0f0 (player-position-sec player)))
-           ;; Verify Pop-Out & Fullscreen toggles
+           (player-set-volume player 75.0)
+           (assert (= 75.0f0 (player-volume player)))
+           (assert (player-toggle-mute player))
+           (assert (not (player-toggle-mute player)))
+           ;; Verify Theater, Pop-Out & Fullscreen toggles
+           (assert (tube-toggle-theater app))
+           (assert (tube-theater-mode-p app))
+           (assert (not (tube-toggle-theater app)))
            (assert (tube-toggle-popout app))
            (assert (tube-video-popped-out-p app))
            (assert (tube-toggle-fullscreen app))
            (assert (tube-video-fullscreen-p app))
            (assert (not (tube-toggle-popout app)))
            (assert (not (tube-video-fullscreen-p app)))
+           ;; Verify live LispAmp video deck source controls
+           (let* ((src (tube-lispamp-source))
+                  (tr (lamp:deck-poll-state src))
+                  (acts (lamp:deck-video-actions src)))
+             (assert tr)
+             (assert (equal "Modular Synth Patch" (lamp:track-title tr)))
+             (assert (find :theater acts :key (lambda (a) (getf a :id))))
+             (assert (find :rew10 acts :key (lambda (a) (getf a :id))))
+             (assert (find :fwd10 acts :key (lambda (a) (getf a :id)))))
            ;; Verify 1-key LispAmp handoff backend implements audio-deck-protocol
            (multiple-value-bind (lback err)
                (tube-handoff-to-lispamp sample-stream :start-sec 60.0 :mock-p t :open-deck-p nil)
@@ -1722,10 +2135,14 @@
                (assert (equal "Modular Synth Patch" (lamp:track-title tr)))
                (assert (= 60.0f0 (lamp:track-position-sec tr))))
              (lamp:deck-stop lback))
-           ;; Verify headless UI layout & render
+           ;; Verify headless UI layout & render (normal + theater mode)
            (let ((canvas (make-rgba-canvas 1100 680)))
              (ui-layout (ui-app-root app) 0 0 1100 680)
-             (ui-render (ui-app-root app) canvas *active-theme* (ui-app-root app))))
+             (ui-render (ui-app-root app) canvas *active-theme* (ui-app-root app))
+             (tube-toggle-theater app)
+             (ui-layout (ui-app-root app) 0 0 1100 680)
+             (ui-render (ui-app-root app) canvas *active-theme* (ui-app-root app))
+             (tube-toggle-theater app)))
       (setf (tube-closed-p app) t
             *tube-apps* (remove app *tube-apps* :test #'eq))))
   (list :ok t :app :generix-tube :version (generix-tube-package-version)))

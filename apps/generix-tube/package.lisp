@@ -59,22 +59,26 @@
    #:video-player-protocol #:video-player-backend
    #:player-name #:player-alive-p #:player-playing-p
    #:player-position-sec #:player-duration-sec #:player-speed #:player-volume
+   #:player-muted-p #:player-repeat-p
    #:player-current-video-id #:player-current-title #:player-status-text
    #:player-start-video #:player-play-pause #:player-seek
-   #:player-set-speed #:player-set-volume #:player-toggle-captions
+   #:player-set-speed #:player-set-volume #:player-toggle-mute
+   #:player-toggle-repeat #:player-toggle-captions
    #:player-poll-state #:player-stop
    #:mpv-ipc-backend #:mock-video-player-backend
    #:mpv-wayland-app-id #:mpv-surface-id #:mpv-embedded-p #:mpv-fullscreen-p
-   ;; LispAmp 1-key audio handoff
-   #:tube-lispamp-backend #:tube-handoff-to-lispamp
+   ;; LispAmp 1-key audio handoff & live video deck source
+   #:tube-lispamp-backend #:tube-deck-source #:tube-lispamp-source
+   #:tube-handoff-to-lispamp
    ;; Application, commands, integrations & packaging
    #:generix-tube-app #:generix-tube #:open-generix-tube #:generix-tube-open-url
    #:tube-active-tab #:tube-detail-tab #:tube-selected-video #:tube-player
    #:tube-videos #:tube-channels #:tube-active-stream #:tube-transcript-cues
    #:tube-related-videos #:tube-comments
-   #:tube-video-popped-out-p #:tube-video-fullscreen-p
+   #:tube-video-popped-out-p #:tube-video-fullscreen-p #:tube-theater-mode-p
    #:tube-select-tab #:tube-select-detail-tab #:tube-play-selected
-   #:tube-toggle-popout #:tube-toggle-fullscreen
+   #:tube-play-next #:tube-play-prev
+   #:tube-toggle-popout #:tube-toggle-fullscreen #:tube-toggle-theater
    #:tube-handoff-selected-to-lispamp #:tube-clip-selected-to-shelf
    #:tube-register-integrations
    #:generix-tube-package-version #:generix-tube-package-self-check))

@@ -46,12 +46,52 @@
              (t (format nil "MPRIS / ~A" name)))))
     (t (source-name b))))
 
+(defun sync-video-bar (app b)
+  "Show and populate the compact video-control bar when BACKEND exposes DECK-VIDEO-ACTIONS (0 B steady-state)."
+  (let ((bar (widget app :video-bar)))
+    (when bar
+      (let* ((actions (deck-video-actions b))
+             (sig (when actions
+                    (loop for a in actions
+                          collect (list (getf a :id) (getf a :label) (not (null (getf a :active-p))))))))
+        (unless (equal sig (video-action-sig app))
+          (setf (video-action-sig app) sig)
+          (if (null actions)
+              (progn
+                (when (ui-visible-p bar)
+                  (setf (ui-visible-p bar) nil)
+                  (ui-rebuild-children bar nil)
+                  (ui-invalidate (widget app :main) :layout t)))
+              (progn
+                (setf (ui-visible-p bar) t)
+                (ui-rebuild-children
+                 bar
+                 (cons (lcd app :video-bar-tag "VIDEO" :role :accent :font :mono-small :width 48 :height 24)
+                       (loop for a in actions
+                             collect (let* ((lbl (or (getf a :label) ""))
+                                            (fn (getf a :fn))
+                                            (hint (or (getf a :hint) lbl))
+                                            (active (not (null (getf a :active-p))))
+                                            (w (max 44 (+ 16 (measure-text lbl :font :mono-small)))))
+                                       (make-instance 'player-key :app app
+                                                      :text lbl :mark nil :hint hint :tooltip hint
+                                                      :value active :style :caption
+                                                      :font :mono-small
+                                                      :min-w w :min-h 24 :weight 1
+                                                      :on-click (lambda ()
+                                                                  (when fn
+                                                                    (funcall fn)
+                                                                    (request-deck app :poll))))))))
+                (ui-invalidate (widget app :main) :layout t))))))))
+
 (defun sync-face (app b track)
   ;; Only the desktop publishes. Availability follows the reported player,
   ;; including a new MPRIS target selected by a later discovery pass.
   (let* ((mpris (typep b 'mpris-cockpit-backend))
          (player (and mpris (selected-player b)))
          (rich (or (demo-p app) (typep b 'nyxt-ytm-backend)))
+         (can-repeat (or rich (deck-supports-repeat-p b)))
+         (can-focus (or mpris (deck-can-focus-surface-p b)))
          (like-ok (and (not (null track)) (deck-like-available-p b)))
          (playing (playing-p track)) (stopped (and track (not playing) (stopped-p b)))
          (ready (not (null track))))
@@ -77,11 +117,11 @@
           (ui-enabled-p (widget app :like)) like-ok
           (ui-visible-p (widget app :up-next)) rich
           (ui-enabled-p (widget app :log)) ready
-          (ui-visible-p (widget app :raise-player)) (and mpris ready))
+          (ui-visible-p (widget app :raise-player)) (and can-focus (or ready (deck-can-focus-surface-p b))))
     (let ((slog (widget app :studio-log))
           (sraise (widget app :studio-raise-player)))
       (when slog (setf (ui-enabled-p slog) ready))
-      (when sraise (setf (ui-visible-p sraise) (and mpris ready))))
+      (when sraise (setf (ui-visible-p sraise) (and can-focus (or ready (deck-can-focus-surface-p b))))))
     (dolist (id '(:prev :play :pause :stop :next :mute :volume :mini-prev :mini-play :mini-next
                   :seek :shuffle :repeat))
       (let ((op (case id (:mini-prev :prev) (:mini-next :next) (:mini-play :play-pause) (:mute :volume) (t id))))
@@ -89,8 +129,10 @@
               (and ready
                    (cond (mpris (player-allows-p player op))
                          ((eq op :seek) (plusp (track-duration-sec track)))
-                         ((member op '(:shuffle :repeat)) rich)
+                         ((eq op :repeat) can-repeat)
+                         ((eq op :shuffle) rich)
                          (t t))))))
+    (sync-video-bar app b)
     (when (and (not rich) (eq (drawer-tab app) :up-next)) (set-drawer-tab app :recent))
     (when (or (not ready) (equal "Connecting to player..." (ui-label-text (widget app :notice)))
               (equal (ui-label-text (widget app :notice)) (ui-label-text (widget app :source-info))))
@@ -129,7 +171,14 @@
         (nyxt-ytm-backend (values "YouTube Music / Nyxt" "Use the Nyxt bridge for likes and queue control."))
         (mpris-cockpit-backend (values "Firefox / MPRIS" "Follow Firefox or the active desktop media player."))
         (mock-audio-deck-backend (values "Local demo" "Try four silent tracks with simulated stereo."))
-        (t (values (source-name source) "Select this source.")))
+        (t (let ((ext (find-if (lambda (e)
+                                 (let ((f (getf (cdr e) :factory)))
+                                   (or (eq f source)
+                                       (string-equal (symbol-name (car e)) (source-name source)))))
+                               *external-audio-sources*)))
+             (values (source-name source)
+                     (or (and ext (getf (cdr ext) :description))
+                         "Control this external audio/video source.")))))
     (register-widget app id
       (make-instance 'source-choice :app app :id id :object source :ptype 'audio-source
                      :text label :hint hint :tooltip hint
@@ -744,7 +793,10 @@
     (call-next-method)))
 
 (defun build-main (app)
-  (let ((signal (register-widget app :signal-strip
+  (let ((video-bar (register-widget app :video-bar
+                     (make-instance 'ui-hstack :id :video-bar :visible-p nil :padding 2 :gap 4
+                                    :min-h 28 :weight 0)))
+        (signal (register-widget app :signal-strip
                   (make-instance 'signal-telemetry-strip :app app :id :signal-strip :visible-p nil
                                  :tooltip "Live signal and PipeWire telemetry — click for Preferences (,)"
                                  :on-click (lambda () (toggle-prefs app)))))
@@ -760,6 +812,7 @@
     (register-widget app :main
       (make-instance 'deck-main-stack :app app :id :main :padding 9 :gap 7 :raised-p t
         :children (list (build-face app)
+                        video-bar
                         signal
                         multi
                         (build-tall-bay app)

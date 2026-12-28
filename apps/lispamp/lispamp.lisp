@@ -39,6 +39,7 @@
    (shade-geometry :initform nil :accessor shade-geometry)
    (full-height :initform nil :accessor full-height)
    (lift :initform nil :accessor deck-lift)
+   (video-action-sig :initform :unset :accessor video-action-sig)
    (prefs :initform nil :accessor lispamp-prefs))
   (:default-initargs :title "LispAmp")
   (:documentation "Audio deck window with transport controls and a stereo analyzer."))
@@ -969,12 +970,34 @@
     (ui-invalidate (widget app :main) :layout t)
     (resize-deck app nil)))
 
+(defun %resolve-external-sources (active-backend)
+  (let ((out nil))
+    (dolist (entry *external-audio-sources*)
+      (let* ((spec (cdr entry))
+             (fac (getf spec :factory))
+             (inst (cond
+                     ((typep fac 'audio-source) fac)
+                     ((functionp fac) (ignore-errors (funcall fac)))
+                     (t nil))))
+        (when (typep inst 'audio-source)
+          (push (if (and active-backend
+                         (or (eq inst active-backend)
+                             (equal (source-name inst) (source-name active-backend))))
+                    active-backend
+                    inst)
+                out))))
+    (nreverse out)))
+
 (defmethod initialize-instance :after ((app lispamp-app) &key auto-select-p)
   (setf (lispamp-prefs app) (read-prefs))
-  (let ((backend (lispamp-backend app)))
-    (setf (sources app)
-          (loop for type in '(nyxt-ytm-backend mpris-cockpit-backend mock-audio-deck-backend)
-                collect (if (typep backend type) backend (make-instance type)))))
+  (let* ((backend (lispamp-backend app))
+         (builtins (loop for type in '(nyxt-ytm-backend mpris-cockpit-backend mock-audio-deck-backend)
+                         collect (if (typep backend type) backend (make-instance type))))
+         (externals (%resolve-external-sources backend))
+         (all (append builtins externals)))
+    (unless (member backend all :test #'eq)
+      (setf all (append all (list backend))))
+    (setf (sources app) all))
   (ui-attach (ui-app-root app) (build-main app))
   (ui-attach (ui-app-root app) (build-mini app))
   (rebuild-pins app)
@@ -1000,6 +1023,13 @@
       (t (case ks
            (#x20 (request-deck app :play-pause))
            (#x6e (request-deck app :next)) (#x70 (request-deck app :prev))
+           (#xff51 (let ((tr (current-track app)))
+                     (when (and tr (plusp (track-duration-sec tr)))
+                       (request-deck app :seek (max 0f0 (- (float (track-position-sec tr) 1f0) 10f0))))))
+           (#xff53 (let ((tr (current-track app)))
+                     (when (and tr (plusp (track-duration-sec tr)))
+                       (request-deck app :seek (min (float (track-duration-sec tr) 1f0)
+                                                    (+ (float (track-position-sec tr) 1f0) 10f0))))))
            (#x67 (toggle-visual app)) (#x73 (toggle-shade app)) (#x76 (cycle-visualizer app))
            (#x63 (cycle-palette app)) (#x6d (toggle-mute app))
            (#x6c (toggle-drawer app)) (#x79 (open-ytm app))
@@ -1030,9 +1060,19 @@
                 (setf embedded app owner win))))))))
 
 (defun open-lispamp (&key backend)
-  "Open a floating audio deck. By default, try Nyxt YouTube Music, then MPRIS."
+  "Open a floating audio deck. By default, try Nyxt YouTube Music, then MPRIS.
+When BACKEND is supplied and LispAmp is already open, switch the active deck to BACKEND."
   (let* ((*initial-backend* backend) (win (session:open-session-tool 'lispamp)))
     (when win
+      (let ((app (win:native-window-app win)))
+        (when (and backend (typep app 'lispamp-app))
+          (unless (member backend (sources app) :test #'eq)
+            (let ((same (find (source-name backend) (sources app)
+                              :key #'source-name :test #'equal)))
+              (if same
+                  (setf (sources app) (substitute backend same (sources app)))
+                  (setf (sources app) (append (sources app) (list backend))))))
+          (choose-source app backend :poll)))
       (place-deck-window (session:session-engine session:*active-session*) (win:window-entry win) 878 384)
       win)))
 
@@ -1088,7 +1128,7 @@ No transport is queried. Returns NIL without an open deck."
 
 (defun lispamp-package-version ()
   "Return the version of the LispAmp live package."
-  "0.5.0")
+  "0.5.1")
 
 (defun lispamp-package-self-check ()
   "Check the bitmap controls, sleeves, MPRIS discovery and GLisp library offline."
