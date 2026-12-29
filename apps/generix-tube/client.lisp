@@ -318,7 +318,9 @@ When NIL, performs bounded HTTPS requests via curl --config -.")
                 when (hash-table-p s) do
                   (push (list :lang (%str (json:json-field s "lang"))
                               :auto (not (null (json:json-truthy-p (json:json-field s "auto"))))
-                              :name (%str (json:json-field s "name")))
+                              :name (%str (json:json-field s "name"))
+                              :url (%str (json:json-field s "url"))
+                              :vtt-path (%str (json:json-field s "vtt_path")))
                         subs))))
       (make-tube-resolved-stream
        :video-id (%str (json:json-field ht "video_id"))
@@ -538,6 +540,42 @@ Returns (VALUES TUBE-RESOLVED-STREAM ERROR-STRING)."
                                           :end-sec (%float-or-zero (json:json-field c "end_sec"))
                                           :text (%str (json:json-field c "text")))))))
             (values cues (%str (json:json-field data "lang") lang) nil))))))
+
+(defun %tube-subtitle-cache-path (video-id lang)
+  (let* ((safe-vid (substitute-if-not #\_ (lambda (ch) (or (alphanumericp ch) (char= ch #\-) (char= ch #\_)))
+                                      (or video-id "unknown")))
+         (safe-lang (substitute-if-not #\_ (lambda (ch) (or (alphanumericp ch) (char= ch #\-) (char= ch #\_)))
+                                       (or lang "en")))
+         (base (or (and *tube-thumbnail-cache-dir*
+                        (merge-pathnames "subs/" (uiop:ensure-directory-pathname *tube-thumbnail-cache-dir*)))
+                   (merge-pathnames "generix/generix-tube/subs/"
+                                    (uiop:ensure-directory-pathname
+                                     (or (uiop:getenvp "XDG_CACHE_HOME")
+                                         (merge-pathnames ".cache/" (user-homedir-pathname))))))))
+    (ensure-directories-exist base)
+    (merge-pathnames (format nil "~A-~A.vtt" safe-vid safe-lang) base)))
+
+(defun tube-fetch-subtitle-vtt (video-id &key (lang "en") force)
+  "Fetch clean deduplicated WebVTT captions for VIDEO-ID from /api/subtitles/<id>.vtt
+and cache them to a local .vtt file. Returns (VALUES LOCAL-PATH-STRING ERROR-STRING)."
+  (let* ((eff-lang (if (and (stringp lang) (plusp (length lang))) lang "en"))
+         (dest (%tube-subtitle-cache-path video-id eff-lang)))
+    (when (and (not force) (probe-file dest))
+      (return-from tube-fetch-subtitle-vtt (values (namestring dest) nil)))
+    (let ((path (format nil "/api/subtitles/~A.vtt?lang=~A~:[~;&force=1~]"
+                        (%url-encode video-id) (%url-encode eff-lang) force)))
+      (multiple-value-bind (code body err)
+          (%tube-http-request "GET" path :timeout 60)
+        (cond
+          (err (values nil err))
+          ((and code (<= 200 code 299) (stringp body) (search "WEBVTT" body))
+           (let ((tmp (make-pathname :type "vtt.tmp" :defaults dest)))
+             (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :utf-8)
+               (write-string body out))
+             (rename-file tmp dest)
+             (values (namestring dest) nil)))
+          (t
+           (values nil (format nil "No captions available (HTTP ~A)" (or code "?")))))))))
 
 (defun tube-update-watch-state (video-id &key (watched nil watched-supplied-p) position-sec duration-sec)
   "Sync watched flag and/or resume position for VIDEO-ID back to generix-tube.

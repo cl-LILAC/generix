@@ -75,6 +75,7 @@ bool gmpv_engine_init(gmpv_daemon_t *d) {
     mpv_set_option_string(mpv, "keep-open", "yes");
     mpv_set_option_string(mpv, "ytdl", "no");
     mpv_set_option_string(mpv, "sub-visibility", "no");
+    mpv_set_option_string(mpv, "sub-ass-override", "force");
     mpv_set_option_string(mpv, "audio-client-name", "generix-mpv");
     mpv_set_option_string(mpv, "cache", "yes");
     mpv_set_option_string(mpv, "demuxer-max-bytes", "64MiB");
@@ -102,6 +103,15 @@ bool gmpv_engine_init(gmpv_daemon_t *d) {
     d->vol = 100.0;
     d->speed = 1.0;
     d->idle_active = true;
+    d->sub_style.font_size = 44.0;
+    d->sub_style.border_size = 2.0;
+    d->sub_style.pos = 95;
+    snprintf(d->sub_style.color, sizeof(d->sub_style.color), "#FFFFFFFF");
+    snprintf(d->sub_style.back_color, sizeof(d->sub_style.back_color), "#B8000000");
+    snprintf(d->sub_style.border_color, sizeof(d->sub_style.border_color), "#FF000000");
+    d->sub_style.border_style[0] = '\0';
+    d->sub_style.font[0] = '\0';
+    gmpv_engine_apply_sub_style(d);
 
     char *ver = mpv_get_property_string(mpv, "mpv-version");
     if (ver) {
@@ -228,8 +238,10 @@ void gmpv_engine_load(gmpv_daemon_t *d, const gmpv_load_req_t *req) {
     if (req->sub_url && req->sub_url[0]) {
         const char *sf[1] = { req->sub_url };
         set_string_array_prop(d->mpv, "sub-files", sf, 1);
+        d->has_sub_track = true;
     } else {
         set_string_array_prop(d->mpv, "sub-files", NULL, 0);
+        d->has_sub_track = false;
     }
 
     if (req->chapters_file && req->chapters_file[0]) {
@@ -376,6 +388,64 @@ void gmpv_engine_set_loop(gmpv_daemon_t *d, bool loop_p) {
     gmpv_ctrl_send_state(d, true);
 }
 
+static bool color_is_transparent(const char *c) {
+    if (!c || !c[0]) return true;
+    /* #AARRGGBB where AA == 00, or explicit "none" / "transparent" */
+    if (strcmp(c, "none") == 0 || strcmp(c, "transparent") == 0) return true;
+    if (c[0] == '#' && strlen(c) == 9 && c[1] == '0' && c[2] == '0') return true;
+    return false;
+}
+
+void gmpv_engine_apply_sub_style(gmpv_daemon_t *d) {
+    if (!d || !d->mpv) return;
+    double sz = d->sub_style.font_size;
+    if (sz < 16.0) sz = 16.0;
+    if (sz > 120.0) sz = 120.0;
+    double bsz = d->sub_style.border_size;
+    if (bsz < 0.0) bsz = 0.0;
+    if (bsz > 8.0) bsz = 8.0;
+    int64_t pos = d->sub_style.pos;
+    if (pos < 5) pos = 5;
+    if (pos > 100) pos = 100;
+
+    const char *bstyle = d->sub_style.border_style[0]
+        ? d->sub_style.border_style
+        : (color_is_transparent(d->sub_style.back_color) ? "outline-and-shadow" : "background-box");
+
+    mpv_set_property(d->mpv, "sub-font-size", MPV_FORMAT_DOUBLE, &sz);
+    mpv_set_property_string(d->mpv, "sub-color",
+                            d->sub_style.color[0] ? d->sub_style.color : "#FFFFFFFF");
+    mpv_set_property_string(d->mpv, "sub-back-color",
+                            d->sub_style.back_color[0] ? d->sub_style.back_color : "#00000000");
+    mpv_set_property_string(d->mpv, "sub-border-color",
+                            d->sub_style.border_color[0] ? d->sub_style.border_color : "#FF000000");
+    mpv_set_property(d->mpv, "sub-border-size", MPV_FORMAT_DOUBLE, &bsz);
+    mpv_set_property_string(d->mpv, "sub-border-style", bstyle);
+    mpv_set_property(d->mpv, "sub-pos", MPV_FORMAT_INT64, &pos);
+    if (d->sub_style.font[0]) {
+        mpv_set_property_string(d->mpv, "sub-font", d->sub_style.font);
+    }
+    if (d->mpv_rc && d->visible && !d->idle_active) {
+        gmpv_surface_render_frame(d);
+    }
+}
+
+void gmpv_engine_load_sub(gmpv_daemon_t *d, const char *path, bool show_p) {
+    if (!d || !d->mpv || !path || !path[0]) return;
+    const char *rm_cmd[] = { "sub-remove", NULL };
+    mpv_command(d->mpv, rm_cmd);
+    const char *add_cmd[] = { "sub-add", path, "select", NULL };
+    int rc = mpv_command(d->mpv, add_cmd);
+    if (rc < 0) {
+        snprintf(d->last_error, sizeof(d->last_error), "sub-add failed: %s", mpv_error_string(rc));
+        gmpv_ctrl_send_error(d, d->last_error);
+        return;
+    }
+    d->has_sub_track = true;
+    gmpv_engine_apply_sub_style(d);
+    gmpv_engine_set_sub_vis(d, show_p);
+}
+
 void gmpv_engine_cycle_sub(gmpv_daemon_t *d) {
     if (!d || !d->mpv) return;
     gmpv_engine_set_sub_vis(d, !d->sub_vis);
@@ -387,6 +457,9 @@ void gmpv_engine_set_sub_vis(gmpv_daemon_t *d, bool vis) {
     mpv_set_property(d->mpv, "sub-visibility", MPV_FORMAT_FLAG, &flag);
     d->sub_vis = vis;
     d->state_dirty = true;
+    if (d->mpv_rc && d->visible && !d->idle_active) {
+        gmpv_surface_render_frame(d);
+    }
     gmpv_ctrl_send_state(d, true);
 }
 

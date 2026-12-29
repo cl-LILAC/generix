@@ -52,7 +52,7 @@
    #:tube-sync-youtube-subscriptions #:tube-refresh-feed
    #:tube-fetch-queue #:tube-queue-add #:tube-queue-remove
    #:tube-fetch-history #:tube-fetch-playlist
-   #:tube-resolve-video #:tube-fetch-transcript
+   #:tube-resolve-video #:tube-fetch-transcript #:tube-fetch-subtitle-vtt
    #:tube-update-watch-state #:tube-trigger-ytdlp-update
    #:tube-fetch-thumbnail-png #:tube-thumbnail-cache-path
    ;; Video player backend protocol & implementations
@@ -64,6 +64,8 @@
    #:player-start-video #:player-play-pause #:player-seek
    #:player-set-speed #:player-set-volume #:player-toggle-mute
    #:player-toggle-repeat #:player-toggle-captions
+   #:player-load-subtitle #:player-set-subtitle-style
+   #:player-has-subtitle-p #:player-captions-visible-p
    #:player-poll-state #:player-stop #:player-shutdown
    #:player-resize #:player-set-visible
    #:player-surface-tag #:player-surface-id
@@ -85,6 +87,7 @@
    #:tube-select-tab #:tube-select-detail-tab #:tube-play-selected
    #:tube-play-next #:tube-play-prev
    #:tube-toggle-popout #:tube-toggle-fullscreen #:tube-toggle-theater
+   #:tube-toggle-captions #:tube-toggle-sub-style-bar #:tube-apply-subtitle-style
    #:tube-handoff-selected-to-lispamp #:tube-clip-selected-to-shelf
    #:tube-register-integrations
    #:generix-tube-package-version #:generix-tube-package-self-check))

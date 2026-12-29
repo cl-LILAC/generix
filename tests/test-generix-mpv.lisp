@@ -215,6 +215,25 @@
                              "Theater mode expanded live GXBR video viewport (~Dx~D)"
                              (generix.tube::gxbr-mpv-width player)
                              (generix.tube::gxbr-mpv-height player))
+
+                      ;; Live WebVTT subtitle attach + custom style (Yellow 60pt on dark box) + Caption Style bar!
+                      (let ((vtt-file (namestring (merge-pathnames "live-cc.vtt" work))))
+                        (with-open-file (vout vtt-file :direction :output :if-exists :supersede :external-format :utf-8)
+                          (format vout "WEBVTT~%~%00:00:00.000 --> 00:00:14.500~%GENERIX TUBE LIVE CAPTIONS~%"))
+                        (setf (setting-value :generix-tube-sub-size) 60
+                              (setting-value :generix-tube-sub-color) "#FFFFE066"
+                              (setting-value :generix-tube-sub-bg-color) "#CC000000"
+                              (setting-value :generix-tube-sub-pos) 90)
+                        (tube-toggle-sub-style-bar app)
+                        (tube-apply-subtitle-style app)
+                        (player-load-subtitle player vtt-file :show-p t)
+                        (pump session 14 16)
+                        (player-poll-state player)
+                        (capture-session-png session "build/generix-mpv-kms-captions.png")
+                        (check (and (player-has-subtitle-p player) (player-captions-visible-p player))
+                               "Live WebVTT captions attached and styled without restarting playback")
+                        (tube-toggle-sub-style-bar app))
+
                       (tube-toggle-theater app)
                       (pump session 6 12)
 

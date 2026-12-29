@@ -158,6 +158,7 @@
    (last-top-rgb :initform 0 :accessor gxbr-mpv-last-top-rgb)
    (last-bot-rgb :initform 0 :accessor gxbr-mpv-last-bot-rgb)
    (sub-vis-p :initform nil :accessor gxbr-mpv-sub-vis-p)
+   (has-sub-p :initform nil :accessor gxbr-mpv-has-sub-p)
    ;; Pre-allocated buffers for strict 0 B idle polling
    (rx-scratch :initform (make-array 4096 :element-type '(unsigned-byte 8))
                :reader gxbr-mpv-rx-scratch)
@@ -344,6 +345,7 @@
                (speed (getf args :speed))
                (loop-p (getf args :loop))
                (sub-vis (getf args :sub-vis))
+               (has-sub (getf args :has-sub))
                (frames (getf args :frames))
                (top-rgb (getf args :top-rgb))
                (bot-rgb (getf args :bot-rgb))
@@ -356,7 +358,8 @@
            (setf (player-muted-p b) (not (null muted)))
            (when (and (numberp speed) (> speed 0.0)) (setf (player-speed b) (float speed 1.0f0)))
            (setf (player-repeat-p b) (not (null loop-p))
-                 (gxbr-mpv-sub-vis-p b) (not (null sub-vis)))
+                 (gxbr-mpv-sub-vis-p b) (not (null sub-vis))
+                 (gxbr-mpv-has-sub-p b) (not (null has-sub)))
            (when (integerp frames) (setf (gxbr-mpv-frames-rendered b) frames))
            (when (integerp top-rgb) (setf (gxbr-mpv-last-top-rgb b) top-rgb))
            (when (integerp bot-rgb) (setf (gxbr-mpv-last-bot-rgb b) bot-rgb))
@@ -467,10 +470,10 @@ Returns: bytes read (>0), :eagain (0 bytes available), :eof (0), or :error."
     (let* ((chap-file (%write-ffmetadata-chapters (tube-stream-chapters stream)))
            (display-title (or title (tube-stream-title stream) (tube-stream-video-id stream) "Generix Tube"))
            (ua (%mpv-user-agent hdrs))
-           (hlist (%gxbr-mpv-header-list hdrs))
-           (sub-entry (first (tube-stream-subtitles stream)))
-           (sub-url (and sub-entry (getf sub-entry :url))))
+           (hlist (%gxbr-mpv-header-list hdrs)))
       (setf (gxbr-mpv-chapters-file b) chap-file
+            (gxbr-mpv-has-sub-p b) nil
+            (gxbr-mpv-sub-vis-p b) nil
             (player-current-video-id b) (tube-stream-video-id stream)
             (player-current-title b) display-title
             (player-duration-sec b) (float (or (tube-stream-duration-sec stream) 0.0) 1.0f0)
@@ -479,6 +482,14 @@ Returns: bytes read (>0), :eagain (0 bytes available), :eof (0), or :error."
             (player-playing-p b) t
             (player-status-text b)
             (format nil "Playing (~A)" (string-upcase (symbol-name (gxbr-mpv-render-mode b)))))
+      (player-set-subtitle-style b
+                                 :size (setting-value :generix-tube-sub-size)
+                                 :color (setting-value :generix-tube-sub-color)
+                                 :bg-color (setting-value :generix-tube-sub-bg-color)
+                                 :border-color (setting-value :generix-tube-sub-border-color)
+                                 :border-size (setting-value :generix-tube-sub-border-size)
+                                 :pos (setting-value :generix-tube-sub-pos)
+                                 :font (setting-value :generix-tube-sub-font))
       (%gxbr-mpv-send b :load
                       :url vurl
                       :audio-url aurl
@@ -488,7 +499,6 @@ Returns: bytes read (>0), :eagain (0 bytes available), :eof (0), or :error."
                       :muted (player-muted-p b)
                       :speed (float (player-speed b) 1.0d0)
                       :loop (player-repeat-p b)
-                      :sub-url sub-url
                       :chapters-file chap-file
                       :user-agent ua
                       :headers hlist)
@@ -543,6 +553,32 @@ Returns: bytes read (>0), :eagain (0 bytes available), :eof (0), or :error."
     (when (gxbr-mpv-connected-p b)
       (%gxbr-mpv-send b :set-sub-vis :value next))
     next))
+
+(defmethod player-has-subtitle-p ((b gxbr-mpv-backend))
+  (not (null (gxbr-mpv-has-sub-p b))))
+
+(defmethod player-captions-visible-p ((b gxbr-mpv-backend))
+  (and (gxbr-mpv-has-sub-p b) (not (null (gxbr-mpv-sub-vis-p b)))))
+
+(defmethod player-load-subtitle ((b gxbr-mpv-backend) path &key (show-p t))
+  (when (and (gxbr-mpv-connected-p b) (stringp path) (plusp (length path)))
+    (setf (gxbr-mpv-has-sub-p b) t
+          (gxbr-mpv-sub-vis-p b) (not (null show-p)))
+    (%gxbr-mpv-send b :load-sub :path path :show (not (null show-p)))
+    t))
+
+(defmethod player-set-subtitle-style ((b gxbr-mpv-backend)
+                                      &key size color bg-color border-color border-size pos font)
+  (when (gxbr-mpv-connected-p b)
+    (%gxbr-mpv-send b :set-sub-style
+                    :size (when (numberp size) (float size 1.0d0))
+                    :color (when (stringp color) color)
+                    :bg-color (when (stringp bg-color) bg-color)
+                    :border-color (when (stringp border-color) border-color)
+                    :border-size (when (numberp border-size) (float border-size 1.0d0))
+                    :pos (when (integerp pos) pos)
+                    :font (when (stringp font) font)))
+  (values))
 
 (defmethod player-resize ((b gxbr-mpv-backend) width height)
   (let ((w (max 32 (truncate width)))

@@ -396,6 +396,16 @@
    (w-transport-time :initform nil :accessor w-transport-time)
    (w-play-btn :initform nil :accessor w-play-btn)
    (w-speed-btn :initform nil :accessor w-speed-btn)
+   (w-cc-btn :initform nil :accessor w-cc-btn)
+   (w-cc-style-btn :initform nil :accessor w-cc-style-btn)
+   (w-sub-style-bar :initform nil :accessor w-sub-style-bar)
+   (w-sub-size-lbl :initform nil :accessor w-sub-size-lbl)
+   (w-sub-color-btn :initform nil :accessor w-sub-color-btn)
+   (w-sub-bg-btn :initform nil :accessor w-sub-bg-btn)
+   (w-sub-pos-btn :initform nil :accessor w-sub-pos-btn)
+   (w-sub-auto-btn :initform nil :accessor w-sub-auto-btn)
+   (sub-style-open-p :initform nil :accessor tube-sub-style-open-p)
+   (sub-loading-vid :initform nil :accessor tube-sub-loading-vid)
    (w-footer-msg :initform nil :accessor w-footer-msg))
   (:default-initargs :title "Generix Tube")
   (:documentation "Native Generix YouTube browser, embedded mpv IPC player, and LispAmp audio handoff window."))
@@ -709,6 +719,156 @@
                          "Theater mode active (press T or Esc to return to browser)."
                          "Returned to browser layout."))
     next))
+
+;;; ---------------------------------------------------------------------------
+;;; 2b. Live Captions Fetch & Configurable Subtitle Styling
+;;; ---------------------------------------------------------------------------
+
+(defparameter *tube-sub-color-presets*
+  '(("White"  . "#FFFFFFFF")
+    ("Yellow" . "#FFFFE066")
+    ("Cyan"   . "#FF7CE8FF")
+    ("Green"  . "#FF90F090")
+    ("Amber"  . "#FFFFB74D"))
+  "Preset text colors for Generix Tube captions.")
+
+(defparameter *tube-sub-bg-presets*
+  '(("Box 70%"   . "#B8000000")
+    ("Solid Box" . "#EE000000")
+    ("Light 40%" . "#66000000")
+    ("Slate Box" . "#C8141E2E")
+    ("Outline"   . "#00000000"))
+  "Preset background box styles for Generix Tube captions.")
+
+(defparameter *tube-sub-pos-presets*
+  '(("Bottom" . 95)
+    ("Low"    . 85)
+    ("Mid"    . 50)
+    ("Top"    . 10))
+  "Preset vertical positions for Generix Tube captions.")
+
+(defun %sub-preset-label (value presets &key (test #'equalp))
+  (let ((hit (find value presets :key #'cdr :test test)))
+    (if hit (car hit) (princ-to-string value))))
+
+(defun %cycle-sub-preset (current presets &key (test #'equalp))
+  (let* ((idx (position current presets :key #'cdr :test test))
+         (next-idx (if idx (mod (1+ idx) (length presets)) 0)))
+    (nth next-idx presets)))
+
+(defun %sync-sub-style-ui (app)
+  (let* ((p (tube-player app))
+         (vis (player-captions-visible-p p))
+         (sz (or (setting-value :generix-tube-sub-size) 44))
+         (col (or (setting-value :generix-tube-sub-color) "#FFFFFFFF"))
+         (bg (or (setting-value :generix-tube-sub-bg-color) "#B8000000"))
+         (pos (or (setting-value :generix-tube-sub-pos) 95))
+         (auto-p (setting-value :generix-tube-sub-auto-p)))
+    (when (w-cc-btn app)
+      (setf (ui-button-latched-p (w-cc-btn app)) (not (null vis))))
+    (when (w-cc-style-btn app)
+      (setf (ui-button-latched-p (w-cc-style-btn app)) (not (null (tube-sub-style-open-p app)))))
+    (when (w-sub-size-lbl app)
+      (setf (ui-label-text (w-sub-size-lbl app)) (format nil "~Dpt" (truncate sz))))
+    (when (w-sub-color-btn app)
+      (setf (ui-label-text (w-sub-color-btn app))
+            (format nil "Color: ~A" (%sub-preset-label col *tube-sub-color-presets*))))
+    (when (w-sub-bg-btn app)
+      (setf (ui-label-text (w-sub-bg-btn app))
+            (format nil "Bg: ~A" (%sub-preset-label bg *tube-sub-bg-presets*))))
+    (when (w-sub-pos-btn app)
+      (setf (ui-label-text (w-sub-pos-btn app))
+            (format nil "Pos: ~A" (%sub-preset-label pos *tube-sub-pos-presets* :test #'eql))))
+    (when (w-sub-auto-btn app)
+      (setf (ui-label-text (w-sub-auto-btn app))
+            (if auto-p "Auto: ON" "Auto: OFF"))
+      (setf (ui-button-latched-p (w-sub-auto-btn app)) (not (null auto-p))))))
+
+(defun tube-apply-subtitle-style (app)
+  "Apply the current :GENERIX-TUBE-SUB-* settings live to APP's active video player."
+  (let ((p (tube-player app)))
+    (player-set-subtitle-style p
+                               :size (or (setting-value :generix-tube-sub-size) 44)
+                               :color (or (setting-value :generix-tube-sub-color) "#FFFFFFFF")
+                               :bg-color (or (setting-value :generix-tube-sub-bg-color) "#B8000000")
+                               :border-color (or (setting-value :generix-tube-sub-border-color) "#FF000000")
+                               :border-size (or (setting-value :generix-tube-sub-border-size) 2.0)
+                               :pos (or (setting-value :generix-tube-sub-pos) 95)
+                               :font (setting-value :generix-tube-sub-font)))
+  (%sync-sub-style-ui app)
+  t)
+
+(defun tube-toggle-sub-style-bar (app)
+  "Show or hide the live Caption Style configuration bar above the bottom controls dock."
+  (let ((next (not (tube-sub-style-open-p app))))
+    (setf (tube-sub-style-open-p app) next)
+    (when (w-sub-style-bar app)
+      (setf (ui-visible-p (w-sub-style-bar app)) next))
+    (%sync-sub-style-ui app)
+    (ui-invalidate (ui-app-root app) :layout t)
+    (let ((nw (%tube-find-native-window app)))
+      (when nw (setf (win:native-window-dirty-p nw) t)))
+    (%tube-sync-embedded-surface app :force t)
+    next))
+
+(defun %tube-request-subtitles (app vid &key (show-p t))
+  (when (and (stringp vid) (plusp (length vid)))
+    (let ((lang (or (setting-value :generix-tube-sub-lang) "en")))
+      (setf (tube-sub-loading-vid app) vid)
+      (%set-footer app (format nil "Fetching captions (~A)..." lang))
+      (%submit-tube-job app (list :subtitles vid show-p lang)
+                        (lambda () (tube-fetch-subtitle-vtt vid :lang lang))))))
+
+(defun tube-toggle-captions (app)
+  "Toggle captions on APP's active video, fetching clean WebVTT captions on demand if not yet loaded."
+  (let* ((p (tube-player app))
+         (vid (player-current-video-id p)))
+    (unless (and (player-alive-p p) (stringp vid) (plusp (length vid)))
+      (%set-footer app "Start playing a video first to toggle captions.")
+      (return-from tube-toggle-captions nil))
+    (cond
+      ((player-has-subtitle-p p)
+       (let ((now-vis (player-toggle-captions p)))
+         (%sync-sub-style-ui app)
+         (%set-footer app (if now-vis "Captions ON." "Captions OFF."))
+         now-vis))
+      (t
+       (%tube-request-subtitles app vid :show-p t)
+       t))))
+
+(defun %tube-adjust-sub-size (app delta)
+  (let* ((cur (or (setting-value :generix-tube-sub-size) 44))
+         (next (max 16 (min 120 (+ (truncate cur) delta)))))
+    (setf (setting-value :generix-tube-sub-size) next)
+    (tube-apply-subtitle-style app)
+    (%set-footer app (format nil "Caption size: ~Dpt" next))))
+
+(defun %tube-cycle-sub-color (app)
+  (let* ((cur (or (setting-value :generix-tube-sub-color) "#FFFFFFFF"))
+         (next (%cycle-sub-preset cur *tube-sub-color-presets*)))
+    (setf (setting-value :generix-tube-sub-color) (cdr next))
+    (tube-apply-subtitle-style app)
+    (%set-footer app (format nil "Caption color: ~A (~A)" (car next) (cdr next)))))
+
+(defun %tube-cycle-sub-bg (app)
+  (let* ((cur (or (setting-value :generix-tube-sub-bg-color) "#B8000000"))
+         (next (%cycle-sub-preset cur *tube-sub-bg-presets*)))
+    (setf (setting-value :generix-tube-sub-bg-color) (cdr next))
+    (tube-apply-subtitle-style app)
+    (%set-footer app (format nil "Caption background: ~A" (car next)))))
+
+(defun %tube-cycle-sub-pos (app)
+  (let* ((cur (or (setting-value :generix-tube-sub-pos) 95))
+         (next (%cycle-sub-preset cur *tube-sub-pos-presets* :test #'eql)))
+    (setf (setting-value :generix-tube-sub-pos) (cdr next))
+    (tube-apply-subtitle-style app)
+    (%set-footer app (format nil "Caption position: ~A (~D%%)" (car next) (cdr next)))))
+
+(defun %tube-toggle-sub-auto (app)
+  (let ((next (not (setting-value :generix-tube-sub-auto-p))))
+    (setf (setting-value :generix-tube-sub-auto-p) next)
+    (%sync-sub-style-ui app)
+    (%set-footer app (if next "Auto-captions ON for new videos." "Auto-captions OFF."))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. UI Rendering & List/Detail Synchronization
@@ -1278,7 +1438,11 @@
                                     :preset (tube-quality app)
                                     :start-sec resume
                                     :title (tube-video-title v))
-              (when ok (%tube-sync-embedded-surface app :force t))
+              (when ok
+                (%tube-sync-embedded-surface app :force t)
+                (%sync-sub-style-ui app)
+                (when (setting-value :generix-tube-sub-auto-p)
+                  (%tube-request-subtitles app vid :show-p t)))
               (%sync-seek-chapters app)
               (%tube-sync-video-mode-buttons app)
               (%set-footer app (if ok (format nil "Playing: ~A" (tube-video-title v)) (or err "Playback failed")))
@@ -1570,7 +1734,11 @@
                                          :preset (tube-quality app)
                                          :start-sec resume
                                          :title (or title (tube-stream-title st)))
-                   (when ok (%tube-sync-embedded-surface app :force t))
+                   (when ok
+                     (%tube-sync-embedded-surface app :force t)
+                     (%sync-sub-style-ui app)
+                     (when (setting-value :generix-tube-sub-auto-p)
+                       (%tube-request-subtitles app (tube-stream-video-id st) :show-p t)))
                    (%sync-seek-chapters app)
                    (%tube-sync-video-mode-buttons app)
                    (%set-footer app (if ok (format nil "Playing: ~A" (tube-stream-title st)) (or perr "Playback failed")))
@@ -1593,6 +1761,20 @@
                                         (format nil "Handed audio to LispAmp @ ~A: ~A"
                                                 (tube-format-duration start-sec) (tube-stream-title st))
                                         (or herr "LispAmp handoff failed")))))))))
+      ((and (consp tag) (eq (first tag) :subtitles))
+       (destructuring-bind (_ vid show-p lang) tag
+         (declare (ignore _))
+         (when (equal vid (tube-sub-loading-vid app))
+           (setf (tube-sub-loading-vid app) nil))
+         (destructuring-bind (vtt-path err) values
+           (cond
+             (err
+              (%set-footer app (format nil "Captions unavailable (~A): ~A" lang err)))
+             ((and vtt-path (equal vid (player-current-video-id (tube-player app))))
+              (tube-apply-subtitle-style app)
+              (player-load-subtitle (tube-player app) vtt-path :show-p show-p)
+              (%sync-sub-style-ui app)
+              (%set-footer app (format nil "Captions ON (~A)." lang)))))))
       ((and (consp tag) (eq (first tag) :transcript))
        (destructuring-bind (cues lang err) values
          (if err
@@ -1835,6 +2017,33 @@
          (bar-full-btn (ui-btn "Full" (lambda () (tube-toggle-fullscreen app))
                                :hint "Toggle fullscreen video (f)"))
          (transport-time (ui-lbl "1.00x" :font :mono-small :color-role :muted :visible-p nil))
+         (cc-btn (ui-btn "CC" (lambda () (tube-toggle-captions app))
+                         :hint "Toggle captions (Shift+C; fetches clean WebVTT on demand)"))
+         (cc-style-btn (ui-btn "CC+" (lambda () (tube-toggle-sub-style-bar app))
+                               :hint "Configure caption size, color, background & position (Shift+S)"))
+         (sub-size-lbl (ui-lbl (format nil "~Dpt" (truncate (or (setting-value :generix-tube-sub-size) 44)))
+                               :font :mono-small :color-role :accent))
+         (sub-color-btn (ui-btn "Color: White" (lambda () (%tube-cycle-sub-color app))
+                                :hint "Cycle caption text color"))
+         (sub-bg-btn (ui-btn "Bg: Box 70%" (lambda () (%tube-cycle-sub-bg app))
+                             :hint "Cycle caption background box / outline style"))
+         (sub-pos-btn (ui-btn "Pos: Bottom" (lambda () (%tube-cycle-sub-pos app))
+                              :hint "Cycle caption vertical position"))
+         (sub-auto-btn (ui-btn "Auto: OFF" (lambda () (%tube-toggle-sub-auto app))
+                               :hint "Auto-enable captions whenever a new video starts"))
+         (sub-style-bar (ui-row :gap 4 :padding 2 :visible-p nil
+                                (ui-lbl "CAPTIONS:" :font :mono-small :color-role :muted)
+                                (ui-btn "A-" (lambda () (%tube-adjust-sub-size app -4))
+                                        :hint "Decrease caption font size")
+                                sub-size-lbl
+                                (ui-btn "A+" (lambda () (%tube-adjust-sub-size app 4))
+                                        :hint "Increase caption font size")
+                                sub-color-btn
+                                sub-bg-btn
+                                sub-pos-btn
+                                sub-auto-btn
+                                (ui-btn "Hide" (lambda () (tube-toggle-sub-style-bar app))
+                                        :hint "Hide caption style bar")))
          (transport-strip (ui-status-bar
                            (ui-btn "Prev" (lambda () (tube-play-prev app)) :hint "Restart / Previous video (<)")
                            (ui-btn "-10s" (lambda ()
@@ -1853,10 +2062,8 @@
                                      (%stop-player-cleanly app))
                                    :hint "Stop playback (x)")
                            speed-btn
-                           (ui-btn "CC" (lambda ()
-                                          (player-toggle-captions (tube-player app))
-                                          (%set-footer app "Toggled captions."))
-                                   :hint "Toggle captions (Shift+C)")
+                           cc-btn
+                           cc-style-btn
                            mute-btn
                            (ui-btn "-" (lambda () (%adjust-volume app -10.0f0)) :hint "Volume -10% (-)")
                            vol-bar
@@ -1870,10 +2077,10 @@
          (footer-msg (ui-lbl "Ready" :font :mono-small :color-role :muted :weight 1))
          (footer-bar (ui-status-bar
                       footer-msg
-                      (ui-lbl "Spc:Play Left/Right:+-10s -/+:Vol v:Mute T:Theater p:Pop f:Full C:CC a:Amp"
+                      (ui-lbl "Spc:Play Left/Right:+-10s -/+:Vol v:Mute T:Theater p:Pop f:Full C:CC S:SubStyle a:Amp"
                               :font :mono-small :color-role :muted)))
          (root-col (ui-col :gap 2 :padding 2 :weight 1
-                           header nav-row split theater-thumb seek-strip transport-strip footer-bar)))
+                           header nav-row split theater-thumb sub-style-bar seek-strip transport-strip footer-bar)))
     (setf (w-header app) header
           (w-nav-row app) nav-row
           (w-split app) split
@@ -1908,7 +2115,16 @@
           (w-transport-time app) transport-time
           (w-play-btn app) play-btn
           (w-speed-btn app) speed-btn
+          (w-cc-btn app) cc-btn
+          (w-cc-style-btn app) cc-style-btn
+          (w-sub-style-bar app) sub-style-bar
+          (w-sub-size-lbl app) sub-size-lbl
+          (w-sub-color-btn app) sub-color-btn
+          (w-sub-bg-btn app) sub-bg-btn
+          (w-sub-pos-btn app) sub-pos-btn
+          (w-sub-auto-btn app) sub-auto-btn
           (w-footer-msg app) footer-msg)
+    (%sync-sub-style-ui app)
     root-col))
 
 (defmethod initialize-instance :after ((app generix-tube-app) &key)
@@ -1961,10 +2177,8 @@
                 (return-from win:app-handle-key t))
           ((#x2d #x5f) (%adjust-volume app -10.0f0) (return-from win:app-handle-key t))                         ; - / _
           ((#x3d #x2b) (%adjust-volume app 10.0f0) (return-from win:app-handle-key t))                          ; = / +
-          (#x43 (when (player-alive-p (tube-player app))                                                        ; C (Captions)
-                  (player-toggle-captions (tube-player app))
-                  (%set-footer app "Toggled captions.")
-                  (return-from win:app-handle-key t)))
+          (#x43 (tube-toggle-captions app) (return-from win:app-handle-key t))                                  ; C (Captions)
+          (#x53 (tube-toggle-sub-style-bar app) (return-from win:app-handle-key t))                             ; S (Caption Style)
           (#x3c (tube-play-prev app) (return-from win:app-handle-key t))                                        ; <
           (#x3e (tube-play-next app) (return-from win:app-handle-key t))                                        ; >
           (#x71 (%toggle-queue-selected app) (return-from win:app-handle-key t))                                ; q
@@ -2089,7 +2303,7 @@
 
 (defun generix-tube-package-version ()
   "Return the SemVer string of the Generix Tube Tier 2 live package."
-  "0.4.0")
+  "0.5.0")
 
 (defun generix-tube-package-self-check ()
   "Run offline invariants for Generix Tube inside an isolated worker subprocess."

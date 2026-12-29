@@ -143,7 +143,9 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
    (wayland-app-id :initform "" :accessor mpv-wayland-app-id)
    (surface-id :initform 0 :accessor mpv-surface-id)
    (embedded-p :initarg :embedded-p :initform t :accessor mpv-embedded-p)
-   (fullscreen-p :initform nil :accessor mpv-fullscreen-p))
+   (fullscreen-p :initform nil :accessor mpv-fullscreen-p)
+   (has-sub-p :initform nil :accessor mpv-has-sub-p)
+   (sub-vis-p :initform nil :accessor mpv-sub-vis-p))
   (:default-initargs :name "mpv (IPC)")
   (:documentation "External mpv video player driven over AF_UNIX JSON IPC (--input-ipc-server) with Tier 1 Wayland embedding."))
 
@@ -204,18 +206,41 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
     ;; Set wayland-app-id BEFORE spawning so Tier 1's claimer matches immediately when mpv maps.
     (setf (mpv-wayland-app-id b) app-id
           (mpv-surface-id b) 0
-          (mpv-fullscreen-p b) nil)
-    (let ((args (append
-                 (list (format nil "--input-ipc-server=~A" sock)
-                       (format nil "--wayland-app-id=~A" app-id)
-                       "--no-terminal"
-                       "--no-border"
-                       "--keepaspect=yes"
-                       "--force-window=yes"
-                       "--hwdec=auto-safe"
-                       "--keep-open=yes"
-                       (format nil "--force-media-title=~A" display-title)
-                       (format nil "--title=Generix Tube: ~A" display-title))
+          (mpv-fullscreen-p b) nil
+          (mpv-has-sub-p b) nil
+          (mpv-sub-vis-p b) nil)
+    (let* ((sub-sz (or (setting-value :generix-tube-sub-size) 44))
+           (sub-col (or (setting-value :generix-tube-sub-color) "#FFFFFFFF"))
+           (sub-bg (or (setting-value :generix-tube-sub-bg-color) "#B8000000"))
+           (sub-bcol (or (setting-value :generix-tube-sub-border-color) "#FF000000"))
+           (sub-bsz (or (setting-value :generix-tube-sub-border-size) 2.0))
+           (sub-pos (or (setting-value :generix-tube-sub-pos) 95))
+           (sub-font (setting-value :generix-tube-sub-font))
+           (sub-bstyle (if (and (stringp sub-bg) (= (length sub-bg) 9) (string= sub-bg "#00" :end1 3))
+                           "outline-and-shadow"
+                           "background-box"))
+           (args (append
+                  (list (format nil "--input-ipc-server=~A" sock)
+                        (format nil "--wayland-app-id=~A" app-id)
+                        "--no-terminal"
+                        "--no-border"
+                        "--keepaspect=yes"
+                        "--force-window=yes"
+                        "--hwdec=auto-safe"
+                        "--keep-open=yes"
+                        "--sub-ass-override=force"
+                        "--sub-visibility=no"
+                        (format nil "--sub-font-size=~D" (truncate sub-sz))
+                        (format nil "--sub-color=~A" sub-col)
+                        (format nil "--sub-back-color=~A" sub-bg)
+                        (format nil "--sub-border-color=~A" sub-bcol)
+                        (format nil "--sub-border-size=~,1F" (float sub-bsz 1.0f0))
+                        (format nil "--sub-border-style=~A" sub-bstyle)
+                        (format nil "--sub-pos=~D" (truncate sub-pos))
+                        (format nil "--force-media-title=~A" display-title)
+                        (format nil "--title=Generix Tube: ~A" display-title))
+                  (when (and (stringp sub-font) (plusp (length sub-font)))
+                    (list (format nil "--sub-font=~A" sub-font)))
                  (when (and (numberp start-sec) (> start-sec 1.0))
                    (list (format nil "--start=~,1F" start-sec)))
                  (when (and (stringp aurl) (plusp (length aurl)))
@@ -312,9 +337,47 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
 
 (defmethod player-toggle-captions ((b mpv-ipc-backend))
   (when (player-alive-p b)
-    (multiple-value-bind (val err) (%mpv-ipc-command (mpv-socket-path b) (list "cycle" "sub-visibility"))
+    (let ((next (not (mpv-sub-vis-p b))))
+      (setf (mpv-sub-vis-p b) next)
+      (ignore-errors (%mpv-set-property (mpv-socket-path b) "sub-visibility" (if next t :false)))
+      next)))
+
+(defmethod player-has-subtitle-p ((b mpv-ipc-backend))
+  (not (null (mpv-has-sub-p b))))
+
+(defmethod player-captions-visible-p ((b mpv-ipc-backend))
+  (and (mpv-has-sub-p b) (not (null (mpv-sub-vis-p b)))))
+
+(defmethod player-load-subtitle ((b mpv-ipc-backend) path &key (show-p t))
+  (when (and (player-alive-p b) (stringp path) (plusp (length path)))
+    (ignore-errors (%mpv-ipc-command (mpv-socket-path b) (list "sub-remove")))
+    (multiple-value-bind (val err)
+        (%mpv-ipc-command (mpv-socket-path b) (list "sub-add" path "select"))
       (declare (ignore val))
-      (null err))))
+      (when (null err)
+        (setf (mpv-has-sub-p b) t
+              (mpv-sub-vis-p b) (not (null show-p)))
+        (ignore-errors (%mpv-set-property (mpv-socket-path b) "sub-visibility" (if show-p t :false)))
+        t))))
+
+(defmethod player-set-subtitle-style ((b mpv-ipc-backend)
+                                      &key size color bg-color border-color border-size pos font)
+  (when (and (player-alive-p b) (mpv-socket-path b))
+    (let ((sock (mpv-socket-path b)))
+      (when (numberp size) (ignore-errors (%mpv-set-property sock "sub-font-size" (float size 1.0f0))))
+      (when (stringp color) (ignore-errors (%mpv-set-property sock "sub-color" color)))
+      (when (stringp bg-color)
+        (ignore-errors (%mpv-set-property sock "sub-back-color" bg-color))
+        (let ((bstyle (if (and (= (length bg-color) 9) (string= bg-color "#00" :end1 3))
+                          "outline-and-shadow"
+                          "background-box")))
+          (ignore-errors (%mpv-set-property sock "sub-border-style" bstyle))))
+      (when (stringp border-color) (ignore-errors (%mpv-set-property sock "sub-border-color" border-color)))
+      (when (numberp border-size) (ignore-errors (%mpv-set-property sock "sub-border-size" (float border-size 1.0f0))))
+      (when (integerp pos) (ignore-errors (%mpv-set-property sock "sub-pos" pos)))
+      (when (and (stringp font) (plusp (length font)))
+        (ignore-errors (%mpv-set-property sock "sub-font" font)))))
+  (values))
 
 (defmethod player-poll-state ((b mpv-ipc-backend))
   (cond
@@ -366,7 +429,9 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
 
 (defclass mock-video-player-backend (video-player-backend)
   ((commands :initform nil :accessor mock-player-commands)
-   (captions-p :initform nil :accessor mock-player-captions-p))
+   (captions-p :initform nil :accessor mock-player-captions-p)
+   (loaded-sub-path :initform nil :accessor mock-player-sub-path)
+   (sub-style :initform nil :accessor mock-player-sub-style))
   (:default-initargs :name "Mock Player")
   (:documentation "Deterministic in-memory video player backend for headless tests."))
 
@@ -428,7 +493,27 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
   (when (player-alive-p b)
     (setf (mock-player-captions-p b) (not (mock-player-captions-p b)))
     (push :toggle-captions (mock-player-commands b))
-    t))
+    (mock-player-captions-p b)))
+
+(defmethod player-has-subtitle-p ((b mock-video-player-backend))
+  (not (null (mock-player-sub-path b))))
+
+(defmethod player-captions-visible-p ((b mock-video-player-backend))
+  (not (null (mock-player-captions-p b))))
+
+(defmethod player-load-subtitle ((b mock-video-player-backend) path &key (show-p t))
+  (setf (mock-player-sub-path b) path
+        (mock-player-captions-p b) (not (null show-p)))
+  (push (list :load-sub path show-p) (mock-player-commands b))
+  t)
+
+(defmethod player-set-subtitle-style ((b mock-video-player-backend)
+                                      &key size color bg-color border-color border-size pos font)
+  (let ((style (list :size size :color color :bg-color bg-color
+                     :border-color border-color :border-size border-size :pos pos :font font)))
+    (setf (mock-player-sub-style b) style)
+    (push (cons :sub-style style) (mock-player-commands b)))
+  (values))
 
 (defmethod player-poll-state ((b mock-video-player-backend))
   (player-alive-p b))
@@ -825,8 +910,13 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
                 :active-p (tube-video-fullscreen-p app)
                 :hint "Toggle fullscreen video"
                 :fn (lambda () (when (fboundp 'tube-toggle-fullscreen) (funcall 'tube-toggle-fullscreen app))))
-          (list :id :cc :label "CC" :hint "Toggle video captions"
-                :fn (lambda () (player-toggle-captions p)))
+          (list :id :cc :label "CC"
+                :active-p (player-captions-visible-p p)
+                :hint "Toggle video captions"
+                :fn (lambda ()
+                      (if (fboundp 'tube-toggle-captions)
+                          (funcall 'tube-toggle-captions app)
+                          (player-toggle-captions p))))
           (list :id :show-tube :label "Show Tube" :hint "Focus Generix Tube window"
                 :fn (lambda () (lamp:deck-focus-surface src))))))
       ((and *active-tube-lispamp-backend*

@@ -38,6 +38,33 @@
 (define-setting :generix-tube-gxbr-shm-p boolean nil
   "When T, forces generix-mpv to present frames via memfd SHM instead of zero-copy DMA-BUF.")
 
+(define-setting :generix-tube-sub-lang string "en"
+  "Preferred subtitle/caption language code for Generix Tube (e.g. \"en\").")
+
+(define-setting :generix-tube-sub-auto-p boolean nil
+  "When T, automatically fetches and enables captions whenever a video starts playing.")
+
+(define-setting :generix-tube-sub-size integer 44
+  "Subtitle font size in points (16..120) for Generix Tube playback.")
+
+(define-setting :generix-tube-sub-color string "#FFFFFFFF"
+  "Subtitle text color (#AARRGGBB or #RRGGBB) for Generix Tube playback.")
+
+(define-setting :generix-tube-sub-bg-color string "#B8000000"
+  "Subtitle background box color (#AARRGGBB; #00000000 disables the box and uses outline-only).")
+
+(define-setting :generix-tube-sub-border-color string "#FF000000"
+  "Subtitle outline/border color (#AARRGGBB or #RRGGBB).")
+
+(define-setting :generix-tube-sub-border-size number 2.0
+  "Subtitle outline thickness or box padding (0.0..8.0).")
+
+(define-setting :generix-tube-sub-pos integer 95
+  "Vertical subtitle position percentage (5 = top, 50 = middle, 95 = near bottom, 100 = bottom edge).")
+
+(define-setting :generix-tube-sub-font (or null string) nil
+  "Optional subtitle font family override (NIL uses libmpv/fontconfig default sans-serif).")
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Domain Structs & Formatters
 ;;; ---------------------------------------------------------------------------
@@ -278,6 +305,14 @@ implement the exact same generic functions without changing Tube UI."
             "Toggle single-video repeat/loop state on BACKEND.")
   (:generic player-toggle-captions (backend)
             "Toggle subtitle/caption visibility on BACKEND.")
+  (:generic player-load-subtitle (backend path &key show-p)
+            "Attach a local WebVTT/SRT/ASS subtitle file PATH live onto BACKEND, showing it when SHOW-P is true.")
+  (:generic player-set-subtitle-style (backend &key size color bg-color border-color border-size pos font)
+            "Apply live subtitle size, text color, background box color, border, position, and font on BACKEND.")
+  (:generic player-has-subtitle-p (backend)
+            "Return true when BACKEND has a subtitle track loaded for the active video.")
+  (:generic player-captions-visible-p (backend)
+            "Return true when captions are currently visible on BACKEND.")
   (:generic player-poll-state (backend)
             "Poll BACKEND for live playback state and return T when alive, NIL otherwise.")
   (:generic player-stop (backend)
@@ -362,6 +397,23 @@ implement the exact same generic functions without changing Tube UI."
 (defmethod player-render-mode ((b video-player-backend))
   (declare (ignore b))
   :mock)
+
+(defmethod player-load-subtitle ((b video-player-backend) path &key (show-p t))
+  (declare (ignore b path show-p))
+  nil)
+
+(defmethod player-set-subtitle-style ((b video-player-backend)
+                                      &key size color bg-color border-color border-size pos font)
+  (declare (ignore b size color bg-color border-color border-size pos font))
+  (values))
+
+(defmethod player-has-subtitle-p ((b video-player-backend))
+  (declare (ignore b))
+  nil)
+
+(defmethod player-captions-visible-p ((b video-player-backend))
+  (declare (ignore b))
+  nil)
 
 (dolist (entry
          '((player-name . "Return the human-readable backend name.")

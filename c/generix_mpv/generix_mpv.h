@@ -87,6 +87,17 @@ typedef struct gmpv_load_req {
     bool   loop;
 } gmpv_load_req_t;
 
+typedef struct gmpv_sub_style {
+    double font_size;
+    double border_size;
+    int    pos;
+    char   color[32];
+    char   back_color[32];
+    char   border_color[32];
+    char   border_style[32];
+    char   font[128];
+} gmpv_sub_style_t;
+
 typedef struct gmpv_daemon {
     volatile bool      running;
     int                ctrl_listen_fd;
@@ -145,7 +156,9 @@ typedef struct gmpv_daemon {
     bool               eof_reached;
     bool               muted;
     bool               sub_vis;
+    bool               has_sub_track;
     bool               loop_file;
+    gmpv_sub_style_t   sub_style;
     double             pos;
     double             dur;
     double             vol;
@@ -206,5 +219,7 @@ void gmpv_engine_set_speed(gmpv_daemon_t *d, double speed);
 void gmpv_engine_set_loop(gmpv_daemon_t *d, bool loop_p);
 void gmpv_engine_cycle_sub(gmpv_daemon_t *d);
 void gmpv_engine_set_sub_vis(gmpv_daemon_t *d, bool vis);
+void gmpv_engine_load_sub(gmpv_daemon_t *d, const char *path, bool show_p);
+void gmpv_engine_apply_sub_style(gmpv_daemon_t *d);
 
 #endif /* GENERIX_MPV_H */

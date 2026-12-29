@@ -96,6 +96,10 @@
        (values 200
                "{\"video_id\":\"AFhHArHk5JE\",\"title\":\"Getting started with modular synths - Step 1\",\"channel_title\":\"David Hilowitz Music\",\"channel_id\":\"UC1234567890123456789012\",\"description\":\"Full walkthrough of building a DIY Eurorack case.\",\"duration_sec\":912,\"view_count\":142300,\"is_live\":false,\"used_cookies\":true,\"premium_format_available\":true,\"presets\":{\"1080p\":{\"kind\":\"split\",\"format_id\":\"616+251\",\"video_url\":\"https://rr1.example.invalid/v616\",\"audio_url\":\"https://rr1.example.invalid/a251\",\"height\":1080,\"fps\":30,\"vcodec\":\"vp9\",\"acodec\":\"opus\",\"abr\":160,\"format_note\":\"1080p Premium\",\"is_premium\":true,\"http_headers\":{\"User-Agent\":\"Mozilla/5.0\"}},\"audio_only\":{\"kind\":\"audio\",\"format_id\":\"251\",\"url\":\"https://rr1.example.invalid/a251\",\"acodec\":\"opus\",\"abr\":160,\"ext\":\"webm\",\"http_headers\":{\"User-Agent\":\"Mozilla/5.0\"}}},\"chapters\":[{\"title\":\"Intro & Parts\",\"start_sec\":0.0,\"end_sec\":120.0},{\"title\":\"Mounting Rails\",\"start_sec\":120.0,\"end_sec\":480.0},{\"title\":\"Power Supply Test\",\"start_sec\":480.0,\"end_sec\":912.0}],\"subtitles\":[{\"lang\":\"en\",\"auto\":false,\"name\":\"English\"}],\"expires_at\":\"2026-12-27T20:00:00Z\"}"
                nil))
+      ((and (string= method "GET") (uiop:string-prefix-p "/api/subtitles/" path))
+       (values 200
+               (format nil "WEBVTT~%~%00:00:00.000 --> 00:00:05.000~%Welcome back to the studio.~%")
+               nil))
       ((and (string= method "GET") (uiop:string-prefix-p "/api/transcript/" path))
        (values 200
                "{\"video_id\":\"AFhHArHk5JE\",\"lang\":\"en\",\"auto_generated\":false,\"cues\":[{\"start_sec\":0.0,\"end_sec\":4.5,\"text\":\"Welcome back to the studio.\"},{\"start_sec\":120.0,\"end_sec\":125.0,\"text\":\"Now let us mount the Eurorack rails.\"}]}"
@@ -133,7 +137,7 @@
             (tube:*tube-thumbnail-cache-dir* (merge-pathnames "thumbs/" tmp)))
 
         (run-check "Tier 2 package version & self-check pass"
-          (and (equal "0.4.0" (tube:generix-tube-package-version))
+          (and (equal "0.5.0" (tube:generix-tube-package-version))
                (getf (tube:generix-tube-package-self-check) :ok)))
 
         (run-check "100% exported docstrings on :generix.tube"
@@ -240,6 +244,15 @@
                      (assert (equal "Wavefolder Patch Breakdown" (ui:ui-label-text (tube::w-detail-title app))))
                      (assert (tube::row-selected-p row1))
                      (assert (not (tube::row-selected-p (first rows))))
+                     (assert (tube:tube-toggle-sub-style-bar app))
+                     (assert (not (tube:tube-toggle-sub-style-bar app)))
+                     (multiple-value-bind (vtt-path verr) (tube:tube-fetch-subtitle-vtt "AFhHArHk5JE" :lang "en")
+                       (assert (null verr))
+                       (assert (and (stringp vtt-path) (probe-file vtt-path)))
+                       (assert (tube:player-load-subtitle player vtt-path :show-p t))
+                       (assert (tube:player-has-subtitle-p player))
+                       (assert (tube:player-captions-visible-p player)))
+                     (assert (tube:tube-apply-subtitle-style app))
                      t))
               (setf (tube::tube-closed-p app) t
                     tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))
@@ -352,6 +365,15 @@
                                 (write-rgba-png lp-path (%canvas->rgba dc) 878 420))
                               t)
                          (setf (lamp::closed-p deck) t)))
+                     (assert (tube:tube-toggle-sub-style-bar app))
+                     (assert (not (tube:tube-toggle-sub-style-bar app)))
+                     (multiple-value-bind (vtt-path verr) (tube:tube-fetch-subtitle-vtt "AFhHArHk5JE" :lang "en")
+                       (assert (null verr))
+                       (assert (and (stringp vtt-path) (probe-file vtt-path)))
+                       (assert (tube:player-load-subtitle player vtt-path :show-p t))
+                       (assert (tube:player-has-subtitle-p player))
+                       (assert (tube:player-captions-visible-p player)))
+                     (assert (tube:tube-apply-subtitle-style app))
                      t))
               (setf (tube::tube-closed-p app) t
                     tube::*tube-apps* (remove app tube::*tube-apps* :test #'eq)))))

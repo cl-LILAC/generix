@@ -159,7 +159,7 @@ void gmpv_ctrl_send_state(gmpv_daemon_t *d, bool force) {
     gmpv_ctrl_sendf(d,
                     "(:state :playing %s :paused %s :idle %s :eof %s"
                     " :pos %.3f :dur %.3f :vol %.2f :muted %s :speed %.3f"
-                    " :loop %s :sub-vis %s :video-w %lld :video-h %lld"
+                    " :loop %s :sub-vis %s :has-sub %s :video-w %lld :video-h %lld"
                     " :frames %llu :top-rgb %u :bot-rgb %u :render-mode %s)",
                     d->playing ? "t" : "nil",
                     d->paused ? "t" : "nil",
@@ -170,6 +170,7 @@ void gmpv_ctrl_send_state(gmpv_daemon_t *d, bool force) {
                     d->speed,
                     d->loop_file ? "t" : "nil",
                     d->sub_vis ? "t" : "nil",
+                    d->has_sub_track ? "t" : "nil",
                     (long long)d->video_w, (long long)d->video_h,
                     (unsigned long long)d->frames_rendered,
                     d->last_top_rgb, d->last_bot_rgb,
@@ -568,6 +569,88 @@ static void handle_command(gmpv_daemon_t *d, const char *buf, size_t len) {
             free(k);
         }
         gmpv_engine_set_sub_vis(d, vis);
+    } else if (strcasecmp(op, ":load-sub") == 0) {
+        char *path = NULL;
+        bool show_p = true;
+        while (c.p < c.end) {
+            skip_ws(&c);
+            if (c.p >= c.end || *c.p == ')') break;
+            char *k = read_atom(&c);
+            if (!k) break;
+            if (strcasecmp(k, ":path") == 0) {
+                free(path);
+                path = read_atom(&c);
+            } else if (strcasecmp(k, ":show") == 0) {
+                char *v = read_atom(&c);
+                if (v) show_p = parse_bool_atom(v);
+                free(v);
+            } else {
+                skip_value(&c);
+            }
+            free(k);
+        }
+        if (path && path[0]) {
+            gmpv_engine_load_sub(d, path, show_p);
+        }
+        free(path);
+    } else if (strcasecmp(op, ":set-sub-style") == 0) {
+        while (c.p < c.end) {
+            skip_ws(&c);
+            if (c.p >= c.end || *c.p == ')') break;
+            char *k = read_atom(&c);
+            if (!k) break;
+            if (strcasecmp(k, ":size") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0) d->sub_style.font_size = strtod(v, NULL);
+                free(v);
+            } else if (strcasecmp(k, ":border-size") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0) d->sub_style.border_size = strtod(v, NULL);
+                free(v);
+            } else if (strcasecmp(k, ":pos") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0) d->sub_style.pos = (int)strtol(v, NULL, 10);
+                free(v);
+            } else if (strcasecmp(k, ":color") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0 && v[0]) {
+                    snprintf(d->sub_style.color, sizeof(d->sub_style.color), "%.31s", v);
+                }
+                free(v);
+            } else if (strcasecmp(k, ":bg-color") == 0 || strcasecmp(k, ":back-color") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0 && v[0]) {
+                    snprintf(d->sub_style.back_color, sizeof(d->sub_style.back_color), "%.31s", v);
+                }
+                free(v);
+            } else if (strcasecmp(k, ":border-color") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0 && v[0]) {
+                    snprintf(d->sub_style.border_color, sizeof(d->sub_style.border_color), "%.31s", v);
+                }
+                free(v);
+            } else if (strcasecmp(k, ":border-style") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0) {
+                    snprintf(d->sub_style.border_style, sizeof(d->sub_style.border_style), "%.31s", v);
+                } else {
+                    d->sub_style.border_style[0] = '\0';
+                }
+                free(v);
+            } else if (strcasecmp(k, ":font") == 0) {
+                char *v = read_atom(&c);
+                if (v && strcasecmp(v, "nil") != 0) {
+                    snprintf(d->sub_style.font, sizeof(d->sub_style.font), "%.127s", v);
+                } else {
+                    d->sub_style.font[0] = '\0';
+                }
+                free(v);
+            } else {
+                skip_value(&c);
+            }
+            free(k);
+        }
+        gmpv_engine_apply_sub_style(d);
     } else if (strcasecmp(op, ":resize") == 0) {
         uint32_t w = d->width, h = d->height;
         while (c.p < c.end) {
