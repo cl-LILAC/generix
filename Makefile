@@ -120,6 +120,36 @@ voyager:
 	@echo "Skipping optional Voyager WPE daemon (wpe-webkit-2.0 / wpe-platform-2.0 unavailable)"
 endif
 
+# Optional out-of-process libmpv -> GXBR v2 video daemon (c/generix_mpv -> build/generix-mpv).
+# Built out-of-tree into build/gmpv-*.o -> build/generix-mpv; Generix core and libhal_*.so
+# remain 100% libmpv-free, and build/generix-mpv links ZERO Wayland/wlroots/GTK/GLib/libhal_*.
+GENERIX_MPV_BIN       := $(BUILD_DIR)/generix-mpv
+GENERIX_MPV_AVAILABLE := $(shell pkg-config --exists mpv 2>/dev/null && echo yes)
+GENERIX_MPV_GL_AVAIL  := $(shell pkg-config --exists egl glesv2 gbm libdrm 2>/dev/null && echo yes)
+GENERIX_MPV_C_SRCS    := c/generix_mpv/main.c c/generix_mpv/ctrl_proto.c c/generix_mpv/surface_gxbr.c c/generix_mpv/mpv_engine.c
+GENERIX_MPV_OBJS      := $(patsubst c/generix_mpv/%.c,$(BUILD_DIR)/gmpv-%.o,$(GENERIX_MPV_C_SRCS))
+GENERIX_MPV_HDRS      := c/generix_mpv/generix_mpv.h c/hal_kms_bridge_proto.h
+ifeq ($(GENERIX_MPV_GL_AVAIL),yes)
+GENERIX_MPV_CFLAGS    := -std=c11 -O2 -Wall -Wextra -Werror -DGMPV_HAVE_GL_DMABUF -Ic/generix_mpv $(shell pkg-config --cflags mpv egl glesv2 gbm libdrm 2>/dev/null)
+GENERIX_MPV_LIBS      := $(shell pkg-config --libs mpv egl glesv2 gbm libdrm 2>/dev/null)
+else
+GENERIX_MPV_CFLAGS    := -std=c11 -O2 -Wall -Wextra -Werror -Ic/generix_mpv $(shell pkg-config --cflags mpv 2>/dev/null)
+GENERIX_MPV_LIBS      := $(shell pkg-config --libs mpv 2>/dev/null)
+endif
+
+.PHONY: generix-mpv test-generix-mpv
+ifeq ($(GENERIX_MPV_AVAILABLE),yes)
+all: generix-mpv
+generix-mpv: $(GENERIX_MPV_BIN)
+$(BUILD_DIR)/gmpv-%.o: c/generix_mpv/%.c $(GENERIX_MPV_HDRS) | $(BUILD_DIR)
+	$(CC) $(GENERIX_MPV_CFLAGS) -c $< -o $@.tmp && mv -f $@.tmp $@
+$(GENERIX_MPV_BIN): $(GENERIX_MPV_OBJS) | $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -rdynamic $(GENERIX_MPV_OBJS) -o $@.tmp $(GENERIX_MPV_LIBS) && mv -f $@.tmp $@
+else
+generix-mpv:
+	@echo "Skipping optional generix-mpv GXBR video daemon (libmpv development files unavailable)"
+endif
+
 test-voyager: kms font voyager
 	$(TEST_SBCL) --load tests/test-voyager.lisp
 
@@ -128,6 +158,9 @@ test-voyager-conformance: kms font voyager
 
 test-generix-tube: mock font
 	$(TEST_SBCL) --load tests/test-generix-tube.lisp
+
+test-generix-mpv: kms font generix-mpv
+	$(TEST_SBCL) --load tests/test-generix-mpv.lisp
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

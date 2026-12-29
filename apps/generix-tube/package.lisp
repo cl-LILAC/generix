@@ -64,8 +64,14 @@
    #:player-start-video #:player-play-pause #:player-seek
    #:player-set-speed #:player-set-volume #:player-toggle-mute
    #:player-toggle-repeat #:player-toggle-captions
-   #:player-poll-state #:player-stop
-   #:mpv-ipc-backend #:mock-video-player-backend
+   #:player-poll-state #:player-stop #:player-shutdown
+   #:player-resize #:player-set-visible
+   #:player-surface-tag #:player-surface-id
+   #:player-embedded-p #:player-fullscreen-p #:player-render-mode
+   #:mpv-ipc-backend #:gxbr-mpv-backend #:mock-video-player-backend
+   #:find-generix-mpv-binary #:make-default-tube-player
+   #:gxbr-mpv-version #:gxbr-mpv-frames-rendered
+   #:gxbr-mpv-last-top-rgb #:gxbr-mpv-last-bot-rgb
    #:mpv-wayland-app-id #:mpv-surface-id #:mpv-embedded-p #:mpv-fullscreen-p
    ;; LispAmp 1-key audio handoff & live video deck source
    #:tube-lispamp-backend #:tube-deck-source #:tube-lispamp-source

@@ -154,6 +154,32 @@ Returns (VALUES DATA-FIELD ERROR-STRING)."
            (mpv-fullscreen-p . "Return true when mpv's Wayland surface is currently fullscreen.")))
   (setf (documentation (car entry) 'function) (cdr entry)))
 
+(defmethod player-surface-tag ((b mpv-ipc-backend))
+  (let ((tag (mpv-wayland-app-id b)))
+    (and (stringp tag) (plusp (length tag)) tag)))
+
+(defmethod player-surface-id ((b mpv-ipc-backend))
+  (or (mpv-surface-id b) 0))
+
+(defmethod (setf player-surface-id) (sid (b mpv-ipc-backend))
+  (setf (mpv-surface-id b) (if (integerp sid) sid 0)))
+
+(defmethod player-embedded-p ((b mpv-ipc-backend))
+  (not (null (mpv-embedded-p b))))
+
+(defmethod (setf player-embedded-p) (flag (b mpv-ipc-backend))
+  (setf (mpv-embedded-p b) (not (null flag))))
+
+(defmethod player-fullscreen-p ((b mpv-ipc-backend))
+  (not (null (mpv-fullscreen-p b))))
+
+(defmethod (setf player-fullscreen-p) (flag (b mpv-ipc-backend))
+  (setf (mpv-fullscreen-p b) (not (null flag))))
+
+(defmethod player-render-mode ((b mpv-ipc-backend))
+  (declare (ignore b))
+  :wayland-ipc)
+
 (defun %effective-mpv-binary (backend)
   (or (and (slot-boundp backend 'binary) (mpv-binary backend))
       (setting-value :generix-tube-mpv-binary)

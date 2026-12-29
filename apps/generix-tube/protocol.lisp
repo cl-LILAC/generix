@@ -29,6 +29,15 @@
 (define-setting :generix-tube-mpv-binary string "mpv"
   "Path or command name of the mpv player binary used by MPV-IPC-BACKEND and LispAmp audio handoff.")
 
+(define-setting :generix-tube-player-backend keyword :auto
+  "Video playback backend for Generix Tube (:AUTO prefers GXBR-MPV when available, :GXBR-MPV forces libmpv over GXBR v2, :MPV-IPC forces external mpv JSON IPC).")
+
+(define-setting :generix-tube-gxbr-mpv-binary (or null string) nil
+  "Optional explicit path to the standalone generix-mpv GXBR v2 video daemon binary.")
+
+(define-setting :generix-tube-gxbr-shm-p boolean nil
+  "When T, forces generix-mpv to present frames via memfd SHM instead of zero-copy DMA-BUF.")
+
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Domain Structs & Formatters
 ;;; ---------------------------------------------------------------------------
@@ -272,7 +281,29 @@ implement the exact same generic functions without changing Tube UI."
   (:generic player-poll-state (backend)
             "Poll BACKEND for live playback state and return T when alive, NIL otherwise.")
   (:generic player-stop (backend)
-            "Stop playback and release player resources on BACKEND."))
+            "Stop playback and release stream resources on BACKEND.")
+  (:generic player-shutdown (backend)
+            "Stop playback and cleanly terminate any persistent player daemon owned by BACKEND.")
+  (:generic player-resize (backend width height)
+            "Resize BACKEND's video render viewport to WIDTH x HEIGHT pixels.")
+  (:generic player-set-visible (backend visible-p)
+            "Toggle whether BACKEND actively presents video frames.")
+  (:generic player-surface-tag (backend)
+            "Return the Tier 1 foreign surface app-id tag owned by BACKEND, or NIL.")
+  (:generic player-surface-id (backend)
+            "Return the Tier 1 foreign surface ID currently bound to BACKEND, or 0.")
+  (:generic (setf player-surface-id) (sid backend)
+            "Bind Tier 1 foreign surface ID SID to BACKEND.")
+  (:generic player-embedded-p (backend)
+            "Return true when BACKEND is configured for embedded in-window playback.")
+  (:generic (setf player-embedded-p) (flag backend)
+            "Set whether BACKEND is embedded in-window (T) or popped out (NIL).")
+  (:generic player-fullscreen-p (backend)
+            "Return true when BACKEND's video surface is fullscreen.")
+  (:generic (setf player-fullscreen-p) (flag backend)
+            "Set whether BACKEND's video surface is fullscreen.")
+  (:generic player-render-mode (backend)
+            "Return the active presentation mode keyword (:DMABUF, :SHM, :HEADLESS, :WAYLAND-IPC, or :MOCK)."))
 
 (defclass video-player-backend ()
   ((name :initarg :name :initform "Player" :reader player-name)
@@ -288,6 +319,49 @@ implement the exact same generic functions without changing Tube UI."
    (current-title :initform "" :accessor player-current-title)
    (status-text :initform "Idle" :accessor player-status-text))
   (:documentation "Base class for Generix Tube playback backends."))
+
+(defmethod player-shutdown ((b video-player-backend))
+  (player-stop b))
+
+(defmethod player-resize ((b video-player-backend) width height)
+  (declare (ignore b width height))
+  (values))
+
+(defmethod player-set-visible ((b video-player-backend) visible-p)
+  (declare (ignore b visible-p))
+  (values))
+
+(defmethod player-surface-tag ((b video-player-backend))
+  (declare (ignore b))
+  nil)
+
+(defmethod player-surface-id ((b video-player-backend))
+  (declare (ignore b))
+  0)
+
+(defmethod (setf player-surface-id) (sid (b video-player-backend))
+  (declare (ignore b))
+  sid)
+
+(defmethod player-embedded-p ((b video-player-backend))
+  (declare (ignore b))
+  t)
+
+(defmethod (setf player-embedded-p) (flag (b video-player-backend))
+  (declare (ignore b))
+  flag)
+
+(defmethod player-fullscreen-p ((b video-player-backend))
+  (declare (ignore b))
+  nil)
+
+(defmethod (setf player-fullscreen-p) (flag (b video-player-backend))
+  (declare (ignore b))
+  flag)
+
+(defmethod player-render-mode ((b video-player-backend))
+  (declare (ignore b))
+  :mock)
 
 (dolist (entry
          '((player-name . "Return the human-readable backend name.")

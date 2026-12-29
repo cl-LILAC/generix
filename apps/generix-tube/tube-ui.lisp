@@ -322,7 +322,7 @@
   ((active-tab :initarg :active-tab :initform :feed :accessor tube-active-tab)
    (detail-tab :initarg :detail-tab :initform :info :accessor tube-detail-tab)
    (quality :initform (or (setting-value :generix-tube-quality) :1080p) :accessor tube-quality)
-   (player :initarg :player :initform (make-instance 'mpv-ipc-backend) :accessor tube-player)
+   (player :initarg :player :initform (make-default-tube-player) :accessor tube-player)
    (videos :initform nil :accessor tube-videos)
    (channels :initform nil :accessor tube-channels)
    (selected-index :initform 0 :accessor tube-selected-index)
@@ -472,9 +472,7 @@
 
 (defun %tube-player-surface-id (app)
   (let ((p (tube-player app)))
-    (if (typep p 'mpv-ipc-backend)
-        (or (mpv-surface-id p) 0)
-        0)))
+    (or (player-surface-id p) 0)))
 
 (defun %active-video-viewport (app)
   (if (tube-theater-mode-p app)
@@ -512,12 +510,10 @@
       (when eng (wm:engine-mark-dirty eng)))))
 
 (defun %tube-sync-embedded-surface (app &key force)
-  "Sync mpv's foreign Wayland surface into APP's active video viewport (0 B steady-state when unchanged)."
+  "Sync the active video player's foreign surface into APP's viewport (0 B steady-state when unchanged)."
   (let* ((p (tube-player app))
-         (mpv-p (typep p 'mpv-ipc-backend))
-         (sid (if mpv-p (or (mpv-surface-id p) 0) 0))
-         (want-embed (and mpv-p
-                          (player-alive-p p)
+         (sid (or (player-surface-id p) 0))
+         (want-embed (and (player-alive-p p)
                           (plusp sid)
                           (not (tube-video-popped-out-p app))
                           (not (tube-video-fullscreen-p app))))
@@ -540,8 +536,8 @@
                                    (wm:surface-entry-width entry)
                                    (wm:surface-entry-height entry))
          (declare (ignore cw ch))
-         (let* ((vx (+ cx (ui-draw-x thumb root) 2))
-                (vy (+ cy (ui-draw-y thumb root) 2))
+         (let* ((vx (+ cx (ui-x thumb) 2))
+                (vy (+ cy (ui-y thumb) 2))
                 (vw (max 16 (- (ui-w thumb) 4)))
                 (vh (max 16 (- (ui-h thumb) 4))))
            (when (or force
@@ -553,6 +549,7 @@
              (wm:surface-entry-attach-foreign-surface entry sid vx vy vw vh)
              (ignore-errors
                (hal:backend-configure-surface (wm:engine-backend eng) sid vw vh 1))
+             (ignore-errors (player-resize p vw vh))
              (setf (tube-last-embed-sid app) sid
                    (tube-last-embed-x app) vx
                    (tube-last-embed-y app) vy
@@ -574,15 +571,18 @@
       (ignore-errors (invoke-command 'focus-window mpv-entry)))))
 
 (defun %tube-claim-embedded-surface (engine entry)
-  "Tier 1 claimer predicate: claims mpv surfaces spawned by Generix Tube so they render in-window."
+  "Tier 1 claimer predicate: claims generix-mpv (GXBR v2) and mpv IPC surfaces spawned by Generix Tube."
   (let ((app-id (wm:surface-entry-app-id entry)))
-    (when (and (stringp app-id) (uiop:string-prefix-p "generix-tube-mpv:" app-id))
+    (when (and (stringp app-id)
+               (or (uiop:string-prefix-p "generix-mpv:" app-id)
+                   (uiop:string-prefix-p "generix-tube-mpv:" app-id)))
       (dolist (app *tube-apps* nil)
-        (let ((p (tube-player app)))
+        (let* ((p (tube-player app))
+               (expected (player-surface-tag p)))
           (when (and (not (tube-closed-p app))
-                     (typep p 'mpv-ipc-backend)
-                     (string= app-id (mpv-wayland-app-id p)))
-            (setf (mpv-surface-id p) (wm:surface-entry-id entry))
+                     (stringp expected)
+                     (string= app-id expected))
+            (setf (player-surface-id p) (wm:surface-entry-id entry))
             ;; Match Generix Tube's monitor & activity so Pop-Out / Fullscreen appear on the right display
             (let* ((nw (%tube-find-native-window app))
                    (tube-entry (and nw (win:window-entry nw))))
@@ -600,9 +600,8 @@
                   (return nil)))))))))
 
 (defun tube-toggle-popout (app)
-  "Toggle APP's mpv video between embedded in-window playback and a popped-out desktop window."
+  "Toggle APP's video player between embedded in-window playback and a popped-out desktop window."
   (let* ((p (tube-player app))
-         (mpv-p (typep p 'mpv-ipc-backend))
          (next-popped (not (tube-video-popped-out-p app)))
          (s (and (boundp 'session:*active-session*) session:*active-session*))
          (eng (and s (session:session-engine s)))
@@ -610,9 +609,8 @@
          (mpv-entry (%tube-find-surface-entry eng sid))
          (nw (%tube-find-native-window app))
          (tube-entry (and nw (win:window-entry nw))))
-    (setf (tube-video-popped-out-p app) next-popped)
-    (when mpv-p
-      (setf (mpv-embedded-p p) (not next-popped)))
+    (setf (tube-video-popped-out-p app) next-popped
+          (player-embedded-p p) (not next-popped))
     (if next-popped
         (progn
           (%tube-detach-embedded-surface app)
@@ -628,8 +626,8 @@
           (%set-footer app "Video popped out to dedicated window (press 'p' to dock back in)."))
         (progn
           (when (tube-video-fullscreen-p app)
-            (setf (tube-video-fullscreen-p app) nil)
-            (when mpv-p (setf (mpv-fullscreen-p p) nil))
+            (setf (tube-video-fullscreen-p app) nil
+                  (player-fullscreen-p p) nil)
             (when (and eng (plusp sid))
               (wm:engine-set-fullscreen eng sid nil)))
           (when (and eng mpv-entry)
@@ -644,7 +642,6 @@
 (defun tube-toggle-fullscreen (app)
   "Toggle edge-to-edge fullscreen on APP's active video player."
   (let* ((p (tube-player app))
-         (mpv-p (typep p 'mpv-ipc-backend))
          (next-fs (not (tube-video-fullscreen-p app)))
          (s (and (boundp 'session:*active-session*) session:*active-session*))
          (eng (and s (session:session-engine s)))
@@ -655,8 +652,8 @@
     (unless (player-alive-p p)
       (%set-footer app "Start playing a video first to enter fullscreen.")
       (return-from tube-toggle-fullscreen nil))
-    (setf (tube-video-fullscreen-p app) next-fs)
-    (when mpv-p (setf (mpv-fullscreen-p p) next-fs))
+    (setf (tube-video-fullscreen-p app) next-fs
+          (player-fullscreen-p p) next-fs)
     (if next-fs
         (progn
           (%tube-detach-embedded-surface app)
@@ -705,6 +702,8 @@
               (if (player-alive-p (tube-player app)) "" "THEATER MODE | Press Enter to Play or T/Esc to exit"))))
     (%tube-sync-video-mode-buttons app)
     (ui-invalidate (ui-app-root app) :layout t)
+    (let ((nw (%tube-find-native-window app)))
+      (when nw (setf (win:native-window-dirty-p nw) t)))
     (%tube-sync-embedded-surface app :force t)
     (%set-footer app (if next
                          "Theater mode active (press T or Esc to return to browser)."
@@ -1266,15 +1265,20 @@
            (st (tube-active-stream app)))
       (if (and st (equal (tube-stream-video-id st) vid))
           (progn
-            (%tube-detach-embedded-surface app)
-            (setf (tube-video-fullscreen-p app) nil)
-            (when (typep (tube-player app) 'mpv-ipc-backend)
-              (setf (mpv-embedded-p (tube-player app)) (not (tube-video-popped-out-p app))))
+            (unless (and (typep (tube-player app) 'gxbr-mpv-backend)
+                         (plusp (player-surface-id (tube-player app))))
+              (%tube-detach-embedded-surface app))
+            (setf (tube-video-fullscreen-p app) nil
+                  (player-embedded-p (tube-player app)) (not (tube-video-popped-out-p app)))
+            (let ((vp (%active-video-viewport app)))
+              (when (and vp (> (ui-w vp) 32) (> (ui-h vp) 32))
+                (ignore-errors (player-resize (tube-player app) (- (ui-w vp) 4) (- (ui-h vp) 4)))))
             (multiple-value-bind (ok err)
                 (player-start-video (tube-player app) st
                                     :preset (tube-quality app)
                                     :start-sec resume
                                     :title (tube-video-title v))
+              (when ok (%tube-sync-embedded-surface app :force t))
               (%sync-seek-chapters app)
               (%tube-sync-video-mode-buttons app)
               (%set-footer app (if ok (format nil "Playing: ~A" (tube-video-title v)) (or err "Playback failed")))
@@ -1553,15 +1557,20 @@
                (%set-footer app (format nil "Resolve error: ~A" err))
                (progn
                  (setf (tube-active-stream app) st)
-                 (%tube-detach-embedded-surface app)
-                 (setf (tube-video-fullscreen-p app) nil)
-                 (when (typep (tube-player app) 'mpv-ipc-backend)
-                   (setf (mpv-embedded-p (tube-player app)) (not (tube-video-popped-out-p app))))
+                 (unless (and (typep (tube-player app) 'gxbr-mpv-backend)
+                              (plusp (player-surface-id (tube-player app))))
+                   (%tube-detach-embedded-surface app))
+                 (setf (tube-video-fullscreen-p app) nil
+                       (player-embedded-p (tube-player app)) (not (tube-video-popped-out-p app)))
+                 (let ((vp (%active-video-viewport app)))
+                   (when (and vp (> (ui-w vp) 32) (> (ui-h vp) 32))
+                     (ignore-errors (player-resize (tube-player app) (- (ui-w vp) 4) (- (ui-h vp) 4)))))
                  (multiple-value-bind (ok perr)
                      (player-start-video (tube-player app) st
                                          :preset (tube-quality app)
                                          :start-sec resume
                                          :title (or title (tube-stream-title st)))
+                   (when ok (%tube-sync-embedded-surface app :force t))
                    (%sync-seek-chapters app)
                    (%tube-sync-video-mode-buttons app)
                    (%set-footer app (if ok (format nil "Playing: ~A" (tube-stream-title st)) (or perr "Playback failed")))
@@ -1624,13 +1633,13 @@
         (setf (tube-pending-focus-mpv-p app) nil)
         (%tube-focus-mpv-surface app))
       ;; If the user exited fullscreen via WM shortcut (Super+f), re-dock automatically when embedded
-      (when (and (tube-video-fullscreen-p app) (typep p 'mpv-ipc-backend))
+      (when (tube-video-fullscreen-p app)
         (let* ((s (and (boundp 'session:*active-session*) session:*active-session*))
                (eng (and s (session:session-engine s)))
-               (sid (mpv-surface-id p)))
+               (sid (player-surface-id p)))
           (when (and eng (plusp sid) (/= (wm:engine-fullscreen-surface-id eng) sid))
             (setf (tube-video-fullscreen-p app) nil
-                  (mpv-fullscreen-p p) nil)
+                  (player-fullscreen-p p) nil)
             (when (not (tube-video-popped-out-p app))
               (wm:engine-set-surface-hidden eng sid t :reconfigure t)
               (%tube-sync-embedded-surface app :force t))
@@ -1638,7 +1647,10 @@
       (%tube-sync-embedded-surface app)
       (let ((now (get-internal-real-time)))
         (when (>= now (tube-next-poll-tick app))
-          (setf (tube-next-poll-tick app) (+ now internal-time-units-per-second))
+          (setf (tube-next-poll-tick app)
+                (+ now (if (typep p 'gxbr-mpv-backend)
+                           (max 1 (truncate internal-time-units-per-second 6))
+                           internal-time-units-per-second)))
           (let ((still-alive (player-poll-state p)))
             (unless still-alive
               (%tube-detach-embedded-surface app)
@@ -1917,8 +1929,8 @@
   (setf (tube-closed-p app) t
         *tube-apps* (remove app *tube-apps* :test #'eq))
   (when (player-alive-p (tube-player app))
-    (%sync-current-progress-to-server app)
-    (%stop-player-cleanly app))
+    (%sync-current-progress-to-server app))
+  (ignore-errors (player-shutdown (tube-player app)))
   (call-next-method))
 
 (defmethod win:app-handle-key ((app generix-tube-app) window engine kc ks mods state)
@@ -2077,7 +2089,7 @@
 
 (defun generix-tube-package-version ()
   "Return the SemVer string of the Generix Tube Tier 2 live package."
-  "0.3.1")
+  "0.4.0")
 
 (defun generix-tube-package-self-check ()
   "Run offline invariants for Generix Tube inside an isolated worker subprocess."
