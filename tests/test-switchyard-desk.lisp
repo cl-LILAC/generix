@@ -63,7 +63,8 @@
     (:leases . "{\"ledgers\":[{\"device\":\"THOR\",\"state\":\"held\",\"current\":{\"lease_id\":\"lease-42\",\"owner\":\"builder\",\"scope\":\"Fleet artifact verification\"}}]}")
     (:compute . "{\"hosts\":[{\"host_id\":\"chungus2\",\"hostname\":\"chungus2.lan\",\"eligible_now\":true,\"logical_cpus\":24,\"usable_ram_mib\":49152}]}")
     (:jobs . "{\"tickets\":[{\"ticket_id\":\"ticket-7\",\"status\":\"queued\",\"owner\":\"builder\",\"scope\":\"Build ROM\"}]}")
-    (:artifacts . "{\"artifacts\":[{\"id\":\"art-board\",\"title\":\"Fleet Design Board\",\"project\":\"generix\",\"filename\":\"board.html\",\"size_bytes\":48120,\"content_type\":\"text/html\",\"url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/\",\"download_url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/download\",\"notes\":\"Interactive fleet mockup\"},{\"id\":\"art-minimal\",\"title\":\"Legacy Snapshot\",\"project\":\"generix\",\"filename\":\"legacy.png\",\"size_bytes\":12040},{\"id\":\"art-unsafe\",\"title\":\"Untrusted Entry\",\"project\":\"sandbox\",\"filename\":\"bad.html\",\"size_bytes\":512,\"url\":\"javascript:alert(1)\",\"download_url\":\"file:///etc/passwd\"}]}")))
+    (:artifacts . "{\"artifacts\":[{\"id\":\"art-board\",\"title\":\"Fleet Design Board\",\"project\":\"generix\",\"filename\":\"board.html\",\"size_bytes\":48120,\"content_type\":\"text/html\",\"url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/\",\"download_url\":\"https://switchyard.watson.lan:8712/artifacts/art-board/download\",\"notes\":\"Interactive fleet mockup\"},{\"id\":\"art-minimal\",\"title\":\"Legacy Snapshot\",\"project\":\"generix\",\"filename\":\"legacy.png\",\"size_bytes\":12040},{\"id\":\"art-unsafe\",\"title\":\"Untrusted Entry\",\"project\":\"sandbox\",\"filename\":\"bad.html\",\"size_bytes\":512,\"url\":\"javascript:alert(1)\",\"download_url\":\"file:///etc/passwd\"}]}")
+    (:drops . "{\"drop_url\":\"https://switchyard.example.lan:8712/drop\",\"drops\":[{\"id\":\"drop-file01\",\"kind\":\"file\",\"filename\":\"rom.gbc\",\"title\":\"rom.gbc\",\"size_bytes\":32768,\"sha256\":\"abcd1234\",\"note\":\"GBC test build\",\"origin_device\":\"Fold8\",\"source\":\"android\",\"pinned\":false,\"expires_at\":\"2027-01-05T19:00:00+00:00\",\"download_url\":\"https://switchyard.example.lan:8712/api/drop/drop-file01/download\",\"drop_url\":\"https://switchyard.example.lan:8712/drop\"},{\"id\":\"drop-text02\",\"kind\":\"text\",\"filename\":\"snippet.txt\",\"title\":\"https://example.org/notes\",\"size_bytes\":25,\"sha256\":\"ef567890\",\"text_preview\":\"https://example.org/notes\",\"origin_host\":\"workstation\",\"source\":\"cli\",\"pinned\":true,\"expires_at\":null,\"download_url\":\"https://switchyard.example.lan:8712/api/drop/drop-text02/download\",\"drop_url\":\"https://switchyard.example.lan:8712/drop\"}]}")))
 
 (defun fixture-source (topic)
   (or (cdr (assoc topic *rich-fixtures*)) "{}"))
@@ -440,6 +441,119 @@
         (invoke-command 'close-window (window-entry win))
         (pump 3)))))
 
+(defun drop-tab-and-commands-tests (home)
+  (let* ((calls nil)
+         (sample-file (merge-pathnames "sample-drop.bin" home)))
+    (with-open-file (out sample-file :direction :output :if-exists :supersede)
+      (write-string "drop-payload" out))
+    (check "switchyard-package-self-check succeeds headlessly"
+      (let ((res (sy:switchyard-package-self-check)))
+        (and (getf res :ok)
+             (eq :switchyard (getf res :app))
+             (equal (sy:switchyard-package-version) (getf res :version)))))
+    (check "%resolve-drop-payload resolves regular files, URLs, and Shelf items"
+      (let ((shelf-item (generix.shelf:value-item "TEXT" "URL" "k" "https://example.org/from-shelf")))
+        (and (equal (list :file (sb-ext:native-namestring (truename sample-file)))
+                    (sy::%resolve-drop-payload sample-file))
+             (equal (list :file (sb-ext:native-namestring (truename sample-file)))
+                    (sy::%resolve-drop-payload (sb-ext:native-namestring sample-file)))
+             (equal '(:text "https://example.org/hello")
+                    (sy::%resolve-drop-payload "https://example.org/hello"))
+             (equal '(:text "https://example.org/from-shelf")
+                    (sy::%resolve-drop-payload shelf-item))
+             (null (sy::%resolve-drop-payload home)))))
+    (check "Drop presentation commands are registered for sy-drop"
+      (let ((cmds (mapcar #'command-name (find-commands-for-type 'sy:sy-drop))))
+        (and (member 'sy:save-switchyard-drop cmds)
+             (member 'sy:copy-switchyard-drop cmds)
+             (member 'sy:delete-switchyard-drop cmds))))
+    (flet ((await-drop-op ()
+             (loop repeat 400
+                   do (sy:switchyard-workbench-poll)
+                      (pump 1 0)
+                   unless sy::*drop-op* return t
+                   do (sleep 0.005)
+                   finally (error "Switchyard Drop op timed out"))))
+      (let* ((sy:*switchyard-source* #'fixture-source)
+             (sy:*switchyard-drop-download-dir* (merge-pathnames "downloads/" home))
+             (sy:*switchyard-drop-runner*
+               (lambda (argv &key input)
+                 (push (list argv input) calls)
+                 (if (equal "cat" (second argv))
+                     "https://example.org/notes"
+                     "{\"ok\":true}")))
+             (win (invoke-command 'sy:open-switchyard-drop nil))
+             (desk (native-window-app win))
+             (tabs (sy::desk-tabs desk))
+             (drop-table (fifth (sy::desk-tables desk)))
+             (root (ui-app-root desk)))
+        (unwind-protect
+             (progn
+               (session-sync-workspace *session* :force t)
+               (until-refresh)
+               (pump 4)
+               (check "open-switchyard-drop selects Drop tab and shows Drop action/quick bars"
+                 (and (= 4 (ui-selected-index tabs))
+                      (ui-visible-p (find-id :drop-action-bar root))
+                      (ui-visible-p (find-id :drop-quick-bar root))
+                      (not (ui-visible-p (find-id :artifact-link-bar root)))
+                      (= 2 (length (ui-children drop-table)))))
+               (let ((row0 (first (ui-children drop-table)))
+                     (row1 (second (ui-children drop-table)))
+                     (save-btn (find-id :drop-save-btn root))
+                     (copy-btn (find-id :drop-copy-btn root))
+                     (pin-btn (find-id :drop-pin-btn root))
+                     (del-btn (find-id :drop-delete-btn root))
+                     (input (find-id :drop-input root))
+                     (send-btn (find-id :drop-send-btn root)))
+                 ;; Select file drop row0
+                 (click-node win row0 272 0 12)
+                 (check "Selecting file Drop enables Save (primary), Copy URL, Pin and Delete"
+                   (and (typep (ui-value drop-table) 'sy:sy-drop)
+                        (ui-enabled-p save-btn)
+                        (ui-button-primary-p save-btn)
+                        (equal "Copy URL" (ui-label-text copy-btn))
+                        (equal "Pin" (ui-label-text pin-btn))
+                        (ui-enabled-p del-btn)))
+                 ;; Save invokes switchyard drop pull <id> --out <dir> --force
+                 (click-node win save-btn)
+                 (await-drop-op)
+                 (check "Clicking Save runs switchyard drop pull for selected Drop"
+                   (equal (list "drop" "pull" "drop-file01" "--out"
+                                (sb-ext:native-namestring (merge-pathnames "downloads/" home)) "--force")
+                          (first (first calls))))
+                 ;; Select text drop row1
+                 (click-node win row1 272 0 12)
+                 (check "Selecting pinned text Drop switches labels to Copy Text and Unpin"
+                   (and (equal "Copy Text" (ui-label-text copy-btn))
+                        (ui-button-primary-p copy-btn)
+                        (equal "Unpin" (ui-label-text pin-btn))))
+                 ;; Copy runs switchyard drop cat
+                 (click-node win copy-btn)
+                 (await-drop-op)
+                 (check "Clicking Copy Text invokes switchyard drop cat"
+                   (equal '("drop" "cat" "drop-text02") (first (first calls))))
+                 ;; Quick Drop pushes text via stdin
+                 (setf (ui-value input) "hello from desk")
+                 (click-node win send-btn)
+                 (await-drop-op)
+                 (until-refresh)
+                 (check "Quick Drop sends text via switchyard drop text - with stdin payload"
+                   (and (equal '("drop" "text" "-") (first (first calls)))
+                        (equal "hello from desk" (second (first calls)))
+                        (equal "" (ui-value input))))
+                 ;; send-to-switchyard-drop on a real file path pushes file
+                 (invoke-command 'sy:send-to-switchyard-drop sample-file)
+                 (await-drop-op)
+                 (until-refresh)
+                 (check "send-to-switchyard-drop pushes local file via switchyard drop push"
+                   (equal (list "drop" "push" (sb-ext:native-namestring (truename sample-file)))
+                          (first (first calls))))))
+          (generix.notifications:dismiss-notification :all)
+          (when (and win (native-window-live-p win))
+            (invoke-command 'close-window (window-entry win))
+            (pump 3)))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Embedded Workbench View + 0 B Idle Allocation Gate
 ;;; ---------------------------------------------------------------------------
@@ -477,6 +591,7 @@
              (when aq
                (let ((sym (find-symbol "*NEXT-CHECK*" aq)))
                  (when (and sym (boundp sym)) (setf (symbol-value sym) most-positive-fixnum)))))
+           (sleep 0.25)
            (pump 16 0)
            (dotimes (i 16)
              (sy:switchyard-workbench-badge)
@@ -573,5 +688,6 @@
                    (progn
                      (browser-launch-and-nyxt-tests home)
                      (standalone-desk-tests)
+                     (drop-tab-and-commands-tests home)
                      (embedded-view-and-idle-tests))))
           (ignore-errors (destroy-desktop-session *session*)))))))
