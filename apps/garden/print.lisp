@@ -8,6 +8,7 @@
       (read-sequence v in)
       v)))
 (defparameter *pot* (embedded-png "pot.png"))
+(defparameter *veranda* (embedded-png "veranda.png"))
 (defparameter *atlas* (embedded-png "atlas.png"))
 (defparameter *paints* #(("Borrowed light" .75 .69 .30 .54)
                          ("Naturalist" .83 .0 .0 .55)
@@ -91,7 +92,8 @@
             (multiple-value-bind (program issue) (egl:egl-compile (funcall pass))
               (unless program (error "Garden shader ~A: ~A" pass issue))
               (push program (studio-programs r))))
-          (dolist (image (list (list (studio-pot r) +plate+ +plate+)
+          (dolist (image (list (list (decode *veranda*) +plate+ +plate+)
+                               (list (studio-pot r) +plate+ +plate+)
                                (list (studio-grid r) 256 1024)
                                (list (studio-buds r) 2048 3)
                                (list (studio-wood r) +plate+ +plate+)
@@ -107,13 +109,19 @@
 
 (defun redraw (r root year opening)
   (fill (studio-wood r) 0)
-  (let* ((*sheet* (setf (studio-fit r) (fit-tree root opening)))
+  (let* ((stage (foliage-stage year))
+         (*sheet* (setf (studio-fit r) (fit-tree root opening stage)))
          (blades (draw-tree (studio-wood r) root year opening)))
     (setf (studio-blades r) blades)
     (pack-leaves blades (studio-buds r) (studio-grid r))
     (unless (studio-issue r)
-      (destructuring-bind (atlas wood buds grid pot) (studio-textures r)
-        (declare (ignore atlas pot))
+      (destructuring-bind (atlas wood buds grid pot veranda) (studio-textures r)
+        (declare (ignore pot veranda))
+        ;; Replace the engraving only on entering a new age (or returning
+        ;; from a preview which crossed that boundary).
+        (unless (eql stage (and (studio-year r) (foliage-stage (studio-year r))))
+          (unless (egl:egl-update-octets atlas (spray-atlas (decode *atlas*) stage) +plate+ +plate+)
+            (setf (studio-issue r) "Foliage update failed")))
         (unless (and (egl:egl-update-octets wood (studio-wood r) +plate+ +plate+)
                      (egl:egl-update-octets buds (studio-buds r) 2048 3)
                      (egl:egl-update-octets grid (studio-grid r) 256 1024))
@@ -161,7 +169,7 @@
 
 (defun gpu-print (r tree phase paint clock turn &optional animate-p)
   (destructuring-bind (pose foliage garden resolve) (studio-programs r)
-    (destructuring-bind (atlas wood buds grid pot) (studio-textures r)
+    (destructuring-bind (atlas wood buds grid pot veranda) (studio-textures r)
       (destructuring-bind (angles canopy) (studio-targets r)
         (destructuring-bind (ink sun night grain) (or (studio-mix r) (rest (aref *paints* paint)))
           (flet ((num (n x) (egl:normalize-uniform n :float x))
@@ -182,7 +190,7 @@
                    (index (num :u-turn (float turn)))
                    (proof (studio-proof r)))
               (multiple-value-bind (leaves lx ly lw) (leaf-region r cam fit)
-                (let* ((colours (list sheet leaves world weather (tex :u-pot pot)
+                (let* ((colours (list sheet leaves world weather (tex :u-veranda veranda) (tex :u-pot pot)
                                       (tex :u-wood wood) (tex :u-leaf (egl:egl-target-texture canopy))
                                       pigment (num :u-ink ink) (num :u-light sun)
                                       (num :u-night (+ night (* dusk .53 (- 1.0 night))))
@@ -291,7 +299,21 @@
                                (round (realpart z)) (round (imagpart z)) col)
               (canvas-fill-disc c (round (realpart v)) (round (imagpart v)) (max 1 (round (* .3 size))) col))))))))
 
+(defun upgrade-print (r)
+  ;; A live update can inherit an open window with the previous five
+  ;; textures. Keep its view, palette, canvas and wind targets intact.
+  (handler-case
+      (multiple-value-bind (program issue) (egl:egl-compile (garden-pass))
+        (unless program (error "Veranda shader: ~A" issue))
+        (egl:egl-destroy-program (shiftf (third (studio-programs r)) program))
+        (let ((texture (egl:egl-upload-octets (decode *veranda*) +plate+ +plate+)))
+          (unless texture (error "Veranda texture unavailable"))
+          (setf (studio-textures r) (append (studio-textures r) (list texture))
+                (studio-root r) nil (studio-year r) nil)))
+    (error (e) (setf (studio-issue r) (princ-to-string e)))))
+
 (defun paint-maple (r tree phase paint clock turn &optional opening animate-p)
+  (when (and (not (studio-issue r)) (not (sixth (studio-textures r)))) (upgrade-print r))
   ;; Renew the tips during the bare part of winter, before the leaves open.
   (let ((year (floor (+ (tree-hour tree) 6) 24)))
     (unless (and (eq (studio-root r) (tree-root tree)) (eql year (studio-year r)))

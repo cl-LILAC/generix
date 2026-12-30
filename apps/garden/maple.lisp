@@ -82,6 +82,23 @@
 (defun sunlit-p (s all)
   (>= (exposure (shoot-x s) (shoot-y s) all) 3))
 
+(defun side-light (s all hour px py angle light)
+  ;; On alternate flushes let shaded terminal buds see a lower sun.
+  ;; Their advantage fades near the leader and beyond the overhang.
+  (when (and (>= hour 24) (= (mod hour 4) 3) (< light 3)
+             (null (shoot-children s)))
+    (let* ((x (shoot-x s)) (y (shoot-y s))
+           (side (signum (- x (realpart +base+))))
+           (out (* side (sin angle))))
+      (when (and (plusp out) (sky px py all (* side 2.0) s))
+        (let* ((top (reduce #'min all :key #'shoot-y))
+               (depth (/ (- y top) (max 1 (- (imagpart +base+) top))))
+               (lead (loop for o in all when (< (shoot-y o) (- y 90))
+                             maximize (* side (- (shoot-x o) x)))))
+          (when lead
+            (* 4 out (max 0.0 (min 1.0 (/ (- depth .34) .29)))
+               (max 0.0 (min 1.0 (/ (+ 180 lead) 160.0))))))))))
+
 (defun proposal (s parent all hour)
   ;; Spend the bud's energy on continuing its leader or reaching an open
   ;; flank. Inherited direction matters, but there is no window here.
@@ -96,7 +113,7 @@
       (let* ((angle (+ heading offset))
              (px (round (+ x (* reach (sin angle)))))
              (py (round (- y (* reach (cos angle))))))
-        (when (and (< (abs angle) 1.55)
+        (when (and (< (abs angle) 1.55) (< (abs px) 16000) (>= py -16000)
                    (not (loop for o in all
                               thereis (< (+ (expt (- (shoot-x o) px) 2)
                                             (expt (- (shoot-y o) py) 2)) 1510))))
@@ -104,7 +121,8 @@
                  (bud-energy (if (shoot-children s) 2.55 .64))
                  ;; Share vigour with the lower crown. With sustained light
                  ;; a lateral bud can overtake the top of the tree.
-                 (score (+ (* .4 open) (* .32 light) (* 3.8 phase) bud-energy
+                 (score (+ (or (side-light s all hour px py angle light) 0.0)
+                           (* .4 open) (* .32 light) (* 3.8 phase) bud-energy
                            (* -.51 (abs offset)) (* .13 (cos angle))
                            (* .00145 y) (if (and (>= light 3) (> y 445)) 3.6 0))))
             (when (> score best)
@@ -176,21 +194,47 @@
                                 (mapcar #'visit (shoot-children s)))))))
       (visit limb))))
 
+(defun girth (s)
+  ;; The existing radius byte remembers peak support after a cut. The
+  ;; largest possible crown fits in the original 1..18 scale.
+  (max (shoot-radius s) (round (* 1.44 (sqrt (1- (length (shoots s))))))))
+
+(defun remove-limb (tree id)
+  ;; Path copy only the ancestors. Retain the wood they already laid down.
+  (labels ((cut (s)
+             (let ((children (shoot-children s)))
+               (if (not (find-shoot s id)) s
+                   (let ((new (copy-shoot s)))
+                     (setf (shoot-radius new) (girth s)
+                           (shoot-children new)
+                           (loop for c in children unless (= id (shoot-id c)) collect (cut c)))
+                     new)))))
+    (let ((new (copy-maple tree)))
+      (setf (tree-root new) (cut (tree-root tree)))
+      (unless (host-shoot new) (shelter new))
+      new)))
+
 (defun prune (tree id)
   "Return a maple without shoot ID and its descendants. TREE is never mutated."
   (unless (prunable-p (find-shoot (tree-root tree) id))
     (error "Choose a living side shoot."))
-  (labels ((cut (s)
-             (let ((new (copy-shoot s)))
-               (setf (shoot-children new)
-                     (loop for c in (shoot-children s) unless (= id (shoot-id c))
-                           collect (cut c)))
-               new)))
-    (let ((new (copy-maple tree)))
-      (setf (tree-root new) (cut (tree-root tree)))
-      (incf (tree-cuts new))
-      (unless (host-shoot new) (shelter new))
-      new)))
+  (let ((new (remove-limb tree id)))
+    (incf (tree-cuts new))
+    new))
+
+(defun renew-tip (tree)
+  ;; At an occasional budbreak, one shaded outer twig gives way to a
+  ;; new shoot. Keep the original wood, forks and anything in use.
+  (let ((all (shoots (tree-root tree))) (best 5.0) victim)
+    (when (= (length all) +capacity+)
+      (dolist (s all)
+        (let ((id (shoot-id s)))
+          (when (and (> id 19) (null (shoot-children s)) (/= id (tree-host tree)))
+            (let ((light (exposure (shoot-x s) (shoot-y s) all)))
+              (when (< light 3)
+                (let ((score (+ light (noise-at id (tree-hour tree)))))
+                  (when (< score best) (setf best score victim id)))))))))
+    (if victim (remove-limb tree victim) tree)))
 
 (defun flush-buds (root hour)
   ;; ROOT belongs to a private copy. The canopy shares a finite supply of
@@ -217,15 +261,13 @@
                      (push child born)
                      (push child (shoot-children parent))))))))
 
-(defun grow-to (tree now)
-  "Advance TREE to universal time NOW. Return a new value, sharing uneventful intervals."
-  (let* ((end (max 0 (floor (- now (tree-planted tree)) 3600)))
-         (start (tree-hour tree)))
-    (when (<= end start) (return-from grow-to tree))
+(defun grow-until (tree end)
+  (let ((start (tree-hour tree)))
+    (when (<= end start) (return-from grow-until tree))
     (let* ((spring (* 24 (floor end 24)))
            ;; Split at the last budbreak so a visitor stays on its original
            ;; branch as the year's new shoots open around it.
-           (tree (if (< start spring end) (grow-to tree (+ (tree-planted tree) (* 3600 spring))) tree))
+           (tree (if (< start spring end) (grow-until tree spring) tree))
            (start (tree-hour tree)) (new (copy-maple tree)))
       (setf (tree-hour new) end)
       (labels ((duplicate (s)
@@ -245,6 +287,18 @@
       ;; window was closed or open. A full crown can skip whole years.
       (when (< (floor start 24) (floor end 24)) (shelter new))
       new)))
+
+(defconstant +renewal-hours+ (* 28 24))
+
+(defun grow-to (tree now)
+  "Advance TREE to universal time NOW. Return a new value, sharing uneventful intervals."
+  (let ((end (max 0 (floor (- now (tree-planted tree)) 3600))))
+    ;; Split at the same budbreaks during a forecast or a long absence.
+    ;; A full, mossy maple skips the intervening hours in GROW-UNTIL.
+    (loop for boundary from (* +renewal-hours+ (1+ (floor (tree-hour tree) +renewal-hours+)))
+                       to end by +renewal-hours+
+          do (setf tree (renew-tip (grow-until tree boundary))))
+    (grow-until tree end)))
 
 (defun season-at (tree time)
   (mod (/ (max 0 (- time (tree-planted tree))) 21600.0) 4.0))

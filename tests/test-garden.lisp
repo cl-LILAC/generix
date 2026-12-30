@@ -78,6 +78,51 @@
              (not (equalp (g::rustle nil 1 nil t) wind))
              (loop for i from 0 below (length wind) by 4 thereis (/= (aref wind i) (aref wind (+ i 2)))))))))
 
+(defun test-age (dir)
+  (let* ((s (g:sapling 0)) (day g::+year+) (a (g:grow-to s (* 16 day)))
+         (root (g:maple-root a)) (cut (g:prune a 10))
+         (winter (g:grow-to a (* 28 day))) (spring (g:grow-to winter (+ (* 28 day) 3600)))
+         (old (g:grow-to a (* 10958 day))) (path (merge-pathnames "rings.bin" dir)))
+    (run-check "Both low boughs find side light without moving the original fork"
+      (and (> (reduce #'max (g::shoots (g::find-shoot root 15)) :key #'g::shoot-x) 1000)
+           (< (reduce #'min (g::shoots (g::find-shoot root 17)) :key #'g::shoot-x) 0)
+           (= (g::point (g::find-shoot root 15)) #c(503 516))))
+    (g::save-maple path cut 1 nil t nil)
+    (run-check "A cut cannot take back the wood laid down by its ancestors"
+      (and (g::find-shoot root 10) (not (g::find-shoot (g:maple-root cut) 10))
+           (equalp cut (g::read-maple path))
+           (loop for id in '(1 2)
+                 always (= (g::girth (g::find-shoot root id))
+                           (g::girth (g::find-shoot (g:maple-root cut) id))))))
+    (run-check "A shaded tip gives way at budbreak and the new shoot gets its own ID"
+      (and (= 156 (length (g::shoots root)) (length (g::shoots (g:maple-root spring))))
+           (= 155 (length (g::shoots (g:maple-root winter))))
+           (zerop (g::tree-cuts spring)) (g::host-shoot winter)
+           (g::find-shoot (g:maple-root spring) (+ 100 (* 3 (+ 1 (* 28 24)))))
+           (equalp spring (g:grow-to a (+ (* 28 day) 3600)))))
+    (g::save-maple path old 0 nil t nil)
+    (run-check "Thirty years of turnover stay bounded and survive reopening"
+      (and (equalp old (g::read-maple path))
+           (<= (length (g::shoots (g:maple-root old))) 156)
+           (g::host-shoot old)
+           (> (reduce #'max (g::shoots (g:maple-root old)) :key #'g::shoot-id) (* 10000 24 3))
+           (loop for i from 1 to 19 always (g::find-shoot (g:maple-root old) i))
+           (equalp old (loop with tree = a for d from 17 to 10958
+                             do (setf tree (g:grow-to tree (* d day))) finally (return tree)))))
+    (let ((wood (g::octets (* 4 1440 1440))))
+      (flet ((leaves (year)
+               (let* ((stage (g::foliage-stage year))
+                      (g::*sheet* (g::fit-tree root nil stage))
+                      (blades (g::draw-tree wood root year nil)))
+                 (assert (<= (+ 11 (length blades)) 2048))
+                 (loop for b in blades for k from 11 for p = (g::project g::*sheet* (g::blade-anchor b))
+                       do (assert (and (<= 0 (realpart p) 1000) (<= 0 (imagpart p) 1000)))
+                       sum (g::leaf-count k stage)))))
+        (run-check "Maturing sprays multiply foliage without exhausting the pose texture"
+          (and (< (leaves 16) (leaves 55) 6000 (leaves 200))
+               (< (g::wood-age 16) (g::wood-age 55) (g::wood-age 200) (g::wood-age 10958))
+               (loop for k below 11 always (= 1 (g::leaf-count k 2)))))))))
+
 (defun test-life (dir)
   (let* ((s (g:sapling 0)) (path (merge-pathnames "old.bin" dir))
          (adult (g:grow-to s (* 11 3600))) (old (g:grow-to s (* 20 86400)))
@@ -397,4 +442,4 @@
 
 (with-checks ("The Garden")
   (test-growth)
-  (with-temp-dir (dir "garden-" :in "build/") (test-life dir) (desktop dir)))
+  (with-temp-dir (dir "garden-" :in "build/") (test-life dir) (test-age dir) (desktop dir)))

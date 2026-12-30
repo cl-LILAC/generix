@@ -193,7 +193,8 @@
 (defun guide (v)
   (show-panel v "Japanese maple"
     (words "Each day brings four seasons. Your maple grows while you are away. Nothing needs watering.")
-    (words "Widen the window to see the hills. Scroll over a bud to zoom in. Drag to pan. Press F or double-click the pot to fit the tree.")
+    (words "Lower branches reach for side light. Over the weeks the trunk thickens and the canopy fills out. A shaded tip can give way to a new bud.")
+    (words "Widen the window to see the veranda and watch for swallows. Scroll over a bud to zoom in. Drag to pan. Press F or double-click the pot to fit the tree.")
     (words "Hold Space over the sky to watch a year. Try it over a branch to see the tree grow without it. Release to return.")
     (words "Click to mark a branch. Prune cuts it and every shoot beyond it permanently. Right-click to inspect.")
     (words "Step an hour with Left or Right. Follow the silk moth from pearl eggs to empty cocoon. Escape returns to today or clears a mark.")

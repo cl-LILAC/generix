@@ -22,7 +22,11 @@
   (let* ((old (living v)) (new (grow-to old time)))
     (unless (eq old new)
       (setf (living v) new)
-      (unless (eq (tree-root old) (tree-root new)) (refresh-marks v))
+      (unless (eq (tree-root old) (tree-root new))
+        (unless (find-shoot (tree-root new) (selected v)) (setf (selected v) nil))
+        (unless (find-shoot (tree-root new) (hover v)) (setf (hover v) nil))
+        (refresh-marks v)
+        (update-action v))
       (persist v))))
 
 (defun subject (v)
@@ -80,7 +84,11 @@
     ;; complete shoots enter the simulation, never the intermediate drawing.
     (let* ((old (forecast-tree f)) (new (grow-to old time)))
       (unless (eq (tree-root old) (tree-root new))
-        (setf (forecast-sprouting f) day))
+        ;; A shed tip has no extension to interpolate.
+        (setf (forecast-sprouting f)
+              (when (> (reduce #'max (shoots (tree-root new)) :key #'shoot-id)
+                       (reduce #'max (shoots (tree-root old)) :key #'shoot-id))
+                day)))
       (setf (forecast-day f) day (forecast-tree f) new)
       (let ((age (and (forecast-sprouting f) (- day (forecast-sprouting f)))))
         (repaint v time (if (motion v) (* 10.0 (/ (float day) +year+)) 0.0)
@@ -125,6 +133,7 @@
   (when (and (selected v) (null (future v)) (null (panel v)))
     (let ((time (funcall *clock*)))
       (advance v time)
+      (unless (selected v) (return-from make-cut nil))
       (quiet v)
       (when (motion v)
         (let ((s (find-shoot (tree-root (living v)) (selected v))))
@@ -344,7 +353,7 @@
 
 (defun garden-package-version ()
   "Return the version of The Garden."
-  "0.1.0")
+  "0.2.0")
 
 (defun garden-package-self-check ()
   "Check a year of growth and a non-destructive pruning preview without a display."
