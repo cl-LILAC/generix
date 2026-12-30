@@ -1,4 +1,4 @@
-/* Generix Desktop Bridge — Firefox persistent background script (v1.3.0).
+/* Generix Desktop Bridge — Firefox persistent background script (v1.4.0).
  * Keeps a native messaging channel open to generix-firefox-host.py, pushes
  * debounced tab/bookmark/history snapshots to Generix Meta-Run, applies live
  * Generix theme palettes (and caches them for content.js / newtab.html),
@@ -374,6 +374,37 @@ async function queryYtmLike(toggle) {
   }
 }
 
+async function detachTabToNewWindow(tabId = null, { allowSolo = false } = {}) {
+  const tab = await getTargetTab(tabId);
+  if (!tab) return { ok: false, error: "no-active-tab" };
+  if (tab.windowId !== undefined) {
+    const winTabs = await browser.tabs.query({ windowId: tab.windowId });
+    if (winTabs.length <= 1) {
+      if (allowSolo) {
+        await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        return {
+          ok: true,
+          title: tab.title || tab.url || "",
+          windowId: String(tab.windowId),
+        };
+      }
+      return {
+        ok: false,
+        error: "already-only-tab",
+        title: tab.title || tab.url || "",
+        windowId: String(tab.windowId),
+      };
+    }
+  }
+  const win = await browser.windows.create({ tabId: tab.id, focused: true });
+  scheduleSnapshot();
+  return {
+    ok: true,
+    title: tab.title || tab.url || "",
+    windowId: String(win.id ?? ""),
+  };
+}
+
 async function handleRequest(msg) {
   const reqId = msg.reqId;
   const op = msg.op;
@@ -552,18 +583,7 @@ async function handleRequest(msg) {
     }
 
     if (op === "detach-tab") {
-      const tab = await getTargetTab(msg.tabId ?? null);
-      if (!tab) {
-        reply({ ok: false, error: "no-active-tab" });
-        return;
-      }
-      const win = await browser.windows.create({ tabId: tab.id, focused: true });
-      reply({
-        ok: true,
-        title: tab.title || tab.url || "",
-        windowId: String(win.id ?? ""),
-      });
-      scheduleSnapshot();
+      reply(await detachTabToNewWindow(msg.tabId ?? null, { allowSolo: true }));
       return;
     }
 
@@ -695,6 +715,8 @@ if (browser.commands) {
       command === "inspect-tab"
     ) {
       pushTabAction(command);
+    } else if (command === "detach-tab") {
+      detachTabToNewWindow(null, { allowSolo: false });
     }
   });
 }
@@ -808,11 +830,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     );
   }
   if (msg.action === "detach-tab") {
-    return getTargetTab(senderTabId).then((t) =>
-      t
-        ? browser.windows.create({ tabId: t.id, focused: true }).then(() => ({ ok: true }))
-        : { ok: false }
-    );
+    return detachTabToNewWindow(senderTabId, { allowSolo: false });
   }
   if (
     msg.action === "splice-workbench" ||

@@ -170,10 +170,13 @@
    #:screenshot-region-overlay
    #:screenshot-active-window
    #:screenshot-full-screen
-   ;; Distro-agnostic executable & terminal discovery
+   ;; Distro-agnostic executable, terminal & browser discovery
    #:find-executable-in-path
    #:resolve-terminal-command
    #:terminal-command-argv
+   #:default-browser-preference
+   #:resolve-browser-command
+   #:browser-command-argv
    #:*setting-change-hook*
    #:keymap-default-bindings))
 
@@ -1590,10 +1593,13 @@
    #:screenshot-region-overlay
    #:screenshot-active-window
    #:screenshot-full-screen
-   ;; Distro-agnostic executable & terminal discovery
+   ;; Distro-agnostic executable, terminal & browser discovery
    #:find-executable-in-path
    #:resolve-terminal-command
    #:terminal-command-argv
+   #:default-browser-preference
+   #:resolve-browser-command
+   #:browser-command-argv
    #:*setting-change-hook*
    #:keymap-default-bindings
    ;; Procedural CL -> GLSL shader desktop backdrop controls

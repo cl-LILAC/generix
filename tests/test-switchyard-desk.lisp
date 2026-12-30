@@ -190,6 +190,9 @@
                     (prev-status generix.nyxt-bridge::*status*)
                     (prev-job generix.nyxt-bridge::*job*)
                     (prev-queue generix.nyxt-bridge::*queue*)
+                    (generix.firefox-bridge:*firefox-endpoint* nil)
+                    (generix.firefox-bridge:*firefox-socket-path* "/tmp/gx-sy-missing-ff.sock")
+                    (generix.firefox-bridge::*status* :offline)
                     (generix.nyxt-bridge:*nyxt-endpoint* nil)
                     (generix.nyxt-bridge:*nyxt-socket-path* sock-path)
                     (generix.nyxt-bridge:*nyxt-transport*
@@ -241,7 +244,10 @@
         (unwind-protect
              (progn
                (setf (generix.session::session-display-name *session*) "wayland-test-9")
-             (let ((generix.nyxt-bridge:*nyxt-endpoint* nil)
+             (let ((generix.firefox-bridge:*firefox-endpoint* nil)
+                   (generix.firefox-bridge:*firefox-socket-path* "/tmp/gx-sy-missing-ff.sock")
+                   (generix.firefox-bridge::*status* :offline)
+                   (generix.nyxt-bridge:*nyxt-endpoint* nil)
                    (generix.nyxt-bridge:*nyxt-socket-path* "/tmp/gx-sy-missing-nyxt.sock")
                    (generix.nyxt-bridge::*status* :offline))
                (check "%find-executable-on-path rejects directories and non-executable files"
@@ -250,38 +256,38 @@
                         (null (sy::%find-executable-on-path "dir-not-exec"))
                         (null (sy::%find-executable-on-path "noexec")))))
 
-               ;; Priority: nyxt beats xdg-open when $BROWSER is unset
+               ;; Priority: firefox beats nyxt and xdg-open when $BROWSER is unset
                (let* ((spawned nil)
                       (sy::*switchyard-path-env* (namestring bin-all))
                       (sy::*switchyard-browser-env* nil)
                       (sy:*switchyard-browser-command* nil)
                       (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
                  (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
-                   (check "default-open-artifact-url launches nyxt via /usr/bin/env with WAYLAND_DISPLAY"
-                     (and ok
-                          (equal out-url url)
-                          (equal via "nyxt")
-                          (equal "/usr/bin/env" (first spawned))
-                          (member "WAYLAND_DISPLAY=wayland-test-9" (second spawned) :test #'string=)
-                          (member "MOZ_ENABLE_WAYLAND=1" (second spawned) :test #'string=)
-                          (equal (list nyxt-bin url) (last (second spawned) 2))))))
-
-               ;; $BROWSER overrides nyxt (splitting first word when flags are present)
-               (let* ((spawned nil)
-                      (sy::*switchyard-path-env* (namestring bin-all))
-                      (sy::*switchyard-browser-env* "firefox --new-tab")
-                      (sy:*switchyard-browser-command* nil)
-                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
-                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
-                   (check "default-open-artifact-url honors $BROWSER ahead of nyxt with desktop Wayland env"
+                   (check "default-open-artifact-url launches firefox via /usr/bin/env with WAYLAND_DISPLAY"
                      (and ok
                           (equal out-url url)
                           (equal via "firefox")
                           (equal "/usr/bin/env" (first spawned))
                           (member "WAYLAND_DISPLAY=wayland-test-9" (second spawned) :test #'string=)
+                          (member "MOZ_ENABLE_WAYLAND=1" (second spawned) :test #'string=)
                           (equal (list ff-bin url) (last (second spawned) 2))))))
 
-               ;; Fallback to xdg-open when nyxt and $BROWSER are absent
+               ;; $BROWSER overrides default firefox (splitting first word when flags are present)
+               (let* ((spawned nil)
+                      (sy::*switchyard-path-env* (namestring bin-all))
+                      (sy::*switchyard-browser-env* "nyxt --no-remote")
+                      (sy:*switchyard-browser-command* nil)
+                      (sy:*switchyard-spawn-fn* (lambda (p a) (setf spawned (list p a)) t)))
+                 (multiple-value-bind (ok out-url via) (sy:default-open-artifact-url url)
+                   (check "default-open-artifact-url honors $BROWSER ahead of default firefox with desktop Wayland env"
+                     (and ok
+                          (equal out-url url)
+                          (equal via "nyxt")
+                          (equal "/usr/bin/env" (first spawned))
+                          (member "WAYLAND_DISPLAY=wayland-test-9" (second spawned) :test #'string=)
+                          (equal (list nyxt-bin url) (last (second spawned) 2))))))
+
+               ;; Fallback to xdg-open when firefox and $BROWSER are absent
                (let* ((spawned nil)
                       (sy::*switchyard-path-env* (namestring bin-xdg))
                       (sy::*switchyard-browser-env* nil)
@@ -318,7 +324,7 @@
                    (check "default-open-artifact-url returns explicit error when no browser binary exists"
                      (and (null ok)
                           (null spawned)
-                          (equal "No browser found (install nyxt, xdg-open, or set $BROWSER)" reason)))))))
+                          (equal "No browser found (install firefox, xdg-open, or set $BROWSER)" reason)))))))
         (setf (generix.session::session-display-name *session*) prev-disp))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -585,6 +591,7 @@
                       (equal "https://switchyard.watson.lan:8712/artifacts/art-board/" (first opened))))))
            ;; Strict 0 B idle allocation gate across 4,096 steady steps
            (generix.notifications:dismiss-notification :all)
+           (generix.motion:motion-clear-all)
            (setf sy::*next-poll* most-positive-fixnum
                  (generix.session::next-widget-poll *session*) most-positive-fixnum)
            (let ((aq (find-package :generix.ai-quota)))

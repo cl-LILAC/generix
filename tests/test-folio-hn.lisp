@@ -435,8 +435,9 @@
 (defun browser-tests (dir)
   ;; Use a private PATH so no real browser can be started.
   (let ((path (sb-posix:getenv "PATH"))
+        (prev-browser (sb-posix:getenv "BROWSER"))
         (url "https://example.org/article?q=one&tag=two#part"))
-    (dolist (name '("xdg-open" "gio"))
+    (dolist (name '("firefox" "xdg-open" "gio"))
       (let ((file (merge-pathnames name dir)))
         (with-open-file (out file :direction :output)
           (write-line "#!/bin/sh" out)
@@ -448,14 +449,22 @@
       (unwind-protect
            (progn
              (sb-posix:setenv "PATH" (namestring dir) 1)
+             (sb-posix:unsetenv "BROWSER")
              (launch)
-             (run-check "xdg-open gets the entire web link as one argument"
+             (run-check "firefox gets the entire web link ahead of xdg-open by default"
+               (equal (list url) (uiop:read-file-lines (merge-pathnames "firefox.args" dir))))
+             (delete-file (merge-pathnames "firefox" dir))
+             (launch)
+             (run-check "xdg-open gets the entire web link when firefox is unavailable"
                (equal (list url) (uiop:read-file-lines (merge-pathnames "xdg-open.args" dir))))
              (delete-file (merge-pathnames "xdg-open" dir))
              (launch)
              (run-check "gio open handles the link when xdg-open is unavailable"
                (equal (list "open" url) (uiop:read-file-lines (merge-pathnames "gio.args" dir)))))
-        (sb-posix:setenv "PATH" path 1))))
+        (sb-posix:setenv "PATH" path 1)
+        (if prev-browser
+            (sb-posix:setenv "BROWSER" prev-browser 1)
+            (sb-posix:unsetenv "BROWSER")))))
   (let ((hn:*hn-open-url-fn* (lambda (&rest args) (error "Unexpected link: ~S" args))))
     (run-check "Desktop file URLs and command options are rejected"
       (and (not (hn::%open-url-in-browser "file:///tmp/example"))

@@ -32,7 +32,16 @@ for (const btn of document.querySelectorAll("button[data-action]")) {
     try {
       const res = await browser.runtime.sendMessage({ action });
       if (action === "sync-now") renderStatus(res);
-      feedbackEl.textContent = res && res.ok ? `Sent: ${action}` : `Failed: ${action}`;
+      if (res && res.ok) {
+        feedbackEl.textContent = action === "detach-tab" ? "Split tab into new window" : `Sent: ${action}`;
+        if (action === "detach-tab") {
+          window.close();
+        }
+      } else if (res && res.error === "already-only-tab") {
+        feedbackEl.textContent = "Tab is already in its own window";
+      } else {
+        feedbackEl.textContent = `Failed: ${action}`;
+      }
     } catch (err) {
       feedbackEl.textContent = String(err);
     }

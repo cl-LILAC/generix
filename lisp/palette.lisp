@@ -190,7 +190,11 @@
 
 (defun build-desktop-env-args (display-name xdisplay-name exec-argv &key (unset-display-p nil))
   "Construct /usr/bin/env argument list for launching desktop apps, commands, or terminals."
-  (let ((has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0))))
+  (let* ((has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
+         (env-browser (sb-ext:posix-getenv "BROWSER"))
+         (browser (if (and (stringp env-browser) (> (length env-browser) 0))
+                      env-browser
+                      (resolve-browser-command :browser-env nil))))
     (append (when unset-display-p (list "-u" "DISPLAY"))
             (unless has-scale (list "-u" "GENERIX_NYXT_SCALE"))
             (when (and (stringp display-name) (> (length display-name) 0))
@@ -200,6 +204,8 @@
               (list (format nil "DISPLAY=~A" xdisplay-name)))
             (when has-scale
               (list (format nil "GENERIX_NYXT_SCALE=~A" *xwayland-scale-env*)))
+            (when (and (stringp browser) (> (length browser) 0))
+              (list (format nil "BROWSER=~A" browser)))
             (list "XDG_SESSION_TYPE=wayland"
                   "XDG_CURRENT_DESKTOP=generix"
                   "MOZ_ENABLE_WAYLAND=1"

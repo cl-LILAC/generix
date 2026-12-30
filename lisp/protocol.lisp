@@ -791,14 +791,21 @@ Specialize this generic on any custom class to extend the Object Inspector live.
 (define-setting :terminal-command string "alacritty"
   "External Wayland terminal emulator binary (empty = auto-detect from $TERMINAL or $PATH).")
 
+(define-setting :default-browser string "firefox"
+  "Default web browser command or bridge preference (e.g. \"firefox\", \"nyxt\", or empty for $BROWSER / $PATH).")
+
 ;;; ---------------------------------------------------------------------------
-;;; Distro-Agnostic Executable & Terminal Resolution
+;;; Distro-Agnostic Executable, Terminal & Browser Resolution
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *candidate-terminals*
   '("alacritty" "foot" "kitty" "ghostty" "wezterm"
     "ptyxis" "konsole" "gnome-terminal" "xfce4-terminal" "xterm")
   "Ordered fallback list of terminal emulators searched on $PATH.")
+
+(defparameter *candidate-browsers*
+  '("firefox" "xdg-open" "gio" "nyxt" "librewolf" "chromium" "google-chrome" "brave")
+  "Ordered fallback list of web browsers and desktop openers searched on $PATH.")
 
 (defun %executable-file-p (path-str)
   (and (stringp path-str)
@@ -820,19 +827,24 @@ Specialize this generic on any custom class to extend the Object Inspector live.
         (setf start (1+ i))))
     (nreverse parts)))
 
-(defun find-executable-in-path (name)
-  "Return the full path to executable NAME on $PATH (or NAME itself if it contains #\\/), or NIL."
+(defun %find-executable-in-path-str (name path-env)
   (when (and (stringp name) (> (length name) 0))
     (if (find #\/ name)
         (when (%executable-file-p name) name)
-        (let ((path-str (or (sb-ext:posix-getenv "PATH")
-                            "/usr/local/bin:/usr/bin:/bin")))
+        (let ((path-str (if (stringp path-env)
+                            path-env
+                            (or (sb-ext:posix-getenv "PATH")
+                                "/usr/local/bin:/usr/bin:/bin"))))
           (dolist (dir (%split-colon-path path-str))
             (let* ((sep (if (char= (char dir (1- (length dir))) #\/) "" "/"))
                    (cand (concatenate 'string dir sep name)))
               (when (%executable-file-p cand)
-                (return-from find-executable-in-path cand))))
+                (return-from %find-executable-in-path-str cand))))
           nil))))
+
+(defun find-executable-in-path (name)
+  "Return the full path to executable NAME on $PATH (or NAME itself if it contains #\\/), or NIL."
+  (%find-executable-in-path-str name nil))
 
 (defun resolve-terminal-command ()
   "Resolve the external terminal emulator from :TERMINAL-COMMAND, $TERMINAL, or $PATH."
@@ -850,8 +862,70 @@ Specialize this generic on any custom class to extend the Object Inspector live.
   nil)
 
 (defun %basename-downcase (path-str)
-  (let ((slash (position #\/ path-str :from-end t)))
-    (string-downcase (if slash (subseq path-str (1+ slash)) path-str))))
+  (let* ((clean (string-right-trim "/" (or path-str "")))
+         (slash (position #\/ clean :from-end t)))
+    (string-downcase (if slash (subseq clean (1+ slash)) clean))))
+
+(defun %first-command-token (raw)
+  (when (stringp raw)
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) raw))
+           (end (position-if (lambda (ch) (member ch '(#\Space #\Tab))) trimmed)))
+      (when (> (length trimmed) 0)
+        (subseq trimmed 0 (or end (length trimmed)))))))
+
+(defun default-browser-preference (&key explicit-command (browser-env :env))
+  "Return the preferred browser basename (lowercase, e.g. \"firefox\" or \"nyxt\") from EXPLICIT-COMMAND, $BROWSER, or :DEFAULT-BROWSER."
+  (flet ((norm (raw)
+           (let ((tok (%first-command-token raw)))
+             (when tok (%basename-downcase tok)))))
+    (or (norm explicit-command)
+        (norm (if (eq browser-env :env)
+                  (sb-ext:posix-getenv "BROWSER")
+                  browser-env))
+        (norm (and (find-setting :default-browser)
+                   (setting-value :default-browser)))
+        "firefox")))
+
+(defun resolve-browser-command (&key explicit-command path-env (browser-env :env))
+  "Resolve an executable web browser from EXPLICIT-COMMAND, $BROWSER, :DEFAULT-BROWSER (default \"firefox\"), or *CANDIDATE-BROWSERS*.
+Returns (VALUES RESOLVED-PATH BASENAME EXTRA-ARGS) or (VALUES NIL NIL NIL)."
+  (labels ((try-cmd (raw &optional extra-args)
+             (let* ((tok (%first-command-token raw))
+                    (resolved (and tok (%find-executable-in-path-str tok path-env))))
+               (when resolved
+                 (let* ((clean (string-right-trim "/" resolved))
+                        (slash (position #\/ clean :from-end t))
+                        (base (if slash (subseq clean (1+ slash)) clean))
+                        (args (or extra-args
+                                  (when (string-equal base "gio") '("open")))))
+                   (values resolved base args))))))
+    (when (stringp explicit-command)
+      (multiple-value-bind (res base args) (try-cmd explicit-command)
+        (when res (return-from resolve-browser-command (values res base args)))))
+    (let ((env-val (if (eq browser-env :env)
+                       (sb-ext:posix-getenv "BROWSER")
+                       browser-env)))
+      (when (and (stringp env-val) (> (length env-val) 0))
+        (multiple-value-bind (res base args) (try-cmd env-val)
+          (when res (return-from resolve-browser-command (values res base args))))))
+    (let ((configured (and (find-setting :default-browser)
+                           (setting-value :default-browser))))
+      (when (and (stringp configured) (> (length configured) 0))
+        (multiple-value-bind (res base args) (try-cmd configured)
+          (when res (return-from resolve-browser-command (values res base args))))))
+    (dolist (cand *candidate-browsers*)
+      (multiple-value-bind (res base args) (try-cmd cand)
+        (when res (return-from resolve-browser-command (values res base args)))))
+    (values nil nil nil)))
+
+(defun browser-command-argv (url &key explicit-command path-env (browser-env :env))
+  "Return (VALUES ARGV LABEL) to spawn the resolved default browser for URL, or (VALUES NIL NIL)."
+  (multiple-value-bind (resolved label extra-args)
+      (resolve-browser-command :explicit-command explicit-command
+                               :path-env path-env
+                               :browser-env browser-env)
+    (when resolved
+      (values (append (list resolved) extra-args (list url)) label))))
 
 (defun terminal-command-argv (&optional cmd-str)
   "Return an argv list to spawn the resolved external terminal (optionally running CMD-STR), or NIL."

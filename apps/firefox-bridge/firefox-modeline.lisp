@@ -232,6 +232,18 @@ Returns (VALUES START END OVERFLOW-P WIDTHS-LIST)."
   (canvas-fill-rect canvas (- cx 3) cy 7 1 color)
   (canvas-fill-rect canvas cx (- cy 3) 1 7 color))
 
+(defun %draw-detach-glyph (canvas cx cy color)
+  "Draw a crisp 9x9 pop-out window glyph centered at (CX, CY)."
+  ;; Partial outer window frame (left, bottom, top-left stub, right-bottom stub)
+  (canvas-fill-rect canvas (- cx 4) (- cy 2) 1 7 color)
+  (canvas-fill-rect canvas (- cx 4) (+ cy 4) 7 1 color)
+  (canvas-fill-rect canvas (- cx 4) (- cy 2) 3 1 color)
+  (canvas-fill-rect canvas (+ cx 2) (+ cy 2) 1 3 color)
+  ;; Up-right pop-out arrow
+  (canvas-draw-line canvas (- cx 1) (+ cy 1) (+ cx 4) (- cy 4) color)
+  (canvas-fill-rect canvas (+ cx 1) (- cy 4) 4 1 color)
+  (canvas-fill-rect canvas (+ cx 4) (- cy 4) 1 4 color))
+
 (defun %draw-chevron (canvas cx cy dir color)
   "Draw a crisp 4x7 left/right chevron glyph centered at (CX, CY)."
   (if (eq dir :left)
@@ -318,12 +330,19 @@ Returns a list of strip-local PRESENTATION-BOX hit targets (close buttons preced
                                    :label (format nil "Firefox Tabs (~A)" badge-text))
             boxes)
 
-      ;; 3) Far-right compact controls: [+] new tab button (and mode pill in :full).
+      ;; 3) Far-right compact controls: [+] new tab, [pop-out] split tab to new window, and mode pill in :full.
       (let* ((plus-w (if full-p 24 20))
              (plus-x (- w plus-w))
              (plus-hov (eq hover-object :new-tab))
+             (detach-w (if full-p 24 20))
+             (detach-x (- plus-x detach-w))
+             (detach-target (or active-tab (first tabs)))
+             (can-detach-p (and detach-target (> n 1)))
+             (detach-hov (and can-detach-p
+                              (consp hover-object)
+                              (eq (car hover-object) :detach-tab)))
              (mode-w (if (and full-p (> w 360)) 36 0))
-             (mode-x (- plus-x mode-w))
+             (mode-x (- detach-x mode-w))
              (strip-x (1+ badge-w))
              (strip-right (max strip-x (- mode-x 1)))
              (avail-w (max 0 (- strip-right strip-x))))
@@ -339,6 +358,24 @@ Returns a list of strip-local PRESENTATION-BOX hit targets (close buttons preced
                                        :object :new-tab :ptype 'presentation-object
                                        :label "New Firefox Tab (Meta-Run %)")
                 boxes))
+        ;; Split active tab out into a new Firefox window button
+        (when (> detach-x strip-x)
+          (when detach-hov
+            (canvas-fill-rect canvas detach-x y0 detach-w inner-h
+                              (mix-rgba bar-bg (theme-active-base theme) 0.22f0)))
+          (canvas-fill-rect canvas (1- detach-x) y0 1 inner-h div-col)
+          (%draw-detach-glyph canvas (+ detach-x (truncate detach-w 2)) cy
+                              (theme-semantic-fg theme
+                                                 (cond (detach-hov :accent)
+                                                       (can-detach-p :fg)
+                                                       (t :muted))
+                                                 :surface :chrome))
+          (when can-detach-p
+            (push (make-presentation-box :x detach-x :y y0 :w detach-w :h inner-h
+                                         :object (cons :detach-tab detach-target)
+                                         :ptype 'firefox-tab
+                                         :label "Split Active Tab to New Window")
+                  boxes)))
         ;; Optional compact mode-cycle toggle in :full mode
         (when (and (plusp mode-w) (> mode-x strip-x))
           (let* ((mhov (eq hover-object :cycle-mode))
@@ -779,7 +816,7 @@ Allocates 0 bytes in steady state when no tabs, focus, geometry, or theme change
     changed))
 
 (defun %modeline-click (session surf lx ly button mods)
-  (declare (ignore session mods))
+  (declare (ignore session))
   (let ((strip (%find-strip (wm:surface-entry-id surf))))
     (unless strip (return-from %modeline-click nil))
     (let ((sx (- lx (strip-x strip)))
@@ -788,7 +825,8 @@ Allocates 0 bytes in steady state when no tabs, focus, geometry, or theme change
                    (<= 0 sy) (< sy (strip-h strip)))
         (return-from %modeline-click nil))
       (let* ((box (%strip-box-at strip lx ly))
-             (obj (and box (presentation-box-object box))))
+             (obj (and box (presentation-box-object box)))
+             (shift-p (logbitp 0 (or mods 0))))
         (cond
           ((null obj) t)
           ((eq obj :meta-run-tabs)
@@ -798,6 +836,10 @@ Allocates 0 bytes in steady state when no tabs, focus, geometry, or theme change
            t)
           ((eq obj :new-tab)
            (when (= button 272) (firefox-open-meta-run "open-new" ""))
+           t)
+          ((and (consp obj) (eq (car obj) :detach-tab))
+           (when (= button 272)
+             (firefox-detach-tab (cdr obj)))
            t)
           ((eq obj :cycle-mode)
            (when (= button 272) (firefox-cycle-tab-bar-mode nil))
@@ -814,7 +856,9 @@ Allocates 0 bytes in steady state when no tabs, focus, geometry, or theme change
            t)
           ((typep obj 'firefox-tab)
            (case button
-             (272 (firefox-focus-tab obj))
+             (272 (if shift-p
+                      (firefox-detach-tab obj)
+                      (firefox-focus-tab obj)))
              (274 (firefox-close-tab obj))
              (273 (firefox-toggle-pin obj)))
            t)

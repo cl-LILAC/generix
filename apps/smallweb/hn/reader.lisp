@@ -303,12 +303,18 @@
 (defvar *hn-open-url-fn* nil
   "Optional test/override hook (URL &KEY TARGET) invoked when opening an article or thread URL.")
 
+(defun %try-firefox-bridge-open (url)
+  (let* ((pref (default-browser-preference))
+         (pkg (and (or (string= pref "firefox") (string= pref ""))
+                   (find-package :generix.firefox-bridge)))
+         (open-fn (and pkg (find-symbol "FIREFOX-OPEN-URL" pkg))))
+    (when (and open-fn (fboundp open-fn))
+      (ignore-errors (funcall open-fn url)))))
+
 (defun %launch-default-browser (backend url)
-  "Ask the desktop to open URL without waiting for the browser to exit."
-  (let* ((xdg (find-executable-in-path "xdg-open"))
-         (gio (unless xdg (find-executable-in-path "gio")))
-         (argv (cond (xdg (list xdg url))
-                     (gio (list gio "open" url)))))
+  "Ask Generix's default browser (Firefox by default) to open URL without waiting for it to exit."
+  (multiple-value-bind (argv label) (browser-command-argv url)
+    (declare (ignore label))
     (when argv
       (sb-ext:run-program
        "/usr/bin/env"
@@ -332,7 +338,8 @@
        (funcall *hn-open-url-fn* url :target target)
        (values t "Opened URL"))
       ((and generix.settings:*auto-save-config-p*
-            (ignore-errors (%launch-default-browser backend url)))
+            (or (%try-firefox-bridge-open url)
+                (ignore-errors (%launch-default-browser backend url))))
        (values t "Opening in browser"))
       ((generix.hal:copy-clipboard-text backend url)
        (values nil "Browser unavailable — URL copied to clipboard"))

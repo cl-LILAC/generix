@@ -3052,24 +3052,38 @@ steady path allocates nothing."
       (when (native-window-live-p win)
         (generix.workbench:open-file-at-line (native-window-app win) file line col)))))
 
+(defun %try-side2-browser-bridge (pkg-name open-sym-name url)
+  (let* ((pkg (find-package pkg-name))
+         (open (and pkg (find-symbol open-sym-name pkg))))
+    (when (and open (fboundp open))
+      (funcall open url))))
+
 (defun default-side2-open-url (url)
-  "Use the optional Nyxt bridge for web links. Nyxt accepts local HTML on its command line."
+  "Open URL in Generix's default web browser (Firefox by default).
+For HTTP(S) links, routes through the preferred live browser bridge when reachable,
+falling back to launching the resolved browser executable (which also opens local file:// HTML)."
   (declare (special generix.session:*active-session*))
-  (let* ((pkg (find-package :generix.nyxt-bridge))
-         (open (and pkg (find-symbol "NYXT-OPEN-URL" pkg))))
-    (or (and open (fboundp open) (not (uiop:string-prefix-p "file://" url))
-             (funcall open url))
-        (let* ((nyxt (find-executable-in-path "nyxt"))
-               (backend (and generix.session:*active-session*
-                             (generix.session:session-backend generix.session:*active-session*))))
-          (unless nyxt (error "Nyxt is unavailable. Check the browser bridge or PATH."))
-          (sb-ext:run-program
-           "/usr/bin/env"
-           (generix.palette:build-desktop-env-args
-            (and backend (generix.hal:backend-display-name backend))
-            (and backend (generix.hal:backend-xwayland-display backend))
-            (list nyxt url))
-           :wait nil :input nil :output nil :error nil)))))
+  (let ((file-p (uiop:string-prefix-p "file://" url))
+        (pref (default-browser-preference)))
+    (or (and (not file-p)
+             (cond
+               ((string= pref "nyxt")
+                (%try-side2-browser-bridge :generix.nyxt-bridge "NYXT-OPEN-URL" url))
+               ((or (string= pref "firefox") (string= pref ""))
+                (%try-side2-browser-bridge :generix.firefox-bridge "FIREFOX-OPEN-URL" url))))
+        (multiple-value-bind (argv label) (browser-command-argv url)
+          (declare (ignore label))
+          (unless argv
+            (error "No web browser is available (check :default-browser, $BROWSER, or PATH)."))
+          (let ((backend (and generix.session:*active-session*
+                              (generix.session:session-backend generix.session:*active-session*))))
+            (sb-ext:run-program
+             "/usr/bin/env"
+             (generix.palette:build-desktop-env-args
+              (and backend (generix.hal:backend-display-name backend))
+              (and backend (generix.hal:backend-xwayland-display backend))
+              argv)
+             :wait nil :input nil :output nil :error nil))))))
 
 (defvar *side2-open-url-fn* 'default-side2-open-url
   "Function of a validated HTTP(S) or local HTML file URL.")

@@ -589,7 +589,16 @@
         if (k === "p") { sendBg({ action: "toggle-pin" }); showPill("Toggled pin"); return; }
         if (k === "m") { sendBg({ action: "toggle-mute" }); showPill("Toggled mute"); return; }
         if (k === "c") { sendBg({ action: "duplicate-tab" }); showPill("Duplicated tab"); return; }
-        if (k === "w") { sendBg({ action: "detach-tab" }); return; }
+        if (k === "w") {
+          sendBg({ action: "detach-tab" }).then((res) => {
+            if (res && res.error === "already-only-tab") {
+              showPill("Tab already in its own window");
+            } else if (res && res.ok) {
+              showPill("Split tab -> new window");
+            }
+          });
+          return;
+        }
         if (k === "d") { sendBg({ action: "close-tab" }); return; }
         if (k === "u") { sendBg({ action: "reopen-tab" }); return; }
         return;

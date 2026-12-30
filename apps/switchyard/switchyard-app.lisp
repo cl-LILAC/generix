@@ -245,33 +245,13 @@ Returns the resolved executable path string when it exists as a regular executab
     (if slash (subseq s (1+ slash)) s)))
 
 (defun %resolve-browser-argv (url)
-  "Resolve an executable browser command argv for URL.
+  "Resolve an executable browser command argv for URL (defaulting to Firefox).
 Returns (values argv browser-label) or (values NIL NIL) when no browser is found."
-  (flet ((try-cmd (raw &optional extra-args)
-           (let* ((word (%first-command-word raw))
-                  (resolved (and word (%find-executable-on-path word))))
-             (when resolved
-               (values (append (list resolved) extra-args (list url))
-                       (%executable-basename resolved))))))
-    (when (stringp *switchyard-browser-command*)
-      (multiple-value-bind (argv label) (try-cmd *switchyard-browser-command*)
-        (when argv (return-from %resolve-browser-argv (values argv label)))))
-    (let ((browser-env (if (eq *switchyard-browser-env* :env)
-                           (sb-ext:posix-getenv "BROWSER")
-                           *switchyard-browser-env*)))
-      (when (and (stringp browser-env) (plusp (length browser-env)))
-        (multiple-value-bind (argv label) (try-cmd browser-env)
-          (when argv (return-from %resolve-browser-argv (values argv label))))))
-    (multiple-value-bind (argv label) (try-cmd "nyxt")
-      (when argv (return-from %resolve-browser-argv (values argv label))))
-    (multiple-value-bind (argv label) (try-cmd "xdg-open")
-      (when argv (return-from %resolve-browser-argv (values argv label))))
-    (multiple-value-bind (argv label) (try-cmd "gio" '("open"))
-      (when argv (return-from %resolve-browser-argv (values argv label))))
-    (dolist (cand '("firefox" "librewolf" "chromium" "google-chrome" "brave"))
-      (multiple-value-bind (argv label) (try-cmd cand)
-        (when argv (return-from %resolve-browser-argv (values argv label)))))
-    (values nil nil)))
+  (generix.protocol:browser-command-argv
+   url
+   :explicit-command *switchyard-browser-command*
+   :path-env *switchyard-path-env*
+   :browser-env *switchyard-browser-env*))
 
 (defun %desktop-launch-env-argv (exec-argv)
   "Wrap EXEC-ARGV with Generix's Wayland/XWayland environment via /usr/bin/env when a session display is active.
@@ -300,7 +280,7 @@ Returns (values program args)."
   "Function of (program args) used by DEFAULT-OPEN-ARTIFACT-URL to launch a browser asynchronously.")
 
 (defun default-open-artifact-url (url)
-  "Open validated URL in a live Nyxt bridge when reachable, else launch a browser with Generix's Wayland env.
+  "Open validated URL in a live Firefox or Nyxt bridge when reachable, else launch the default browser (Firefox) with Generix's Wayland env.
 Returns (values T url via) on success, or (values NIL reason) on failure."
   (unless (%safe-http-url-p url)
     (return-from default-open-artifact-url (values nil "Invalid or unsafe URL")))
@@ -321,7 +301,7 @@ Returns (values T url via) on success, or (values NIL reason) on failure."
   (multiple-value-bind (exec-argv via) (%resolve-browser-argv url)
     (unless exec-argv
       (return-from default-open-artifact-url
-        (values nil "No browser found (install nyxt, xdg-open, or set $BROWSER)")))
+        (values nil "No browser found (install firefox, xdg-open, or set $BROWSER)")))
     (multiple-value-bind (program args) (%desktop-launch-env-argv exec-argv)
       (handler-case
           (progn

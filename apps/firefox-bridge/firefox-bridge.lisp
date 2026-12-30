@@ -1227,7 +1227,8 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
    (badge :accessor desk-badge)
    (message :initform (make-instance 'ui-label :color-role :well :font :mono-small :weight 1)
             :reader desk-message)
-   (focus :accessor desk-focus) (close-btn :accessor desk-close-btn)
+   (focus :accessor desk-focus) (detach-btn :accessor desk-detach-btn)
+   (close-btn :accessor desk-close-btn)
    (splice :accessor desk-splice) (open :accessor desk-open)
    (tab-bar-btn :accessor desk-tab-bar-btn))
   (:default-initargs :title "Firefox  /  Browser Desk")
@@ -1324,6 +1325,7 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
          (preview (desk-preview app)))
     (setf (preview-item preview) item
           (ui-enabled-p (desk-focus app)) tabp
+          (ui-enabled-p (desk-detach-btn app)) tabp
           (ui-enabled-p (desk-close-btn app)) tabp
           (ui-enabled-p (desk-splice app)) tabp
           (ui-enabled-p (desk-open app)) (not (null (address app))))
@@ -1383,6 +1385,9 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
            (preview (make-instance 'preview :id :preview :min-w 180 :min-h 80))
            (focus (button :focus "Focus Tab" (lambda () (firefox-focus-tab (selected-item app)))
                           :primary t :hint "Activate selected Firefox tab and raise its window"))
+           (detach-btn (button :detach-tab "Split Window"
+                               (lambda () (firefox-detach-tab (selected-item app)))
+                               :hint "Split selected Firefox tab out into a new browser window"))
            (close-btn (button :close-tab "Close Tab" (lambda () (firefox-close-tab (selected-item app)))
                               :hint "Close selected Firefox tab"))
            (open (button :open "Open URL" #'open-address :hint "Open URL or selected bookmark in Firefox"))
@@ -1399,7 +1404,8 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
                            :hint "Splice selected tab excerpt into Workbench")))
       (setf (desk-filter app) filter (desk-tabs app) tabs (desk-tables app) tables
             (desk-preview app) preview (desk-badge app) badge
-            (desk-focus app) focus (desk-close-btn app) close-btn
+            (desk-focus app) focus (desk-detach-btn app) detach-btn
+            (desk-close-btn app) close-btn
             (desk-splice app) splice (desk-open app) open
             (desk-tab-bar-btn app) tab-bar-btn)
       (ui-attach (ui-app-root app)
@@ -1410,7 +1416,7 @@ Bookmarks/History: Enter opens (respecting *FIREFOX-META-RUN-TARGET*), Shift+Ent
                                        :hint "Refresh live Firefox tabs and bookmarks")))
                 (make-instance 'ui-split-pane :min-w 300 :min-h 80 :weight 1 :children (list tabs preview))
                 (make-instance 'ui-hstack :padding 0 :gap 6 :children
-                  (list focus close-btn open sync tab-bar-btn splice))
+                  (list focus detach-btn close-btn open sync tab-bar-btn splice))
                 (make-instance 'ui-readout-strip :padding 3 :gap 4 :children (list (desk-message app))))))
       (push app *desks*)
       (refresh-firefox)

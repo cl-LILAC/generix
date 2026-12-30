@@ -324,12 +324,27 @@
                            (boxes (and strip (f::strip-boxes strip)))
                            (tab2-box (find (second (f:firefox-tabs)) boxes
                                            :key #'generix.canvas:presentation-box-object))
+                           (detach-box (find-if (lambda (b)
+                                                  (let ((o (generix.canvas:presentation-box-object b)))
+                                                    (and (consp o) (eq (car o) :detach-tab))))
+                                                boxes))
                            (close1-box (find-if (lambda (b)
                                                   (let ((o (generix.canvas:presentation-box-object b)))
                                                     (and (consp o) (eq (car o) :close-tab))))
                                                 boxes)))
-                      (check "Modeline exposes hit boxes for sibling tabs and active tab close button"
-                             (and strip tab2-box close1-box))
+                      (check "Modeline exposes hit boxes for sibling tabs, split-window button, and active tab close button"
+                             (and strip tab2-box detach-box close1-box))
+                      (when detach-box
+                        (let ((lx (+ (f::strip-x strip) (generix.canvas:presentation-box-x detach-box) 6))
+                              (ly (+ (f::strip-y strip) (generix.canvas:presentation-box-y detach-box) 6)))
+                          (setf *calls* nil)
+                          (check "Left-clicking split-window control in modeline detaches active tab to a new window"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 272 0)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :detach)
+                                                             (equal '("detach-tab" "101") (second c))))
+                                                      *calls*))))))
                       (when tab2-box
                         (let ((lx (+ (f::strip-x strip) (generix.canvas:presentation-box-x tab2-box) 6))
                               (ly (+ (f::strip-y strip) (generix.canvas:presentation-box-y tab2-box) 6)))
@@ -340,6 +355,14 @@
                                              (find-if (lambda (c)
                                                         (and (eq (first c) :focus)
                                                              (equal '("focus-tab" "102" "7") (second c))))
+                                                      *calls*))))
+                          (setf *calls* nil)
+                          (check "Shift+Left-clicking sibling tab in modeline detaches that tab to a new window"
+                                 (and (generix.session::%foreign-strip-click session entry-a lx ly 272 1)
+                                      (progn (wait-idle)
+                                             (find-if (lambda (c)
+                                                        (and (eq (first c) :detach)
+                                                             (equal '("detach-tab" "102") (second c))))
                                                       *calls*))))
                           (setf *calls* nil)
                           (check "Middle-clicking tab in modeline closes that tab"
@@ -615,10 +638,75 @@
                       (check "firefox-ytm-like-state degrades cleanly on pre-1.3.0 extension"
                              (null (f:firefox-ytm-like-state))))
 
-                    ;; Browser Desk opens cleanly.
+                    ;; Single-tab window disables split-window hit box cleanly.
+                    (let ((solo-c (generix.canvas:make-rgba-canvas 640 20)))
+                      (unwind-protect
+                           (let* ((solo-boxes (f:firefox-modeline-render
+                                               solo-c 640 20 (generix.theme:active-theme)
+                                               :tabs (list (fourth (f:firefox-tabs)))
+                                               :active-tab (fourth (f:firefox-tabs))
+                                               :active-idx 0 :mode :modeline :focused-p t :connected-p t)))
+                             (check "Single-tab Firefox window omits active split-window hit box"
+                                    (null (find-if (lambda (b)
+                                                     (let ((o (generix.canvas:presentation-box-object b)))
+                                                       (and (consp o) (eq (car o) :detach-tab))))
+                                                   solo-boxes))))
+                        (generix.canvas:destroy-rgba-canvas solo-c)))
+
+                    ;; Default browser setting + SIDE2 default URL routing to Firefox.
+                    (check ":default-browser setting defaults to \"firefox\" and resolves firefox ahead of nyxt"
+                           (and (equal "firefox" (setting-value :default-browser))
+                                (equal "firefox" (default-browser-preference :browser-env nil))))
+                    (setf *calls* nil)
+                    (generix.side2-ui::default-side2-open-url "https://example.org/from-side2")
+                    (wait-idle)
+                    (check "default-side2-open-url routes HTTP(S) links through live Firefox bridge by default"
+                           (find-if (lambda (c)
+                                      (and (eq (first c) :open)
+                                           (equal '("open-url" "https://example.org/from-side2") (second c))))
+                                    *calls*))
+                    ;; Offline / file:// fallback launches firefox executable ahead of nyxt and xdg-open.
+                    (let* ((bin-dir (format nil "~A/fake-bin" tmp-dir))
+                           (prev-path (sb-posix:getenv "PATH"))
+                           (prev-browser (sb-posix:getenv "BROWSER")))
+                      (ensure-directories-exist (format nil "~A/" bin-dir))
+                      (dolist (name '("firefox" "nyxt" "xdg-open"))
+                        (let ((file (format nil "~A/~A" bin-dir name)))
+                          (with-open-file (out file :direction :output :if-exists :supersede)
+                            (write-line "#!/bin/sh" out)
+                            (write-line "printf '%s\\n' \"$@\" > \"$0.args\"" out))
+                          (sb-posix:chmod file #o700)))
+                      (unwind-protect
+                           (progn
+                             (sb-posix:setenv "PATH" bin-dir 1)
+                             (sb-posix:unsetenv "BROWSER")
+                             (let ((proc (generix.side2-ui::default-side2-open-url "file:///tmp/side2-preview.html")))
+                               (when proc (sb-ext:process-wait proc)))
+                             (check "default-side2-open-url launches firefox executable for file:// HTML links"
+                                    (equal '("file:///tmp/side2-preview.html")
+                                           (uiop:read-file-lines (format nil "~A/firefox.args" bin-dir))))
+                             (let ((f:*firefox-endpoint* nil)
+                                   (f:*firefox-socket-path* (format nil "~A/missing-ff.sock" tmp-dir))
+                                   (f:*firefox-transport* 'f::socket-transport))
+                               (let ((proc (generix.side2-ui::default-side2-open-url "https://example.org/offline-fallback")))
+                                 (when proc (sb-ext:process-wait proc)))
+                               (check "default-side2-open-url falls back to firefox executable when Firefox bridge is offline"
+                                      (equal '("https://example.org/offline-fallback")
+                                             (uiop:read-file-lines (format nil "~A/firefox.args" bin-dir))))))
+                        (sb-posix:setenv "PATH" prev-path 1)
+                        (if prev-browser
+                            (sb-posix:setenv "BROWSER" prev-browser 1)
+                            (sb-posix:unsetenv "BROWSER"))
+                        (dolist (name '("firefox" "firefox.args" "nyxt" "nyxt.args" "xdg-open" "xdg-open.args"))
+                          (ignore-errors (sb-posix:unlink (format nil "~A/~A" bin-dir name))))
+                        (ignore-errors (sb-posix:rmdir bin-dir))))
+
+                    ;; Browser Desk opens cleanly and exposes Split Window control.
                     (let ((desk-win (invoke-command 'f:open-firefox-bridge nil)))
-                      (check "Firefox Browser Desk opens cleanly"
-                             (and desk-win (typep (native-window-app desk-win) 'f:firefox-bridge-app)))
+                      (check "Firefox Browser Desk opens cleanly with Split Window button"
+                             (and desk-win
+                                  (typep (native-window-app desk-win) 'f:firefox-bridge-app)
+                                  (ui-find-node (ui-app-root (native-window-app desk-win)) :detach-tab)))
                       (invoke-command 'close-window (window-entry desk-win)))
 
                     ;; 5. Strict 0 B steady-state idle allocation gate (4,096 cycles: poller + modeline sync).

@@ -8,12 +8,18 @@
 ;;; 1. Browser Launch & Clipboard Helpers
 ;;; ---------------------------------------------------------------------------
 
+(defun %akiba-try-firefox-bridge (url)
+  (let* ((pref (proto:default-browser-preference))
+         (pkg (and (or (string= pref "firefox") (string= pref ""))
+                   (find-package :generix.firefox-bridge)))
+         (open-fn (and pkg (find-symbol "FIREFOX-OPEN-URL" pkg))))
+    (when (and open-fn (fboundp open-fn))
+      (ignore-errors (funcall open-fn url)))))
+
 (defun %akiba-launch-browser (backend url)
-  "Launch URL in the desktop default browser without blocking the compositor."
-  (let* ((xdg (proto:find-executable-in-path "xdg-open"))
-         (gio (unless xdg (proto:find-executable-in-path "gio")))
-         (argv (cond (xdg (list xdg url))
-                     (gio (list gio "open" url)))))
+  "Launch URL in Generix's default browser (Firefox by default) without blocking the compositor."
+  (multiple-value-bind (argv label) (proto:browser-command-argv url)
+    (declare (ignore label))
     (when argv
       (sb-ext:run-program
        "/usr/bin/env"
@@ -35,7 +41,8 @@
        (funcall *akiba-open-url-fn* url :target target)
        (values t "Opened URL"))
       ((and settings:*auto-save-config-p*
-            (ignore-errors (%akiba-launch-browser backend url)))
+            (or (%akiba-try-firefox-bridge url)
+                (ignore-errors (%akiba-launch-browser backend url))))
        (values t "Opening in browser"))
       ((and backend (hal:copy-clipboard-text backend url))
        (values nil "Browser unavailable - URL copied to clipboard"))
