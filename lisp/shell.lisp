@@ -466,6 +466,15 @@ punctuation tokens before touching the filesystem."
                  (return cand))
                (if colon (setf start (1+ colon)) (return nil))))))
 
+(defun %without-desktop-settings (shell-path command
+                                  &optional (names (generix.async:desktop-only-settings)))
+  "Return the shell and command that run COMMAND in SHELL-PATH without the settings NAMES.
+/bin/sh drops them and then becomes SHELL-PATH, whose own syntax may differ."
+  (if names
+      (values "/bin/sh" (format nil "unset~{ ~A~}; exec ~A -c ~A" names
+                                (uiop:escape-sh-token shell-path) (uiop:escape-sh-token command)))
+      (values shell-path command)))
+
 (defun resolve-shell-program (&optional (preferred *shell-program*))
   "Resolve the shell executable for Lisp Shell PTY commands.
 Prefers explicit PREFERRED / *SHELL-PROGRAM*, then $GENERIX_SHELL, then glish
@@ -883,9 +892,10 @@ or real non-blocking PTY subprocess."
            (%shell-append-line app "A job is already running (press Ctrl-C to interrupt)." :color :warn)
            (return-from shell-run-command nil))
          (sb-alien:with-alien ((pid-box sb-alien:int 0))
-           (let* ((shell-path (resolve-shell-program))
-                  (fd (%pty-spawn-with-shell shell-path trimmed (shell-app-cwd app) 100 30
-                                             (sb-alien:addr pid-box))))
+           (let ((fd (multiple-value-bind (shell-path command)
+                         (%without-desktop-settings (resolve-shell-program) trimmed)
+                       (%pty-spawn-with-shell shell-path command (shell-app-cwd app) 100 30
+                                              (sb-alien:addr pid-box)))))
              (if (< fd 0)
                  (progn
                    (%shell-append-line app "PTY spawn failed." :color :err)

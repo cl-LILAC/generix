@@ -63,6 +63,44 @@
   (sb-ext:octets-to-string (capture-bytes capture)
                            :external-format '(:utf-8 :replacement #\Replacement_Character)))
 
+;;; An installed desktop is started with settings meant for itself: its own SBCL
+;;; core, source copies, libraries and display backend. A program the user starts
+;;; from it must not inherit them. With them a plain `sbcl` dies on a core built for
+;;; another runtime, builds read the desktop's sources in place of the checkout
+;;; beside them, and a nested Generix asks for the real display.
+
+(defparameter *desktop-mode-settings*
+  '("GENERIX_HAL_BACKEND" "GENERIX_WL_BRIDGE" "LILAC_WORLD_TRIAL")
+  "Environment settings that choose how this desktop itself runs.")
+
+(defparameter *desktop-path-settings*
+  '("SBCL_HOME" "LD_LIBRARY_PATH" "GENERIX_DIR" "GENERIX_ROOT" "CL_SIDE2_DIR" "GLISP_DIR"
+    "LILAC_OS_DIR")
+  "Environment settings that are the desktop's own while they point into its generation.")
+
+(defun desktop-only-settings (&key (environment (sb-ext:posix-environ)) keep)
+  "Return the names in ENVIRONMENT, a list of NAME=value strings, that a program the user
+starts must not inherit from the desktop. A path is the desktop's own only when it points into
+LILAC_GENERATION_DIR, so one the user set stays. KEEP lists NAME=value strings the caller sets
+for the program itself, and those names are left out."
+  (labels ((value (name strings)
+             (dolist (entry strings)
+               (let ((end (length name)))
+                 (when (and (> (length entry) end) (char= #\= (char entry end))
+                            (string= name entry :end2 end))
+                   (return (subseq entry (1+ end)))))))
+           (ours-p (name generation)
+             (let ((text (value name environment)))
+               (and text (search generation text)))))
+    (let ((generation (string-right-trim "/" (or (value "LILAC_GENERATION_DIR" environment) ""))))
+      (remove-if (lambda (name) (value name keep))
+                 (append (remove-if-not (lambda (name) (value name environment))
+                                        *desktop-mode-settings*)
+                         (when (plusp (length generation))
+                           (remove-if-not (lambda (name)
+                                            (ours-p name (concatenate 'string generation "/")))
+                                          *desktop-path-settings*)))))))
+
 (defun %build-child-environment (extra-env)
   "Return (VALUES ENV-LIST EPHEMERAL-STRINGS) merging EXTRA-ENV alist onto POSIX-ENVIRON.
 Each entry is (KEY . VALUE) where VALUE is a string to set or NIL to unset KEY."

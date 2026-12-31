@@ -858,12 +858,19 @@ Allocates 0 B when font size, scale factor, and font handle are unchanged."
   (when arr (sb-alien:free-alien arr)))
 
 (defun terminal-spawn (view argv &key cwd extra-env)
-  "Spawn ARGV (list of strings, first is executable) inside VIEW's PTY.
-Returns child PID (> 0) or NIL on failure."
+  "Spawn ARGV (list of strings, first is executable) inside VIEW's PTY, without the
+desktop's own settings (see GENERIX.ASYNC:DESKTOP-ONLY-SETTINGS). EXTRA-ENV lists
+NAME=value strings to set for it. Returns child PID (> 0) or NIL on failure."
   (let ((h (terminal-handle view)))
     (unless (and h (consp argv) (stringp (first argv)))
       (return-from terminal-spawn nil))
-    (multiple-value-bind (c-argv argv-bufs) (%make-c-string-array argv)
+    (multiple-value-bind (c-argv argv-bufs)
+        (%make-c-string-array
+         (let ((names (generix.async:desktop-only-settings :keep extra-env)))
+           ;; env(1) replaces itself with the program, so the PID stays the child's.
+           (if names
+               (append '("/usr/bin/env") (loop for name in names collect "-u" collect name) argv)
+               argv)))
       (multiple-value-bind (c-env env-bufs)
           (if extra-env (%make-c-string-array extra-env) (values nil nil))
         (unwind-protect

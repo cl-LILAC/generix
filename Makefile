@@ -608,6 +608,12 @@ test-all: test-terminal-remote
 test-terminal-remote: mock wlroots font pty term
 	$(TEST_SBCL) --load tests/test-terminal-remote.lisp
 
+# Terminals, launched apps and Lisp Shell commands start without the desktop's own settings.
+.PHONY: test-child-settings
+test-all: test-child-settings
+test-child-settings: mock wlroots font pty term
+	$(TEST_SBCL) --load tests/test-child-settings.lisp
+
 # Typing particles and the terminal's idle and output poll allocation gates.
 .PHONY: test-terminal-juice
 test-all: test-terminal-juice

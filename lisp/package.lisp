@@ -5,7 +5,8 @@
 
 (defpackage #:generix.async
   (:use #:cl)
-  (:export #:run-bounded-command #:make-async-channel #:channel-post #:channel-drain #:submit-async-job))
+  (:export #:run-bounded-command #:make-async-channel #:channel-post #:channel-drain #:submit-async-job
+           #:desktop-only-settings))
 
 (defpackage #:generix.protocol
   (:use #:cl)

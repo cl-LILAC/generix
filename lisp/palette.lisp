@@ -189,7 +189,8 @@
   "When non-NIL (a scale string such as \"1.5\"), exported as GENERIX_NYXT_SCALE for launched apps.")
 
 (defun build-desktop-env-args (display-name xdisplay-name exec-argv &key (unset-display-p nil))
-  "Construct /usr/bin/env argument list for launching desktop apps, commands, or terminals."
+  "Construct /usr/bin/env argument list for launching desktop apps, commands, or terminals.
+It takes away the desktop's own settings (see GENERIX.ASYNC:DESKTOP-ONLY-SETTINGS)."
   (let* ((has-scale (and (stringp *xwayland-scale-env*) (> (length *xwayland-scale-env*) 0)))
          (env-browser (sb-ext:posix-getenv "BROWSER"))
          (browser (if (and (stringp env-browser) (> (length env-browser) 0))
@@ -197,6 +198,7 @@
                       (resolve-browser-command :browser-env nil))))
     (append (when unset-display-p (list "-u" "DISPLAY"))
             (unless has-scale (list "-u" "GENERIX_NYXT_SCALE"))
+            (loop for name in (generix.async:desktop-only-settings) collect "-u" collect name)
             (when (and (stringp display-name) (> (length display-name) 0))
               (list (format nil "WAYLAND_DISPLAY=~A" display-name)))
             (when (and (not unset-display-p)

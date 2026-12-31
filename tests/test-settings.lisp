@@ -284,7 +284,7 @@ open(sys.argv[2], 'wb').write(png)"
     (let ((env-native (generix.palette:build-desktop-env-args "wayland-0" ":0" '("nyxt"))))
       (check "Desktop env args export GENERIX_NYXT_SCALE when native HiDPI scale is active"
              (and (member "GENERIX_NYXT_SCALE=1.5" env-native :test #'string=)
-                  (not (member "-u" env-native :test #'string=))))))
+                  (not (member "GENERIX_NYXT_SCALE" env-native :test #'string=))))))
   (let ((generix.palette:*xwayland-scale-env* nil))
     (let ((env-scaled (generix.palette:build-desktop-env-args "wayland-0" ":0" '("nyxt"))))
       (check "Desktop env args unset GENERIX_NYXT_SCALE when scaling is :scaled"
