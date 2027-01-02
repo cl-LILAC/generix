@@ -454,6 +454,9 @@ struct kms_foreign_surface {
     float        place_w;
     float        place_h;
     uint32_t     place_z;
+    bool         pos_sent;
+    int32_t      last_sent_x;
+    int32_t      last_sent_y;
 };
 
 static inline uint64_t kms_monotonic_ns(void) {
@@ -536,6 +539,9 @@ void kms_bridge_dispatch_peer(hal_ctx_t *ctx, int peer_idx);
 void kms_bridge_disconnect_peer(hal_ctx_t *ctx, int peer_idx);
 void kms_bridge_disconnect_all(hal_ctx_t *ctx);
 void kms_bridge_send_output_info(hal_ctx_t *ctx);
+void kms_bridge_send_surface_position(hal_ctx_t *ctx, int peer_idx,
+                                      uint32_t bridge_id, int32_t x, int32_t y,
+                                      uint32_t z_order);
 void kms_bridge_forward_key(hal_ctx_t *ctx, uint32_t keycode, uint32_t keysym,
                             uint32_t modifiers, uint32_t state);
 void kms_bridge_forward_pointer_motion(hal_ctx_t *ctx, float abs_x, float abs_y);

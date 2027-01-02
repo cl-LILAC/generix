@@ -947,6 +947,14 @@ static void kms_update_foreign_placements(hal_ctx_t *ctx, const hal_frame_buffer
 
     bool seen[KMS_MAX_FOREIGN_SURFACES];
     memset(seen, 0, sizeof(seen));
+    struct {
+        int      peer_idx;
+        uint32_t bridge_id;
+        int32_t  x;
+        int32_t  y;
+        uint32_t z;
+    } pos_updates[64];
+    uint32_t npos = 0;
     uint32_t count = fb->op_count <= HAL_MAX_DRAW_OPS ? fb->op_count : HAL_MAX_DRAW_OPS;
 
     pthread_mutex_lock(&ctx->foreign_lock);
@@ -974,6 +982,24 @@ static void kms_update_foreign_placements(hal_ctx_t *ctx, const hal_frame_buffer
         fs->place_h = logical_h;
         fs->place_z = i;
         seen[fidx] = true;
+
+        if (!fs->is_popup && fs->peer_idx >= 0 && fs->bridge_id != 0u) {
+            int32_t ix = (int32_t)lroundf(op->x);
+            int32_t iy = (int32_t)lroundf(op->y);
+            if (!fs->pos_sent || fs->last_sent_x != ix || fs->last_sent_y != iy) {
+                fs->pos_sent = true;
+                fs->last_sent_x = ix;
+                fs->last_sent_y = iy;
+                if (npos < 64u) {
+                    pos_updates[npos].peer_idx = fs->peer_idx;
+                    pos_updates[npos].bridge_id = fs->bridge_id;
+                    pos_updates[npos].x = ix;
+                    pos_updates[npos].y = iy;
+                    pos_updates[npos].z = i;
+                    npos++;
+                }
+            }
+        }
     }
 
     if (!(grab_flags & HAL_HIDE_POPUPS)) {
@@ -1017,6 +1043,13 @@ static void kms_update_foreign_placements(hal_ctx_t *ctx, const hal_frame_buffer
         }
     }
     pthread_mutex_unlock(&ctx->foreign_lock);
+
+    for (uint32_t u = 0; u < npos; u++) {
+        kms_bridge_send_surface_position(ctx, pos_updates[u].peer_idx,
+                                         pos_updates[u].bridge_id,
+                                         pos_updates[u].x, pos_updates[u].y,
+                                         pos_updates[u].z);
+    }
 }
 
 static bool kms_present_all_outputs(hal_ctx_t *ctx, const hal_frame_buffer_t *fb,

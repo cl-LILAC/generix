@@ -65,10 +65,11 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
-#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <wlr/xwayland.h>
+#include "xdg-output-unstable-v1-protocol.h"
+#include "xdg-output-unstable-v1-protocol.c"
 
 struct bridge_state;
 struct bridge_surface;
@@ -96,6 +97,11 @@ struct bridge_surface {
     struct wlr_xdg_popup *xdg_popup;
     struct wlr_xwayland_surface *xw_surf;
     struct wlr_surface *wlr_surf;
+    bool     xw_associated;
+    bool     xw_has_pos;
+    bool     xw_has_size;
+    int16_t  xw_x;
+    int16_t  xw_y;
     uint16_t xw_conf_w;
     uint16_t xw_conf_h;
 
@@ -127,6 +133,11 @@ struct bridge_surface {
     struct wl_listener req_activate;
     struct wl_listener associate;
     struct wl_listener dissociate;
+    struct wl_listener set_geometry;
+    struct wl_listener set_override_redirect;
+    struct wl_listener set_window_type;
+    struct wl_listener set_decorations;
+    struct wl_listener focus_in;
 };
 
 struct bridge_clip_source {
@@ -180,11 +191,15 @@ struct bridge_state {
     struct wl_listener req_cursor_shape;
 
     struct wl_list surfaces;
+    struct wl_global *xdg_output_global;
+    struct wl_list xdg_outputs;
     uint32_t next_bridge_id;
     uint32_t output_w;
     uint32_t output_h;
     float    output_scale;
+    float    xw_scale;
     int      xw_scale_native;
+    uint32_t offered_xw_focus_bid;
     char wayland_display[64];
     char xwayland_display[64];
     bool enable_xwayland;
@@ -207,6 +222,163 @@ static uint32_t now_msec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+static inline int bridge_roundf_int(float f) {
+    return (int)(f >= 0.0f ? (f + 0.5f) : (f - 0.5f));
+}
+
+static inline float bridge_xw_scale(const struct bridge_state *st) {
+    if (!st || !st->xw_scale_native) return 1.0f;
+    return (st->output_scale > 1.001f) ? st->output_scale : 1.0f;
+}
+
+static inline int bridge_scale_to_xw(int v, float s) {
+    if (s <= 1.001f) return v;
+    return bridge_roundf_int((float)v * s);
+}
+
+static inline int bridge_scale_from_xw(int v, float s) {
+    if (s <= 1.001f) return v;
+    return bridge_roundf_int((float)v / s);
+}
+
+static inline int bridge_scale_dim_to_xw(int v, float s) {
+    if (v <= 0) return 0;
+    int r = bridge_scale_to_xw(v, s);
+    return r > 0 ? r : 1;
+}
+
+static inline int bridge_scale_dim_from_xw(int v, float s) {
+    if (v <= 0) return 0;
+    int r = bridge_scale_from_xw(v, s);
+    return r > 0 ? r : 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Custom zxdg_output_manager_v1 (mirrors c/hal_outputs.c):
+ * sends logical coordinates to Wayland clients and xw_scale-multiplied
+ * coordinates to XWayland when :xwayland-scaling :native so X11's root screen
+ * matches native physical pixels without clipping windows or pointer input.
+ * -------------------------------------------------------------------------- */
+struct bridge_xdg_output_res {
+    struct wl_list      link;
+    struct bridge_state *st;
+    struct wl_resource  *resource;
+    struct wlr_output   *output;
+};
+
+static bool bridge_xdg_output_client_is_xwayland(struct bridge_state *st, struct wl_client *client) {
+    return st && st->xwayland && st->xwayland->server &&
+           st->xwayland->server->client != NULL &&
+           st->xwayland->server->client == client;
+}
+
+static void bridge_send_one_xdg_output(struct bridge_xdg_output_res *item, bool send_meta) {
+    struct bridge_state *st = item->st;
+    if (!item->output || !item->output->enabled || !st->output_layout) return;
+    struct wlr_box box;
+    wlr_output_layout_get_box(st->output_layout, item->output, &box);
+    if (wlr_box_empty(&box)) return;
+
+    struct wl_client *client = wl_resource_get_client(item->resource);
+    float s = bridge_xdg_output_client_is_xwayland(st, client) ? st->xw_scale : 1.0f;
+    int32_t lx = bridge_scale_to_xw(box.x, s);
+    int32_t ly = bridge_scale_to_xw(box.y, s);
+    int32_t lw = bridge_scale_dim_to_xw(box.width, s);
+    int32_t lh = bridge_scale_dim_to_xw(box.height, s);
+
+    uint32_t ver = wl_resource_get_version(item->resource);
+    zxdg_output_v1_send_logical_position(item->resource, lx, ly);
+    zxdg_output_v1_send_logical_size(item->resource, lw, lh);
+    if (send_meta && ver >= ZXDG_OUTPUT_V1_NAME_SINCE_VERSION && item->output->name) {
+        zxdg_output_v1_send_name(item->resource, item->output->name);
+    }
+    if (send_meta && ver >= ZXDG_OUTPUT_V1_DESCRIPTION_SINCE_VERSION && item->output->description) {
+        zxdg_output_v1_send_description(item->resource, item->output->description);
+    }
+    if (ver < 3) {
+        zxdg_output_v1_send_done(item->resource);
+    }
+    wlr_output_schedule_done(item->output);
+}
+
+static void bridge_send_xdg_outputs(struct bridge_state *st) {
+    if (!st) return;
+    struct bridge_xdg_output_res *item;
+    wl_list_for_each(item, &st->xdg_outputs, link) {
+        bridge_send_one_xdg_output(item, false);
+    }
+}
+
+static void bridge_xdg_output_handle_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct zxdg_output_v1_interface k_bridge_xdg_output_impl = {
+    .destroy = bridge_xdg_output_handle_destroy,
+};
+
+static void bridge_xdg_output_resource_destroy(struct wl_resource *resource) {
+    struct bridge_xdg_output_res *item = wl_resource_get_user_data(resource);
+    if (!item) return;
+    wl_list_remove(&item->link);
+    free(item);
+}
+
+static void bridge_xdg_output_mgr_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void bridge_xdg_output_mgr_get(struct wl_client *client,
+                                      struct wl_resource *resource,
+                                      uint32_t id,
+                                      struct wl_resource *output_resource) {
+    struct bridge_state *st = wl_resource_get_user_data(resource);
+    struct wlr_output *out = wlr_output_from_resource(output_resource);
+    struct wl_resource *res = wl_resource_create(client, &zxdg_output_v1_interface,
+                                                 wl_resource_get_version(resource), id);
+    if (!res) {
+        wl_resource_post_no_memory(resource);
+        return;
+    }
+    struct bridge_xdg_output_res *item = calloc(1, sizeof(*item));
+    if (!item) {
+        wl_resource_destroy(res);
+        wl_resource_post_no_memory(resource);
+        return;
+    }
+    item->st = st;
+    item->resource = res;
+    item->output = out;
+    wl_list_insert(&st->xdg_outputs, &item->link);
+    wl_resource_set_implementation(res, &k_bridge_xdg_output_impl, item,
+                                   bridge_xdg_output_resource_destroy);
+    bridge_send_one_xdg_output(item, true);
+}
+
+static const struct zxdg_output_manager_v1_interface k_bridge_xdg_output_mgr_impl = {
+    .destroy = bridge_xdg_output_mgr_destroy,
+    .get_xdg_output = bridge_xdg_output_mgr_get,
+};
+
+static void bind_bridge_xdg_output_manager(struct wl_client *client, void *data,
+                                           uint32_t version, uint32_t id) {
+    struct wl_resource *res = wl_resource_create(client, &zxdg_output_manager_v1_interface,
+                                                 version, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &k_bridge_xdg_output_mgr_impl, data, NULL);
+}
+
+static void bridge_init_xdg_output(struct bridge_state *st) {
+    st->xdg_output_global = wl_global_create(st->wl_display,
+                                             &zxdg_output_manager_v1_interface,
+                                             3, st, bind_bridge_xdg_output_manager);
 }
 
 static void send_hello(struct bridge_state *st) {
@@ -633,6 +805,13 @@ static void push_surface_buffer(struct bridge_surface *s) {
         if (!cb) return;
         uint32_t lw = gw > 0 ? (uint32_t)gw : (uint32_t)s->wlr_surf->current.width;
         uint32_t lh = gh > 0 ? (uint32_t)gh : (uint32_t)s->wlr_surf->current.height;
+        if (s->is_xwayland) {
+            float xws = bridge_xw_scale(s->st);
+            if (xws > 1.001f) {
+                lw = (uint32_t)bridge_scale_dim_from_xw((int)lw, xws);
+                lh = (uint32_t)bridge_scale_dim_from_xw((int)lh, xws);
+            }
+        }
         send_wlr_buffer(s, &cb->base, cb->texture, lw, lh);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -776,6 +955,7 @@ static void on_xdg_unmap(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, unmap);
     if (!s->mapped) return;
+    if (s->st->last_ptr_bid == s->bridge_id) s->st->last_ptr_bid = 0u;
     s->mapped = false;
     kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_UNMAP, s->bridge_id, NULL, 0, -1);
 }
@@ -789,6 +969,10 @@ static void on_xdg_commit(struct wl_listener *l, void *data) {
     }
     if (s->mapped) {
         push_surface_buffer(s);
+    } else if (s->wlr_surf) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_surface_send_frame_done(s->wlr_surf, &now);
     }
 }
 
@@ -1041,6 +1225,7 @@ static void on_xdg_popup_unmap(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, unmap);
     if (!s->mapped) return;
+    if (s->st->last_ptr_bid == s->bridge_id) s->st->last_ptr_bid = 0u;
     s->mapped = false;
     kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_POPUP_UNMAP, s->bridge_id, NULL, 0, -1);
 }
@@ -1130,10 +1315,71 @@ static bool xw_surface_is_popup(const struct wlr_xwayland_surface *xs) {
     return false;
 }
 
+static void bridge_enter_keyboard(struct bridge_state *st, struct wlr_surface *surf) {
+    if (!st || !st->seat || !surf) return;
+    wlr_seat_set_keyboard(st->seat, &st->vkb);
+    /* A held compositor shortcut must never seed repeat in the new client. */
+    wlr_seat_keyboard_notify_enter(st->seat, surf, NULL, 0, &st->vkb.modifiers);
+}
+
+static void send_xw_popup_geometry(struct bridge_surface *s) {
+    if (!s || !s->is_xwayland || !s->is_popup || !s->xw_surf) return;
+    float xws = bridge_xw_scale(s->st);
+    kms_b2k_popup_map_t pm;
+    memset(&pm, 0, sizeof(pm));
+    /* X11 popups always report absolute root-window coordinates (matching
+     * hal_wlroots's layer_xw_popups); using parent_bridge_id = 0 avoids
+     * hiding popups whose WM_TRANSIENT_FOR points to an unmapped leader. */
+    pm.parent_bridge_id = 0u;
+    pm.rel_x = bridge_scale_from_xw(s->xw_surf->x, xws);
+    pm.rel_y = bridge_scale_from_xw(s->xw_surf->y, xws);
+    pm.width = s->xw_surf->width ? (uint32_t)bridge_scale_dim_from_xw(s->xw_surf->width, xws) : 120u;
+    pm.height = s->xw_surf->height ? (uint32_t)bridge_scale_dim_from_xw(s->xw_surf->height, xws) : 80u;
+    kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_POPUP_MAP, s->bridge_id, &pm, sizeof(pm), -1);
+}
+
+static void xw_configure_managed(struct bridge_surface *s) {
+    if (!s || !s->is_xwayland || !s->xw_surf || s->is_popup || s->xw_surf->override_redirect) return;
+    float xws = bridge_xw_scale(s->st);
+    int16_t cx = (int16_t)bridge_scale_to_xw(s->xw_has_pos ? s->xw_x : 0, xws);
+    int16_t cy = (int16_t)bridge_scale_to_xw(s->xw_has_pos ? s->xw_y : 0, xws);
+    uint16_t cw = s->xw_has_size
+        ? (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_w, xws)
+        : s->xw_surf->width;
+    uint16_t ch = s->xw_has_size
+        ? (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_h, xws)
+        : s->xw_surf->height;
+    if (cw == 0 || ch == 0) return;
+    if (s->xw_surf->x != cx || s->xw_surf->y != cy ||
+        s->xw_surf->width != cw || s->xw_surf->height != ch) {
+        wlr_xwayland_surface_configure(s->xw_surf, cx, cy, cw, ch);
+    }
+}
+
+static void bridge_update_xw_scale(struct bridge_state *st) {
+    if (!st) return;
+    float new_scale = bridge_xw_scale(st);
+    bool changed = (fabsf(new_scale - st->xw_scale) > 0.001f);
+    st->xw_scale = new_scale;
+    bridge_send_xdg_outputs(st);
+    if (!changed) return;
+
+    struct bridge_surface *s;
+    wl_list_for_each(s, &st->surfaces, link) {
+        if (!s->is_xwayland || !s->mapped || !s->xw_surf) continue;
+        if (s->is_popup) {
+            send_xw_popup_geometry(s);
+        } else {
+            xw_configure_managed(s);
+        }
+        push_surface_buffer(s);
+    }
+}
+
 static void on_xw_map(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, map);
-    if (!s->xw_surf) return;
+    if (!s->xw_surf || s->mapped) return;
     s->mapped = true;
     s->wlr_surf = s->xw_surf->surface;
     notify_surface_scale(s->st, s->wlr_surf);
@@ -1143,42 +1389,95 @@ static void on_xw_map(struct wl_listener *l, void *data) {
 
     if (xw_surface_is_popup(s->xw_surf)) {
         s->is_popup = true;
-        uint32_t parent_bid = 0u;
-        int32_t rx = s->xw_surf->x;
-        int32_t ry = s->xw_surf->y;
-        if (s->xw_surf->parent) {
-            struct bridge_surface *p;
-            wl_list_for_each(p, &s->st->surfaces, link) {
-                if (p->is_xwayland && !p->is_popup && p->xw_surf == s->xw_surf->parent) {
-                    parent_bid = p->bridge_id;
-                    rx = s->xw_surf->x - p->xw_surf->x;
-                    ry = s->xw_surf->y - p->xw_surf->y;
-                    break;
-                }
-            }
-        }
-        kms_b2k_popup_map_t pm;
-        memset(&pm, 0, sizeof(pm));
-        pm.parent_bridge_id = parent_bid;
-        pm.rel_x = rx;
-        pm.rel_y = ry;
-        pm.width = s->xw_surf->width ? (uint32_t)s->xw_surf->width : 120u;
-        pm.height = s->xw_surf->height ? (uint32_t)s->xw_surf->height : 80u;
-        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_POPUP_MAP, s->bridge_id, &pm, sizeof(pm), -1);
+        send_xw_popup_geometry(s);
         push_surface_buffer(s);
         return;
     }
 
+    s->is_popup = false;
+    float xws = bridge_xw_scale(s->st);
     kms_b2k_surface_map_t m;
     memset(&m, 0, sizeof(m));
     m.kind = HAL_SURFACE_TOPLEVEL;
-    m.init_w = s->xw_surf->width ? (uint32_t)s->xw_surf->width : 640u;
-    m.init_h = s->xw_surf->height ? (uint32_t)s->xw_surf->height : 480u;
+    m.init_w = s->xw_surf->width ? (uint32_t)bridge_scale_dim_from_xw(s->xw_surf->width, xws) : 640u;
+    m.init_h = s->xw_surf->height ? (uint32_t)bridge_scale_dim_from_xw(s->xw_surf->height, xws) : 480u;
     m.flags = ((s->xw_surf->parent || s->xw_surf->modal) ? 1u : 0u) | make_deco_flags(s);
     snprintf(m.app_id, sizeof(m.app_id), "%s", s->xw_surf->class ? s->xw_surf->class : "x11");
     snprintf(m.title,  sizeof(m.title),  "%s", s->xw_surf->title ? s->xw_surf->title : "");
     kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_MAP, s->bridge_id, &m, sizeof(m), -1);
     push_surface_buffer(s);
+    if (s->xw_surf->maximized_horz && s->xw_surf->maximized_vert) {
+        kms_b2k_surface_request_t r = { HAL_REQ_MAXIMIZE, 0 };
+        kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
+    }
+}
+
+static void on_xw_unmap(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, unmap);
+    if (!s->mapped) return;
+    if (s->st->offered_xw_focus_bid == s->bridge_id) {
+        s->st->offered_xw_focus_bid = 0u;
+    }
+    if (s->st->last_ptr_bid == s->bridge_id) {
+        s->st->last_ptr_bid = 0u;
+    }
+    s->mapped = false;
+    s->xw_has_pos = false;
+    s->xw_has_size = false;
+    kms_bridge_send_msg(s->st->sock_fd,
+                        s->is_popup ? KMS_B2K_POPUP_UNMAP : KMS_B2K_SURFACE_UNMAP,
+                        s->bridge_id, NULL, 0, -1);
+}
+
+static void on_xw_geometry(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, set_geometry);
+    if (s->mapped && s->is_popup && s->xw_surf) {
+        send_xw_popup_geometry(s);
+    }
+}
+
+static void update_xw_role(struct bridge_surface *s, void *data) {
+    if (!s || !s->mapped || !s->xw_surf) return;
+    bool want_popup = xw_surface_is_popup(s->xw_surf);
+    if (s->is_popup == want_popup) return;
+
+    if (s->st->seat && s->wlr_surf &&
+        s->st->seat->keyboard_state.focused_surface == s->wlr_surf) {
+        wlr_seat_keyboard_notify_clear_focus(s->st->seat);
+        wlr_xwayland_surface_activate(s->xw_surf, false);
+    }
+    on_xw_unmap(&s->unmap, data);
+    /* Retire the previous bridge_id so queued configure/focus ops target only the old role. */
+    s->bridge_id = ++s->st->next_bridge_id;
+    on_xw_map(&s->map, data);
+}
+
+static void on_xw_override(struct wl_listener *l, void *data) {
+    struct bridge_surface *s = wl_container_of(l, s, set_override_redirect);
+    update_xw_role(s, data);
+}
+
+static void on_xw_type(struct wl_listener *l, void *data) {
+    struct bridge_surface *s = wl_container_of(l, s, set_window_type);
+    update_xw_role(s, data);
+}
+
+static void on_xw_set_decorations(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, set_decorations);
+    send_surface_meta(s);
+}
+
+static void on_xw_focus_in(struct wl_listener *l, void *data) {
+    (void)data;
+    struct bridge_surface *s = wl_container_of(l, s, focus_in);
+    if (!s->mapped || s->is_popup || !s->xw_surf || !s->xw_surf->surface) return;
+    if (s->st->offered_xw_focus_bid != s->bridge_id) return;
+    s->st->offered_xw_focus_bid = 0u;
+    wlr_xwayland_surface_activate(s->xw_surf, true);
+    bridge_enter_keyboard(s->st, s->xw_surf->surface);
 }
 
 static void on_xw_req_configure(struct wl_listener *l, void *data) {
@@ -1189,9 +1488,17 @@ static void on_xw_req_configure(struct wl_listener *l, void *data) {
         wlr_xwayland_surface_configure(s->xw_surf, ev->x, ev->y, ev->width, ev->height);
         return;
     }
-    uint16_t cw = s->xw_conf_w ? s->xw_conf_w : ev->width;
-    uint16_t ch = s->xw_conf_h ? s->xw_conf_h : ev->height;
-    wlr_xwayland_surface_configure(s->xw_surf, 0, 0, cw, ch);
+    /* Keep managed XWayland windows at Generix's authoritative desktop position
+     * and configured size so client ConfigureRequests cannot move the X11 window
+     * offscreen or back to (0,0) and desynchronize pointer coordinates. */
+    float xws = bridge_xw_scale(s->st);
+    int16_t cx = s->xw_has_pos ? (int16_t)bridge_scale_to_xw(s->xw_x, xws) : 0;
+    int16_t cy = s->xw_has_pos ? (int16_t)bridge_scale_to_xw(s->xw_y, xws) : 0;
+    uint16_t cw = s->xw_has_size ? (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_w, xws) : ev->width;
+    uint16_t ch = s->xw_has_size ? (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_h, xws) : ev->height;
+    if (cw > 0 && ch > 0) {
+        wlr_xwayland_surface_configure(s->xw_surf, cx, cy, cw, ch);
+    }
 }
 
 static void on_xw_req_activate(struct wl_listener *l, void *data) {
@@ -1225,26 +1532,25 @@ static void on_xw_req_fullscreen(struct wl_listener *l, void *data) {
     kms_bridge_send_msg(s->st->sock_fd, KMS_B2K_SURFACE_REQUEST, s->bridge_id, &r, sizeof(r), -1);
 }
 
-static void on_xw_unmap(struct wl_listener *l, void *data) {
-    (void)data;
-    struct bridge_surface *s = wl_container_of(l, s, unmap);
-    if (!s->mapped) return;
-    s->mapped = false;
-    kms_bridge_send_msg(s->st->sock_fd,
-                        s->is_popup ? KMS_B2K_POPUP_UNMAP : KMS_B2K_SURFACE_UNMAP,
-                        s->bridge_id, NULL, 0, -1);
-}
-
 static void on_xw_commit(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, commit);
-    if (s->mapped) push_surface_buffer(s);
+    if (s->mapped) {
+        push_surface_buffer(s);
+    } else if (s->wlr_surf) {
+        /* Always release pending wl_surface.frame callbacks even before map so
+         * Xwayland never stalls waiting for frame_done before attaching pixels. */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wlr_surface_send_frame_done(s->wlr_surf, &now);
+    }
 }
 
 static void on_xw_associate(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, associate);
-    if (!s->xw_surf || !s->xw_surf->surface) return;
+    if (!s->xw_surf || !s->xw_surf->surface || s->xw_associated) return;
+    s->xw_associated = true;
     s->wlr_surf = s->xw_surf->surface;
     s->new_subsurface.notify = on_root_new_subsurface;
     wl_signal_add(&s->wlr_surf->events.new_subsurface, &s->new_subsurface);
@@ -1255,17 +1561,32 @@ static void on_xw_associate(struct wl_listener *l, void *data) {
     wl_signal_add(&s->wlr_surf->events.unmap, &s->unmap);
     s->commit.notify = on_xw_commit;
     wl_signal_add(&s->wlr_surf->events.commit, &s->commit);
+    /* Release any wl_surface.frame callback Xwayland committed before associate
+     * paired WL_SURFACE_ID; headless_out has no periodic frame loop, so an
+     * unreleased pre-associate frame callback stalls Xwayland's first buffer! */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wlr_surface_send_frame_done(s->wlr_surf, &now);
+    /* In wlroots 0.20, Xwayland can also commit a buffer before associate pairs
+     * WL_SURFACE_ID, so surface->mapped (or has_buffer) may already be true. */
+    if ((s->wlr_surf->mapped || wlr_surface_has_buffer(s->wlr_surf)) && !s->mapped) {
+        on_xw_map(&s->map, NULL);
+    }
 }
 
 static void on_xw_dissociate(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, dissociate);
+    if (s->mapped) {
+        on_xw_unmap(&s->unmap, data);
+    }
     detach_all_subsurfaces(s);
-    if (s->wlr_surf) {
+    if (s->xw_associated) {
         wl_list_remove(&s->new_subsurface.link);
         wl_list_remove(&s->map.link);
         wl_list_remove(&s->unmap.link);
         wl_list_remove(&s->commit.link);
+        s->xw_associated = false;
         s->wlr_surf = NULL;
     }
 }
@@ -1274,23 +1595,26 @@ static void on_xw_destroy(struct wl_listener *l, void *data) {
     (void)data;
     struct bridge_surface *s = wl_container_of(l, s, destroy);
     if (s->mapped) {
-        s->mapped = false;
-        kms_bridge_send_msg(s->st->sock_fd,
-                            s->is_popup ? KMS_B2K_POPUP_UNMAP : KMS_B2K_SURFACE_UNMAP,
-                            s->bridge_id, NULL, 0, -1);
+        on_xw_unmap(&s->unmap, data);
     }
     detach_all_subsurfaces(s);
-    if (s->wlr_surf) {
+    if (s->xw_associated) {
         wl_list_remove(&s->new_subsurface.link);
         wl_list_remove(&s->map.link);
         wl_list_remove(&s->unmap.link);
         wl_list_remove(&s->commit.link);
+        s->xw_associated = false;
     }
     wl_list_remove(&s->associate.link);
     wl_list_remove(&s->dissociate.link);
     wl_list_remove(&s->destroy.link);
     wl_list_remove(&s->set_title.link);
     wl_list_remove(&s->set_app_id.link);
+    wl_list_remove(&s->set_geometry.link);
+    wl_list_remove(&s->set_override_redirect.link);
+    wl_list_remove(&s->set_window_type.link);
+    wl_list_remove(&s->set_decorations.link);
+    wl_list_remove(&s->focus_in.link);
     wl_list_remove(&s->req_configure.link);
     wl_list_remove(&s->req_activate.link);
     wl_list_remove(&s->req_maximize.link);
@@ -1309,6 +1633,7 @@ static void on_new_xw_surface(struct wl_listener *l, void *data) {
     s->st = st;
     s->bridge_id = ++st->next_bridge_id;
     s->is_xwayland = true;
+    s->is_popup = xw_surface_is_popup(xs);
     s->xw_surf = xs;
     s->shm_fd = -1;
     wl_list_init(&s->subsurfaces);
@@ -1324,6 +1649,16 @@ static void on_new_xw_surface(struct wl_listener *l, void *data) {
     wl_signal_add(&xs->events.set_title, &s->set_title);
     s->set_app_id.notify = on_xdg_app_id;
     wl_signal_add(&xs->events.set_class, &s->set_app_id);
+    s->set_geometry.notify = on_xw_geometry;
+    wl_signal_add(&xs->events.set_geometry, &s->set_geometry);
+    s->set_override_redirect.notify = on_xw_override;
+    wl_signal_add(&xs->events.set_override_redirect, &s->set_override_redirect);
+    s->set_window_type.notify = on_xw_type;
+    wl_signal_add(&xs->events.set_window_type, &s->set_window_type);
+    s->set_decorations.notify = on_xw_set_decorations;
+    wl_signal_add(&xs->events.set_decorations, &s->set_decorations);
+    s->focus_in.notify = on_xw_focus_in;
+    wl_signal_add(&xs->events.focus_in, &s->focus_in);
     s->req_configure.notify = on_xw_req_configure;
     wl_signal_add(&xs->events.request_configure, &s->req_configure);
     s->req_activate.notify = on_xw_req_activate;
@@ -1334,6 +1669,9 @@ static void on_new_xw_surface(struct wl_listener *l, void *data) {
     wl_signal_add(&xs->events.request_minimize, &s->req_minimize);
     s->req_fullscreen.notify = on_xw_req_fullscreen;
     wl_signal_add(&xs->events.request_fullscreen, &s->req_fullscreen);
+    if (xs->surface) {
+        on_xw_associate(&s->associate, NULL);
+    }
 }
 
 static void on_xw_ready(struct wl_listener *l, void *data) {
@@ -1343,6 +1681,7 @@ static void on_xw_ready(struct wl_listener *l, void *data) {
         snprintf(st->xwayland_display, sizeof(st->xwayland_display),
                  "%s", st->xwayland->display_name);
         wlr_xwayland_set_seat(st->xwayland, st->seat);
+        bridge_update_xw_scale(st);
         send_hello(st);
     }
 }
@@ -1632,10 +1971,23 @@ static void apply_bridge_xkb(struct bridge_state *st, const kms_k2b_xkb_config_t
 static void bridge_enter_pointer(struct bridge_state *st, struct bridge_surface *s,
                                  double sx, double sy, bool send_motion) {
     if (!st || !s || !s->wlr_surf) return;
+    /* Raise hovered XWayland window in X11 stacking order so an overlapping
+     * sibling (e.g. Steam Main behind Steam Properties) never intercepts input. */
+    if (s->is_xwayland && s->xw_surf && !s->is_popup && !s->xw_surf->override_redirect &&
+        st->last_ptr_bid != s->bridge_id) {
+        wlr_xwayland_surface_restack(s->xw_surf, NULL, XCB_STACK_MODE_ABOVE);
+    }
     int gx = 0, gy = 0, gw = 0, gh = 0;
     get_surface_geometry(s, &gx, &gy, &gw, &gh);
     double rx = sx + (double)gx;
     double ry = sy + (double)gy;
+    if (s->is_xwayland) {
+        float xws = bridge_xw_scale(st);
+        if (xws > 1.001f) {
+            rx *= (double)xws;
+            ry *= (double)xws;
+        }
+    }
     double sub_x = rx, sub_y = ry;
     struct wlr_surface *target = wlr_surface_surface_at(s->wlr_surf, rx, ry, &sub_x, &sub_y);
     if (!target) {
@@ -1682,6 +2034,23 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
             wl_list_for_each(s, &st->surfaces, link) {
                 if (s->wlr_surf) notify_surface_scale(st, s->wlr_surf);
             }
+            bridge_update_xw_scale(st);
+        }
+        break;
+    }
+
+    case KMS_K2B_SURFACE_POSITION: {
+        if (hdr->payload_len < sizeof(kms_k2b_surface_pos_t)) break;
+        const kms_k2b_surface_pos_t *p = (const kms_k2b_surface_pos_t *)payload;
+        struct bridge_surface *s = find_surface(st, hdr->bridge_id);
+        if (!s) break;
+        int16_t nx = (p->x < INT16_MIN) ? INT16_MIN : (p->x > INT16_MAX ? INT16_MAX : (int16_t)p->x);
+        int16_t ny = (p->y < INT16_MIN) ? INT16_MIN : (p->y > INT16_MAX ? INT16_MAX : (int16_t)p->y);
+        s->xw_has_pos = true;
+        s->xw_x = nx;
+        s->xw_y = ny;
+        if (s->is_xwayland && s->mapped && !s->is_popup && s->xw_surf && !s->xw_surf->override_redirect) {
+            xw_configure_managed(s);
         }
         break;
     }
@@ -1693,32 +2062,64 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         if (!s) break;
         bool activated  = (c->state_flags & 1u) != 0;
         bool fullscreen = (c->state_flags & 2u) != 0;
+        bool maximized  = (c->state_flags & 4u) != 0;
         if (s->is_xwayland && s->xw_surf) {
-            s->xw_conf_w = (uint16_t)c->width;
-            s->xw_conf_h = (uint16_t)c->height;
-            wlr_xwayland_surface_configure(s->xw_surf, 0, 0, (uint16_t)c->width, (uint16_t)c->height);
-            wlr_xwayland_surface_activate(s->xw_surf, activated);
+            if (!s->is_popup && !s->xw_surf->override_redirect &&
+                c->width > 0 && c->height > 0 &&
+                c->width <= UINT16_MAX && c->height <= UINT16_MAX) {
+                s->xw_has_size = true;
+                s->xw_conf_w = (uint16_t)c->width;
+                s->xw_conf_h = (uint16_t)c->height;
+                float xws = bridge_xw_scale(st);
+                int16_t cx = (int16_t)bridge_scale_to_xw(s->xw_has_pos ? s->xw_x : 0, xws);
+                int16_t cy = (int16_t)bridge_scale_to_xw(s->xw_has_pos ? s->xw_y : 0, xws);
+                uint16_t cw = (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_w, xws);
+                uint16_t ch = (uint16_t)bridge_scale_dim_to_xw(s->xw_conf_h, xws);
+                wlr_xwayland_surface_configure(s->xw_surf, cx, cy, cw, ch);
+            }
+            /* X activation changes X input focus: a geometry transaction for a
+             * background window must not redirect X11 keyboard/pointer focus. */
             wlr_xwayland_surface_set_fullscreen(s->xw_surf, fullscreen);
+            wlr_xwayland_surface_set_maximized(s->xw_surf, maximized, maximized);
         } else if (s->xdg_tl && s->xdg_tl->base && s->xdg_tl->base->initialized) {
             wlr_xdg_toplevel_set_activated(s->xdg_tl, activated);
             wlr_xdg_toplevel_set_fullscreen(s->xdg_tl, fullscreen);
+            wlr_xdg_toplevel_set_maximized(s->xdg_tl, maximized);
             wlr_xdg_toplevel_set_size(s->xdg_tl, (int32_t)c->width, (int32_t)c->height);
         }
         break;
     }
 
     case KMS_K2B_SURFACE_FOCUS: {
+        st->offered_xw_focus_bid = 0u;
         struct bridge_surface *s = find_surface(st, hdr->bridge_id);
-        if (s && s->wlr_surf) {
-            wlr_seat_set_keyboard(st->seat, &st->vkb);
-            wlr_seat_keyboard_notify_enter(st->seat, s->wlr_surf,
-                                           st->vkb.keycodes, st->vkb.num_keycodes,
-                                           &st->vkb.modifiers);
-            if (s->is_xwayland && s->xw_surf) {
-                wlr_xwayland_surface_activate(s->xw_surf, true);
+        if (!s || !s->mapped || !s->wlr_surf || (s->is_xwayland && s->is_popup)) {
+            wlr_seat_keyboard_notify_clear_focus(st->seat);
+            break;
+        }
+        if (!s->is_xwayland) {
+            if (s->xdg_tl && s->xdg_tl->base && s->xdg_tl->base->initialized) {
+                wlr_xdg_toplevel_set_activated(s->xdg_tl, true);
             }
-        } else {
-            wlr_seat_keyboard_clear_focus(st->seat);
+            bridge_enter_keyboard(st, s->wlr_surf);
+        } else if (s->xw_surf) {
+            struct wlr_xwayland_surface *xs = s->xw_surf;
+            if (!xs->override_redirect) {
+                wlr_xwayland_surface_restack(xs, NULL, XCB_STACK_MODE_ABOVE);
+            }
+            enum wlr_xwayland_icccm_input_model model = wlr_xwayland_surface_icccm_input_model(xs);
+            if (model == WLR_ICCCM_INPUT_MODEL_NONE) {
+                wlr_seat_keyboard_notify_clear_focus(st->seat);
+            } else if (model == WLR_ICCCM_INPUT_MODEL_GLOBAL) {
+                if (st->seat->keyboard_state.focused_surface != xs->surface) {
+                    wlr_seat_keyboard_notify_clear_focus(st->seat);
+                    st->offered_xw_focus_bid = s->bridge_id;
+                    wlr_xwayland_surface_offer_focus(xs);
+                }
+            } else {
+                wlr_xwayland_surface_activate(xs, true);
+                bridge_enter_keyboard(st, xs->surface);
+            }
         }
         break;
     }
@@ -1764,13 +2165,15 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
     case KMS_K2B_INPUT_POINTER_BUTTON: {
         if (hdr->payload_len < sizeof(kms_k2b_pointer_button_t)) break;
         const kms_k2b_pointer_button_t *pb = (const kms_k2b_pointer_button_t *)payload;
-        if (!st->seat->pointer_state.focused_surface && hdr->bridge_id != 0u) {
-            struct bridge_surface *s = find_surface(st, hdr->bridge_id);
-            if (s && s->wlr_surf) {
-                double sx = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sx : 0.0;
-                double sy = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sy : 0.0;
-                bridge_enter_pointer(st, s, sx, sy, false);
-            }
+        struct bridge_surface *s = hdr->bridge_id != 0u ? find_surface(st, hdr->bridge_id) : NULL;
+        if (pb->state && s && s->is_xwayland && s->xw_surf && !s->is_popup &&
+            !s->xw_surf->override_redirect) {
+            wlr_xwayland_surface_restack(s->xw_surf, NULL, XCB_STACK_MODE_ABOVE);
+        }
+        if (!st->seat->pointer_state.focused_surface && s && s->wlr_surf) {
+            double sx = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sx : 0.0;
+            double sy = (st->last_ptr_bid == hdr->bridge_id) ? st->last_ptr_sy : 0.0;
+            bridge_enter_pointer(st, s, sx, sy, false);
         }
         if (st->seat->keyboard_state.focused_surface) {
             struct wlr_keyboard_modifiers mods = { .depressed = pb->modifiers };
@@ -1862,6 +2265,7 @@ static void handle_kms_msg(struct bridge_state *st, const kms_bridge_hdr_t *hdr,
         if (hdr->payload_len >= sizeof(kms_k2b_xwayland_scale_t)) {
             const kms_k2b_xwayland_scale_t *xs = (const kms_k2b_xwayland_scale_t *)payload;
             st->xw_scale_native = xs->native_p ? 1 : 0;
+            bridge_update_xw_scale(st);
         }
         break;
     }
@@ -1991,7 +2395,9 @@ int main(int argc, char **argv) {
     st.output_w = 1280u;
     st.output_h = 720u;
     st.output_scale = 1.0f;
+    st.xw_scale = 1.0f;
     wl_list_init(&st.surfaces);
+    wl_list_init(&st.xdg_outputs);
 
     st.wl_display = wl_display_create();
     if (!st.wl_display) return 1;
@@ -2043,7 +2449,7 @@ int main(int argc, char **argv) {
         }
     }
     if (st.output_layout) {
-        wlr_xdg_output_manager_v1_create(st.wl_display, st.output_layout);
+        bridge_init_xdg_output(&st);
     }
 
     st.xdg_shell = wlr_xdg_shell_create(st.wl_display, 3);
@@ -2121,6 +2527,7 @@ int main(int argc, char **argv) {
         wlr_xwayland_destroy(st.xwayland);
     }
     wl_display_destroy_clients(st.wl_display);
+    if (st.xdg_output_global) wl_global_destroy(st.xdg_output_global);
     if (st.xdg_activation) wl_list_remove(&st.xdg_activation_req.link);
     if (st.cursor_shape_mgr) wl_list_remove(&st.req_cursor_shape.link);
     wl_list_remove(&st.new_xdg_toplevel.link);

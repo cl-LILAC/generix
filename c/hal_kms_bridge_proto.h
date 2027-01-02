@@ -87,7 +87,8 @@ enum kms_bridge_msg_kind {
     /* GXBR v2 extensions */
     KMS_K2B_FRAME_ACK             = 114, /* credit-based frame pacing */
     KMS_K2B_INPUT_POINTER_REL     = 115, /* reserved: relative pointer deltas (M2) */
-    KMS_K2B_INPUT_GAMEPAD         = 116  /* reserved: gamepad state (M2) */
+    KMS_K2B_INPUT_GAMEPAD         = 116, /* reserved: gamepad state (M2) */
+    KMS_K2B_SURFACE_POSITION      = 117  /* authoritative logical desktop (x, y) & z-order */
 };
 
 /* SHM pixel formats for KMS_B2K_SURFACE_COMMIT_SHM */
@@ -306,6 +307,12 @@ typedef struct kms_k2b_gamepad {
     uint32_t buttons;
     int16_t  axes[6];
 } kms_k2b_gamepad_t;
+
+typedef struct kms_k2b_surface_pos {
+    int32_t  x;
+    int32_t  y;
+    uint32_t z_order;
+} kms_k2b_surface_pos_t;
 
 /* Inline SEQPACKET send/recv with optional SCM_RIGHTS fds (0..KMS_BRIDGE_MAX_FDS) */
 static inline int kms_bridge_send_msg_fds(int fd, uint16_t kind, uint32_t bridge_id,
