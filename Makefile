@@ -285,7 +285,7 @@ $(KMS_SO): $(KMS_OBJ)
 
 wl-bridge: $(BRIDGE_BIN)
 
-$(BRIDGE_BIN): c/generix_wl_bridge.c c/hal.h c/hal_kms_bridge_proto.h | $(BUILD_DIR)
+$(BRIDGE_BIN): c/generix_wl_bridge.c c/hal.h c/hal_kms_bridge_proto.h $(XDG_OUTPUT_HDR) $(XDG_OUTPUT_SRC) | $(BUILD_DIR)
 	@test -f $(XDG_HDR) || wayland-scanner server-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(XDG_HDR)
 	$(CC) $(CFLAGS) $(WLR_CFLAGS) -o $@.tmp c/generix_wl_bridge.c $(WLR_LIBS) -lm && mv -f $@.tmp $@
 
@@ -460,6 +460,9 @@ $(BUILD_DIR)/wl-bridge-client: tests/wl-bridge-client.c | $(BUILD_DIR)
 	@test -f $(BUILD_DIR)/xdg-decoration-client-protocol.h || wayland-scanner client-header $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(BUILD_DIR)/xdg-decoration-client-protocol.h
 	@test -f $(BUILD_DIR)/xdg-decoration-protocol.c || wayland-scanner private-code $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(BUILD_DIR)/xdg-decoration-protocol.c
 	$(CC) $(CFLAGS) -I$(BUILD_DIR) -o $@.tmp tests/wl-bridge-client.c $(BUILD_DIR)/xdg-shell-protocol.c $(BUILD_DIR)/xdg-decoration-protocol.c -lwayland-client && mv -f $@.tmp $@
+
+$(BUILD_DIR)/x11-bridge-client: tests/x11-bridge-client.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@.tmp tests/x11-bridge-client.c $$(pkg-config --cflags --libs xcb) && mv -f $@.tmp $@
 
 $(GBC_TEST_ROM): tests/gbc-fixtures/test_rom.asm | $(BUILD_DIR)
 	@if command -v rgbasm >/dev/null 2>&1 && command -v rgblink >/dev/null 2>&1 && command -v rgbfix >/dev/null 2>&1; then \

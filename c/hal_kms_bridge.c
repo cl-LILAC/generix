@@ -242,18 +242,69 @@ static void send_output_info_to_fd(hal_ctx_t *ctx, int cfd) {
     info.scale = 1.0f;
 
     pthread_mutex_lock(&ctx->out_lock);
+    uint32_t enabled_count = 0u;
+    uint32_t first_idx = 0u;
+    float max_scale = 1.0f;
+    uint32_t max_refresh = 60000u;
+    int32_t max_log_x = 0;
+    int32_t max_log_y = 0;
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
-        if (ctx->outputs[i].in_use && ctx->outputs[i].enabled) {
-            info.width = ctx->outputs[i].width;
-            info.height = ctx->outputs[i].height;
-            info.refresh_mhz = ctx->outputs[i].refresh_mhz;
-            info.scale = ctx->outputs[i].scale > 0.1f ? ctx->outputs[i].scale : 1.0f;
-            break;
+        const struct kms_output *o = &ctx->outputs[i];
+        if (!o->in_use || !o->enabled) continue;
+        if (enabled_count == 0u) first_idx = i;
+        enabled_count++;
+        float sc = (o->scale > 0.1f) ? o->scale : 1.0f;
+        if (sc > max_scale) max_scale = sc;
+        if (o->refresh_mhz > max_refresh) max_refresh = o->refresh_mhz;
+        uint32_t lw = 0, lh = 0;
+        kms_output_logical_size(o, &lw, &lh);
+        int32_t ex = o->x + (int32_t)lw;
+        int32_t ey = o->y + (int32_t)lh;
+        if (ex > max_log_x) max_log_x = ex;
+        if (ey > max_log_y) max_log_y = ey;
+    }
+    if (enabled_count == 1u) {
+        const struct kms_output *o = &ctx->outputs[first_idx];
+        uint32_t pw = o->width;
+        uint32_t ph = o->height;
+        if (o->transform & 1u) {
+            uint32_t tmp = pw; pw = ph; ph = tmp;
         }
+        info.width = pw ? pw : 1280u;
+        info.height = ph ? ph : 720u;
+        info.refresh_mhz = o->refresh_mhz ? o->refresh_mhz : 60000u;
+        info.scale = (o->scale > 0.1f) ? o->scale : 1.0f;
+    } else if (enabled_count > 1u) {
+        /* Report the full multi-monitor logical bounding box scaled by max_scale so
+         * the bridge's virtual output & XWayland root screen cover every monitor
+         * without clipping X11 windows or pointer input placed on secondary heads. */
+        float w_f = (float)(max_log_x > 0 ? max_log_x : 1280) * max_scale + 0.5f;
+        float h_f = (float)(max_log_y > 0 ? max_log_y : 720) * max_scale + 0.5f;
+        if (w_f < 1.0f) w_f = 1280.0f;
+        if (h_f < 1.0f) h_f = 720.0f;
+        if (w_f > 16384.0f) w_f = 16384.0f;
+        if (h_f > 16384.0f) h_f = 16384.0f;
+        info.width = (uint32_t)w_f;
+        info.height = (uint32_t)h_f;
+        info.refresh_mhz = max_refresh;
+        info.scale = max_scale;
     }
     pthread_mutex_unlock(&ctx->out_lock);
 
     kms_bridge_send_msg(cfd, KMS_K2B_OUTPUT_INFO, 0, &info, sizeof(info), -1);
+}
+
+void kms_bridge_send_surface_position(hal_ctx_t *ctx, int peer_idx,
+                                      uint32_t bridge_id, int32_t x, int32_t y,
+                                      uint32_t z_order) {
+    if (!ctx || peer_idx < 0 || bridge_id == 0u) return;
+    pthread_mutex_lock(&ctx->foreign_lock);
+    int cfd = peer_fd_locked(ctx, peer_idx);
+    pthread_mutex_unlock(&ctx->foreign_lock);
+    if (cfd < 0) return;
+
+    kms_k2b_surface_pos_t pos = { x, y, z_order };
+    kms_bridge_send_msg(cfd, KMS_K2B_SURFACE_POSITION, bridge_id, &pos, sizeof(pos), -1);
 }
 
 static void send_xkb_to_fd(hal_ctx_t *ctx, int cfd) {
