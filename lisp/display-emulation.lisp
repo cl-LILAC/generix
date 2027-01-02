@@ -34,6 +34,10 @@
    #:apply-display-preset
    #:reset-display-preset-tunables
    #:sync-display-emulation-to-backend
+   #:default-display-profile #:profile-with-preset #:apply-default-display-profile
+   #:display-profile-path #:load-display-library #:save-display-preset
+   #:display-output-key #:display-heads #:output-profile #:set-output-profile
+   #:sync-output-profiles
    #:next-display-preset
    #:*last-active-display-preset*))
 
@@ -169,49 +173,55 @@
     (:ultra 2)
     (otherwise 1)))
 
-(defun sync-display-emulation-to-backend (backend)
+(defun sync-display-emulation-to-backend (backend &key output-id profile)
   "Push the current display emulation preset, quality tier, and fine tunables
-to BACKEND's whole-output post-processor. Returns T on success or NIL if unsupported."
+to BACKEND. With OUTPUT-ID, apply PROFILE to that display alone. Otherwise
+update the default shared by displays without overrides. Return T on success."
   (when (and backend (gx.shader-hal:hal-display-filter-supported-p backend))
-    (let* ((pid (or (setting-value :display-emulation) :off))
-           (p (find-display-preset pid))
-           (fam (display-preset-family p))
-           (tint (display-preset-tint-rgb p))
-           (bg (display-preset-bg-rgb p)))
-      (when (plusp fam)
-        (setf *last-active-display-preset* pid))
-      (gx.shader-hal:hal-set-display-filter
-       backend
-       :family fam
-       :mask-type (display-preset-mask-type p)
-       :quality (%quality-code (setting-value :display-quality))
-       :mono (if (display-preset-mono-p p) 1 0)
-       :scanline (* 0.01f0 (float (setting-value :display-scanline) 1.0f0))
-       :mask (* 0.01f0 (float (setting-value :display-mask) 1.0f0))
-       :pitch (float (setting-value :display-pitch) 1.0f0)
-       :curvature (* 0.01f0 (float (setting-value :display-curvature) 1.0f0))
-       :convergence (* 0.01f0 (float (setting-value :display-convergence) 1.0f0))
-       :bloom (* 0.01f0 (float (setting-value :display-bloom) 1.0f0))
-       :persistence (* 0.01f0 (float (setting-value :display-persistence) 1.0f0))
-       :vignette (* 0.01f0 (float (setting-value :display-vignette) 1.0f0))
-       :tint-amt (* 0.01f0 (float (setting-value :display-tint-amount) 1.0f0))
-       :ab-split (* 0.01f0 (float (setting-value :display-ab-split) 1.0f0))
-       :tint-r (aref tint 0) :tint-g (aref tint 1) :tint-b (aref tint 2)
-       :bg-r (aref bg 0) :bg-g (aref bg 1) :bg-b (aref bg 2)))))
+    (flet ((value (key) (if profile (getf profile key) (setting-value key))))
+      (let* ((pid (or (value :display-emulation) :off))
+             (p (find-display-preset pid))
+             (fam (display-preset-family p))
+             (tint (display-preset-tint-rgb p))
+             (bg (display-preset-bg-rgb p)))
+        (when (and (not output-id) (plusp fam))
+          (setf *last-active-display-preset* pid))
+        (gx.shader-hal:hal-set-display-filter
+         backend :output-id output-id
+         :family fam
+         :mask-type (display-preset-mask-type p)
+         :quality (%quality-code (value :display-quality))
+         :mono (if (display-preset-mono-p p) 1 0)
+         :scanline (* 0.01f0 (float (value :display-scanline) 1.0f0))
+         :mask (* 0.01f0 (float (value :display-mask) 1.0f0))
+         :pitch (float (value :display-pitch) 1.0f0)
+         :curvature (* 0.01f0 (float (value :display-curvature) 1.0f0))
+         :convergence (* 0.01f0 (float (value :display-convergence) 1.0f0))
+         :bloom (* 0.01f0 (float (value :display-bloom) 1.0f0))
+         :persistence (* 0.01f0 (float (value :display-persistence) 1.0f0))
+         :vignette (* 0.01f0 (float (value :display-vignette) 1.0f0))
+         :tint-amt (* 0.01f0 (float (value :display-tint-amount) 1.0f0))
+         :ab-split (* 0.01f0 (float (value :display-ab-split) 1.0f0))
+         :tint-r (aref tint 0) :tint-g (aref tint 1) :tint-b (aref tint 2)
+         :bg-r (aref bg 0) :bg-g (aref bg 1) :bg-b (aref bg 2))))))
+
+(defun preset-tunables (p)
+  (list :display-scanline (display-preset-scanline p)
+        :display-mask (display-preset-mask p)
+        :display-pitch (display-preset-pitch p)
+        :display-curvature (display-preset-curvature p)
+        :display-convergence (display-preset-convergence p)
+        :display-bloom (display-preset-bloom p)
+        :display-persistence (display-preset-persistence p)
+        :display-vignette (display-preset-vignette p)
+        :display-tint-amount (display-preset-tint-amt p)))
 
 (defun reset-display-preset-tunables (&optional (preset-id (setting-value :display-emulation)) &key (by :command))
   "Load PRESET-ID's default tunable parameters into the live display settings."
-  (let ((p (find-display-preset preset-id)))
-    (let ((*applying-display-preset-p* t))
-      (setf (setting-value :display-scanline :by by)    (display-preset-scanline p)
-            (setting-value :display-mask :by by)        (display-preset-mask p)
-            (setting-value :display-pitch :by by)       (display-preset-pitch p)
-            (setting-value :display-curvature :by by)   (display-preset-curvature p)
-            (setting-value :display-convergence :by by) (display-preset-convergence p)
-            (setting-value :display-bloom :by by)       (display-preset-bloom p)
-            (setting-value :display-persistence :by by) (display-preset-persistence p)
-            (setting-value :display-vignette :by by)    (display-preset-vignette p)
-            (setting-value :display-tint-amount :by by) (display-preset-tint-amt p)))
+  (let ((p (find-display-preset preset-id))
+        (*applying-display-preset-p* t))
+    (loop for (key value) on (preset-tunables p) by #'cddr do
+      (setf (setting-value key :by by) value))
     p))
 
 (defun apply-display-preset (preset-id &key (by :command))

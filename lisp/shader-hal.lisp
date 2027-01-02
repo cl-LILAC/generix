@@ -40,6 +40,8 @@
    #:hal-shader-set-ui-env
    #:hal-shader-set-ui-ptr
    #:hal-display-filter-supported-p
+   #:hal-output-display-filter-supported-p
+   #:hal-inherit-display-filter
    #:hal-set-display-filter
    ;; Standalone headless surfaceless EGL/GLES shim (backed by glisp/egl)
    #:egl-shader-available-p
@@ -403,6 +405,7 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
 (defvar *addr-hal-shader-set-ui-env* nil)
 (defvar *addr-hal-shader-set-ui-ptr* nil)
 (defvar *addr-hal-set-display-filter* nil)
+(defvar *addr-hal-set-output-display-filter* nil)
 (defvar *display-filter-scratch-alien* nil)
 (defvar *display-filter-scratch-sap* (sb-sys:int-sap 0))
 
@@ -426,7 +429,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
             (a-ui  (%lookup-foreign-sym "hal_shader_draw_ui_batch"))
             (a-env (%lookup-foreign-sym "hal_shader_set_ui_env"))
             (a-ptr (%lookup-foreign-sym "hal_shader_set_ui_ptr"))
-            (a-dsp (%lookup-foreign-sym "hal_set_display_filter")))
+            (a-dsp (%lookup-foreign-sym "hal_set_display_filter"))
+            (a-output (%lookup-foreign-sym "hal_set_output_display_filter")))
         (setf *hal-shader-lib-tag* cur
               *hal-shader-lib-generation* gen)
         (if (and a-sup a-cre a-des a-tgt a-ren)
@@ -442,7 +446,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-draw-ui-batch* a-ui
                   *addr-hal-shader-set-ui-env* a-env
                   *addr-hal-shader-set-ui-ptr* a-ptr
-                  *addr-hal-set-display-filter* a-dsp)
+                  *addr-hal-set-display-filter* a-dsp
+                  *addr-hal-set-output-display-filter* a-output)
             (setf *addr-hal-shader-supported* nil
                   *addr-hal-shader-gles-version* nil
                   *addr-hal-shader-create* nil
@@ -455,7 +460,8 @@ Returns (VALUES SAP COUNT). Must be called while holding *SHADER-FFI-LOCK*."
                   *addr-hal-shader-draw-ui-batch* nil
                   *addr-hal-shader-set-ui-env* nil
                   *addr-hal-shader-set-ui-ptr* nil
-                  *addr-hal-set-display-filter* nil)))))
+                  *addr-hal-set-display-filter* nil
+                  *addr-hal-set-output-display-filter* nil)))))
   (not (null *addr-hal-shader-supported*)))
 
 (defun %backend-ctx-sap (backend)
@@ -724,6 +730,23 @@ Strictly 0 B allocation; no-op when unsupported."
        (not (null *addr-hal-set-display-filter*))
        (hal-shader-supported-p backend)))
 
+(defun hal-output-display-filter-supported-p (backend)
+  "True if BACKEND offers independent filters for generation-checked output handles."
+  (and (hal-display-filter-supported-p backend) (not (null *addr-hal-set-output-display-filter*))))
+
+(defun %set-output-filter (ctx output-id sap)
+  (and (typep output-id '(integer 1 #xffffffffffffffff))
+       *addr-hal-set-output-display-filter*
+       (zerop (%foreign-call *addr-hal-set-output-display-filter* sb-alien:int
+                             (sb-sys:system-area-pointer ctx)
+                             ((sb-alien:unsigned 64) output-id)
+                             (sb-sys:system-area-pointer sap)))))
+
+(defun hal-inherit-display-filter (backend output-id)
+  "Remove OUTPUT-ID's override. Explicit bypass instead uses HAL-SET-DISPLAY-FILTER with family 0."
+  (when (hal-output-display-filter-supported-p backend)
+    (%set-output-filter (%backend-ctx-sap backend) output-id (sb-sys:int-sap 0))))
+
 (defun %ensure-display-filter-scratch ()
   (when (null *display-filter-scratch-alien*)
     (let ((a (sb-alien:make-alien (sb-alien:unsigned 8) 80)))
@@ -731,7 +754,7 @@ Strictly 0 B allocation; no-op when unsupported."
             *display-filter-scratch-sap* (sb-alien:alien-sap a))))
   *display-filter-scratch-sap*)
 
-(defun hal-set-display-filter (backend &key (family 0) (mask-type 0) (quality 1) (mono 0)
+(defun hal-set-display-filter (backend &key output-id (family 0) (mask-type 0) (quality 1) (mono 0)
                                             (scanline 0.0f0) (mask 0.0f0) (pitch 3.0f0)
                                             (curvature 0.0f0) (convergence 0.0f0)
                                             (bloom 0.0f0) (persistence 0.0f0)
@@ -739,7 +762,8 @@ Strictly 0 B allocation; no-op when unsupported."
                                             (tint-r 1.0f0) (tint-g 1.0f0) (tint-b 1.0f0)
                                             (bg-r 0.0f0) (bg-g 0.0f0) (bg-b 0.0f0))
   "Configure whole-output display emulation post-processing on BACKEND (0=off/bypass,
-1=CRT, 2=LCD, 3=Dot-Matrix/Plasma/VFD, 4=E-Ink). Returns T on success or NIL if unsupported."
+1=CRT, 2=LCD, 3=Dot-Matrix/Plasma/VFD, 4=E-Ink). OUTPUT-ID selects just
+one handle. A stale or unsupported target never falls back to the desktop default."
   (let ((ctx (%backend-ctx-sap backend)))
     (when (and ctx (%probe-hal-shader-syms) *addr-hal-set-display-filter*)
       (sb-thread:with-recursive-lock (*shader-ffi-lock*)
@@ -764,9 +788,11 @@ Strictly 0 B allocation; no-op when unsupported."
                 (sb-sys:sap-ref-single sap 68) (float bg-r 1.0f0)
                 (sb-sys:sap-ref-single sap 72) (float bg-g 1.0f0)
                 (sb-sys:sap-ref-single sap 76) (float bg-b 1.0f0))
-          (zerop (%foreign-call *addr-hal-set-display-filter* sb-alien:int
-                                (sb-sys:system-area-pointer ctx)
-                                (sb-sys:system-area-pointer sap))))))))
+          (if output-id
+              (%set-output-filter ctx output-id sap)
+              (zerop (%foreign-call *addr-hal-set-display-filter* sb-alien:int
+                                    (sb-sys:system-area-pointer ctx)
+                                    (sb-sys:system-area-pointer sap)))))))))
 
 (defun hal-shader-draw-ui-batch (backend pipe-handle target-tex-handle atlas-tex
                                  instances-sap instance-count

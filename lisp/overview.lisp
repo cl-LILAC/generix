@@ -398,13 +398,20 @@ and smaller still over the strip, so that the card it would drop on stays in vie
     (declare (type fixnum tw w h))
     (values (- (ov-drag-x ov) (floor w 2)) (- (ov-drag-y ov) (floor h 2)) w h)))
 
+(defun overview-window-p (entry)
+  ;; Hidden reusable surfaces (including the pooled Meta-Run) still own
+  ;; textures and an Activity, but are not selectable desktop windows.
+  (and (surface-entry-active-p entry) (not (surface-entry-hidden-p entry))))
+
+(defun current-window-card-p (card)
+  (let ((entry (wc-entry card)))
+    (and entry (overview-window-p entry) (= (surface-entry-id entry) (wc-id card)))))
+
 (defun card-emittable-p (card)
   "True when CARD still stands for a window that has something to show."
   (declare (type overview-window-card card))
   (let ((entry (wc-entry card)))
-    (and (wc-live-p card) entry
-         (surface-entry-active-p entry)
-         (= (surface-entry-id entry) (wc-id card))
+    (and (wc-live-p card) (current-window-card-p card)
          (or (eq (surface-entry-kind entry) :foreign)
              (/= (surface-entry-texture-id entry) +hal-handle-null+)))))
 
@@ -536,7 +543,7 @@ small box for each of the first eight where the window sits on the output."
       (dotimes (i (engine-surface-count engine))
         (let ((entry (engine-surface-at engine i)))
           (declare (type surface-entry entry))
-          (when (and (surface-entry-active-p entry) (eq (surface-entry-activity entry) activity))
+          (when (and (overview-window-p entry) (eq (surface-entry-activity entry) activity))
             (incf count)
             (when (and (< boxes +max-previews+) (> ww 6) (> wh 6))
               (flet ((scale (value span well) (floor (* (max 0 (min span value)) well) span)))
@@ -668,7 +675,7 @@ centred."
     (dotimes (i (engine-surface-count engine))
       (let ((entry (engine-surface-at engine i)))
         (declare (type surface-entry entry))
-        (when (and (< n +max-window-cards+) (surface-entry-active-p entry)
+        (when (and (< n +max-window-cards+) (overview-window-p entry)
                    (eq (surface-entry-activity entry) activity))
           (setf (aref order n) i)
           (incf n))))
@@ -742,7 +749,7 @@ comes, goes, moves or changes size. Allocates nothing."
       (dotimes (i (engine-surface-count engine))
         (let ((entry (engine-surface-at engine i)))
           (declare (type surface-entry entry))
-          (when (surface-entry-active-p entry)
+          (when (overview-window-p entry)
             (mix i)
             (mix (logand (surface-entry-id entry) #xFFFFFFF))
             (mix (sxhash (surface-entry-activity entry)))
@@ -1869,7 +1876,7 @@ within the same target allocates nothing."
         (activity (ov-selected-activity ov)))
     (unless (eq activity (engine-active-activity engine))
       (engine-set-activity engine activity))
-    (when (and entry (surface-entry-active-p entry))
+    (when (current-window-card-p card)
       (if on-select-window
           (funcall on-select-window entry)
           (focus-entry engine entry)))
@@ -1880,7 +1887,7 @@ within the same target allocates nothing."
 (defun close-window-card (ov engine card on-close-window)
   "Ask the window of CARD to close and lay the stage out again."
   (let ((entry (wc-entry card)))
-    (when (and entry (surface-entry-active-p entry))
+    (when (current-window-card-p card)
       (cond (on-close-window (funcall on-close-window entry))
             ((eq (surface-entry-kind entry) :foreign)
              (backend-close-surface (engine-backend engine) (surface-entry-id entry)))
@@ -1921,7 +1928,7 @@ within the same target allocates nothing."
 (defun move-window-card (ov engine card activity on-move-window)
   "Move the window of CARD to ACTIVITY and lay the overview out again."
   (let ((entry (wc-entry card)))
-    (when (and entry (surface-entry-active-p entry))
+    (when (current-window-card-p card)
       (if on-move-window
           (funcall on-move-window entry activity)
           (engine-move-surface-to-activity engine (surface-entry-id entry) activity))

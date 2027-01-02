@@ -1423,6 +1423,7 @@ static void *kms_render_thread_main(void *arg) {
                     o->decay_tail_until_ns > now_pres_ns &&
                     (now_pres_ns - o->last_decay_present_ns) >= 15000000ULL) {
                     need_decay = true;
+                    o->last_presented_commit = 0;
                     o->last_decay_present_ns = now_pres_ns;
                 }
             }
@@ -1431,33 +1432,29 @@ static void *kms_render_thread_main(void *arg) {
 
         bool new_activity = (commits > ctx->last_applied_commit || foreign_dirty || disp_dirty);
         if (new_activity && commits > 0) {
-            pthread_mutex_lock(&ctx->gl_lock);
-            bool want_tail = (ctx->disp_cfg.family > 0u &&
-                              ctx->disp_cfg.quality >= 2u &&
-                              ctx->disp_cfg.persistence > 0.01f);
-            pthread_mutex_unlock(&ctx->gl_lock);
-            if (want_tail) {
-                uint64_t until = now_pres_ns + 360000000ULL; /* bounded 360ms decay tail -> 0 Hz idle */
-                pthread_mutex_lock(&ctx->out_lock);
-                for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
-                    struct kms_output *o = &ctx->outputs[i];
-                    if (o->in_use && o->enabled && o->dpms_on) {
-                        o->decay_tail_until_ns = until;
-                        o->last_decay_present_ns = now_pres_ns;
-                    }
+            pthread_mutex_lock(&ctx->out_lock);
+            for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+                struct kms_output *o = &ctx->outputs[i];
+                if (!o->in_use || !o->enabled || !o->dpms_on) continue;
+                const hal_display_filter_cfg_t *cfg = kms_output_filter(ctx, o);
+                if ((foreign_dirty || o->last_presented_commit != commits) &&
+                    cfg->family && cfg->quality >= 2u && cfg->persistence > 0.01f) {
+                    o->decay_tail_until_ns = now_pres_ns + 360000000ULL;
+                    o->last_decay_present_ns = now_pres_ns;
                 }
-                pthread_mutex_unlock(&ctx->out_lock);
             }
+            pthread_mutex_unlock(&ctx->out_lock);
         }
 
-        bool force_all = ((foreign_dirty || disp_dirty || need_decay) && commits > 0);
-        if (commits > ctx->last_applied_commit || frame_pending || force_all) {
+        /* A filter edit or decay tick invalidates only that head's last
+         * commit. A deferred page flip must retry the same invalidation. */
+        if ((new_activity || need_decay || frame_pending) && commits > 0) {
             uint32_t idx = atomic_load_explicit(&ctx->swap.active_idx, memory_order_acquire) & 1u;
             const hal_frame_buffer_t *fb = &ctx->swap.buffers[idx];
-            if (kms_present_all_outputs(ctx, fb, commits, force_all)) {
+            if (kms_present_all_outputs(ctx, fb, commits, foreign_dirty)) {
                 ctx->last_applied_commit = commits;
                 frame_pending = false;
-                if (!need_decay || commits > ctx->last_applied_commit || foreign_dirty || disp_dirty) {
+                if (!need_decay || new_activity) {
                     atomic_fetch_add_explicit(&ctx->swap.scanout_count, 1, memory_order_release);
                 }
             } else {
@@ -2295,30 +2292,57 @@ void hal_shader_set_ui_ptr(hal_ctx_t *ctx, float style, float radius_px,
     pthread_mutex_unlock(&ctx->gl_lock);
 }
 
-int hal_set_display_filter(hal_ctx_t *ctx, const hal_display_filter_cfg_t *cfg) {
-    if (!ctx) return -1;
-    bool clear_tail = true;
-    pthread_mutex_lock(&ctx->gl_lock);
-    if (cfg) {
-        ctx->disp_cfg = *cfg;
-        if (cfg->family > 0u && cfg->quality >= 2u && cfg->persistence > 0.01f) {
-            clear_tail = false;
-        }
-    } else {
-        memset(&ctx->disp_cfg, 0, sizeof(ctx->disp_cfg));
-    }
-    pthread_mutex_unlock(&ctx->gl_lock);
-    pthread_mutex_lock(&ctx->out_lock);
-    for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
-        if (ctx->outputs[i].in_use) {
-            if (clear_tail) ctx->outputs[i].decay_tail_until_ns = 0;
-            ctx->outputs[i].pp_temp_valid = false;
-        }
-    }
-    pthread_mutex_unlock(&ctx->out_lock);
+/* out_lock protects selection, frame history and handle reuse together. */
+static void invalidate_filter(struct kms_output *o) {
+    o->decay_tail_until_ns = 0;
+    o->pp_temp_valid = false;
+    o->last_presented_commit = 0;
+}
+
+static void notify_filter_change(hal_ctx_t *ctx) {
     atomic_fetch_add_explicit(&ctx->disp_gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&ctx->disp_dirty, true, memory_order_release);
     kms_wake_render_thread(ctx);
+}
+
+int hal_set_display_filter(hal_ctx_t *ctx, const hal_display_filter_cfg_t *cfg) {
+    if (!ctx) return -1;
+    const hal_display_filter_cfg_t off = {0};
+    if (!cfg) cfg = &off;
+    bool redraw = false;
+    pthread_mutex_lock(&ctx->out_lock);
+    if (memcmp(&ctx->disp_cfg, cfg, sizeof(*cfg)) != 0) {
+        ctx->disp_cfg = *cfg;
+        for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
+            struct kms_output *o = &ctx->outputs[i];
+            if (o->in_use && !o->filter_overridden) {
+                invalidate_filter(o);
+                redraw = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->out_lock);
+    if (redraw) notify_filter_change(ctx);
+    return 0;
+}
+
+int hal_set_output_display_filter(hal_ctx_t *ctx, hal_handle_t output,
+                                  const hal_display_filter_cfg_t *cfg) {
+    uint32_t index = kms_handle_index(output);
+    if (!ctx || index >= KMS_MAX_OUTPUTS) return -1;
+    pthread_mutex_lock(&ctx->out_lock);
+    struct kms_output *o = &ctx->outputs[index];
+    if (!o->in_use || o->handle != output) {
+        pthread_mutex_unlock(&ctx->out_lock);
+        return -1;
+    }
+    bool changed = memcmp(kms_output_filter(ctx, o), cfg ? cfg : &ctx->disp_cfg,
+                          sizeof(o->filter)) != 0;
+    o->filter_overridden = cfg != NULL;
+    if (cfg) o->filter = *cfg;
+    if (changed) invalidate_filter(o);
+    pthread_mutex_unlock(&ctx->out_lock);
+    if (changed) notify_filter_change(ctx);
     return 0;
 }
 
@@ -2327,14 +2351,6 @@ void kms_warp_pointer_for_display(hal_ctx_t *ctx, float in_x, float in_y,
     *out_x = in_x;
     *out_y = in_y;
     if (!ctx) return;
-    pthread_mutex_lock(&ctx->gl_lock);
-    uint32_t fam = ctx->disp_cfg.family;
-    uint32_t qual = ctx->disp_cfg.quality;
-    float curv = ctx->disp_cfg.curvature;
-    pthread_mutex_unlock(&ctx->gl_lock);
-    if (fam == 0u || qual < 1u || curv <= 0.0001f) return;
-
-    float k = curv * 2.2f;
     pthread_mutex_lock(&ctx->out_lock);
     for (uint32_t i = 0; i < KMS_MAX_OUTPUTS; i++) {
         struct kms_output *o = &ctx->outputs[i];
@@ -2345,8 +2361,12 @@ void kms_warp_pointer_for_display(hal_ctx_t *ctx, float in_x, float in_y,
         float oy = (float)o->y;
         float lw = (float)(lw_u ? lw_u : o->width);
         float lh = (float)(lh_u ? lh_u : o->height);
-        if (in_x >= ox && in_x <= ox + lw && in_y >= oy && in_y <= oy + lh) {
+        if (in_x >= ox && in_x < ox + lw && in_y >= oy && in_y < oy + lh) {
+            const hal_display_filter_cfg_t *cfg = kms_output_filter(ctx, o);
+            if (!cfg->family || !cfg->quality || cfg->curvature <= 0.0001f) break;
+            float k = cfg->curvature * 2.2f;
             float u = (in_x - ox) / lw;
+            if (cfg->ab_split > 0.002f && u < cfg->ab_split) break;
             float v = (in_y - oy) / lh;
             float cx = u * 2.0f - 1.0f;
             float cy = v * 2.0f - 1.0f;

@@ -45,6 +45,8 @@
   ((shelf :initform (generix.shelf:make-shelf) :reader generix.shelf:session-shelf)
    (backend            :initarg :backend            :initform nil :accessor session-backend)
    (engine             :initarg :engine             :initform nil :accessor session-engine)
+   (display-library    :initform nil :accessor session-display-library)
+   (display-output-gen :initform -1 :accessor %display-output-gen)
    (canvas             :initarg :canvas             :initform nil :accessor session-canvas)
    (hud                :initarg :hud                :initform nil :accessor session-hud)
    (overlay-tex        :initarg :overlay-tex        :initform +hal-handle-null+ :accessor session-overlay-tex)
@@ -1331,8 +1333,9 @@ Matching rules run in definition order. :ACTIVITY creates a missing target.
 
 (defun reveal-window (target &key bring-to output-id)
   "Follow a live native window or a saved surface ID in the active session.
-With BRING-TO, move it to that Activity first. Parked windows come to the
-current Activity and OUTPUT-ID (defaulting to the focused output). Return TARGET on success,
+With BRING-TO, move it to that Activity and, when supplied, OUTPUT-ID.
+Without BRING-TO only parked windows move to OUTPUT-ID (defaulting to
+the focused output). A pull to a disconnected output does nothing. Return TARGET on success,
 or NIL for a stale reference or lost focus. A switch may already have run.
 Successful focus alone says nothing about shading or occlusion."
   (let* ((session *active-session*)
@@ -1350,7 +1353,8 @@ Successful focus alone says nothing about shading or occlusion."
                            (eq entry (window-entry target))
                            (member target (session-native-windows session))))))
            (here-p () (eq (engine-active-activity engine) (surface-entry-activity entry))))
-      (when (and entry (same-window-p))
+      (when (and entry (same-window-p)
+                 (or (not (and bring-to output-id)) (engine-find-output engine output-id)))
         (when (surface-parked-p entry)
           (engine-unpark-window engine id :activity (or bring-to (engine-active-activity engine))
                                           :output-id output-id)
@@ -1362,8 +1366,23 @@ Successful focus alone says nothing about shading or occlusion."
           ;; Keep the Workbench and SIDE2 switch hooks on the normal command path.
           (invoke-command 'switch-activity (surface-entry-activity entry)))
         (when (and (same-window-p) (here-p))
+          (when (and bring-to output-id)
+            ;; The picker has already restored the old focus. Use its saved
+            ;; destination, never the focus or a reusable output slot.
+            (let ((dest (engine-find-output engine output-id))
+                  (full (generix.tier1::%find-surface-entry engine (engine-fullscreen-surface-id engine))))
+              (unless dest (return-from reveal-window nil))
+              (when (and full (not (eq full entry)) (= output-id (surface-entry-output-id full))
+                         (eq (engine-active-activity engine) (surface-entry-activity full)))
+                (engine-set-fullscreen engine (surface-entry-id full) nil))
+              (unless (= output-id (surface-entry-output-id entry))
+                (engine-move-to-output engine entry dest)
+                (%mark-all-native-dirty session))
+              (when (surface-shaded-p entry) (invoke-command 'toggle-shade-window entry))))
           (invoke-command 'focus-window entry)
-          (and (same-window-p) (here-p) (= id (engine-focused-surface-id engine)) target))))))
+          (and (same-window-p) (here-p) (= id (engine-focused-surface-id engine))
+               (or (not (and bring-to output-id)) (= output-id (surface-entry-output-id entry)))
+               target))))))
 
 (defun open-session-tool (application &key existing)
   "Launch APPLICATION or reveal EXISTING when it still belongs to this session.
@@ -2411,22 +2430,46 @@ In --minimal mode, insets are zeroed so Tier 1 uses lightweight hardware HAL_OP_
           (front-panel-dirty-p (session-front-panel session)) t))
   (%mark-all-native-dirty session))
 
+(defun invalidate-display-lab (session &key default-changed-p)
+  ;; The editor caches its controls. A command or the Settings inspector
+  ;; may have changed their values while it was open on another output.
+  (let ((library (session-display-library session)))
+    (when library
+      (when default-changed-p (incf (gx.display::display-library-generation library)))
+      (dolist (win (session-native-windows session))
+        (when (and (native-window-live-p win)
+                   (equal "display-lab" (surface-entry-app-id (window-entry win))))
+          (setf (native-window-dirty-p win) t))))))
+
 (define-session-setting-handler :gpu-ui-pointer-style (session new-val)
   (setf generix.gpu-ui:*gpu-ui-pointer-style* (or new-val :auto))
+  (invalidate-display-lab session :default-changed-p t)
   (%mark-all-native-dirty session))
 
 (define-session-setting-handler :gpu-ui-pointer-diameter (session new-val)
   (setf generix.gpu-ui:*gpu-ui-pointer-diameter* (or new-val 320))
+  (invalidate-display-lab session :default-changed-p t)
   (%mark-all-native-dirty session))
 
 (define-session-setting-handler :gpu-ui-pointer-intensity (session new-val)
   (setf generix.gpu-ui:*gpu-ui-pointer-intensity* (or new-val 100))
+  (invalidate-display-lab session :default-changed-p t)
   (%mark-all-native-dirty session))
 
 (defun %sync-display-emulation (session)
   (unless generix.display-emulation::*applying-display-preset-p*
     (when (and session (session-backend session))
+      (invalidate-display-lab session :default-changed-p t)
       (generix.display-emulation:sync-display-emulation-to-backend (session-backend session)))))
+
+(defun refresh-display-profiles (session)
+  "Match saved Display Lab overrides to the current generation of output handles."
+  (let ((engine (session-engine session))
+        (library (session-display-library session)))
+    (setf (%display-output-gen session) (engine-output-generation engine))
+    (when library
+      (invalidate-display-lab session)
+      (gx.display:sync-output-profiles library engine))))
 
 (macrolet ((def-disp-handlers (&rest keys)
              `(progn
@@ -3015,6 +3058,8 @@ when LIBRARY is not passed explicitly."
              (apply-input-settings session)
              (backend-set-xwayland-scale backend (if (eq (setting-value :xwayland-scaling) :native) 1 0))
              (backend-start backend)
+             (setf (session-display-library session) (gx.display:load-display-library))
+             (refresh-display-profiles session)
              (%sync-display-emulation session)
              (setf (session-display-name session) (backend-display-name backend)
                    (session-front-panel session) (make-front-panel-state :display-name (session-display-name session)))
@@ -3362,6 +3407,8 @@ and commit to Tier 0 at most ONCE when scene or native pane state actually chang
       (poll-session session)))
   (let ((eng (session-engine session)))
     (engine-drain-events eng)
+    (unless (= (%display-output-gen session) (engine-output-generation eng))
+      (refresh-display-profiles session))
     (%session-drain-eval-queue session)
     (%tick-key-repeat session)
     (generix.shelf:drain-external-history session)

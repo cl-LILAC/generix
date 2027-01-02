@@ -116,6 +116,8 @@ struct kms_output {
     uint64_t             last_presented_commit;
 
     /* Lazy whole-output display emulation post-process FBOs (0 when :off) */
+    bool                 filter_overridden;
+    hal_display_filter_cfg_t filter;
     GLuint               pp_scene_fbo;
     GLuint               pp_scene_tex;
     GLuint               pp_temp_fbo[2];
@@ -463,6 +465,13 @@ static inline uint64_t kms_monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* The default and overrides share out_lock with the output lifecycle.
+ * Rendering, temporal scheduling and input must see the same selection. */
+static inline const hal_display_filter_cfg_t *
+kms_output_filter(const hal_ctx_t *ctx, const struct kms_output *out) {
+    return out->filter_overridden ? &out->filter : &ctx->disp_cfg;
 }
 
 static inline hal_handle_t kms_make_handle(uint32_t gen, uint32_t idx) {

@@ -1175,7 +1175,7 @@
    #:meta-run #:meta-run-app #:meta-run-query #:meta-run-results #:meta-run-selected-index
    #:meta-run-category #:meta-run-categories #:meta-run-set-category #:meta-run-cycle-category #:meta-run-parse-query
    #:meta-run-refresh-candidates #:meta-run-execute-selected #:meta-run-window #:open-meta-run
-   #:open-meta-run-picker #:update-meta-run-picker
+   #:open-meta-run-picker #:update-meta-run-picker #:pull-window-here
    #:meta-run-open-with-prefix #:open-command-palette #:open-run-launcher #:*meta-run-categories*
    #:*meta-run-result-limit* #:candidate-badge #:readline-edit #:list-home-files
    #:refresh-home-files

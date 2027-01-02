@@ -524,6 +524,11 @@ typedef struct hal_display_filter_cfg {
 
 int          hal_set_display_filter(hal_ctx_t *ctx,
                                     const hal_display_filter_cfg_t *cfg);
+/* Optional on KMS. Override one live output handle. NULL restores inheritance
+ * from hal_set_display_filter; a non-NULL family 0 explicitly bypasses it.
+ * A stale or missing handle returns -1 without changing any output. */
+int          hal_set_output_display_filter(hal_ctx_t *ctx, hal_handle_t output,
+                                           const hal_display_filter_cfg_t *cfg);
 
 #ifdef __cplusplus
 }

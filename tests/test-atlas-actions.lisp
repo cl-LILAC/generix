@@ -155,7 +155,7 @@
     (p::select-candidate app index)
     (pump s)
     (press s #xffc1)
-    (run-check "Window actions include Bring here and compatible single-argument commands"
+    (run-check "Window actions include Pull to this display and compatible single-argument commands"
       (and (member :bring (actions s)) (member 'generix.session:focus-window (actions s))
            (not (member 'generix.session::move-window-to-activity (actions s)))))
     (capture-session-png s "build/atlas-action-window.png")

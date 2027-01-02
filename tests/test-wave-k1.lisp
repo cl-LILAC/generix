@@ -144,7 +144,10 @@
     (generix.tier1::%remove-output engine 2)))
 
 (defun modal-tests (session engine)
-  (let* ((target (engine-register-native-window engine "Web fixture" :activity :web))
+  ;; This fixture constructs a fresh dialog each time and checks destruction.
+  ;; The two-display tests also exercise the retained, hidden chooser.
+  (let* ((p:*meta-run-pool-enabled-p* nil)
+         (target (engine-register-native-window engine "Web fixture" :activity :web))
          (sid (surface-entry-id target)))
     (engine-set-floating engine sid t)
     (labels ((dialog ()
@@ -159,7 +162,7 @@
       (multiple-value-bind (win app) (dialog)
         (run-check "Selecting a window updates the actual retained hint"
           (equal (ui:ui-label-text (p::chooser-hint-label app))
-                 "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close"))
+                 "Enter  Jump   Shift+Enter  Pull to this display   Esc  Close"))
         (ui:ui-focus (ui:ui-app-root app) (first (p::%meta-run-chips app)))
         (window-handle-key win engine 0 #xff0d 1 1)
         (run-check "Shift+Enter brings the web window here and dismisses Meta-Run"

@@ -551,6 +551,10 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
   "Commands that the Run Launcher lists under the names of a desktop menu."
   (loop for (label name) in '(("Theme Switcher" "SWITCH-THEME") ("Docs" "LAUNCH-DOCS-WINDOW")
                               ("Files" "OPEN-FILE-BROWSER") ("Processes" "OPEN-PROCESS-INSPECTOR")
+                              ("Pull window here" "PULL-WINDOW-HERE")
+                              ("Apply display preset here" "APPLY-DISPLAY-PRESET-HERE")
+                              ("Bypass display here" "BYPASS-DISPLAY-HERE")
+                              ("Use default display here" "USE-DEFAULT-DISPLAY-HERE")
                               ("Inspection Mode" "TOGGLE-INSPECTION-MODE"))
         for cmd = (find name (list-commands)
                         :key (lambda (c) (symbol-name (command-name c))) :test #'string=)
@@ -616,13 +620,18 @@ Results are cached for *PROJECT-FILES-CACHE-TTL-SEC* seconds unless FORCE is tru
 (defun %window-items (engine &optional (excluded-app-ids '("command-palette")))
   "Live windows across all Activities and the Shadow Realm."
   (when engine
-    (loop for surf in (engine-list-all-active-surfaces engine :include-parked t)
+    (loop with outputs = (engine-list-outputs engine)
+          for surf in (engine-list-all-active-surfaces engine :include-parked t)
           unless (member (surface-entry-app-id surf) excluded-app-ids :test #'string=)
             collect (make-palette-item
                      :kind :win :object surf :label (surface-entry-title surf)
                      :detail (if (surface-parked-p surf)
                                  (format nil "Shadow Realm  ~A" (surface-entry-app-id surf))
-                                 (format nil "[~S] ~A~A"
+                                 (format nil "~@[Display ~D  ~][~S] ~A~A"
+                                         (when (rest outputs)
+                                           (let ((index (position (surface-entry-output-id surf) outputs
+                                                                  :key #'output-entry-id)))
+                                             (and index (1+ index))))
                                          (surface-entry-activity surf)
                                          (surface-entry-kind surf)
                                          (if (surface-entry-floating-p surf) " FLOAT" "")))))))
@@ -1380,10 +1389,10 @@ starting with ~/."
   "Tab: category · Enter: execute · Shift+Enter: raw · Esc: close")
 
 (defparameter *litho-window-unlit-hint*
-  "Enter: jump to window · Shift+Enter: bring here · Esc: close")
+  "Enter: jump   Shift+Enter: pull to this display   Esc: close")
 
 (defparameter *litho-window-lit-hint*
-  "1 LIVE TARGET LIT · Enter: jump to window · Shift+Enter: bring here · Esc: close")
+  "1 LIVE TARGET LIT   Enter: jump   Shift+Enter: pull to this display   Esc: close")
 
 (defparameter *litho-lit-hint-table*
   (let ((vec (make-array (1+ +target-light-max-rects+) :initial-element nil)))
@@ -1861,9 +1870,11 @@ presentation Target Lighting."))
   (let ((sel (nth (meta-run-selected-index app) (meta-run-results app))))
     (cond
       ((eq :picker (meta-run-category app))
-       (if (and sel (eq (palette-item-kind sel) :shelf))
-           "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel"
-           "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel"))
+       (cond ((and sel (eq (palette-item-category sel) :pull-window))
+              "Type to filter   Arrows  Select   Enter  Pull here   Esc  Cancel")
+             ((and sel (eq (palette-item-kind sel) :shelf))
+              "Type to filter    Arrows or Tab  Select    Enter  Actions    Esc  Cancel")
+             (t "Type to filter    Arrows or Tab  Select    Enter  Open    Esc  Cancel")))
       ((chat-passage-p sel)
        (if (atlas-expanded-p app)
            "Enter  Focus shell   Ctrl+Enter  Show in Chat   Esc  Compact"
@@ -1879,7 +1890,7 @@ presentation Target Lighting."))
                   "Enter  Password   Shift+Enter  Username   Ctrl+Enter  TOTP   Esc  Compact"
                   "Enter  Password   Shift+Enter  Username   Esc  Compact"))
              ((parked-window-candidate-p sel) "Enter  Recall here   Esc  Compact")
-             ((window-candidate-p sel) "Enter  Jump   Shift+Enter  Bring Here   Esc  Compact")
+             ((window-candidate-p sel) "Enter  Jump   Shift+Enter  Pull to this display   Esc  Compact")
              ((plusp (meta-run-lit-target-count app)) "Tab  Pick target   Enter  Run   Esc  Compact")
              ((program-with-arguments-p sel (chooser-search-term app))
               "Program name matched   Shift+Enter  Run as typed   Esc  Compact")
@@ -1893,7 +1904,7 @@ presentation Target Lighting."))
            *vault-totp-hint*
            *vault-hint*))
       ((window-candidate-p sel)
-       "Enter  Jump to Window   Shift+Enter  Bring Here   Esc  Close")
+       "Enter  Jump   Shift+Enter  Pull to this display   Esc  Close")
       ((meta-run-minimal-strip-p app)
        "Enter  Run   Tab  Filter   F2  Atlas   Esc  Close")
       (t
@@ -3050,6 +3061,13 @@ Super+Space open reuses an already-initialized canvas, GPU texture, and widget t
     (let* ((session generix.session:*active-session*)
            (app (native-window-app win))
            (entry (window-entry win))
+           ;; FOCUS-NEXT-OUTPUT can deliberately select an empty output.
+           ;; The normal hide/close fallback would focus a window elsewhere
+           ;; just before a location-sensitive command opens its picker.
+           (empty-output (and (eql +hal-handle-null+
+                                   (getf (surface-entry-ext entry) :meta-run-return-focus))
+                              (= (engine-focused-surface-id eng) (surface-entry-id entry))
+                              (surface-entry-output-id entry)))
            (picker-p (eq :picker (meta-run-category app))))
       (meta-run-clear-target-lighting app eng)
       (backend-set-input-grab (engine-backend eng) +hal-grab-none+)
@@ -3078,12 +3096,14 @@ Super+Space open reuses an already-initialized canvas, GPU texture, and widget t
          (setf *meta-run-pooled-window* win)
          (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
          (when (fboundp 'generix.session::%sync-focus-to-backend)
-           (funcall 'generix.session::%sync-focus-to-backend session))
+           (funcall 'generix.session::%sync-focus-to-backend session :empty-output empty-output))
          (engine-mark-dirty eng)
          t)
         (t
          (invoke-command 'close-window entry)
          (unless (native-window-live-p win)
+           (when empty-output
+             (generix.session::%sync-focus-to-backend session :empty-output empty-output))
            (when (eq win *meta-run-window*) (setf *meta-run-window* nil))
            (when (eq win *meta-run-pooled-window*) (setf *meta-run-pooled-window* nil))
            t))))))
@@ -3096,6 +3116,16 @@ Super+Space open reuses an already-initialized canvas, GPU texture, and widget t
       (when (and win (not (surface-entry-hidden-p (window-entry win))))
         (dismiss-meta-run win (generix.session:session-engine generix.session:*active-session*))))))
 
+(defun dismiss-and-activate-window (item win eng pull-p)
+  ;; Dismissal restores a previous focus that may be on a different
+  ;; display. Snapshot the dialog's actual output, including after a move.
+  (when (native-window-live-p win)
+    (let ((here (engine-active-activity eng))
+          (output-id (surface-entry-output-id (window-entry win))))
+      (when (dismiss-meta-run win eng)
+        (%firefox-reset-meta-run-target)
+        (activate-window-item item (and pull-p here) output-id)))))
+
 (defun meta-run-execute-selected (app win eng &key force-raw-p ctrl-p selected-only-p)
   "Run the highlighted candidate and close the dialog. In Atlas, ordinary
 Return activates only the previewed item. SELECTED-ONLY-P requests the same
@@ -3105,13 +3135,16 @@ with arguments that matched only a program name, a completed search with no
 matches, or FORCE-RAW-P runs the typed text as a shell command. In Web (%) when Firefox is
 connected, an unmatched query or Shift+Enter on a raw query opens or searches
 the typed text in Firefox. For a window-backed row, FORCE-RAW-P brings the
-window to the current Activity instead. For a Passwords vault row, Enter
+window to the dialog's display and current Activity. For a Passwords vault row, Enter
 invokes ACTION-FN (copy password), Shift+Enter (FORCE-RAW-P) invokes
 SHIFT-ACTION-FN (copy username), and Ctrl+Enter (CTRL-P) invokes CTRL-ACTION-FN
 (copy TOTP). Returns the candidate, the command line, or NIL when there was
 nothing to run and the dialog stays open."
   (when (eq :picker (meta-run-category app))
     (let ((item (nth (meta-run-selected-index app) (meta-run-results app))))
+      (when (and item (eq (palette-item-category item) :pull-window))
+        (return-from meta-run-execute-selected
+          (dismiss-and-activate-window item win eng t)))
       (when (and item (dismiss-meta-run win eng))
         (funcall (palette-item-action-fn item))
         (return-from meta-run-execute-selected item)))
@@ -3145,15 +3178,10 @@ nothing to run and the dialog stays open."
                      term))
            (web-raw (and (not preview-p) (not chosen) web-omnibox-p term)))
       (when (or chosen raw web-raw)
-        ;; Capture the receiving Activity before dismissal restores focus.
-        (let ((here (engine-active-activity eng))
-              (output-id (and window-p (native-window-live-p win)
-                              (surface-entry-output-id (window-entry win)))))
-          (dismiss-meta-run win eng)
-          (when window-p
-            (%firefox-reset-meta-run-target)
-            (return-from meta-run-execute-selected
-              (activate-window-item item (and force-raw-p here) output-id))))
+        (when window-p
+          (return-from meta-run-execute-selected
+            (dismiss-and-activate-window item win eng force-raw-p)))
+        (dismiss-meta-run win eng)
         (cond (chosen
                (let* ((pick-ptype (and (not ctrl-p) (not force-raw-p)
                                        (%command-target-pick-ptype chosen)))
@@ -3372,6 +3400,14 @@ session."
 Optional FALLBACK-FN takes a non-empty unmatched query and may return a synthetic
 PALETTE-ITEM. Return the picker window for subsequent UPDATE-META-RUN-PICKER calls."
   (%open-meta-run generix.session:*active-session* "" title items empty-text fallback-fn))
+
+(define-command pull-window-here () ()
+  "Pull window here. Search windows and press Enter to bring one to this display and workspace."
+  (when generix.session:*active-session*
+    (let* ((engine (generix.session:session-engine generix.session:*active-session*))
+           (items (%window-items engine *chooser-app-ids*)))
+      (dolist (item items) (setf (palette-item-category item) :pull-window))
+      (open-meta-run-picker "Pull window to this display" items "No matching windows"))))
 
 (define-command open-meta-run ((prefix presentation-object))
     (:keybinding "Super-Space")

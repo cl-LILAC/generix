@@ -96,6 +96,7 @@
      (:file "palette"            :pathname "lisp/palette"            :depends-on ("async-jobs" "ui-rich-text" "editor"))
      (:file "settings"           :pathname "lisp/settings"           :depends-on ("ui-widgets"))
      (:file "display-emulation"  :pathname "lisp/display-emulation"  :depends-on ("shader-hal" "settings"))
+     (:file "display-profiles"   :pathname "lisp/display-profiles"   :depends-on ("display-emulation" "tier1"))
      ;; Side2 shared client and Workbench projection, front panel, extensible bar widgets, notifications
      (:file "side2-client"       :pathname "apps/side2/side2-client" :depends-on ("windows"))
      (:file "side2-cl-backend"   :pathname "apps/side2/side2-cl-backend" :depends-on ("side2-client"))
@@ -124,7 +125,7 @@
      (:file "litho-overlays"     :pathname "lisp/litho-overlays"     :depends-on ("tier1" "theme" "windows" "front-panel"))
      (:file "plugins"            :pathname "lisp/plugins"            :depends-on ("workbench"))
      (:file "packages"           :pathname "lisp/packages"           :depends-on ("worker" "plugins"))
-     (:file "session"            :pathname "lisp/session"            :depends-on ("brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-detach" "side2-cleanup" "side2-activity" "side2-workbench" "world-session" "litho-overlays" "plugins" "packages"))
+     (:file "session"            :pathname "lisp/session"            :depends-on ("display-profiles" "brightness" "overview" "screenshot-overlay" "palette" "front-panel" "side2-ui" "side2-ui-ext" "side2-chat-ui" "side2-dialogs" "side2-detach" "side2-cleanup" "side2-activity" "side2-workbench" "world-session" "litho-overlays" "plugins" "packages"))
      (:file "session-chrome"     :pathname "lisp/session-chrome"     :depends-on ("bar-widgets" "temperature" "session" "shader-hal" "shader"))
      (:file "session-input"      :pathname "lisp/session-input"      :depends-on ("session-chrome"))
      (:file "session-workspace"  :pathname "lisp/session-workspace"  :depends-on ("bar-widgets" "session" "session-chrome"))

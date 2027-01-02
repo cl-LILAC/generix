@@ -102,7 +102,7 @@
         ((and (typep item 'p::passage-item) (p::passage-whole-fn item))
          (add :whole "View whole document" (finish (p::passage-whole-fn item))))
         ((and (p::window-candidate-p item) (not (p::parked-window-candidate-p item)))
-         (add :bring "Bring here" (lambda () (activate :bring t)) "Shift+Enter" '(#xff0d 1))))
+         (add :bring "Pull to this display" (lambda () (activate :bring t)) "Shift+Enter" '(#xff0d 1))))
       (push (make-instance 'pm:presentation-menu-item :kind :separator :enabled-p nil) rows)
       (dolist (descriptor (applicable-actions target ptype))
         (let ((name (command-name descriptor)) (original descriptor))

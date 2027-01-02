@@ -1300,24 +1300,22 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     kms_gl_sync_textures(ctx);
     kms_gl_sync_foreign_surfaces(ctx);
 
-    hal_display_filter_cfg_t dcfg;
-    pthread_mutex_lock(&ctx->gl_lock);
-    dcfg = ctx->disp_cfg;
-    pthread_mutex_unlock(&ctx->gl_lock);
+    const hal_display_filter_cfg_t *dcfg = kms_output_filter(ctx, out);
 
     GLuint final_fbo = ctx->cfg.headless_p ? out->headless_fbo : 0u;
     uint32_t pw = out->width;
     uint32_t ph = out->height;
     bool use_pp = false;
-    if (dcfg.family > 0u && pw > 0u && ph > 0u) {
-        bool want_ultra = (dcfg.quality >= 2u &&
+    if (dcfg->family > 0u && pw > 0u && ph > 0u) {
+        bool want_ultra = (dcfg->quality >= 2u &&
                            atomic_load_explicit(&ctx->gles_version, memory_order_acquire) >= 3);
         if (kms_gl_ensure_disp_programs(ctx) &&
             kms_gl_ensure_output_pp(ctx, out, pw, ph, want_ultra)) {
             use_pp = true;
         }
-    } else {
-        out->pp_temp_valid = false;
+    } else if (out->pp_scene_fbo) {
+        /* Release bypassed heads' private buffers on the GL thread. */
+        kms_gl_destroy_output_postprocess(ctx, out);
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, use_pp ? out->pp_scene_fbo : final_fbo);
@@ -1643,7 +1641,7 @@ void kms_gl_render_output(hal_ctx_t *ctx, struct kms_output *out, const hal_fram
     glDisableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     if (use_pp) {
-        kms_gl_apply_display_postprocess(ctx, out, &dcfg, final_fbo);
+        kms_gl_apply_display_postprocess(ctx, out, dcfg, final_fbo);
     }
     glFlush();
 }

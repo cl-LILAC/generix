@@ -169,10 +169,16 @@
       (t
        (%mark-bar-dirty session)))))
 
-(defun %sync-focus-to-backend (session)
+(defun %sync-focus-to-backend (session &key empty-output)
   (let* ((eng (session-engine session))
-         (entry (or (focused-entry eng) (first (engine-list-active-surfaces eng))))
+         (empty (and empty-output (engine-find-output eng empty-output)))
+         (entry (unless empty (or (focused-entry eng) (first (engine-list-active-surfaces eng)))))
          (listener (session-listener-win session)))
+    ;; Closing a modal on an explicitly selected empty display must not
+    ;; implicitly focus a client on a different monitor.
+    (when empty
+      (setf (engine-focused-output-id eng) empty-output
+            (engine-focused-surface-id eng) +hal-handle-null+))
     (when entry
       (setf (engine-focused-output-id eng) (surface-entry-output-id entry)
             (engine-focused-surface-id eng) (surface-entry-id entry))

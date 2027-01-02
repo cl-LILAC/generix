@@ -451,6 +451,14 @@ test-gpu-ui: mock wlroots font pty term shader
 test-hal-kms: kms font pty term
 	$(TEST_SBCL) --load tests/test-hal-kms.lisp
 
+.PHONY: test-display-profiles test-display-profiles-bridge
+test-display-profiles: kms font pty term
+	$(TEST_SBCL) --load tests/test-display-profiles.lisp
+
+test-display-profiles-bridge: export GENERIX_TEST_DISPLAY_BRIDGE = 1
+test-display-profiles-bridge: kms font pty term wl-bridge $(BUILD_DIR)/wl-bridge-client
+	$(TEST_SBCL) --load tests/test-display-profiles.lisp
+
 test-phase-c-bridge: kms wl-bridge $(BUILD_DIR)/wl-bridge-client font pty term
 	$(TEST_SBCL) --load tests/test-phase-c-bridge.lisp
 

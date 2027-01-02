@@ -288,10 +288,21 @@
            (generix.notifications:dismiss-notification :all)
            (generix.motion:motion-clear-all)
            (setf (session::next-widget-poll s) most-positive-fixnum)
+           ;; Tab recall also starts compositor geometry springs. Mock
+           ;; session steps don't advance wall time like a display does.
+           (loop repeat 100 while (engine-window-springs-active-p eng) do
+             (sleep 0.008)
+             (session-step s :timeout-ms 0))
+           (run-check "Window transitions settle before measuring idle"
+             (not (engine-window-springs-active-p eng)))
            (dotimes (i 64) (session-step s :timeout-ms 0))
            (sb-ext:gc :full t)
            (sb-impl::run-pending-finalizers)
            (sb-ext:gc :full t)
+           (let ((fp (session-front-panel s)))
+             (setf (fp::lambda-pulse-until fp) 0)
+             (fp::update-lambda-led fp))
+           (dotimes (i 8) (session-step s :timeout-ms 0))
            (let ((f0 (engine-frame-count eng)) (before (settled-heap-bytes)))
              (dotimes (i 4096) (session-step s :timeout-ms 0))
              (let ((bytes (- (settled-heap-bytes) before))

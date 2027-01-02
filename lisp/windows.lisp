@@ -157,6 +157,7 @@ multiples of 120 and unit detents, plus smooth touchpad deltas) into integer whe
    (gpu-mode      :initform nil :accessor %native-window-gpu-mode)
    (gpu-ptr-x     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-x)
    (gpu-ptr-y     :initform -10000.0f0 :type single-float :accessor %native-window-gpu-ptr-y)
+   (gpu-profile   :initform nil :accessor %native-window-gpu-profile)
    ;; Per-window fault isolation state (0 B steady-state when healthy)
    (fault-count           :initform 0   :accessor native-window-fault-count)
    (input-fault-streak    :initform 0   :accessor %native-window-input-fault-streak)
@@ -821,8 +822,17 @@ has NOT been closed or recycled by another window (foreign or native)."
                  (pane (pane-begin win engine :clear-p (not (%app-covers-pane-p app (active-theme))))))
             (app-render app pane)
             (pane-end pane)))
-        (let ((px (%native-window-gpu-ptr-x win))
-              (py (%native-window-gpu-ptr-y win)))
+        ;; The spotlight is baked into this window's texture, before the
+        ;; final KMS pass. Keep its dynamic bindings local to the draw.
+        (let* ((px (%native-window-gpu-ptr-x win))
+               (py (%native-window-gpu-ptr-y win))
+               (profile (%native-window-gpu-profile win))
+               (generix.gpu-ui:*gpu-ui-pointer-style*
+                 (getf profile :gpu-ui-pointer-style generix.gpu-ui:*gpu-ui-pointer-style*))
+               (generix.gpu-ui:*gpu-ui-pointer-diameter*
+                 (getf profile :gpu-ui-pointer-diameter generix.gpu-ui:*gpu-ui-pointer-diameter*))
+               (generix.gpu-ui:*gpu-ui-pointer-intensity*
+                 (getf profile :gpu-ui-pointer-intensity generix.gpu-ui:*gpu-ui-pointer-intensity*)))
           (ecase mode
             (:tier0-shared
              (generix.gpu-ui:gpu-dl-flush-to-hal dl backend tex-id :clear-p t
@@ -865,6 +875,12 @@ has NOT been closed or recycled by another window (foreign or native)."
 
 (defmethod window-render-content ((w native-lisp-window) engine)
   (%ensure-native-backing w engine)
+  (when (%native-window-gpu-mode w)
+    (let* ((out (engine-find-output engine (surface-entry-output-id (window-entry w))))
+           (profile (and out (getf (output-entry-ext out) :display-profile))))
+      (unless (eq profile (%native-window-gpu-profile w))
+        (setf (%native-window-gpu-profile w) profile
+              (native-window-dirty-p w) t))))
   (let ((generation (theme-generation)))
     (unless (eql generation (window-painted-theme w))
       (setf (native-window-dirty-p w) t))
@@ -1000,8 +1016,9 @@ in ACTIVITY (defaulting to ENGINE's currently active Activity)."
   (app-pointer-button (native-window-app win) win engine x y button state mods))
 (defmethod window-handle-pointer-motion ((win native-lisp-window) engine x y)
   (let* ((mat generix.gpu-ui:*gpu-ui-materials-mode*)
-         (pstyle generix.gpu-ui:*gpu-ui-pointer-style*)
-         (pint generix.gpu-ui:*gpu-ui-pointer-intensity*)
+         (profile (%native-window-gpu-profile win))
+         (pstyle (getf profile :gpu-ui-pointer-style generix.gpu-ui:*gpu-ui-pointer-style*))
+         (pint (getf profile :gpu-ui-pointer-intensity generix.gpu-ui:*gpu-ui-pointer-intensity*))
          (th (active-theme))
          (want-ptr (and (%native-window-gpu-mode win)
                         (plusp pint)
